@@ -9,7 +9,7 @@ import { INDEPENDENT_REVIEW_FEATURE, INDEPENDENT_SERVICE_FEATURE } from "./Indep
 import { IndependentPreviewReview } from "./IndependentPreviewReview";
 import { preservePreviewReturn, PreviewReturn } from "./independentPreviewTab";
 import { PreviewShell } from "./PreviewToolbar";
-import { PreviewTimeline, previewStageLabel, usePreviewTimeline } from "./PreviewTimeline";
+import { PreviewTimeline, previewStageLabel, type usePreviewTimeline } from "./PreviewTimeline";
 import { htmlServiceMedia, ServicePreviewClient } from "./serviceClient";
 
 const feature = "asset.preview.independent.v1";
@@ -54,15 +54,17 @@ function waitForIdentity(client: Client, signal: AbortSignal): Promise<void> {
   });
 }
 
-export function IndependentPreviewLaunch({ source, client, host, staticOnly = false, review = false, feedbackScope = "owner" }: {
+export function IndependentPreviewLaunch({ source, client, host, staticOnly = false, review = false, feedbackScope = "owner", timeline }: {
   source: AssetPreviewLocation;
   client: Client | null;
   host?: Host;
   staticOnly?: boolean;
   review?: boolean;
   feedbackScope?: string;
+  timeline: ReturnType<typeof usePreviewTimeline>;
 }) {
-  const { previewId, events, mark } = usePreviewTimeline();
+  const { previewId, events, mark, nextAttempt, saveForCompatibility } = timeline;
+  const [attempt, setAttempt] = useState(1);
   const [grant, setGrant] = useState<StaticPreviewGrant>();
   const [reviewClient, setReviewClient] = useState<Client>();
   const [reviewService, setReviewService] = useState<ServicePreviewClient>();
@@ -75,6 +77,14 @@ export function IndependentPreviewLaunch({ source, client, host, staticOnly = fa
   const documentSuffix = documentUrl.search + documentUrl.hash;
   const serviceWorkspace = isAbsoluteFilePath(path) ? "" : workspaceHandle;
   const compatibility = assetPreviewUrl(deviceHandle, workspaceHandle, path, undefined, undefined, source);
+  const retry = () => {
+    setGrant(undefined);
+    setReviewClient(undefined);
+    setReviewService(undefined);
+    setProblem("");
+    nextAttempt();
+    setAttempt(value => value + 1);
+  };
   useEffect(() => {
     const cancellation = new AbortController();
     const signal = cancellation.signal;
@@ -87,16 +97,19 @@ export function IndependentPreviewLaunch({ source, client, host, staticOnly = fa
       if (review && !globalThis.crossOriginIsolated) {
         throw new Error("当前浏览器或入口未启用独立评审所需的跨源隔离");
       }
-      mark("connecting");
       const currentHost = host ?? browserHost();
       if (!client) {
+        mark("locating-device");
         const endpoint = await endpointForDevice(currentHost, deviceHandle);
         signal.throwIfAborted();
         if (!endpoint) throw new Error("请使用已经获准连接目标设备的浏览器打开");
+        mark("device-located");
         owned = connectPreview(endpoint, currentHost, deviceHandle);
       }
+      mark("connecting");
       const connection = client ?? owned!;
       await waitForIdentity(connection, signal);
+      signal.throwIfAborted();
       mark("connected");
       if (connection.identity?.machineId !== deviceHandle) {
         throw new Error("链接指向的设备与当前连接不一致");
@@ -182,7 +195,7 @@ export function IndependentPreviewLaunch({ source, client, host, staticOnly = fa
       enabledService?.close();
       owned?.close();
     };
-  }, [client, compatibility, deviceHandle, documentSuffix, feedbackScope, host, mark, path, review, serviceWorkspace, staticOnly]);
+  }, [attempt, client, compatibility, deviceHandle, documentSuffix, feedbackScope, host, mark, path, review, serviceWorkspace, staticOnly]);
 
   useEffect(() => { if (grant && !review) form.current?.submit(); }, [grant, review]);
   if (grant && review && reviewClient) {
@@ -190,22 +203,25 @@ export function IndependentPreviewLaunch({ source, client, host, staticOnly = fa
     const stopUrl = player ? new URL(window.location.href) : undefined;
     stopUrl?.searchParams.set("service", "0");
     return <IndependentPreviewReview key={grant.action} client={reviewClient} source={source} grant={grant}
-      previewId={previewId} timeline={events} markStage={mark}
+      previewId={previewId} timeline={events} markStage={mark} onRetry={retry} onCompatibility={saveForCompatibility}
       feedbackScope={feedbackScope} serviceName={reviewService?.descriptor.name} stopPlayerUrl={stopUrl?.href}
       media={reviewService?.descriptor.media && !player ? reviewService : undefined} />;
   }
   const fallbackUrl = new URL(compatibility);
+  fallbackUrl.searchParams.set("previewCompatibility", "1");
   if (feedbackScope !== "owner") fallbackUrl.hash = location.hash;
   else preservePreviewReturn(fallbackUrl);
   return (
-    <main className="flex h-dvh flex-col bg-bg text-fg">
+    <main className="flex h-full min-h-0 flex-col bg-bg text-fg">
       <meta name="referrer" content="strict-origin" />
       <PreviewShell showFeedback={false} navigation={<PreviewReturn owner={feedbackScope === "owner"} />}
         information={<PreviewTimeline previewId={previewId} events={events} />}>
         <div className="m-auto max-w-sm p-6 text-center text-sm">
           <p role={problem ? "alert" : "status"}>{problem || previewStageLabel(events.at(-1))}</p>
-          {problem ? <a className="mt-3 inline-block text-accent underline"
-            href={fallbackUrl.href}>使用兼容预览打开</a> : null}
+          {problem ? <div className="mt-3 flex flex-wrap justify-center gap-3 text-accent">
+            <button type="button" className="underline" onClick={retry}>重试</button>
+            <a className="underline" href={fallbackUrl.href} onClick={saveForCompatibility}>使用兼容预览打开</a>
+          </div> : null}
           {grant ? <form ref={form} method="post" action={grant.action}>
             <input type="hidden" name="code" value={grant.code} />
           </form> : null}

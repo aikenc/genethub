@@ -1,3 +1,6 @@
+import { PreviewTimeline, usePreviewTimeline } from "./PreviewTimeline";
+import { PreviewRuntimeLog } from "./PreviewRuntimeLog";
+import { UI_SCALE_OPTIONS, type UiScale } from "../theme/scale";
 import { PreviewVideo } from "./PreviewVideo";
 import { PreviewReceivedFeedback } from "./PreviewReceivedFeedback";
 import previewReviewBridge from "./previewReviewBridge.js?raw";
@@ -45,7 +48,6 @@ import {
 import {
   PreviewRuntimeControls,
   type PreviewDomSnapshot,
-  type PreviewRuntimeEvent,
   type RuntimeArtifactSubmit,
 } from "./PreviewRuntimeControls";
 import type { PixelSnapshot } from "./runtimeCapture";
@@ -91,6 +93,7 @@ export function AssetPreviewPage({
   shareAccess = false,
   feedbackAccessScope = "owner",
   navigation,
+  timeline,
   onAddFeedbackToChat,
 }: {
   source: AssetPreviewLocation;
@@ -118,8 +121,12 @@ export function AssetPreviewPage({
   shareAccess?: boolean;
   feedbackAccessScope?: string;
   navigation?: React.ReactNode;
+  timeline?: ReturnType<typeof usePreviewTimeline>;
   onAddFeedbackToChat?: (receipt: PreviewFeedbackRecord) => void;
 }) {
+  const embeddedTimeline = usePreviewTimeline();
+  const { previewId, events, mark, nextAttempt } = timeline ?? embeddedTimeline;
+  const [attempt, setAttempt] = useState(1);
   const [state, setState] = useState<ViewState>({ kind: "loading" });
   const resources = useRef(new Set<string>());
   const [feedbackSource, setFeedbackSource] = useState<{path: string; version: string; kind: AssetPreviewMetadata["kind"]} | null>(null);
@@ -166,6 +173,11 @@ export function AssetPreviewPage({
     publishMeta(null);
   }, [source.path, source.workspaceHandle, source.deviceHandle, publishMeta]);
 
+  const runtimeReady = useCallback(() => {
+    mark("document-loaded");
+    mark("tools-ready");
+    onRuntimeReady?.();
+  }, [mark, onRuntimeReady]);
   const connections = useContext(MachineConnectionsContext);
   const [independentClient, setIndependentClient] = useState<Client | null>(null);
   useEffect(() => {
@@ -189,6 +201,7 @@ export function AssetPreviewPage({
     });
     void (async () => {
       try {
+        mark("connecting");
         let active: Client;
         if (sharedClient) {
           if (sharedClient.identity?.machineId !== source.deviceHandle) {
@@ -215,7 +228,9 @@ export function AssetPreviewPage({
           }
           active = owned;
         }
-        if (!cancelled && !shareAccess && active.identity?.features?.includes("asset.preview.independent.v1")) {
+        if (cancelled) return;
+        mark("connected");
+        if (!shareAccess && active.identity?.features?.includes("asset.preview.independent.v1")) {
           setIndependentClient(active);
         }
         const imageFile = /\.(?:png|jpe?g|gif|webp)$/i.test(source.path);
@@ -223,12 +238,15 @@ export function AssetPreviewPage({
           setState({ kind: "legacy-image", client: active });
           return;
         }
+        mark("reading-entry");
         const result = await active.preview(
           source.workspaceHandle,
           source.path,
           imageFile ? "image-1024" : "original",
           abort.signal,
         );
+        if (cancelled) return;
+        mark("entry-read");
         // Only linked v2 documents need the catalogue mapping. Images and
         // representation negotiation must not depend on project-list access.
         if (!isAbsoluteFilePath(source.path) && !shareAccess && ["html", "markdown"].includes(result.metadata.kind)) {
@@ -263,6 +281,7 @@ export function AssetPreviewPage({
         unregisterDiagnosticClient = null;
         owned?.close(); borrowed?.release();
         if (!cancelled) {
+          mark("failed");
           const message = error instanceof Error ? error.message : "无法预览这个文件";
           emitPreviewDiagnostic("error", {
             message,
@@ -284,7 +303,7 @@ export function AssetPreviewPage({
       unregisterDiagnosticClient?.();
       owned?.close(); borrowed?.release();
     };
-  }, [host, sharedClient, source.deviceHandle, source.path, source.workspaceHandle, connections, shareAccess]);
+  }, [attempt, mark, host, sharedClient, source.deviceHandle, source.path, source.workspaceHandle, connections, shareAccess]);
 
   const submitStandaloneArtifact = useCallback<RuntimeArtifactSubmit>(
     async (artifact, onProgress) => {
@@ -354,7 +373,7 @@ export function AssetPreviewPage({
     <PreviewShareOpenContext.Provider value={fileFeedbackEnabled ? openShare : null}>
     <PreviewToolbarContext.Provider value={toolbarTarget ?? pageToolbarTarget}>
     <main className={`${chrome === "page" ? "safe-area-page" : ""} flex h-full min-h-0 flex-col overflow-hidden bg-bg text-fg`}>
-      <PreviewShell bindTools={setPageToolbarTarget} readOnly={shareAccess && !fileFeedbackEnabled} navigation={navigation} information={
+      <PreviewShell bindTools={setPageToolbarTarget} readOnly={shareAccess && !fileFeedbackEnabled} navigation={navigation} information={<>
         <PreviewInformation
           path={meta?.location?.path ?? sourceInfo?.displayPath ?? source.path}
           query={meta?.location?.docQuery ?? source.docQuery}
@@ -366,7 +385,8 @@ export function AssetPreviewPage({
           storage={meta?.storage}
           service={meta?.service}
         />
-      }>
+        <PreviewTimeline previewId={previewId} events={events} />
+      </>}>
       <PreviewShareAction />
       {state.kind === "loading" ? (
         <p role="status" className="m-auto text-sm text-muted">正在安全读取文件…</p>
@@ -391,6 +411,10 @@ export function AssetPreviewPage({
         <section role="alert" className="m-auto max-w-lg px-6 text-center">
           <p className="text-sm">无法预览</p>
           <p className="mt-2 text-xs text-muted">{state.message}</p>
+          <button type="button" className="mt-3 rounded border border-line px-3 py-2 text-xs" onClick={() => {
+            nextAttempt();
+            setAttempt(value => value + 1);
+          }}>重试</button>
         </section>
       ) : (
         <PreviewDocument
@@ -409,7 +433,7 @@ export function AssetPreviewPage({
           onMetaChange={reportMeta}
           onRuntimeArtifact={runtimeArtifactSubmit}
           runtimeSessionId={runtimeSessionId}
-          onRuntimeReady={onRuntimeReady}
+          onRuntimeReady={runtimeReady}
           annotationWrite={fileFeedbackEnabled || (annotationWrite && !shareAccess)}
           fileFeedback={fileFeedbackEnabled ? feedback.review : undefined}
           onSourceChange={setFeedbackSource}
@@ -609,6 +633,7 @@ function PreviewDocument({
     });
   }, [metadata, publishDocumentMeta, transfer]);
 
+  const reading = metadata.kind === "markdown" || metadata.kind === "text";
   const body = metadata.kind === "markdown" ? (
     <article ref={documentRef} onScroll={event => rememberScroll(event.currentTarget.scrollLeft, event.currentTarget.scrollTop)} className="min-h-0 w-full flex-1 overflow-y-auto overscroll-contain touch-pan-y">
       <div className="mx-auto max-w-4xl px-5 py-6 sm:px-8 sm:py-10">
@@ -678,9 +703,41 @@ function PreviewDocument({
         <button type="button" className="rounded px-2 py-1 hover:bg-raised" onClick={() => setNewWindowLink(undefined)}>取消</button>
       </div> : null}
       {linkProblem ? <p role="alert" className="px-3 py-1 text-xs text-danger">{linkProblem}</p> : null}
-      {body}
+      {reading ? <PreviewReader>{body}</PreviewReader> : body}
     </PreviewReviewChrome>
   );
+}
+
+const readingSizeKey = "genehub.preview-reading-size";
+type ReadingSize = UiScale | "system";
+
+function PreviewReader({ children }: { children: React.ReactNode }) {
+  const [size, setSize] = useState<ReadingSize>(() => {
+    try {
+      const saved = localStorage.getItem(readingSizeKey);
+      return UI_SCALE_OPTIONS.find(option => option.value === saved)?.value ?? "system";
+    } catch {
+      return "system";
+    }
+  });
+  return <>
+    <PreviewToolbarPortal slot="information">
+      <label className="mt-3 flex flex-wrap items-center justify-between gap-2">
+        预览字号
+        <select className="rounded border border-line bg-bg p-1" value={size} onChange={event => {
+          const next = event.target.value as ReadingSize;
+          setSize(next);
+          try { localStorage.setItem(readingSizeKey, next); } catch { /* Retain the setting in this view. */ }
+        }}>
+          <option value="system">跟随平台</option>
+          {UI_SCALE_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+        </select>
+      </label>
+    </PreviewToolbarPortal>
+    <div data-reading-size={size} className="gh-preview-reader gh-preview-viewport flex min-h-0 min-w-0 flex-1 flex-col">
+      {children}
+    </div>
+  </>;
 }
 
 function BlobDocument({
@@ -749,7 +806,7 @@ function BlobDocument({
           {originalError ? <span role="alert" className="ml-3">{originalError}</span> : null}
         </div>
       ) : null}
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
+      <div className="gh-preview-viewport flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-auto p-4">
         <div className="relative max-h-full max-w-full">
           <img
             ref={setImage}
@@ -904,14 +961,13 @@ export function HtmlDocument({
   const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [frameReady, setFrameReady] = useState(false);
   const [collectorReady, setCollectorReady] = useState(false);
-  const [eventCount, setEventCount] = useState(0);
   const frameRef = useRef<HTMLIFrameElement>(null);
   const onScrollRef = useRef(onScroll); onScrollRef.current = onScroll;
   const onOpenHtmlRef = useRef(onOpenHtml);
   onOpenHtmlRef.current = onOpenHtml;
   useServiceBridge(frameRef, service, srcDoc, servicePolicy);
   const htmlMedia = service ? htmlServiceMedia(service.descriptor) : null;
-  const eventsRef = useRef<PreviewRuntimeEvent[]>([]);
+  const [log] = useState(() => new PreviewRuntimeLog());
   const collectorReadyRef = useRef(false);
   const domRequestsRef = useRef(
     new Map<
@@ -1130,11 +1186,7 @@ export function HtmlDocument({
           collectorReadyRef.current = true;
           setCollectorReady(true);
         }
-        const next = [...eventsRef.current, { at: Date.now(), kind: data.kind, detail }].slice(
-          -1_000,
-        );
-        eventsRef.current = next;
-        setEventCount(count => count + 1);
+        log.append({ at: Date.now(), kind: data.kind, detail });
         emitPreviewDiagnostic(data.kind, {
           surface: "html-preview-iframe",
           ...detail,
@@ -1157,15 +1209,14 @@ export function HtmlDocument({
       }
       renderRequestsRef.current.clear();
     };
-  }, [entryPath, siteEntryPath, docQuery, fetchAsset, storageNamespace]);
+  }, [entryPath, siteEntryPath, docQuery, fetchAsset, log, storageNamespace]);
 
   useEffect(() => {
-    eventsRef.current = [];
-    setEventCount(0);
+    log.clear();
     setFrameReady(false);
     collectorReadyRef.current = false;
     setCollectorReady(false);
-  }, [entryPath, metadata.version]);
+  }, [entryPath, log, metadata.version]);
 
   useEffect(() => {
     if (frameReady && collectorReady) onRuntimeReady?.();
@@ -1264,15 +1315,14 @@ export function HtmlDocument({
             ready={frameReady && collectorReady}
             entryPath={entryPath}
             sourceVersion={metadata.version}
-            eventsRef={eventsRef}
-            eventCount={eventCount}
+            log={log}
             requestDomSnapshot={requestDomSnapshot}
             requestRenderedSnapshot={requestRenderedSnapshot}
             onSubmit={onRuntimeArtifact}
           />
           {/* iOS WebKit stretches a srcDoc iframe to its content height,
               ignoring flex sizing. Pin it to an absolutely-sized box. */}
-          <div className="relative min-h-0 flex-1 overflow-hidden">
+          <div className="gh-preview-viewport relative min-h-0 min-w-0 flex-1 overflow-hidden">
             <iframe
               key={srcDoc}
               ref={frameRef}

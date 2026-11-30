@@ -1,3 +1,4 @@
+import { ExternalLink } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { Client } from "../protocol/client";
@@ -53,8 +54,9 @@ export function IndependentPreviewMenu({ client, source, resources, canShare }: 
             event.currentTarget.querySelector("summary")?.focus();
           }
         }}>
-          <summary className="flex h-7 cursor-pointer list-none items-center rounded-md border border-line bg-surface px-2 text-fg hover:bg-raised [&::-webkit-details-marker]:hidden">
-            独立预览
+          <summary aria-label="独立预览" title="独立预览" className="flex h-7 cursor-pointer list-none items-center rounded-md border border-line bg-surface px-2 text-fg hover:bg-raised [&::-webkit-details-marker]:hidden">
+            <ExternalLink size={14} className="sm:hidden" aria-hidden="true" />
+            <span className="hidden sm:inline">独立预览</span>
           </summary>
           <div className="absolute right-0 top-full z-50 mt-1 flex w-40 flex-col rounded-lg border border-line bg-surface p-2 shadow-lg">
             <a className={item} href={url} target="_blank" rel="noopener" onClick={open}>用已有权限打开</a>

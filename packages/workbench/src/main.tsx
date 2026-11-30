@@ -40,7 +40,10 @@ watchViewport();
 
 const independent = parseIndependentPreviewPath(window.location.pathname);
 const preview = independent ?? parseAssetPreviewPath(window.location.pathname);
-if (preview) watchPreviewConnectionFragment();
+if (preview) {
+  document.documentElement.dataset.previewPage = "";
+  watchPreviewConnectionFragment();
+}
 const previewPopout = preview
   ? parsePreviewPopout(window.location.search, window.location.hash)
   : null;

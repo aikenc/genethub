@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use super::rounds::{self, RoundRecord};
 use crate::adapter::PersistHandle;
+use crate::diagnostics::work::{observe_write, FileWork};
 
 #[derive(Debug)]
 pub struct SessionWriteContended {
@@ -1818,7 +1819,9 @@ impl Store {
         value["projectKey"] =
             serde_json::Value::String(self.homes.project_key(&meta.workspace_id)?);
         let raw = serde_json::to_string_pretty(&value)?;
-        crate::config::save_private(&path, raw.as_bytes())?;
+        observe_write(FileWork::SessionMetaCommit, &meta.id, raw.len(), || {
+            crate::config::save_private(&path, raw.as_bytes())
+        })?;
         // Reuse the same normalization/owner selection as an actual catalog
         // read, including aliased project views and history-only records.
         let normalized = (|| -> Result<SessionMeta> {
@@ -3449,16 +3452,23 @@ impl Store {
         // Separate a previous interrupted append from this batch. Empty lines
         // are ignored on load; an incomplete JSON row must not swallow a retry.
         writeln!(file)?;
+        let mut bytes = 1;
         for row in rows {
-            writeln!(file, "{}", serde_json::to_string(row)?)?;
+            let line = serde_json::to_string(row)?;
+            bytes += line.len() + 1;
+            writeln!(file, "{line}")?;
         }
         file.flush()?;
-        file.sync_all()?;
+        observe_write(FileWork::SessionChatSync, session_id, bytes, || {
+            file.sync_all()
+        })?;
         // As with save_private, directory syncing depends on the host OS
         // (including when this code runs as WASI on Windows). File contents
         // must sync successfully; directory sync is attempted where supported.
         if let Ok(directory) = File::open(path.parent().expect("chat has a parent")) {
-            let _ = directory.sync_all();
+            let _ = observe_write(FileWork::SessionChatDirectorySync, session_id, 0, || {
+                directory.sync_all()
+            });
         }
         Ok(())
     }
@@ -3919,7 +3929,9 @@ impl Store {
         // The trunk row that points at this offset is fsynced; without this
         // the reference can survive a power loss while the bytes it names do
         // not. Measured at ~0.6ms per blob on the data volume.
-        file.sync_all()?;
+        observe_write(FileWork::ToolBlobSync, session_id, line.len() + 1, || {
+            file.sync_all()
+        })?;
         Ok(BlobRef {
             id,
             bytes: encoded.len() as u64,

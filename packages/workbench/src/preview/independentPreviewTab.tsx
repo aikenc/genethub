@@ -1,4 +1,5 @@
 import { CornerUpLeft } from "lucide-react";
+import { previewClickKey } from "./PreviewTimeline";
 import { previewIconButton } from "./PreviewToolbar";
 import { independentPreviewUrl, previewBasePath, type AssetPreviewLocation } from "./url";
 
@@ -28,6 +29,7 @@ export function reserveIndependentPreviewTab(): Window | null {
     tab = window.open("about:blank", "_blank");
     if (tab) {
       reservedTabs.add(tab);
+      try { tab.sessionStorage.setItem(previewClickKey, String(Date.now())); } catch { /* Opening remains available without timing. */ }
       if (tab.document.body) tab.document.body.textContent = "正在打开独立预览…";
     }
     return tab;

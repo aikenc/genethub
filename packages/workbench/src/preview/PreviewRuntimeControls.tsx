@@ -1,6 +1,7 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { Camera } from "lucide-react";
+import { useCallback, useContext, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 
-import { PreviewProductFeedbackContext, previewTextButton, PreviewToolbarPortal } from "./PreviewToolbar";
+import { PreviewLogsVisibleContext, PreviewProductFeedbackContext, previewTextButton, PreviewToolbarPortal } from "./PreviewToolbar";
 import {
   PreviewPixelCapture,
   supportsDisplayCapture,
@@ -8,11 +9,8 @@ import {
   type PixelSnapshot,
 } from "./runtimeCapture";
 
-export type PreviewRuntimeEvent = {
-  at: number;
-  kind: string;
-  detail: Record<string, string | number | boolean | null>;
-};
+import { type PreviewRuntimeLog, type PreviewRuntimeEvent } from "./PreviewRuntimeLog";
+export type { PreviewRuntimeEvent } from "./PreviewRuntimeLog";
 
 export type PreviewDomSnapshot = {
   capturedAt: number;
@@ -87,8 +85,7 @@ export function PreviewRuntimeControls({
   ready,
   entryPath,
   sourceVersion,
-  eventsRef,
-  eventCount,
+  log,
   requestDomSnapshot,
   requestRenderedSnapshot,
   onSubmit,
@@ -98,8 +95,7 @@ export function PreviewRuntimeControls({
   ready: boolean;
   entryPath: string;
   sourceVersion?: string;
-  eventsRef: React.MutableRefObject<PreviewRuntimeEvent[]>;
-  eventCount: number;
+  log: PreviewRuntimeLog;
   requestDomSnapshot(): Promise<PreviewDomSnapshot>;
   requestRenderedSnapshot(): Promise<PixelSnapshot>;
   onSubmit?: RuntimeArtifactSubmit;
@@ -413,19 +409,12 @@ export function PreviewRuntimeControls({
         allowDomOnly: true,
         nonInteractive: true,
       }).catch((error) => {
-        eventsRef.current = [
-          ...eventsRef.current,
-          {
-            at: Date.now(),
-            kind: "error",
-            detail: { topic: "artifact-capture", message: errorMessage(error) },
-          },
-        ].slice(-1_000);
+        log.append({ at: Date.now(), kind: "error", detail: { topic: "artifact-capture", message: errorMessage(error) } });
       });
       const artifact = await buildRuntimeArtifactSubmission({
         entryPath,
         sourceVersion,
-        events: eventsRef.current,
+        events: log.events(1_000),
         frames: framesRef.current,
         recording: recordingForReport,
       });
@@ -447,7 +436,7 @@ export function PreviewRuntimeControls({
     } finally {
       setBusy(null);
     }
-  }, [captureFrame, entryPath, eventsRef, onSubmit, recordingResult, sourceVersion, stopRecording]);
+  }, [captureFrame, entryPath, log, onSubmit, recordingResult, sourceVersion, stopRecording]);
 
   const captureDisabled = !ready || busy !== null;
   const saveDisabled = busy !== null || !onSubmit;
@@ -461,7 +450,7 @@ export function PreviewRuntimeControls({
   return (
     <>
     <PreviewToolbarPortal slot="logs">
-      <PreviewRuntimeLogList eventCount={eventCount} eventsRef={eventsRef} onAttach={onSubmit && (async event => {
+      <PreviewRuntimeLogList log={log} onAttach={onSubmit && (async event => {
         const artifact = await buildRuntimeArtifactSubmission({ entryPath, sourceVersion, events: [event], frames: [], recording: null });
         await onSubmit(artifact, () => {});
       })} />
@@ -477,7 +466,10 @@ export function PreviewRuntimeControls({
           event.currentTarget.querySelector("summary")?.focus();
         }
       }}>
-      <summary aria-label="采集" title="截图、录制和采集记录" className="flex h-8 px-2 cursor-pointer list-none items-center justify-center rounded-md border border-line bg-surface text-fg hover:bg-raised [&::-webkit-details-marker]:hidden">采集</summary>
+      <summary aria-label="采集" title="截图、录制和采集记录" className="flex h-8 px-2 cursor-pointer list-none items-center justify-center rounded-md border border-line bg-surface text-fg hover:bg-raised [&::-webkit-details-marker]:hidden">
+        <Camera size={14} className="hidden max-[359px]:block" aria-hidden="true" />
+        <span className="max-[359px]:hidden">采集</span>
+      </summary>
       <div className="absolute right-0 top-full z-50 mt-1 flex max-h-[calc(100dvh-4rem)] w-48 max-w-[calc(100vw-1rem)] flex-col overflow-y-auto gap-1 rounded-lg border border-line bg-surface p-2 text-fg shadow-lg">
       {idleNotice ? null : <span className="break-words px-2 py-1 text-muted" role="status">{notice}</span>}
       {captureActive && !recording ? (
@@ -570,20 +562,57 @@ export function PreviewRuntimeControls({
   );
 }
 
-function PreviewRuntimeLogList({ eventCount, eventsRef, onAttach }: {
-  eventCount: number;
-  eventsRef: React.MutableRefObject<PreviewRuntimeEvent[]>;
+function PreviewRuntimeLogList({ log, onAttach }: {
+  log: PreviewRuntimeLog;
   onAttach?: (event: PreviewRuntimeEvent) => Promise<void>;
 }) {
+  const visible = useContext(PreviewLogsVisibleContext);
+  const [snapshot, setSnapshot] = useState({ version: 0, events: [] as PreviewRuntimeEvent[], discarded: 0 });
+  const [paused, setPaused] = useState(false);
   const [query, setQuery] = useState("");
   const [errorsOnly, setErrorsOnly] = useState(false);
-  const [frozen, setFrozen] = useState<PreviewRuntimeEvent[]>();
+  const [offset, setOffset] = useState(0);
+  const needle = useDeferredValue(query.trim().toLowerCase());
   const [status, setStatus] = useState("");
   const [attaching, setAttaching] = useState(false);
-  const rows = (frozen ?? eventsRef.current).filter(event =>
-    (!errorsOnly || ["error", "resource", "csp"].includes(event.kind))
-    && JSON.stringify(event.detail).toLowerCase().includes(query.toLowerCase())
-  ).slice(-100).reverse();
+  useEffect(() => {
+    if (!visible || paused || offset > 0) return;
+    let version = -1;
+    const refresh = () => {
+      const current = log.version();
+      if (version === current) return;
+      version = current;
+      setSnapshot({ version, events: log.events(), discarded: log.discarded });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 200);
+    return () => window.clearInterval(timer);
+  }, [log, offset, paused, visible]);
+  const rows = useMemo(() => {
+    if (!visible) return [];
+    const matches: { event: PreviewRuntimeEvent; key: number }[] = [];
+    let skip = offset;
+    for (let index = snapshot.events.length - 1; index >= 0 && matches.length <= 50; index--) {
+      const event = snapshot.events[index]!;
+      if (errorsOnly && !["error", "resource", "csp"].includes(event.kind)) continue;
+      if (needle && !Object.values(event.detail).some(value => String(value).toLowerCase().includes(needle))
+        && !event.kind.toLowerCase().includes(needle)) continue;
+      if (skip > 0) {
+        skip--;
+        continue;
+      }
+      matches.push({ event, key: snapshot.version - snapshot.events.length + index });
+    }
+    return matches;
+  }, [errorsOnly, needle, offset, snapshot, visible]);
+  const download = () => {
+    const url = URL.createObjectURL(log.export());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "preview-runtime.jsonl";
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  };
   const attach = async (event: PreviewRuntimeEvent) => {
     if (attaching || !onAttach) return;
     setAttaching(true);
@@ -598,23 +627,45 @@ function PreviewRuntimeLogList({ eventCount, eventsRef, onAttach }: {
   };
   return <>
     <input type="search" aria-label="搜索运行日志" placeholder="搜索本次运行日志" value={query}
-      onChange={event => setQuery(event.target.value)} className="w-full rounded border border-line bg-bg p-2" />
+      onChange={event => { setQuery(event.target.value); setOffset(0); }} className="w-full rounded border border-line bg-bg p-2" />
     <div className="my-1 flex flex-wrap items-center gap-1">
-      <button type="button" className={previewTextButton} aria-pressed={errorsOnly} onClick={() => setErrorsOnly(!errorsOnly)}>错误</button>
-      <button type="button" className={previewTextButton} onClick={() => setFrozen(frozen ? undefined : [...eventsRef.current])}>{frozen ? "继续更新" : "暂停更新"}</button>
-      <span className="text-muted">{frozen?.length ?? eventCount} 条</span>
+      <button type="button" className={previewTextButton} aria-pressed={errorsOnly} onClick={() => { setErrorsOnly(!errorsOnly); setOffset(0); }}>错误</button>
+      <button type="button" className={previewTextButton} onClick={() => setPaused(!paused)}>{paused ? "继续更新" : "暂停更新"}</button>
+      <button type="button" className={previewTextButton} onClick={download}>导出日志</button>
+      <span className="text-muted">{snapshot.events.length} 条{snapshot.discarded > 0 ? ` · 已丢弃 ${snapshot.discarded} 条` : ""}</span>
     </div>
     {status ? <p className="my-2 text-muted" role="status">{status}</p> : null}
     {rows.length === 0 ? <p className="text-muted">暂无匹配日志</p> : null}
-    {rows.map((event, index) => {
-      const summary = String(event.detail.message ?? event.detail.topic ?? event.kind).slice(0, 160);
-      return <details key={`${event.at}-${index}`} className="border-b border-line py-2">
+    {rows.slice(0, 50).map(({ event, key }) => {
+      const summary = String(event.detail.message ?? event.detail.text ?? event.detail.topic ?? event.kind).slice(0, 160);
+      return <details key={`${event.at}-${key}`} className="border-b border-line py-2">
         <summary className="cursor-pointer break-words"><time>{new Date(event.at).toLocaleTimeString()}</time> · {summary}</summary>
-        <pre className="my-2 whitespace-pre-wrap break-all">{JSON.stringify(event.detail, null, 2)}</pre>
-        {onAttach ? <button type="button" className={previewTextButton} disabled={attaching} onClick={() => void attach(event)}>附进反馈</button> : null}
+        <PreviewRuntimeLogDetail event={event} attach={onAttach ? attach : undefined} attaching={attaching} />
       </details>;
     })}
+    {offset > 0 ? <button type="button" className={previewTextButton} onClick={() => setOffset(offset - 50)}>较新日志</button> : null}
+    {rows.length > 50 ? <button type="button" className={previewTextButton} onClick={() => setOffset(offset + 50)}>较早日志</button> : null}
   </>;
+}
+
+function PreviewRuntimeLogDetail({ event, attach, attaching }: {
+  event: PreviewRuntimeEvent;
+  attach?: (event: PreviewRuntimeEvent) => Promise<void>;
+  attaching: boolean;
+}) {
+  const [detail, setDetail] = useState<string>();
+  const view = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const parent = view.current?.parentElement;
+    const format = () => setDetail(parent?.hasAttribute("open") ? JSON.stringify(event.detail, null, 2) : undefined);
+    format();
+    parent?.addEventListener("toggle", format);
+    return () => parent?.removeEventListener("toggle", format);
+  }, [event]);
+  return <div ref={view}>
+    {detail ? <pre className="my-2 whitespace-pre-wrap break-all">{detail}</pre> : null}
+    {attach ? <button type="button" className={previewTextButton} disabled={attaching} onClick={() => void attach(event)}>附进反馈</button> : null}
+  </div>;
 }
 
 export async function buildRuntimeArtifactSubmission({

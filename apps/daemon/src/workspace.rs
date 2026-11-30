@@ -661,11 +661,53 @@ impl Workspaces {
         existing_project(&entries, &candidate).is_some_and(|entry| entry.removed)
     }
 
-    /// Where a session in this project starts when nothing says otherwise: the
-    /// descriptor's `agentCwd` if it names a real directory in the project,
-    /// else the project root.
-    pub fn default_cwd(&self, entry: &WorkspaceEntry) -> PathBuf {
-        crate::space_descriptor::agent_cwd(&entry.root).unwrap_or_else(|| entry.root.clone())
+    pub(crate) fn create_cwd(
+        &self,
+        entry: &WorkspaceEntry,
+        requested: Option<&str>,
+    ) -> Result<PathBuf> {
+        let explicit = requested
+            .map(|cwd| {
+                let candidate = Path::new(cwd);
+                entry
+                    .folders
+                    .iter()
+                    .map(|folder| &folder.root)
+                    .chain(std::iter::once(&entry.root))
+                    .find_map(|root| crate::session::store::ensure_within(root, candidate).ok())
+                    .ok_or_else(|| anyhow!("cwd {cwd} escapes the workspace"))
+            })
+            .transpose()?;
+        self.execution_cwd(entry, explicit.as_deref())
+    }
+
+    pub(crate) fn execution_cwd(
+        &self,
+        entry: &WorkspaceEntry,
+        requested: Option<&Path>,
+    ) -> Result<PathBuf> {
+        let cwd = match requested {
+            Some(cwd) => cwd.to_path_buf(),
+            None => crate::space_descriptor::configured_agent_cwd(&entry.root)
+                .map_err(|error| anyhow!("invalid session working directory: {error}"))?
+                .unwrap_or_else(|| entry.root.clone()),
+        };
+        let resolved = cwd.canonicalize().with_context(|| {
+            format!(
+                "session working directory is unavailable: {}",
+                cwd.display()
+            )
+        })?;
+        let inside_workspace = std::iter::once(&entry.root)
+            .chain(entry.folders.iter().map(|folder| &folder.root))
+            .filter_map(|root| root.canonicalize().ok())
+            .any(|root| resolved.starts_with(root));
+        anyhow::ensure!(
+            resolved.is_dir() && inside_workspace,
+            "session working directory must be a directory inside the workspace: {}",
+            cwd.display()
+        );
+        Ok(cwd)
     }
 
     pub async fn load(&self) {

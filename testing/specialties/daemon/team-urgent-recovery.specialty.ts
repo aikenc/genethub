@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineSpecialty, openTeam } from "../../framework/public.ts";
 
@@ -6,7 +6,7 @@ defineSpecialty({
   id: "specialty.daemon.team-urgent-recovery.internal-notes-and-successor",
   title: "Real Team failures stay internal and late released receipts leave successor leases untouched",
   oracle: "Actual identity compilation errors aggregate into one internal note without a front turn; a late original released receipt retires while the successor writer bytes remain identical and an independent real result arrives.",
-  catches: ["mechanism errors wake the front", "changing failure detail produces unbounded notes", "late predecessor deletes successor lock", "one old receipt blocks independent results"],
+  catches: ["mechanism errors wake the front", "changing failure detail produces unbounded notes", "idle timer rewrites coordination", "missing role projection never recovers", "late predecessor deletes successor lock", "one old receipt blocks independent results"],
   tags: ["core", "team-urgent-recovery"], llm: { default: "none" },
   requirements: [{ kind: "python", env: "GENEHUB_PYTHON", minVersion: [3, 7], modules: [] }],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
@@ -36,7 +36,18 @@ defineSpecialty({
     const guarded = JSON.parse(original);
     guarded.buildHooks = { post: [{ args: ["{python}", "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_text('published')", published] }] };
     writeFileSync(descriptor, JSON.stringify(guarded)); writeFileSync(soul, savedSoul + "\nExplicit build required.\n");
-    for (let i = 0; i < 2; i++) r.ok(["tick"], { TEAM_BOARD_PORT: "0", TEAM_PLATFORM_CHECK: "999999" });
+    const hookEnv = { TEAM_BOARD_PORT: "0", TEAM_PLATFORM_CHECK: "999999" };
+    r.ok(["tick"], hookEnv);
+    const rootSnapshot = join(r.root, ".genethub/session-coordination.json");
+    const roleSnapshot = join(r.root, "spaces/leader/.genethub/session-coordination.json");
+    const originalProjection = readFileSync(rootSnapshot, "utf8");
+    const observedProjectionPaths = [rootSnapshot, roleSnapshot, join(r.root, "spaces/leader/.genethub/coordination-source.json"), r.state("projection-targets.json")];
+    const mtime = observedProjectionPaths.map(file => statSync(file).mtimeMs);
+    r.ok(["tick"], hookEnv);
+    t.assertions.assert(observedProjectionPaths.every((file, index) => statSync(file).mtimeMs === mtime[index]), "An unchanged timer rewrote the coordination projection");
+    unlinkSync(roleSnapshot);
+    r.ok(["tick"], hookEnv);
+    t.assertions.assert(readFileSync(roleSnapshot, "utf8") === originalProjection && statSync(rootSnapshot).mtimeMs === mtime[0], "Missing local role projection was not restored from the accepted snapshot");
     t.assertions.assert(!existsSync(published) && readFileSync(identity, "utf8") === savedIdentity, "guarded timer ran a deployment or changed identity");
     t.assertions.assert(!notes().some(x => x.from === "system:team-hook"), "expected explicit-build mode created anomaly work");
     t.assertions.assert((await r.snapshot(r.front)).items.length === before, "guarded timer woke the front");
