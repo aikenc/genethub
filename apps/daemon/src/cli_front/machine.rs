@@ -136,13 +136,13 @@ fn merge_directory(
     direct: Vec<serde_json::Value>,
     hub: impl IntoIterator<Item = serde_json::Value>,
 ) -> Vec<serde_json::Value> {
-    let mut entries = std::collections::BTreeMap::new();
-    entries.insert(
+    let mut entries = std::collections::BTreeMap::from([(
         local_id.to_string(),
         json!({
-            "machineId": local_id, "name": local_name, "online": true, "source": "local"
+            "machineId": local_id, "name": local_name, "online": true, "source": "local",
+            "local": true, "sources": ["local"],
         }),
-    );
+    )]);
     // Hub display names are current; direct credential names may predate a rename.
     for entry in direct.into_iter().chain(hub) {
         let id = entry
@@ -151,36 +151,29 @@ fn merge_directory(
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| entry["machineId"].as_str().expect("machine id"))
             .to_string();
-        let previous = entries.entry(id).or_insert_with(|| json!({}));
-        let mut sources = previous
-            .get("sources")
-            .and_then(|s| s.as_array())
-            .cloned()
-            .unwrap_or_else(|| previous.get("source").cloned().into_iter().collect());
-        if let Some(source) = entry.get("source") {
-            if !sources.contains(source) {
-                sources.push(source.clone());
-            }
+        let local = id == local_id;
+        let previous = entries
+            .entry(id)
+            .or_insert_with(|| json!({"local":false,"sources":[]}));
+        let sources = previous["sources"].as_array_mut().expect("source list");
+        if let Some(source) = entry
+            .get("source")
+            .filter(|source| !sources.contains(source))
+        {
+            sources.push(source.clone());
         }
+        let serde_json::Value::Object(fields) = entry else {
+            unreachable!("machine entry");
+        };
         previous
             .as_object_mut()
             .expect("machine entry")
-            .extend(entry.as_object().expect("machine entry").clone());
-        previous["sources"] = json!(sources);
+            .extend(fields);
+        if local {
+            previous["online"] = json!(true);
+        }
     }
-    entries
-        .into_iter()
-        .map(|(id, mut entry)| {
-            entry["local"] = json!(id == local_id);
-            if entry.get("sources").is_none() {
-                entry["sources"] = json!([entry["source"]]);
-            }
-            if id == local_id {
-                entry["online"] = json!(true);
-            }
-            entry
-        })
-        .collect()
+    entries.into_values().collect()
 }
 
 async fn show(args: &[String]) -> Result<serde_json::Value, CliFailure> {
