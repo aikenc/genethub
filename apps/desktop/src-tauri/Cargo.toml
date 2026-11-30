@@ -27,8 +27,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-hmac = "0.12"
+genet-frontdoor = { path = "../../../packages/frontdoor" }
 tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]

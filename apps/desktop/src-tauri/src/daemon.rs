@@ -23,6 +23,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use genet_frontdoor::proof::{
+    health_proof, random_token, shutdown_proof, token_matches, unix_seconds, websocket_admission,
+    ADMISSION_LIFETIME_SECS,
+};
+#[cfg(test)]
+use genet_frontdoor::proof::{websocket_proof, websocket_server_proof};
 use serde::{Deserialize, Serialize};
 
 const MAX_LOOPBACK_HTTP_RESPONSE_BYTES: usize = 64 * 1024;
@@ -50,35 +56,22 @@ pub struct Endpoint {
 
 impl Endpoint {
     fn admission(&self, pid: u32) -> DialEndpoint {
-        let challenge = health_challenge(&self.token);
-        let expires_at = unix_seconds().saturating_add(15);
-        let proof = websocket_proof(
+        let admission = websocket_admission(
+            self.port,
             &self.token,
-            &challenge,
             pid,
             &self.machine_id,
             &self.fingerprint,
-            expires_at,
         );
         DialEndpoint {
             port: self.port,
-            url: format!(
-                "ws://127.0.0.1:{}/ws?challenge={challenge}&pid={pid}&expiresAt={expires_at}&proof={proof}",
-                self.port
-            ),
-            machine_id: self.machine_id.clone(),
-            fingerprint: self.fingerprint.clone(),
-            pid,
-            challenge: challenge.clone(),
-            expires_at,
-            server_proof: websocket_server_proof(
-                &self.token,
-                &challenge,
-                pid,
-                &self.machine_id,
-                &self.fingerprint,
-                expires_at,
-            ),
+            url: admission.url,
+            machine_id: admission.machine_id,
+            fingerprint: admission.fingerprint,
+            pid: admission.pid,
+            challenge: admission.challenge,
+            expires_at: admission.expires_at,
+            server_proof: admission.server_proof,
         }
     }
 }
@@ -557,8 +550,8 @@ pub enum Watch {
 /// Hand-rolled rather than pulling in an HTTP client: one request, to loopback,
 /// whose only interesting answer is "it arrived".
 fn ask_to_stop(endpoint: &Endpoint, pid: u32) {
-    let challenge = health_challenge(&endpoint.token);
-    let expires_at = unix_seconds().saturating_add(15);
+    let challenge = random_token();
+    let expires_at = unix_seconds().saturating_add(ADMISSION_LIFETIME_SECS);
     let proof = shutdown_proof(
         &endpoint.token,
         &challenge,
@@ -584,7 +577,7 @@ fn ask_to_stop(endpoint: &Endpoint, pid: u32) {
 
 /// Whether the exact private endpoint owns this listener.
 fn health(endpoint: &Endpoint, pid: u32) -> bool {
-    let challenge = health_challenge(&endpoint.token);
+    let challenge = random_token();
     let Ok(address) = format!("127.0.0.1:{}", endpoint.port).parse() else {
         return false;
     };
@@ -618,7 +611,7 @@ fn health(endpoint: &Endpoint, pid: u32) -> bool {
     found.pid == pid
         && found.machine_id == endpoint.machine_id
         && found.fingerprint == endpoint.fingerprint
-        && constant_time_eq(&expected, &found.proof)
+        && token_matches(&expected, &found.proof)
 }
 
 /// Reads a complete supervision response without trusting a loopback process
@@ -637,177 +630,6 @@ fn read_loopback_response(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
         ));
     }
     Ok(answer)
-}
-
-fn health_challenge(token: &str) -> String {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(token.as_bytes())
-        .expect("HMAC accepts every bearer length");
-    mac.update(b"genehub-loopback-challenge-v1");
-    mac.update(&std::process::id().to_be_bytes());
-    mac.update(&nanos.to_be_bytes());
-    mac.update(&sequence.to_be_bytes());
-    mac.finalize()
-        .into_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn health_proof(
-    token: &str,
-    challenge: &str,
-    pid: u32,
-    machine_id: &str,
-    fingerprint: &str,
-) -> String {
-    control_proof(token, b"health", challenge, pid, machine_id, fingerprint)
-}
-
-fn shutdown_proof(
-    token: &str,
-    challenge: &str,
-    pid: u32,
-    machine_id: &str,
-    fingerprint: &str,
-    expires_at: u64,
-) -> String {
-    expiring_control_proof(
-        token,
-        b"shutdown",
-        challenge,
-        pid,
-        machine_id,
-        fingerprint,
-        expires_at,
-    )
-}
-
-fn websocket_proof(
-    token: &str,
-    challenge: &str,
-    pid: u32,
-    machine_id: &str,
-    fingerprint: &str,
-    expires_at: u64,
-) -> String {
-    expiring_control_proof(
-        token,
-        b"websocket",
-        challenge,
-        pid,
-        machine_id,
-        fingerprint,
-        expires_at,
-    )
-}
-
-fn websocket_server_proof(
-    token: &str,
-    challenge: &str,
-    pid: u32,
-    machine_id: &str,
-    fingerprint: &str,
-    expires_at: u64,
-) -> String {
-    expiring_control_proof(
-        token,
-        b"websocket-server",
-        challenge,
-        pid,
-        machine_id,
-        fingerprint,
-        expires_at,
-    )
-}
-
-fn expiring_control_proof(
-    token: &str,
-    action: &[u8],
-    challenge: &str,
-    pid: u32,
-    machine_id: &str,
-    fingerprint: &str,
-    expires_at: u64,
-) -> String {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(token.as_bytes())
-        .expect("HMAC accepts every bearer length");
-    for field in [
-        b"genehub-loopback-control-v1".as_slice(),
-        action,
-        challenge.as_bytes(),
-        &pid.to_be_bytes(),
-        machine_id.as_bytes(),
-        fingerprint.as_bytes(),
-        &expires_at.to_be_bytes(),
-    ] {
-        mac.update(&(field.len() as u64).to_be_bytes());
-        mac.update(field);
-    }
-    mac.finalize()
-        .into_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn unix_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn control_proof(
-    token: &str,
-    action: &[u8],
-    challenge: &str,
-    pid: u32,
-    machine_id: &str,
-    fingerprint: &str,
-) -> String {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(token.as_bytes())
-        .expect("HMAC accepts every bearer length");
-    for field in [
-        b"genehub-loopback-control-v1".as_slice(),
-        action,
-        challenge.as_bytes(),
-        &pid.to_be_bytes(),
-        machine_id.as_bytes(),
-        fingerprint.as_bytes(),
-    ] {
-        mac.update(&(field.len() as u64).to_be_bytes());
-        mac.update(field);
-    }
-    mac.finalize()
-        .into_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn constant_time_eq(expected: &str, presented: &str) -> bool {
-    expected.len() == presented.len()
-        && expected
-            .bytes()
-            .zip(presented.bytes())
-            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-            == 0
 }
 
 fn http_ok_body(answer: &[u8]) -> Option<&[u8]> {
