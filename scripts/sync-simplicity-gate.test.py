@@ -703,6 +703,8 @@ async fn handle() {
              b""),
             (gate.WORKBENCH_STATE, b"await asked(set, inventory.refresh)",
              b'await asked(set, () => client.readScope<AgentInfo[]>("agents"))'),
+            (gate.WORKBENCH_STATE, b"const ownsReceipt = historySource(get, client, sessionId,",
+             b'const ownsReceipt = scopeReadFence(sourceScopeCache(client), "", instance,'),
             (gate.WORKBENCH_CLIENT, b"ownsStream() && sourceCurrent()", b"ownsStream()"),
             (gate.WORKBENCH_CLIENT,
              b"scopeLifetimeFence(subscription.historyCache, prefix, subscription.owned)",

@@ -154,6 +154,20 @@ describe("selected Workbench source", () => {
     expect(timelineOf(useWorkbench.getState()).modelId).toBeNull();
   });
 
+  it("keeps a late summary off screen after its directory source denies access", async () => {
+    const { client, publishSummary } = stubClient();
+    setWorkbenchFixture({ client, connection: "ready", sessions: [SESSION] });
+    await useWorkbench.getState().selectSession(SESSION.id);
+    const denied = { ...catalogSources.get(client)!.current!, state: "denied" as const, sessions: [] };
+    catalogSources.set(client, { current: denied });
+    fixtureCatalogSnapshots.set(client, denied);
+
+    publishSummary({ modelId: "retired-model", workspaceId: "retired-workspace" });
+
+    expect(timelineOf(useWorkbench.getState()).modelId).toBeNull();
+    expect(useWorkbench.getState().activeWorkspaceId).toBe(SESSION.workspaceId);
+  });
+
   it("observes the owning store directly and ignores off-screen source updates", async () => {
     const source = () => {
       let onState: (state: Client["connectionState"]) => void = () => {};

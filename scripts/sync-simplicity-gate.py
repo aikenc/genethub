@@ -715,6 +715,7 @@ def ownership_report(read_source):
     directory_page = ts_entry(WORKBENCH_DIRECTORY, "loadMore")
     directory_repair = ts_entry(WORKBENCH_DIRECTORY, "repairVisible")
     selection = ts_entry(WORKBENCH_STATE, "historySource")
+    select_session = ts_entry(WORKBENCH_STATE, "async selectSession")
     connect_source = ts_entry(WORKBENCH_STATE, "async connectSource")
     repair_agent = ts_entry(WORKBENCH_STATE, "async repairAgent")
     read_pages = ts_entry(WORKBENCH_SCOPE_READS, "readSessionPages")
@@ -775,6 +776,8 @@ def ownership_report(read_source):
              and "retryScopeSource(() => void this.fillGap(subscription))" in production(WORKBENCH_CLIENT),
              "opening and recovering history must share queued lifetime, authenticated admission and retry"),
             ("return scopeReadFence(" in selection and "(ownsRequest?.() ?? true)" in selection
+             and "historySource(get, client, sessionId," in select_session
+             and "scopeReadFence(" not in select_session
              and "accessDenied(result.error)" in redial
              and "accessDenied(error)" in renewal
              and "accessDenied(this.failure)" in ts_entry(WORKBENCH_CLIENT, "close")

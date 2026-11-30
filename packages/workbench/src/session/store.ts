@@ -831,16 +831,16 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
 
     let detailConfirmed = false;
     const installSelection = (summary: SessionSummary, revision: unknown, instance?: string, snapshot?: TimelineSnapshot) => {
-      const ownsReceipt = scopeReadFence(sourceScopeCache(client), "", instance,
-        () => ownsSelection() && instance === client.identity?.daemonInstanceId);
+      const ownsReceipt = historySource(get, client, sessionId,
+        () => selectedSessionLoad === selection && instance === client.identity?.daemonInstanceId);
       if (!ownsReceipt() || summary?.id !== sessionId) return false;
       const previous = catalogSession(client, sessionId, summary.workspaceId);
       const confirmed = confirmSessionObservation(client, summary, revision) ?? !detailConfirmed;
       if (!ownsReceipt() || !confirmed && !snapshot) return false;
 
-      const prior = runtimeOf(get(), sessionId);
-      const runtime = runtimeFields(confirmed ? summary : prior);
+      const runtime = confirmed ? runtimeFields(summary) : {};
       if (snapshot) {
+        const prior = runtimeOf(get(), sessionId);
         const incoming = new Set(snapshot.items.map(item => item.id));
         const machineId = client.identity?.machineId;
         const inputs = new Map(prior.inputOutbox?.map(input => [input.messageId, input]));
@@ -864,11 +864,10 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
         return true;
       }
       detailConfirmed = true;
-      if (!ownsReceipt()) return false;
       const changed = !previous || JSON.stringify(runtime) !== JSON.stringify(runtimeFields(previous));
-      if (!changed && (!confirmed || get().activeWorkspaceId === summary.workspaceId)) return true;
+      if (!changed && get().activeWorkspaceId === summary.workspaceId) return true;
       set(current => ({
-        ...(confirmed ? { activeWorkspaceId: summary.workspaceId } : {}),
+        activeWorkspaceId: summary.workspaceId,
         ...(changed ? timelineUpdate(current, sessionId, runtime) : {}),
       }));
       return true;
