@@ -574,7 +574,7 @@ describe("the changes panel", () => {
           changes: [{ path: "src/main.rs", kind: "modified", staged: false }],
         },
       }),
-      "git.diff": () => ({ type: "gitDiff", data: { diff: "@@ -1 +1 @@\n-old\n+new" } }),
+      "git.diff": () => ({ type: "gitDiff", data: { diff: "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old\n+new" } }),
     });
     install(client);
 
@@ -582,8 +582,12 @@ describe("the changes panel", () => {
     await userEvent.click(await screen.findByText("src/main.rs"));
 
     const diff = await screen.findByTestId("diff");
-    expect(diff).toHaveTextContent("-old");
-    expect(diff).toHaveTextContent("+new");
+    expect(diff.tagName).toBe("PRE");
+    expect(within(diff).getByText("--- a/src/main.rs")).toHaveClass("text-muted");
+    expect(within(diff).getByText("+++ b/src/main.rs")).toHaveClass("text-muted");
+    expect(within(diff).getByText("@@ -1 +1 @@")).toHaveClass("text-accent");
+    expect(within(diff).getByText("-old")).toHaveClass("text-danger");
+    expect(within(diff).getByText("+new")).toHaveClass("text-ok");
   });
 
   it("discards a delayed diff after leaving and returning to a workspace", async () => {

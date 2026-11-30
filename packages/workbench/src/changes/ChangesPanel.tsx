@@ -6,6 +6,7 @@ import { MAX_RPC_BODY_BYTES, ProtocolError_ } from "../protocol/client";
 import { usePendingAction, useScopeHandle, useScopeReadLifetime } from "../protocol/scopes";
 import { gitStatusFromSync } from "../protocol/sync";
 import { currentWorkspace, useWorkbench } from "../session/store";
+import { DiffLines } from "../ui/DiffLines";
 
 /**
  * What the agent actually changed, and a way to commit it.
@@ -125,7 +126,9 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
       <div className="min-h-0 flex-1 overflow-auto bg-bg">
         {diff ? (
-          <Diff text={diff} />
+          <pre className="p-3 font-mono text-xs leading-relaxed" data-testid="diff">
+            <DiffLines text={diff} />
+          </pre>
         ) : (
           <p className="m-auto p-4 text-sm text-muted">
             选一个文件看它的改动，或者
@@ -143,29 +146,6 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
         )}
       </div>
     </div>
-  );
-}
-
-function Diff({ text }: { text: string }) {
-  return (
-    <pre className="p-3 font-mono text-xs leading-relaxed" data-testid="diff">
-      {text.split("\n").map((line, index) => (
-        <div
-          key={index}
-          className={
-            line.startsWith("+") && !line.startsWith("+++")
-              ? "text-ok"
-              : line.startsWith("-") && !line.startsWith("---")
-                ? "text-danger"
-                : line.startsWith("@@")
-                  ? "text-accent"
-                  : "text-muted"
-          }
-        >
-          {line || " "}
-        </div>
-      ))}
-    </pre>
   );
 }
 

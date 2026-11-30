@@ -17,6 +17,7 @@ import type {
 } from "@genehub/proto";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { stringify as toYaml } from "yaml";
+import { DiffLines } from "../ui/DiffLines";
 
 import {
   canStartAgent,
@@ -1990,7 +1991,9 @@ function BlobPayloadView({ blob, value }: { blob: BlobOverview; value: unknown }
     return (
       <div className="space-y-2">
         <p className="font-mono text-xs text-muted">{edit.path}</p>
-        <Diff text={edit.diff} />
+        <div className="whitespace-pre-wrap break-all font-mono text-xs leading-relaxed" data-testid="blob-diff">
+          <DiffLines text={edit.diff} />
+        </div>
       </div>
     );
   }
@@ -2028,32 +2031,6 @@ function yamlMarkdown(value: unknown): string {
   );
   const fence = "`".repeat(Math.max(3, longestFence + 1));
   return `${fence}yaml\n${yaml}\n${fence}`;
-}
-
-function Diff({ text }: { text: string }) {
-  return (
-    <div
-      className="whitespace-pre-wrap break-all font-mono text-xs leading-relaxed"
-      data-testid="blob-diff"
-    >
-      {text.split("\n").map((line, index) => (
-        <div
-          key={index}
-          className={
-            line.startsWith("+") && !line.startsWith("+++")
-              ? "text-ok"
-              : line.startsWith("-") && !line.startsWith("---")
-                ? "text-danger"
-                : line.startsWith("@@")
-                  ? "text-accent"
-                  : "text-muted"
-          }
-        >
-          {line || " "}
-        </div>
-      ))}
-    </div>
-  );
 }
 
 function lastAssistantMessage(
