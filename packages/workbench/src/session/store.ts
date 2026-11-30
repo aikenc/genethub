@@ -1816,11 +1816,12 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
     });
     return received();
   } catch (error) {
-    const message = error instanceof ConnectionOutcomeUnknownError ? "接收结果待核对；重试会使用原消息 ID。" : error instanceof Error ? error.message : String(error);
     if (get().client === client) {
+      const uncertain = !current() || error instanceof ConnectionOutcomeUnknownError;
+      const message = uncertain ? "接收结果待核对；重试会使用原消息 ID。" : error instanceof Error ? error.message : String(error);
       patchTimeline(sessionId, set, timeline => ({ inputOutbox: timeline.inputOutbox?.map(item =>
         item.messageId === input.messageId ? { ...input, error: message } : item) }));
-      if (!(error instanceof ConnectionOutcomeUnknownError)) set({ notice: message });
+      if (!uncertain && current()) set({ notice: message });
     }
     return false;
   }

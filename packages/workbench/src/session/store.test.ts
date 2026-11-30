@@ -793,6 +793,24 @@ describe("a message that has been sent and not yet confirmed", () => {
     expect(pending?.error).toContain("待核对");
   });
 
+  it("keeps a retired source's late failure as an unresolved input receipt", async () => {
+    const { client, sends, pending } = sendingClient();
+    useWorkbench.setState({ client, activeSessionId: "s1", connection: "ready", notice: null });
+    const inFlight = useWorkbench.getState().send("核对发送回执");
+    await handedOver();
+    const [send] = sends();
+    const messageId = send!.request.payload?.messageId;
+    expect(messageId).toBeTruthy();
+
+    clearSourceScopeCache(client);
+    send!.settle.reject(new Error("previous source rejected the send"));
+
+    expect(await inFlight).toBe(false);
+    expect(useWorkbench.getState().notice).toBeNull();
+    expect(pending()[0]).toMatchObject({ messageId, error: expect.stringContaining("待核对") });
+    expect(savedInputReceipts("m_send", "s1").map(receipt => receipt.messageId)).toContain(messageId);
+  });
+
   it("lets a new message through while a failed one is still on screen", async () => {
     const { client, sends } = sendingClient();
     useWorkbench.setState({ client, activeSessionId: "s1" });
