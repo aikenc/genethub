@@ -11,7 +11,7 @@ import type {
 import { ChangesPanel } from "../changes/ChangesPanel";
 import { claimMachine, deviceName } from "../devices/claim";
 import { emitClientDiagnostic } from "../diagnostics";
-import { MachineConnections, dialOf, type MachineLease } from "../protocol/machine-connections";
+import { MachineConnections, dialOf, followAbort, type MachineLease } from "../protocol/machine-connections";
 import { MachineConnectionsContext } from "../protocol/machine-connection-context";
 import { readRecentSessions, usePageVisible, useScope } from "../protocol/scopes";
 import { DevicesPanel } from "../devices/DevicesPanel";
@@ -27,7 +27,7 @@ import { NEW_SESSION_ID, scopedWorkbenchLocation } from "../location/workbench";
 import type { Target } from "../host";
 import { LogsPanel } from "../logs/LogsPanel";
 import { PreviewFloat } from "../preview/PreviewFloat";
-import { abortable, Client, exportFork, type ProtocolDial } from "../protocol/client";
+import { Client, exportFork, type ProtocolDial } from "../protocol/client";
 import { SettingsPanel } from "../settings/SettingsPanel";
 import { readRtcEnabled } from "../settings/rtc";
 import { Composer, resolveComposerPhase } from "../session/Composer";
@@ -232,8 +232,7 @@ export function App({
     options.signal?.throwIfAborted();
     clearNavigation();
     const controller = navigationRequest.current = new AbortController();
-    const abort = () => controller.abort(options.signal?.reason);
-    options.signal?.addEventListener("abort", abort, { once: true });
+    const unbind = followAbort(options.signal, controller);
     const { signal } = controller;
     try {
       const machine = typeof destination === "function" ? await destination(signal) : destination;
@@ -245,7 +244,7 @@ export function App({
     } catch (error) {
       if (!signal.aborted) throw error;
     } finally {
-      options.signal?.removeEventListener("abort", abort);
+      unbind();
       if (navigationRequest.current === controller) navigationRequest.current = undefined;
     }
   }, [connections, clearNavigation]);
@@ -685,10 +684,7 @@ export function App({
     if (!host.targets || !host.openTarget) return undefined;
     const onMachine = <T,>(machine: ForkMachineOption, exchange: (client: Client) => Promise<T>, signal?: AbortSignal): Promise<T> =>
       connections.use({ id: machine.routeId, deviceHandle: machine.id === "current" ? undefined : machine.id,
-        label: machine.label, kind: machine.kind }, client => {
-          signal?.throwIfAborted();
-          return abortable(exchange(client), signal);
-        }, signal);
+        label: machine.label, kind: machine.kind }, exchange, signal);
     const jumpTo: MachineBroker["jumpTo"] = (machine, sessionId) => {
       // The one navigation cross-machine flows still perform — deliberately
       // chosen from the completion banner, never a side effect of confirming.

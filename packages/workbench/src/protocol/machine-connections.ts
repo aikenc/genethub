@@ -194,11 +194,20 @@ export class MachineConnections {
   }
   async use<T>(target: Target, action: (client: Client) => Promise<T>, signal?: AbortSignal, background = false, displace = true): Promise<T> {
     const lease = await this.acquire(target, { signal, foreground: !background, displace });
-    try { return await action(lease.client); }
-    catch (error) {
-      if (accessDenied(error)) for (const entry of [...this.entries]) if (this.matches(entry, target)) this.remove(entry, true);
-      throw error;
-    } finally { lease.release(); }
+    const run = async () => {
+      signal?.throwIfAborted();
+      try { return await action(lease.client); }
+      catch (error) {
+        if (accessDenied(error)) {
+          const owner = [...this.entries].find(entry => entry.client === lease.client);
+          if (owner) this.remove(owner, true);
+        }
+        throw error;
+      }
+    };
+    // Finite readers release capacity on cancellation even if their wire read
+    // is still finishing. Durable actions use the lease without a read signal.
+    return abortable(run(), signal).finally(lease.release);
   }
   invalidateAll(): void {
     for (const entry of [...this.entries]) this.remove(entry, true);
@@ -310,13 +319,19 @@ export class MachineConnections {
 export function accessDenied(error: unknown): boolean {
   return deniedAccess(error, true);
 }
+/** Forward a caller's cancellation while the child owns its own lifetime. */
+export function followAbort(parent: AbortSignal | undefined, child: AbortController): () => void {
+  const cancel = () => child.abort(parent?.reason);
+  if (parent?.aborted) cancel();
+  else parent?.addEventListener("abort", cancel, { once: true });
+  return () => parent?.removeEventListener("abort", cancel);
+}
+
 export async function withDeadline<T>(
   read: (signal: AbortSignal) => Promise<T>, milliseconds: number, message: string, parent?: AbortSignal,
 ): Promise<T> {
   const deadline = new AbortController();
-  const cancel = () => deadline.abort(parent?.reason);
-  parent?.addEventListener("abort", cancel, { once: true });
-  if (parent?.aborted) cancel();
+  const unbind = followAbort(parent, deadline);
   try {
     deadline.signal.throwIfAborted();
     return await raceDeadline(abortable(read(deadline.signal), deadline.signal), milliseconds, () => {
@@ -325,6 +340,6 @@ export async function withDeadline<T>(
       return error;
     });
   } finally {
-    parent?.removeEventListener("abort", cancel);
+    unbind();
   }
 }

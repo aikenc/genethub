@@ -48,6 +48,40 @@ describe("machine source identity", () => {
     }
   });
 
+  it("releases a cancelled read and keeps a replacement safe from its late denial", async () => {
+    const [first, second] = ["first", "second"].map(id => ({ id, label: id, kind: "remote" as const }));
+    const pool = new MachineConnections({
+      targets: async () => [first!, second!],
+      openTarget: async id => ({ url: `ws://${id}`, via: "relay", label: id }),
+    }, { connect: () => ({
+      connectionState: "ready", onStateChange: () => () => {},
+      setDataChannelEnabled() {}, setRtcEnabled() {}, close() {},
+    } as unknown as Client), limit: 1 });
+    let deny!: (error: unknown) => void;
+    const wire = new Promise<void>((_resolve, reject) => { deny = reject; });
+    void wire.catch(() => {});
+    const signal = new AbortController();
+    const read = vi.fn(() => wire);
+    const canceled = pool.use(first!, read, signal.signal).catch(error => error);
+    try {
+      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+      signal.abort();
+      expect(await canceled).toMatchObject({ name: "AbortError" });
+      const next = await pool.acquire(second!);
+      next.release();
+      const replacement = await pool.acquire(first!);
+      deny({ code: "unauthorized" });
+      await wire.catch(() => {});
+      expect(pool.hasReady(first!)).toBe(true);
+      replacement.release();
+      await expect(pool.use(first!, async () => { throw { code: "unauthorized" }; })).rejects.toMatchObject({ code: "unauthorized" });
+      expect(pool.hasReady(first!)).toBe(false);
+    } finally {
+      deny({ code: "unauthorized" });
+      pool.close();
+    }
+  });
+
   it("rejects a pre-admitted client with the wrong machine identity", async () => {
     const target: Target = { id: "route", deviceHandle: "expected", label: "Machine", kind: "remote" };
     const close = vi.fn();

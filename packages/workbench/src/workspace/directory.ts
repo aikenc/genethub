@@ -1,7 +1,7 @@
 import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Target } from "../protocol/target";
 import type { Client, ClientOptions } from "../protocol/client";
-import { MachineConnections, accessDenied, sameMachine, withDeadline, type MachineSource, type MachineRetireReason } from "../protocol/machine-connections";
+import { MachineConnections, accessDenied, followAbort, sameMachine, withDeadline, type MachineSource, type MachineRetireReason } from "../protocol/machine-connections";
 import { catalogSources, readSessionPage, readSessionPages, sessionObject, type CatalogSource } from "../protocol/scopes";
 import { batchScopePublication, confirmedScopeReadKeys, linkScopeCache, notifyScopeCache, readPages, retainScopeObservation, seedScopeObjects, sourceScopeCache, subscribeScopeCache } from "../protocol/scope-cache";
 export { sessionObject } from "../protocol/scopes";
@@ -428,9 +428,7 @@ export class MachineSummaryDirectory {
     if (this.disposed) throw new Error("summary directory is closed");
     this.controller?.abort();
     const controller = this.controller = new AbortController();
-    const abort = () => controller.abort(signal?.reason);
-    if (signal?.aborted) abort();
-    else signal?.addEventListener("abort", abort, { once: true });
+    const unbind = followAbort(signal, controller);
     const current = controller.signal;
     const publish = () => { if (!current.aborted) this.emit(); };
     try {
@@ -525,7 +523,7 @@ export class MachineSummaryDirectory {
       }
       throw error;
     } finally {
-      signal?.removeEventListener("abort", abort);
+      unbind();
       if (this.controller === controller) this.controller = undefined;
     }
   }
