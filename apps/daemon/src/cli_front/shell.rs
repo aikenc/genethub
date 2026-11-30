@@ -77,14 +77,15 @@ fn parse(args: &[String]) -> Result<Ask, CliFailure> {
         env: Vec<String>,
         timeout: Option<u64>,
         max_output: Option<usize>,
+        argv: Vec<String>,
     }
-    let (flags, argv) = super::generic::take_value_options("shell", args);
     let Options {
         workspace_id,
         env,
         timeout,
         max_output,
-    } = super::generic::command_arguments("shell", flags)?;
+        argv,
+    } = super::generic::command_arguments("shell", args)?;
     if argv.is_empty() || timeout == Some(0) {
         return Err(CliFailure::invalid_args(if argv.is_empty() {
             "nothing to run; genet shell -- <command> [args...]"
@@ -103,7 +104,7 @@ fn parse(args: &[String]) -> Result<Ask, CliFailure> {
         .collect::<Result<_, _>>()?;
     Ok(Ask {
         workspace_id,
-        argv: argv.to_vec(),
+        argv,
         env: environment,
         timeout_seconds: timeout,
         max_output_bytes: max_output.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
@@ -334,6 +335,15 @@ mod tests {
         let ask = parse(&words(&["git", "log", "--workspace", "w_1"])).unwrap();
         assert_eq!(ask.workspace_id, None);
         assert_eq!(ask.argv, words(&["git", "log", "--workspace", "w_1"]));
+    }
+
+    #[test]
+    fn the_first_unrecognized_option_begins_the_child_argv() {
+        let args = words(&["--workspace=w_1", "--child=arg", "--timeout", "9"]);
+        let ask = parse(&args).unwrap();
+        assert_eq!(ask.workspace_id.as_deref(), Some("w_1"));
+        assert_eq!(ask.timeout_seconds, None);
+        assert_eq!(ask.argv, args[1..]);
     }
 
     #[test]

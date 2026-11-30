@@ -288,6 +288,7 @@ enum FieldKind {
     InvertedFlag,
     Texts,
     RestTexts,
+    Argv,
     RawTexts,
     Choices(&'static [&'static str]),
 }
@@ -302,7 +303,7 @@ impl FieldKind {
             Self::Number | Self::Count => json!({"type": "integer", "minimum": 0}),
             Self::MaybeNumber => json!({"type": ["integer", "null"], "minimum": 0}),
             Self::Flag | Self::InvertedFlag => json!({"type": "boolean"}),
-            Self::Texts | Self::RestTexts | Self::RawTexts => {
+            Self::Texts | Self::RestTexts | Self::RawTexts | Self::Argv => {
                 json!({"type": "array", "items": {"type": "string"}})
             }
             Self::Choices(values) => json!({"enum": values}),
@@ -822,6 +823,7 @@ fn alias_args(
     let rest = fields
         .iter()
         .find(|field| field.kind == FieldKind::RestTexts);
+    let argv = fields.iter().find(|field| field.kind == FieldKind::Argv);
     let mut args = Map::new();
     while let Some(word) = words.next() {
         let (name, inline) = word
@@ -835,10 +837,16 @@ fn alias_args(
             fields
                 .iter()
                 .find(|field| field.flag == Some(name))
+                .or(argv)
                 .ok_or_else(|| CliFailure::invalid_args(format!("unknown argument: {name}")))?
         } else {
-            positionals.next().or(rest).ok_or_else(usage)?
+            positionals.next().or(rest).or(argv).ok_or_else(usage)?
         };
+        if kind == FieldKind::Argv {
+            let tail: Vec<_> = std::iter::once(word).chain(words).collect();
+            args.insert(field.into(), json!(tail));
+            break;
+        }
         let repeatable = matches!(
             kind,
             FieldKind::Texts | FieldKind::RestTexts | FieldKind::RawTexts
@@ -1014,24 +1022,6 @@ pub(super) fn command_arguments<T: serde::de::DeserializeOwned>(
     serde_json::from_value(args.into()).map_err(invalid_json)
 }
 
-pub(super) fn take_value_options<'a>(
-    name: &str,
-    mut words: &'a [String],
-) -> (&'a [String], &'a [String]) {
-    let all = words;
-    let fields = command_metadata(name).expect("cataloged command").fields;
-    while let Some(word) = words.first() {
-        let (flag, count) = word
-            .split_once('=')
-            .map_or((word.as_str(), 2), |(flag, _)| (flag, 1));
-        if !fields.iter().any(|field| field.flag == Some(flag)) {
-            break;
-        }
-        words = &words[count.min(words.len())..];
-    }
-    all.split_at(all.len() - words.len())
-}
-
 commands! {
     "schema" (Static, Read, offline) => "genet schema [command]", { command: Text }, [] discovers Schema;
     "status" (LocalOnly, Read, offline) => "genet status", {}, [];
@@ -1047,7 +1037,7 @@ commands! {
     "provider.verify" (Routable, Write) => "genet provider verify <action-id> --session <session-id>", { actionId: Text, sessionId: Text = "--session" }, [ actionId, sessionId ] calls "provider.operation" => { AliasResult::Data("operation") };
     "shell" (Routable, WriteStream, cwd) => "genet shell [--workspace <id> | --cwd <dir>] [--machine <id>] [--env NAME=VALUE]... \
              [--timeout <s>] [--max-output <bytes>] -- <command> [args...]", {
-        argv: Texts @ ["$comment" => "a list, never a command line: it is not parsed by a shell, so nothing in it can become a second command", "minItems" => 1],
+        argv: Argv @ ["$comment" => "a list, never a command line: it is not parsed by a shell, so nothing in it can become a second command", "minItems" => 1],
         workspaceId: MaybeText = "--workspace",
         env: Texts = "--env" @ ["$comment" => "added to the machine's environment, overriding it name by name; there is no way to ask for a cleared one", "additionalProperties" => json!({"type": "string"}), "type" => "object"],
         timeout: Count = "--timeout" @ ["$comment" => "seconds; absent means the command may run indefinitely, so a caller that cannot interrupt it should say a number", "minimum" => 1, "type" => json!(["integer", "null"])],
