@@ -4,13 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{
-    clamp_max_tokens_to_context, media, select_effort, transform, ProviderEvent, Request, SseBuffer,
-};
+use super::{clamp_max_tokens_to_context, media, select_effort, transform, ProviderEvent, Request};
 use crate::config::ModelConfig;
 use crate::protocol::{Content, Message, StopReason, Usage};
 
@@ -29,131 +26,99 @@ pub async fn stream(
     request: Request,
     events: UnboundedSender<ProviderEvent>,
 ) -> anyhow::Result<()> {
-    let key = model
-        .resolved_key()
-        .ok_or_else(|| anyhow::anyhow!("no API key configured for {}", model.provider))?;
-    // No default. This code speaks a protocol, not to a company: DeepSeek, Kimi,
-    // OpenRouter, vLLM and a local llama.cpp all arrive here. Falling back to
-    // OpenAI's address when the caller gave none is how a DeepSeek key was sent
-    // to `api.openai.com`, and the person who typed it was told their key was
-    // invalid by a company they had never signed up with.
-    let base = model
-        .base_url
-        .clone()
-        .filter(|url| !url.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} 没有配置接口地址，不知道该把请求发去哪里",
-                model.provider
-            )
-        })?;
+    let (key, url) = super::api_target(model, "/chat/completions")?;
     let body = build_body(model, &request)?;
 
-    let response = genet_http::Client::new()
-        .post(format!("{}/chat/completions", base.trim_end_matches('/')))
+    let request = genet_http::Client::new()
+        .post(url)
         .bearer_auth(key)
         .header("content-type", "application/json")
-        .json(&body)
-        .send()
-        .await?;
-
-    if !response.status().is_success() {
-        // Named after the provider the user configured, not the dialect we
-        // speak to it: "openai 401" is baffling when you typed a DeepSeek key.
-        return Err(super::http_error(&model.provider, response).await.into());
-    }
+        .json(&body);
 
     let mut usage = Usage::default();
     let mut stop_reason = StopReason::Stop;
-    let mut buffer = SseBuffer::new();
     let mut text_open = false;
     let mut thinking_open = false;
     let mut tool_calls: BTreeMap<u64, PartialToolCall> = BTreeMap::new();
-    let mut body_stream = response.bytes_stream();
+    super::read_sse(&model.provider, request, |event| {
+        if let Some(message) = event["error"]["message"].as_str() {
+            anyhow::bail!("openai: {message}");
+        }
+        apply_usage(&mut usage, &event["usage"]);
 
-    while let Some(chunk) = body_stream.next().await {
-        let chunk = chunk?;
-        for payload in buffer.push(&String::from_utf8_lossy(&chunk)) {
-            let Ok(event) = serde_json::from_str::<Value>(&payload) else {
-                continue;
-            };
-            if let Some(message) = event["error"]["message"].as_str() {
-                anyhow::bail!("openai: {message}");
+        let choice = &event["choices"][0];
+        let delta = &choice["delta"];
+
+        // Reasoning arrives on a separate field and always precedes the
+        // answer. Providers disagree on the name; like pi, take the first
+        // non-empty one and remember it as the block's signature, so the
+        // same field carries it back on replay (DeepSeek and Kimi reject
+        // a tool-call turn whose reasoning went missing).
+        let reasoning = REASONING_FIELDS.iter().find_map(|field| {
+            delta[*field]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(|text| (*field, text))
+        });
+        if let Some((field, text)) = reasoning {
+            if !thinking_open {
+                thinking_open = true;
+                let _ = events.send(ProviderEvent::ThinkingStart);
+                let _ = events.send(ProviderEvent::ThinkingSignature(field.into()));
             }
-            apply_usage(&mut usage, &event["usage"]);
+            let _ = events.send(ProviderEvent::ThinkingDelta(text.into()));
+        }
 
-            let choice = &event["choices"][0];
-            let delta = &choice["delta"];
-
-            // Reasoning arrives on a separate field and always precedes the
-            // answer. Providers disagree on the name; like pi, take the first
-            // non-empty one and remember it as the block's signature, so the
-            // same field carries it back on replay (DeepSeek and Kimi reject
-            // a tool-call turn whose reasoning went missing).
-            let reasoning = REASONING_FIELDS.iter().find_map(|field| {
-                delta[*field]
-                    .as_str()
-                    .filter(|text| !text.is_empty())
-                    .map(|text| (*field, text))
-            });
-            if let Some((field, text)) = reasoning {
-                if !thinking_open {
-                    thinking_open = true;
-                    let _ = events.send(ProviderEvent::ThinkingStart);
-                    let _ = events.send(ProviderEvent::ThinkingSignature(field.into()));
-                }
-                let _ = events.send(ProviderEvent::ThinkingDelta(text.into()));
+        if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+            if thinking_open {
+                thinking_open = false;
+                let _ = events.send(ProviderEvent::ThinkingEnd);
             }
-
-            if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
-                if thinking_open {
-                    thinking_open = false;
-                    let _ = events.send(ProviderEvent::ThinkingEnd);
-                }
-                if !text_open {
-                    text_open = true;
-                    let _ = events.send(ProviderEvent::TextStart);
-                }
-                let _ = events.send(ProviderEvent::TextDelta(text.into()));
+            if !text_open {
+                text_open = true;
+                let _ = events.send(ProviderEvent::TextStart);
             }
+            let _ = events.send(ProviderEvent::TextDelta(text.into()));
+        }
 
-            if let Some(calls) = delta["tool_calls"].as_array() {
-                for call in calls {
-                    let index = call["index"].as_u64().unwrap_or(0);
-                    let entry = tool_calls.entry(index).or_default();
-                    if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
-                        entry.id = id.to_string();
-                    }
-                    if let Some(name) = call["function"]["name"].as_str() {
-                        entry.name.push_str(name);
-                    }
-                    if !entry.started && !entry.id.is_empty() && !entry.name.is_empty() {
-                        entry.started = true;
-                        let _ = events.send(ProviderEvent::ToolCallStart {
-                            id: entry.id.clone(),
-                            name: entry.name.clone(),
-                        });
-                    }
-                    if let Some(part) = call["function"]["arguments"].as_str() {
-                        entry.arguments.push_str(part);
-                        let _ = events.send(ProviderEvent::ToolCallDelta(part.into()));
-                    }
+        if let Some(calls) = delta["tool_calls"].as_array() {
+            for call in calls {
+                let index = call["index"].as_u64().unwrap_or(0);
+                let entry = tool_calls.entry(index).or_default();
+                if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
+                    entry.id = id.to_string();
                 }
-            }
-
-            if let Some(reason) = choice["finish_reason"].as_str() {
-                if thinking_open {
-                    thinking_open = false;
-                    let _ = events.send(ProviderEvent::ThinkingEnd);
+                if let Some(name) = call["function"]["name"].as_str() {
+                    entry.name.push_str(name);
                 }
-                if text_open {
-                    text_open = false;
-                    let _ = events.send(ProviderEvent::TextEnd);
+                if !entry.started && !entry.id.is_empty() && !entry.name.is_empty() {
+                    entry.started = true;
+                    let _ = events.send(ProviderEvent::ToolCallStart {
+                        id: entry.id.clone(),
+                        name: entry.name.clone(),
+                    });
                 }
-                stop_reason = map_finish_reason(reason);
+                if let Some(part) = call["function"]["arguments"].as_str() {
+                    entry.arguments.push_str(part);
+                    let _ = events.send(ProviderEvent::ToolCallDelta(part.into()));
+                }
             }
         }
-    }
+
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            if thinking_open {
+                thinking_open = false;
+                let _ = events.send(ProviderEvent::ThinkingEnd);
+            }
+            if text_open {
+                text_open = false;
+                let _ = events.send(ProviderEvent::TextEnd);
+            }
+            stop_reason = map_finish_reason(reason);
+        }
+        Ok(())
+    })
+    .await?;
 
     if thinking_open {
         let _ = events.send(ProviderEvent::ThinkingEnd);

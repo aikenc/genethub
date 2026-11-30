@@ -10,6 +10,7 @@ pub(crate) mod media;
 pub mod openai;
 pub mod transform;
 
+use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -62,6 +63,45 @@ pub async fn stream(
         crate::config::FAKE_PROVIDER => fake::stream(model, request, events).await,
         other => anyhow::bail!("unsupported provider api: {other}"),
     }
+}
+
+/// Resolve only the configured endpoint. The provider key never selects a different host.
+fn api_target(model: &ModelConfig, path: &str) -> anyhow::Result<(String, String)> {
+    let key = model
+        .resolved_key()
+        .ok_or_else(|| anyhow::anyhow!("no API key configured for {}", model.provider))?;
+    let base = model
+        .base_url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} 没有配置接口地址，不知道该把请求发去哪里",
+                model.provider
+            )
+        })?;
+    Ok((key, format!("{}{path}", base.trim_end_matches('/'))))
+}
+
+async fn read_sse(
+    provider: &str,
+    request: genet_http::RequestBuilder,
+    mut receive: impl FnMut(Value) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        return Err(http_error(provider, response).await.into());
+    }
+    let mut buffer = SseBuffer::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        for payload in buffer.push(&String::from_utf8_lossy(&chunk?)) {
+            if let Ok(event) = serde_json::from_str(&payload) {
+                receive(event)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A provider answered with a non-success status. Kept structured so the agent

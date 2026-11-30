@@ -1,13 +1,12 @@
 //! Anthropic Messages API (streaming).
 
-use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::path::Path;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{
     adjust_max_tokens_for_thinking, clamp_max_tokens_to_context, media, select_effort, transform,
-    ProviderEvent, Request, SseBuffer, DEFAULT_ANTHROPIC_MAX_TOKENS, MIN_OUTPUT_TOKENS,
+    ProviderEvent, Request, DEFAULT_ANTHROPIC_MAX_TOKENS, MIN_OUTPUT_TOKENS,
 };
 use crate::config::ModelConfig;
 use crate::protocol::{Content, Message, StopReason, Usage};
@@ -30,155 +29,128 @@ pub async fn stream(
     request: Request,
     events: UnboundedSender<ProviderEvent>,
 ) -> anyhow::Result<()> {
-    let key = model
-        .resolved_key()
-        .ok_or_else(|| anyhow::anyhow!("no API key configured for {}", model.provider))?;
-    // Named by the caller, always. See the note in `openai.rs`: this file also
-    // serves anything that copies Anthropic's shape, including DeepSeek's own
-    // Anthropic-compatible endpoint.
-    let base = model
-        .base_url
-        .clone()
-        .filter(|url| !url.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} 没有配置接口地址，不知道该把请求发去哪里",
-                model.provider
-            )
-        })?;
+    let (key, url) = super::api_target(model, "/v1/messages")?;
     let body = build_body(model, &request)?;
 
     let mut builder = genet_http::Client::new()
-        .post(format!("{}/v1/messages", base.trim_end_matches('/')))
+        .post(url)
         .header("x-api-key", key)
         .header("anthropic-version", API_VERSION)
         .header("content-type", "application/json");
     if needs_interleaved_beta(model, &request.thinking_level) {
         builder = builder.header("anthropic-beta", INTERLEAVED_THINKING_BETA);
     }
-    let response = builder.json(&body).send().await?;
-
-    if !response.status().is_success() {
-        return Err(super::http_error(&model.provider, response).await.into());
-    }
+    let request = builder.json(&body);
 
     let mut usage = Usage::default();
     // pi: a stream that never reports why it stopped is an error, not a
     // silent success with whatever text arrived.
     let mut stop_reason: Option<StopReason> = None;
-    let mut buffer = SseBuffer::new();
     let mut block = Block::None;
     let mut tool_id = String::new();
     let mut tool_name = String::new();
     let mut tool_args = String::new();
-    let mut body_stream = response.bytes_stream();
-
-    while let Some(chunk) = body_stream.next().await {
-        let chunk = chunk?;
-        for payload in buffer.push(&String::from_utf8_lossy(&chunk)) {
-            let Ok(event) = serde_json::from_str::<Value>(&payload) else {
-                continue;
-            };
-            match event["type"].as_str().unwrap_or_default() {
-                "message_start" => {
-                    apply_usage(&mut usage, &event["message"]["usage"]);
+    super::read_sse(&model.provider, request, |event| {
+        match event["type"].as_str().unwrap_or_default() {
+            "message_start" => {
+                apply_usage(&mut usage, &event["message"]["usage"]);
+            }
+            "content_block_start" => match event["content_block"]["type"].as_str() {
+                Some("text") => {
+                    block = Block::Text;
+                    let _ = events.send(ProviderEvent::TextStart);
                 }
-                "content_block_start" => match event["content_block"]["type"].as_str() {
-                    Some("text") => {
-                        block = Block::Text;
-                        let _ = events.send(ProviderEvent::TextStart);
+                Some("thinking") => {
+                    block = Block::Thinking;
+                    let _ = events.send(ProviderEvent::ThinkingStart);
+                    let start = &event["content_block"];
+                    if let Some(text) = start["thinking"].as_str().filter(|t| !t.is_empty()) {
+                        let _ = events.send(ProviderEvent::ThinkingDelta(text.into()));
                     }
-                    Some("thinking") => {
-                        block = Block::Thinking;
-                        let _ = events.send(ProviderEvent::ThinkingStart);
-                        let start = &event["content_block"];
-                        if let Some(text) = start["thinking"].as_str().filter(|t| !t.is_empty()) {
-                            let _ = events.send(ProviderEvent::ThinkingDelta(text.into()));
-                        }
-                        if let Some(sig) = start["signature"].as_str().filter(|s| !s.is_empty()) {
-                            let _ = events.send(ProviderEvent::ThinkingSignature(sig.into()));
-                        }
-                    }
-                    Some("redacted_thinking") => {
-                        // Opaque to us and to every other model; kept only so
-                        // it can be handed back to this one unchanged.
-                        block = Block::Thinking;
-                        let data = event["content_block"]["data"].as_str().unwrap_or("");
-                        let _ = events.send(ProviderEvent::RedactedThinking(data.into()));
-                    }
-                    Some("tool_use") => {
-                        block = Block::ToolCall;
-                        tool_id = event["content_block"]["id"].as_str().unwrap_or("").into();
-                        tool_name = event["content_block"]["name"].as_str().unwrap_or("").into();
-                        tool_args.clear();
-                        let _ = events.send(ProviderEvent::ToolCallStart {
-                            id: tool_id.clone(),
-                            name: tool_name.clone(),
-                        });
-                    }
-                    _ => {}
-                },
-                "content_block_delta" => match event["delta"]["type"].as_str() {
-                    Some("text_delta") => {
-                        if let Some(text) = event["delta"]["text"].as_str() {
-                            let _ = events.send(ProviderEvent::TextDelta(text.into()));
-                        }
-                    }
-                    Some("thinking_delta") => {
-                        if let Some(text) = event["delta"]["thinking"].as_str() {
-                            let _ = events.send(ProviderEvent::ThinkingDelta(text.into()));
-                        }
-                    }
-                    Some("input_json_delta") => {
-                        if let Some(part) = event["delta"]["partial_json"].as_str() {
-                            tool_args.push_str(part);
-                            let _ = events.send(ProviderEvent::ToolCallDelta(part.into()));
-                        }
-                    }
-                    Some("signature_delta") => {
-                        if let Some(sig) = event["delta"]["signature"].as_str() {
-                            let _ = events.send(ProviderEvent::ThinkingSignature(sig.into()));
-                        }
-                    }
-                    _ => {}
-                },
-                "content_block_stop" => {
-                    match block {
-                        Block::Text => {
-                            let _ = events.send(ProviderEvent::TextEnd);
-                        }
-                        Block::Thinking => {
-                            let _ = events.send(ProviderEvent::ThinkingEnd);
-                        }
-                        Block::ToolCall => {
-                            let arguments = serde_json::from_str::<Value>(&tool_args)
-                                .unwrap_or_else(|_| json!({}));
-                            let _ = events.send(ProviderEvent::ToolCallEnd {
-                                id: std::mem::take(&mut tool_id),
-                                name: std::mem::take(&mut tool_name),
-                                arguments,
-                            });
-                            tool_args.clear();
-                        }
-                        Block::None => {}
-                    }
-                    block = Block::None;
-                }
-                "message_delta" => {
-                    apply_usage(&mut usage, &event["usage"]);
-                    if let Some(reason) = event["delta"]["stop_reason"].as_str() {
-                        stop_reason =
-                            Some(map_stop_reason(reason, &event["delta"]["stop_details"])?);
+                    if let Some(sig) = start["signature"].as_str().filter(|s| !s.is_empty()) {
+                        let _ = events.send(ProviderEvent::ThinkingSignature(sig.into()));
                     }
                 }
-                "error" => {
-                    let message = event["error"]["message"].as_str().unwrap_or("stream error");
-                    anyhow::bail!("anthropic: {message}");
+                Some("redacted_thinking") => {
+                    // Opaque to us and to every other model; kept only so
+                    // it can be handed back to this one unchanged.
+                    block = Block::Thinking;
+                    let data = event["content_block"]["data"].as_str().unwrap_or("");
+                    let _ = events.send(ProviderEvent::RedactedThinking(data.into()));
+                }
+                Some("tool_use") => {
+                    block = Block::ToolCall;
+                    tool_id = event["content_block"]["id"].as_str().unwrap_or("").into();
+                    tool_name = event["content_block"]["name"].as_str().unwrap_or("").into();
+                    tool_args.clear();
+                    let _ = events.send(ProviderEvent::ToolCallStart {
+                        id: tool_id.clone(),
+                        name: tool_name.clone(),
+                    });
                 }
                 _ => {}
+            },
+            "content_block_delta" => match event["delta"]["type"].as_str() {
+                Some("text_delta") => {
+                    if let Some(text) = event["delta"]["text"].as_str() {
+                        let _ = events.send(ProviderEvent::TextDelta(text.into()));
+                    }
+                }
+                Some("thinking_delta") => {
+                    if let Some(text) = event["delta"]["thinking"].as_str() {
+                        let _ = events.send(ProviderEvent::ThinkingDelta(text.into()));
+                    }
+                }
+                Some("input_json_delta") => {
+                    if let Some(part) = event["delta"]["partial_json"].as_str() {
+                        tool_args.push_str(part);
+                        let _ = events.send(ProviderEvent::ToolCallDelta(part.into()));
+                    }
+                }
+                Some("signature_delta") => {
+                    if let Some(sig) = event["delta"]["signature"].as_str() {
+                        let _ = events.send(ProviderEvent::ThinkingSignature(sig.into()));
+                    }
+                }
+                _ => {}
+            },
+            "content_block_stop" => {
+                match block {
+                    Block::Text => {
+                        let _ = events.send(ProviderEvent::TextEnd);
+                    }
+                    Block::Thinking => {
+                        let _ = events.send(ProviderEvent::ThinkingEnd);
+                    }
+                    Block::ToolCall => {
+                        let arguments =
+                            serde_json::from_str::<Value>(&tool_args).unwrap_or_else(|_| json!({}));
+                        let _ = events.send(ProviderEvent::ToolCallEnd {
+                            id: std::mem::take(&mut tool_id),
+                            name: std::mem::take(&mut tool_name),
+                            arguments,
+                        });
+                        tool_args.clear();
+                    }
+                    Block::None => {}
+                }
+                block = Block::None;
             }
+            "message_delta" => {
+                apply_usage(&mut usage, &event["usage"]);
+                if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                    stop_reason = Some(map_stop_reason(reason, &event["delta"]["stop_details"])?);
+                }
+            }
+            "error" => {
+                let message = event["error"]["message"].as_str().unwrap_or("stream error");
+                anyhow::bail!("anthropic: {message}");
+            }
+            _ => {}
         }
-    }
+        Ok(())
+    })
+    .await?;
 
     usage.total_tokens = usage.input + usage.output + usage.cache_read + usage.cache_write;
     let _ = events.send(ProviderEvent::Usage(usage));
