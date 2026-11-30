@@ -10,10 +10,9 @@ use super::{
 use output::CliFailure;
 
 pub(super) async fn run(verb: &str, args: &[String], selection: &Selection) -> i32 {
-    match execute(verb, args, selection).await {
-        Ok(exit) => exit,
-        Err(error) => output::fail(error),
-    }
+    execute(verb, args, selection)
+        .await
+        .unwrap_or_else(output::fail)
 }
 
 async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i32, CliFailure> {
@@ -42,11 +41,13 @@ async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i
             ))
         }
     };
-    let rpc = query::connect_target(selection, watch || verb == "stream").await?;
     match verb {
-        "call" => execute_call(&rpc, name, payload, if_token, op_id).await,
-        "sync" if watch => frames(SYNC_METHOD, rpc.watch_scope(name, payload).await).await,
+        "call" => execute_call(selection, name, payload, if_token, op_id).await,
         "sync" => {
+            let rpc = query::connect_target(selection, watch).await?;
+            if watch {
+                return frames(SYNC_METHOD, rpc.watch_scope(name, payload).await).await;
+            }
             let read = initial_scope(name, payload, false);
             let objects = rpc.read_scope(&read).await?;
             Ok(output::succeed("sync", json!(objects)))
@@ -64,13 +65,14 @@ async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i
                     "stream needs live, shell.run, file.read, pty, blob.read or session.forkExport",
                 )),
             };
+            let rpc = query::connect_target(selection, true).await?;
             frames(name, rpc.open_exchange(name, meta, body).await).await
         }
     }
 }
 
 async fn execute_call(
-    rpc: &Rpc,
+    selection: &Selection,
     name: &str,
     args: Option<Value>,
     if_token: Option<Value>,
@@ -87,15 +89,17 @@ async fn execute_call(
         ));
     }
     let call = Call::new(name.into(), args, if_token, op_id);
-    let retry = call.op_id.clone();
+    let rpc = query::connect_selected(selection).await?;
     let reply = rpc.call_envelope(&call).await.map_err(|error| {
         let mut failure = CliFailure::from(error);
-        if failure.exit == super::EXIT_UNREACHABLE {
-            if let Some(id) = retry {
-                failure.message.push_str(&format!(
-                    "; result unknown, retry with the same --op-id {id}"
-                ));
-            }
+        if let Some(id) = call
+            .op_id
+            .as_deref()
+            .filter(|_| failure.exit == super::EXIT_UNREACHABLE)
+        {
+            failure.message.push_str(&format!(
+                "; result unknown, retry with the same --op-id {id}"
+            ));
         }
         failure
     })?;

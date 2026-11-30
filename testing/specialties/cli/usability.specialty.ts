@@ -107,6 +107,11 @@ check("discovery-contracts", "Help and schemas describe real public command beha
       const refused = await command(opened, args);
       t.assertions.assert(refused.code === 2 && records(refused.stdout).at(-1)?.error?.code === "invalidArgs", "invalid input became an empty result or missing target");
     }
+    for (const args of [["stream", "no.such.stream"], ["call", "device.claim"]]) {
+      const refused = await command(opened, ["--machine", "m_unpaired_cli_validation", ...args]);
+      t.assertions.assert(refused.code === 2 && records(refused.stdout).at(-1)?.error?.code === "invalidArgs",
+        `invalid generic exchange reached machine resolution: ${args.join(" ")} exit=${refused.code}`);
+    }
     t.assertions.assert((await json(opened, ["session", "list", "--workspace", opened.workspaceId, "--limit", "100"])).data.sessions.length === before, "discovery created a session");
   }));
 
