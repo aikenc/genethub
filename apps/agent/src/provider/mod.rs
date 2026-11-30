@@ -92,10 +92,10 @@ async fn read_sse(
     if !response.status().is_success() {
         return Err(http_error(provider, response).await.into());
     }
-    let mut buffer = SseBuffer::new();
+    let mut buffer = SseBuffer::default();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        for payload in buffer.push(&String::from_utf8_lossy(&chunk?)) {
+        for payload in buffer.push(&chunk?) {
             if let Ok(event) = serde_json::from_str(&payload) {
                 receive(event)?;
             }
@@ -269,43 +269,28 @@ pub fn select_effort(level: &str, declared: &[String]) -> Option<String> {
     Some(EFFORT_LADDER[chosen].to_string())
 }
 
-/// Server-sent events arrive in arbitrary chunks; this reassembles `data:`
-/// payloads across chunk boundaries.
-pub struct SseBuffer {
-    buffer: String,
+/// Decode a line only after its bytes have arrived, including split code points.
+#[derive(Default)]
+struct SseBuffer {
+    pending: Vec<u8>,
 }
 
 impl SseBuffer {
-    pub fn new() -> Self {
-        SseBuffer {
-            buffer: String::new(),
-        }
-    }
-
-    pub fn push(&mut self, chunk: &str) -> Vec<String> {
-        self.buffer.push_str(chunk);
-        let mut payloads = Vec::new();
-
-        while let Some(index) = self.buffer.find('\n') {
-            let line = self.buffer[..index].trim_end_matches('\r').to_string();
-            self.buffer.drain(..=index);
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data.is_empty() || data == "[DONE]" {
-                continue;
-            }
-            payloads.push(data.to_string());
-        }
-
-        payloads
-    }
-}
-
-impl Default for SseBuffer {
-    fn default() -> Self {
-        Self::new()
+    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.pending.extend_from_slice(chunk);
+        let Some(end) = self.pending.iter().rposition(|&byte| byte == b'\n') else {
+            return Vec::new();
+        };
+        self.pending
+            .drain(..=end)
+            .as_slice()
+            .split(|&byte| byte == b'\n')
+            .filter_map(|line| {
+                let data = String::from_utf8_lossy(line.strip_prefix(b"data:")?);
+                let data = data.trim();
+                (!data.is_empty() && data != "[DONE]").then(|| data.to_owned())
+            })
+            .collect()
     }
 }
 
@@ -378,16 +363,17 @@ mod tests {
 
     #[test]
     fn sse_payloads_survive_split_chunks() {
-        let mut buffer = SseBuffer::new();
-        assert!(buffer.push("data: {\"a\":").is_empty());
-        let payloads = buffer.push("1}\n\n");
-        assert_eq!(payloads, vec!["{\"a\":1}".to_string()]);
+        let mut buffer = SseBuffer::default();
+        let frame = "data: {\"text\":\"你好\"}\r\n\n".as_bytes();
+        let cut = b"data: {\"text\":\"".len() + 1;
+        assert!(buffer.push(&frame[..cut]).is_empty());
+        assert_eq!(buffer.push(&frame[cut..]), ["{\"text\":\"你好\"}"]);
     }
 
     #[test]
     fn sse_skips_comments_and_done_sentinel() {
-        let mut buffer = SseBuffer::new();
-        let payloads = buffer.push(": ping\nevent: message\ndata: [DONE]\ndata: {\"b\":2}\n");
+        let mut buffer = SseBuffer::default();
+        let payloads = buffer.push(b": ping\nevent: message\ndata: [DONE]\ndata: {\"b\":2}\n");
         assert_eq!(payloads, vec!["{\"b\":2}".to_string()]);
     }
 }

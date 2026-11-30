@@ -68,9 +68,9 @@ defineJourney(
           workspaceId: opened.workspaceId, agentId: "genet", modelId: `${provider}/mock-llm`,
         });
         const events = await t.flows.main.attachEventLog(opened.client, sessionId);
-        const response = `Streamed answer from ${provider}`;
+        const response = `来自 ${provider} 的流式回答`;
         const firstCall = opened.mock.calls.length;
-        opened.mock.script({ text: response });
+        opened.mock.script({ text: response, splitUtf8: true });
         await t.flows.main.sendPrompt(opened.client, sessionId, "Confirm the stream is working.");
         await t.tools.waitUntil(() => events.some(event => event.type === "turnCompleted" || event.type === "turnFailed"), 20_000);
         t.assertions.assert(events.some(event => event.type === "turnCompleted"), `${provider} failed its streamed turn`);

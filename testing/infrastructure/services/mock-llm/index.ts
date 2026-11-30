@@ -28,6 +28,8 @@ export interface ScriptedTurn {
   hang?: boolean;
   /** OpenAI-compatible streams may repeat an empty id on argument deltas. */
   emptyToolIdDeltas?: boolean;
+  /** Interrupt a UTF-8 code point across separate HTTP body chunks. */
+  splitUtf8?: boolean;
   /**
    * Resolve a response from the exact model request that triggered it.
    *
@@ -57,13 +59,26 @@ export interface MockLlmHandle {
   stop(): Promise<void>;
 }
 
-function sse(response: ServerResponse, lines: string[]): void {
+async function sse(response: ServerResponse, lines: string[], splitUtf8 = false): Promise<void> {
   response.writeHead(200, {
     "content-type": "text/event-stream",
     "cache-control": "no-cache",
     connection: "keep-alive",
   });
-  for (const line of lines) response.write(`${line}\n\n`);
+  for (const line of lines) {
+    const frame = `${line}\n\n`;
+    if (splitUtf8) {
+      const bytes = Buffer.from(frame);
+      const start = bytes.findIndex(byte => byte >= 0xc2);
+      if (start >= 0) {
+        response.write(bytes.subarray(0, start + 1));
+        await new Promise<void>(resolve => setTimeout(resolve, 50));
+        response.write(bytes.subarray(start + 1));
+        continue;
+      }
+    }
+    response.write(frame);
+  }
   response.end();
 }
 
@@ -299,11 +314,11 @@ export async function startMockLlm(): Promise<MockLlmHandle> {
         }));
         return;
       }
-      sse(response, anthropic(turn));
+      await sse(response, anthropic(turn), turn.splitUtf8);
       return;
     }
     if (url.includes("/responses")) {
-      sse(response, responses(turn, ++responseIndex));
+      await sse(response, responses(turn, ++responseIndex), turn.splitUtf8);
       return;
     }
     if (url.includes("/chat/completions") || url.endsWith("/completions")) {
@@ -313,7 +328,7 @@ export async function startMockLlm(): Promise<MockLlmHandle> {
         }));
         return;
       }
-      sse(response, openaiChat(turn, ++responseIndex));
+      await sse(response, openaiChat(turn, ++responseIndex), turn.splitUtf8);
       return;
     }
     response.writeHead(404).end();
