@@ -5,7 +5,9 @@
 //! That is what makes them usable when the daemon itself is the thing that is
 //! broken — `daemon stop` must not need the daemon's cooperation.
 
-use std::io::{Read, Write};
+#[cfg(test)]
+use std::io::Read;
+use std::io::Write;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,7 @@ use serde::Deserialize;
 use genet_frontdoor::channel;
 use genet_frontdoor::lifecycle;
 use genet_frontdoor::Paths;
+use genet_frontdoor::{loopback, proof::random_token};
 
 use crate::{fail, ok, EXIT_FAILED, EXIT_UNREACHABLE};
 
@@ -36,15 +39,6 @@ struct Endpoint {
     machine_id: String,
     fingerprint: String,
     pid: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Health {
-    pid: u32,
-    machine_id: String,
-    fingerprint: String,
-    proof: String,
 }
 
 impl Endpoint {
@@ -701,16 +695,23 @@ fn probe(endpoint: &Endpoint) -> Identity {
     };
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
-    let challenge = health_challenge();
-    let request = format!(
-        "GET /health?challenge={challenge} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-    );
-    if stream.write_all(request.as_bytes()).is_err() {
+    let challenge = random_token();
+    if stream
+        .write_all(loopback::health_request(&challenge).as_bytes())
+        .is_err()
+    {
         return Identity::Unresponsive;
     }
     let mut answer = Vec::new();
-    let read = stream.read_to_end(&mut answer);
-    if health_body_matches(endpoint, &challenge, &answer) {
+    let read = loopback::read_response(&mut stream, &mut answer);
+    if loopback::matches_health(
+        &answer,
+        &endpoint.token,
+        &challenge,
+        endpoint.pid,
+        &endpoint.machine_id,
+        &endpoint.fingerprint,
+    ) {
         Identity::Proven
     } else if read.is_err() {
         Identity::Unresponsive
@@ -760,65 +761,12 @@ fn health(endpoint: &Endpoint) -> bool {
     matches!(identify(endpoint), Identity::Proven)
 }
 
-fn health_body_matches(endpoint: &Endpoint, challenge: &str, answer: &[u8]) -> bool {
-    let Some(body) = http_ok_body(answer) else {
-        return false;
-    };
-    let Ok(found) = serde_json::from_slice::<Health>(body) else {
-        return false;
-    };
-    let expected = genet_frontdoor::proof::health_proof(
-        &endpoint.token,
-        challenge,
-        endpoint.pid,
-        &endpoint.machine_id,
-        &endpoint.fingerprint,
-    );
-    found.pid == endpoint.pid
-        && found.machine_id == endpoint.machine_id
-        && found.fingerprint == endpoint.fingerprint
-        && genet_frontdoor::proof::token_matches(&expected, &found.proof)
-}
-
-fn health_challenge() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!(
-        "{:x}-{:x}-{:x}",
-        std::process::id(),
-        nanos,
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-fn http_ok_body(answer: &[u8]) -> Option<&[u8]> {
-    if !answer.starts_with(b"HTTP/1.1 200") {
-        return None;
-    }
-    answer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|at| &answer[at + 4..])
-}
-
 fn ask_to_stop(endpoint: &Endpoint) {
-    let challenge = health_challenge();
-    let expires_at = unix_seconds().saturating_add(15);
-    let proof = genet_frontdoor::proof::shutdown_proof(
+    let request = loopback::shutdown_request(
         &endpoint.token,
-        &challenge,
         endpoint.pid,
         &endpoint.machine_id,
         &endpoint.fingerprint,
-        expires_at,
-    );
-    let request = format!(
-        "POST /shutdown?challenge={challenge}&pid={}&expiresAt={expires_at}&proof={proof} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        endpoint.pid,
     );
     let Ok(address) = format!("127.0.0.1:{}", endpoint.port).parse() else {
         return;
@@ -829,15 +777,7 @@ fn ask_to_stop(endpoint: &Endpoint) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.write_all(request.as_bytes());
-    let mut answer = Vec::new();
-    let _ = stream.read_to_end(&mut answer);
-}
-
-fn unix_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    let _ = loopback::read_response(&mut stream, &mut Vec::new());
 }
 
 #[cfg(test)]

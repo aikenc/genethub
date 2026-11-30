@@ -15,7 +15,9 @@
 //!   back before the user notices, and the workbench needs to hear about the
 //!   new port because it is not the one it is connected to.
 
-use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(test)]
+use std::io::Read;
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -23,15 +25,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use genet_frontdoor::proof::{
-    health_proof, random_token, shutdown_proof, token_matches, unix_seconds, websocket_admission,
-    ADMISSION_LIFETIME_SECS,
-};
+use genet_frontdoor::loopback;
+use genet_frontdoor::proof::{random_token, websocket_admission};
 #[cfg(test)]
-use genet_frontdoor::proof::{websocket_proof, websocket_server_proof};
+use genet_frontdoor::proof::{unix_seconds, websocket_proof, websocket_server_proof};
 use serde::{Deserialize, Serialize};
 
-const MAX_LOOPBACK_HTTP_RESPONSE_BYTES: usize = 64 * 1024;
 /// Fail-closed ceiling, not the expected start cost. A debug host (~500MB)
 /// compiling the 13MB iterate guest is ~6s to listening on Linux; the same
 /// image on a Windows runner with Defender scanning it blew 60s (CI #205).
@@ -101,15 +100,6 @@ struct Published {
     machine_id: String,
     fingerprint: String,
     pid: u32,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Health {
-    pid: u32,
-    machine_id: String,
-    fingerprint: String,
-    proof: String,
 }
 
 /// How the daemon we are talking to came to exist. Only `stop` cares.
@@ -550,18 +540,11 @@ pub enum Watch {
 /// Hand-rolled rather than pulling in an HTTP client: one request, to loopback,
 /// whose only interesting answer is "it arrived".
 fn ask_to_stop(endpoint: &Endpoint, pid: u32) {
-    let challenge = random_token();
-    let expires_at = unix_seconds().saturating_add(ADMISSION_LIFETIME_SECS);
-    let proof = shutdown_proof(
+    let request = loopback::shutdown_request(
         &endpoint.token,
-        &challenge,
         pid,
         &endpoint.machine_id,
         &endpoint.fingerprint,
-        expires_at,
-    );
-    let request = format!(
-        "POST /shutdown?challenge={challenge}&pid={pid}&expiresAt={expires_at}&proof={proof} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     let Ok(mut stream) = TcpStream::connect_timeout(
         &format!("127.0.0.1:{}", endpoint.port).parse().unwrap(),
@@ -572,7 +555,7 @@ fn ask_to_stop(endpoint: &Endpoint, pid: u32) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.write_all(request.as_bytes());
-    let _ = read_loopback_response(&mut stream);
+    let _ = loopback::read_response(&mut stream, &mut Vec::new());
 }
 
 /// Whether the exact private endpoint owns this listener.
@@ -586,60 +569,22 @@ fn health(endpoint: &Endpoint, pid: u32) -> bool {
     };
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
-    let request = format!(
-        "GET /health?challenge={challenge} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-    );
-    if stream.write_all(request.as_bytes()).is_err() {
+    if stream
+        .write_all(loopback::health_request(&challenge).as_bytes())
+        .is_err()
+    {
         return false;
     }
-    let Ok(answer) = read_loopback_response(&mut stream) else {
-        return false;
-    };
-    let Some(body) = http_ok_body(&answer) else {
-        return false;
-    };
-    let Ok(found) = serde_json::from_slice::<Health>(body) else {
-        return false;
-    };
-    let expected = health_proof(
-        &endpoint.token,
-        &challenge,
-        pid,
-        &endpoint.machine_id,
-        &endpoint.fingerprint,
-    );
-    found.pid == pid
-        && found.machine_id == endpoint.machine_id
-        && found.fingerprint == endpoint.fingerprint
-        && token_matches(&expected, &found.proof)
-}
-
-/// Reads a complete supervision response without trusting a loopback process
-/// to respect either Content-Length or the connection deadline. A different
-/// same-user process can own the stale port, so timeout alone is not a memory
-/// bound: a fast writer can send far more than expected before it expires.
-fn read_loopback_response(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
     let mut answer = Vec::new();
-    reader
-        .take((MAX_LOOPBACK_HTTP_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut answer)?;
-    if answer.len() > MAX_LOOPBACK_HTTP_RESPONSE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "loopback supervision response exceeds 64 KiB",
-        ));
-    }
-    Ok(answer)
-}
-
-fn http_ok_body(answer: &[u8]) -> Option<&[u8]> {
-    if !answer.starts_with(b"HTTP/1.1 200") {
-        return None;
-    }
-    answer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|at| &answer[at + 4..])
+    loopback::read_response(&mut stream, &mut answer).is_ok()
+        && loopback::matches_health(
+            &answer,
+            &endpoint.token,
+            &challenge,
+            pid,
+            &endpoint.machine_id,
+            &endpoint.fingerprint,
+        )
 }
 
 #[cfg(unix)]
@@ -868,14 +813,17 @@ mod tests {
 
     #[test]
     fn loopback_supervision_responses_have_a_hard_memory_limit() {
-        let mut exact = std::io::Cursor::new(vec![b'x'; MAX_LOOPBACK_HTTP_RESPONSE_BYTES]);
-        assert_eq!(
-            read_loopback_response(&mut exact).unwrap().len(),
-            MAX_LOOPBACK_HTTP_RESPONSE_BYTES
-        );
+        let mut answer = Vec::new();
+        let mut exact = std::io::Cursor::new(vec![b'x'; loopback::MAX_RESPONSE_BYTES]);
+        loopback::read_response(&mut exact, &mut answer).unwrap();
+        assert_eq!(answer.len(), loopback::MAX_RESPONSE_BYTES);
 
-        let mut oversized = std::io::Cursor::new(vec![b'x'; MAX_LOOPBACK_HTTP_RESPONSE_BYTES + 1]);
-        let error = read_loopback_response(&mut oversized).unwrap_err();
+        let mut oversized = std::io::Cursor::new(vec![b'x'; loopback::MAX_RESPONSE_BYTES + 1]);
+        let error = loopback::read_response(&mut oversized, &mut answer).unwrap_err();
+        assert!(
+            answer.is_empty(),
+            "an oversized response cannot authenticate using a prefix"
+        );
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 }

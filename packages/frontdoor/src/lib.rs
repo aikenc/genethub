@@ -31,6 +31,7 @@ pub mod envelope;
 pub mod fs_lock;
 pub mod launch_env;
 pub mod lifecycle;
+pub mod loopback;
 pub mod managed_update;
 pub mod paths;
 pub mod perms;
