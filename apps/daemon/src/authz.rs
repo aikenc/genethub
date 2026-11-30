@@ -95,7 +95,7 @@ impl Principal {
 }
 
 macro_rules! register_stream_methods {
-    ($($(#[$attribute:meta])* $kind:ident => ($wire:expr, $report:expr),)+) => {
+    ($($(#[$attribute:meta])* $kind:ident => ($wire:expr, $report:expr, $call:expr),)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum StreamMethod { $($(#[$attribute])* $kind,)+ }
 
@@ -117,30 +117,38 @@ macro_rules! register_stream_methods {
     };
 }
 
-register_stream_methods! {
-    /// Independent terminal input and output.
-    Pty => (genehub_proto::PTY_METHOD, false),
-    /// A session's live updates.
-    Live => (genehub_proto::LIVE_METHOD, false),
-    /// Source-owned state snapshots and object changes.
-    Sync => (genehub_proto::SYNC_METHOD, false),
-    /// Lean carrier method that returns the advertised WebProtocol.
-    ProtocolIdentity => (genehub_proto::PROTOCOL_IDENTITY_METHOD, false),
-    /// Streams the bytes of a workspace file.
-    AssetPreview => ("asset.preview", true),
-    ServicePreview => ("service.preview", true),
-    /// Runs a command and streams what it writes.
-    ShellRun => ("shell.run", true),
-    /// Streams one file's bytes from an offset, for a peer downloading it.
-    FileRead => ("file.read", true),
-    FileWrite => ("file.write", true),
-    BlobRead => ("blob.read", false),
-    ForkRead => ("session.forkExport", false),
-    ArtifactChunk => ("session.artifact.chunk", false),
-    GitDiff => ("git.diff", true),
-    /// Moves this same authenticated peer onto a direct carrier.
-    RtcNegotiate => ("rtc.negotiate", true),
-    RtcConfig => ("rtc.config", false),
-    /// Provider-neutral speech-to-text duplex flow.
-    SpeechTranscribe => (genehub_proto::SPEECH_TRANSCRIBE_METHOD, false),
+/// Keep stream method names, diagnostic publication, and dispatch in one registration.
+macro_rules! with_stream_methods {
+    ($use:ident($stream:ident, $services:ident, $principal:ident)) => {
+        $use! {
+            /// Independent terminal input and output.
+            Pty => (genehub_proto::PTY_METHOD, false, super::pty::handle($stream, $services)),
+            /// A session's live updates.
+            Live => (genehub_proto::LIVE_METHOD, false, super::live::handle($stream, $services)),
+            /// Source-owned state snapshots and object changes.
+            Sync => (genehub_proto::SYNC_METHOD, false, super::sync::handle($stream, $services)),
+            /// Lean carrier method that returns the advertised WebProtocol.
+            ProtocolIdentity => (genehub_proto::PROTOCOL_IDENTITY_METHOD, false, handle_protocol_identity($stream, $services, $principal)),
+            /// Streams the bytes of a workspace file.
+            AssetPreview => ("asset.preview", true, super::preview::handle($stream, $services)),
+            ServicePreview => ("service.preview", true, super::service_preview::handle($stream, $services)),
+            /// Runs a command and streams what it writes.
+            ShellRun => ("shell.run", true, super::exec::handle($stream, $services)),
+            /// Streams one file's bytes from an offset, for a peer downloading it.
+            FileRead => ("file.read", true, super::file_read::handle($stream, $services)),
+            FileWrite => ("file.write", true, super::file_read::write($stream, $services)),
+            BlobRead => ("blob.read", false, read_blob_content($stream, $services)),
+            ForkRead => ("session.forkExport", false, read_fork_content($stream, $services)),
+            ArtifactChunk => ("session.artifact.chunk", false, append_artifact($stream, $services)),
+            GitDiff => ("git.diff", true, super::file_read::git_diff($stream, $services)),
+            /// Moves this same authenticated peer onto a direct carrier.
+            RtcNegotiate => ("rtc.negotiate", true, super::rtc::handle($stream, $services)),
+            RtcConfig => ("rtc.config", false, super::rtc::config_handle($stream, $services)),
+            /// Provider-neutral speech-to-text duplex flow.
+            SpeechTranscribe => (genehub_proto::SPEECH_TRANSCRIBE_METHOD, false, crate::speech::handle($stream, $services)),
+        }
+    };
 }
+pub(crate) use with_stream_methods;
+
+with_stream_methods!(register_stream_methods(stream, services, principal));

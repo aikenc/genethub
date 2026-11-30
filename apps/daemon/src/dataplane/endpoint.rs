@@ -1069,46 +1069,12 @@ async fn serve_stream(
     if let Err(error) = services.require_admission("connection authorization expired or revoked") {
         return send_protocol_error(stream, error).await;
     }
-    match method {
-        StreamMethod::Pty => super::pty::handle(stream, services).await,
-        StreamMethod::Live => super::live::handle(stream, services).await,
-        StreamMethod::Sync => super::sync::handle(stream, services).await,
-        StreamMethod::ProtocolIdentity => {
-            handle_protocol_identity(stream, services, principal).await
-        }
-        StreamMethod::AssetPreview => crate::dataplane::preview::handle(stream, services).await,
-        StreamMethod::ServicePreview => {
-            crate::dataplane::service_preview::handle(stream, services).await
-        }
-        StreamMethod::ShellRun => crate::dataplane::exec::handle(stream, services).await,
-        StreamMethod::FileRead => crate::dataplane::file_read::handle(stream, services).await,
-        StreamMethod::FileWrite => super::file_read::write(stream, services).await,
-        StreamMethod::BlobRead => {
-            content(
-                stream,
-                services,
-                async |sessions, args: genehub_proto::BlobRead| {
-                    sessions.blobs(&args.session_id, &args.blobs).await
-                },
-            )
-            .await
-        }
-        StreamMethod::ForkRead => {
-            content(
-                stream,
-                services,
-                async |sessions, args: genehub_proto::ForkRead| {
-                    sessions.fork_export(&args.session_id, &args.turn_id).await
-                },
-            )
-            .await
-        }
-        StreamMethod::ArtifactChunk => append_artifact(stream, services).await,
-        StreamMethod::GitDiff => super::file_read::git_diff(stream, services).await,
-        StreamMethod::RtcNegotiate => crate::dataplane::rtc::handle(stream, services).await,
-        StreamMethod::RtcConfig => crate::dataplane::rtc::config_handle(stream, services).await,
-        StreamMethod::SpeechTranscribe => crate::speech::handle(stream, services).await,
+    macro_rules! serve_registered_stream {
+        ($($(#[$attribute:meta])* $kind:ident => ($wire:expr, $report:expr, $call:expr),)+) => {
+            match method { $(StreamMethod::$kind => $call.await,)+ }
+        };
     }
+    crate::authz::with_stream_methods!(serve_registered_stream(stream, services, principal))
 }
 
 async fn append_artifact(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
@@ -1138,6 +1104,28 @@ async fn append_artifact(stream: &mut ServerStream, services: &PeerServices) -> 
         .map(|()| Vec::new())
         .map_err(router::protocol_failure);
     send_reply(stream, reply).await
+}
+
+async fn read_blob_content(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+    content(
+        stream,
+        services,
+        async |sessions, args: genehub_proto::BlobRead| {
+            sessions.blobs(&args.session_id, &args.blobs).await
+        },
+    )
+    .await
+}
+
+async fn read_fork_content(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+    content(
+        stream,
+        services,
+        async |sessions, args: genehub_proto::ForkRead| {
+            sessions.fork_export(&args.session_id, &args.turn_id).await
+        },
+    )
+    .await
 }
 
 async fn content<Q: serde::de::DeserializeOwned, T: serde::Serialize>(
