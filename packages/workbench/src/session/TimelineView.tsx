@@ -165,8 +165,8 @@ function LogLink() {
 
 export interface ForkController {
   sourceMachine: ForkMachineOption;
-  listMachines(): Promise<ForkMachineOption[]>;
-  loadCatalog(machine: ForkMachineOption): Promise<ForkCatalog>;
+  listMachines(signal?: AbortSignal): Promise<ForkMachineOption[]>;
+  loadCatalog(machine: ForkMachineOption, signal?: AbortSignal): Promise<ForkCatalog>;
   fork(turnId: string, selection: ForkSelection): Promise<boolean>;
 }
 
@@ -175,11 +175,8 @@ export interface ForkController {
  * that cannot reach other machines) the dialog offers the current machine
  * only, which is exactly the v1 behavior.
  */
-export interface ForwardController {
-  sourceMachine: ForkMachineOption;
-  listMachines(): Promise<ForkMachineOption[]>;
-  loadCatalog(machine: ForkMachineOption): Promise<ForkCatalog>;
-  loadSessions(machine: ForkMachineOption): Promise<SessionSummary[]>;
+export interface ForwardController extends Pick<ForkController, "sourceMachine" | "listMachines" | "loadCatalog"> {
+  loadSessions(machine: ForkMachineOption, signal?: AbortSignal): Promise<SessionSummary[]>;
   /**
    * Cross-machine delivery: sends the capsule to an existing session, or
    * creates one and sends. There is no composer to park a draft on over

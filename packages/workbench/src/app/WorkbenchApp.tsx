@@ -1,4 +1,3 @@
-import { exportFork } from "../protocol/client";
 import { DetailBackButton } from "../ui/ListLayout";
 import { WORKBENCH_SPLIT_WIDTH } from "../ui/breakpoints";
 import "../ui/entity-lists.css";
@@ -28,7 +27,7 @@ import { NEW_SESSION_ID, scopedWorkbenchLocation } from "../location/workbench";
 import type { Target } from "../host";
 import { LogsPanel } from "../logs/LogsPanel";
 import { PreviewFloat } from "../preview/PreviewFloat";
-import { Client, type ProtocolDial } from "../protocol/client";
+import { abortable, Client, exportFork, type ProtocolDial } from "../protocol/client";
 import { SettingsPanel } from "../settings/SettingsPanel";
 import { readRtcEnabled } from "../settings/rtc";
 import { Composer, resolveComposerPhase } from "../session/Composer";
@@ -684,9 +683,12 @@ export function App({
   );
   const machineBroker = useMemo<MachineBroker | undefined>(() => {
     if (!host.targets || !host.openTarget) return undefined;
-    const onMachine = <T,>(machine: ForkMachineOption, exchange: (client: Client) => Promise<T>): Promise<T> =>
+    const onMachine = <T,>(machine: ForkMachineOption, exchange: (client: Client) => Promise<T>, signal?: AbortSignal): Promise<T> =>
       connections.use({ id: machine.routeId, deviceHandle: machine.id === "current" ? undefined : machine.id,
-        label: machine.label, kind: machine.kind }, exchange);
+        label: machine.label, kind: machine.kind }, client => {
+          signal?.throwIfAborted();
+          return abortable(exchange(client), signal);
+        }, signal);
     const jumpTo: MachineBroker["jumpTo"] = (machine, sessionId) => {
       // The one navigation cross-machine flows still perform — deliberately
       // chosen from the completion banner, never a side effect of confirming.
@@ -700,8 +702,8 @@ export function App({
     };
     return {
       sourceMachine,
-      async listMachines() {
-        return (await connections.targets()).map((machine): ForkMachineOption => ({
+      async listMachines(signal) {
+        return (await connections.targets(signal)).map((machine): ForkMachineOption => ({
           id: machine.deviceHandle ?? machine.id,
           routeId: machine.id,
           label: machine.label,
@@ -709,7 +711,7 @@ export function App({
           ...(machine.online === undefined ? {} : { online: machine.online }),
         }));
       },
-      async loadCatalog(machine) {
+      async loadCatalog(machine, signal) {
         return onMachine(machine, async (client) => {
           const [agents, workspaces, settings] = await Promise.all([
             client.readScope<import("@genehub/proto").AgentInfo[]>("agents"),
@@ -721,10 +723,10 @@ export function App({
             workspaces,
             agentPreferences: settings.agentPreferences,
           };
-        });
+        }, signal);
       },
-      async loadSessions(machine) {
-        return onMachine(machine, client => readRecentSessions(client));
+      async loadSessions(machine, signal) {
+        return onMachine(machine, client => readRecentSessions(client, { signal }), signal);
       },
       async deliver(machine, target, capsule) {
         return onMachine(machine, async (client) => {

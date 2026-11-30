@@ -280,11 +280,11 @@ export async function readSessionPage(
 }
 
 /** Used by the Forward target picker; its 500-row budget is explicit. */
-export async function readRecentSessions(client: Client, limit = 500): Promise<SessionSummary[]> {
+export async function readRecentSessions(client: Client, { limit = 500, signal }: { limit?: number; signal?: AbortSignal } = {}): Promise<SessionSummary[]> {
   const sessions: SessionSummary[] = [];
   for await (const page of readPages(cursor => readSessionPage(client, {
     workspaceId: null, cursor, limit: Math.min(100, limit - sessions.length), activeOnly: false,
-  }, false))) {
+  }, false, () => !signal?.aborted))) {
     sessions.push(...page.rows.map(row => row.summary));
     if (sessions.length >= limit) break;
   }

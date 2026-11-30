@@ -75,14 +75,14 @@ export function useMachineCatalog({
   automaticTags?: string[];
   sourceAgentId?: string;
   sourceModelId?: string | null;
-  listMachines?(): Promise<MachineOption[]>;
-  loadCatalog?(machine: MachineOption): Promise<MachineCatalog>;
-  loadSessions?(machine: MachineOption): Promise<SessionSummary[]>;
+  listMachines?(signal?: AbortSignal): Promise<MachineOption[]>;
+  loadCatalog?(machine: MachineOption, signal?: AbortSignal): Promise<MachineCatalog>;
+  loadSessions?(machine: MachineOption, signal?: AbortSignal): Promise<SessionSummary[]>;
 }) {
   const [machines, setMachines] = useState([sourceMachine]);
   const [selectedMachineId, setSelectedMachineId] = useState(sourceMachine.id);
   const [remote, setRemote] = useState<RemoteSelection>();
-  const retireRemote = useRef<() => void>();
+  const remoteRead = useRef<AbortController>();
   const [workspaceId, setWorkspaceId] = useState(sourceWorkspaceId);
   const sourceRouteKey = sourceAgentId ? routeKey(sourceAgentId, sourceModelId ?? null) : null;
   const [selectedRouteKey, setSelectedRouteKey] = useState(sourceRouteKey);
@@ -106,44 +106,42 @@ export function useMachineCatalog({
 
   useEffect(() => {
     if (!listMachines) return;
-    let cancelled = false;
-    void listMachines()
+    const read = new AbortController();
+    const { signal } = read;
+    void listMachines(signal)
       .then((found) => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         const byId = new Map(found.map((machine) => [machine.id, machine]));
         const current = byId.get(sourceMachine.id);
         if (current) byId.set(sourceMachine.id, { ...current, ...sourceMachine });
         setMachines(current ? [...byId.values()] : [sourceMachine, ...byId.values()]);
       })
       .catch((error: unknown) => {
-        if (!cancelled) setProblem(message(error));
+        if (!signal.aborted) setProblem(message(error));
       })
       .finally(() => {
-        if (!cancelled) setLoadingMachines(false);
+        if (!signal.aborted) setLoadingMachines(false);
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => read.abort();
   }, [listMachines, sourceMachine]);
 
   useEffect(() => {
     if (local) return;
-    let cancelled = false;
-    const retire = () => { cancelled = true; };
-    retireRemote.current = retire;
+    const read = remoteRead.current = new AbortController();
+    const { signal } = read;
     const publish = (data: Omit<RemoteSelection, "machine">) => {
-      if (cancelled) return;
+      if (signal.aborted) return;
       setRemote(previous => previous?.machine === selectedMachine ? { ...previous, ...data } : previous);
     };
-    const failed = (error: unknown) => { if (!cancelled) setProblem(message(error)); };
+    const failed = (error: unknown) => { if (!signal.aborted) setProblem(message(error)); };
     setRemote({ machine: selectedMachine });
-    void loadSessions?.(selectedMachine).then(sessions => publish({ sessions }), error => {
+    void loadSessions?.(selectedMachine, signal).then(sessions => publish({ sessions }), error => {
       publish({ sessions: emptySessions });
       failed(error);
     });
-    void loadCatalog?.(selectedMachine)
+    void loadCatalog?.(selectedMachine, signal)
       .then(loaded => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         publish({ catalog: loaded });
         setWorkspaceId(current => loaded.workspaces.some(workspace => workspace.id === current)
           ? current : loaded.workspaces[0]?.id ?? "");
@@ -156,12 +154,12 @@ export function useMachineCatalog({
         publish({ catalog: emptyCatalog });
         failed(error);
       });
-    return retire;
+    return () => read.abort();
   }, [selectedMachine, local, loadCatalog, loadSessions]);
 
   const pickMachine = (machine: MachineOption) => {
     if (machine.id === selectedMachineId || machine.online === false) return;
-    retireRemote.current?.();
+    remoteRead.current?.abort();
     setSelectedMachineId(machine.id);
     setProblem(null);
     setWorkspaceId(sourceWorkspaceId);

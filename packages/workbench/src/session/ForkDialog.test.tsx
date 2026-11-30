@@ -354,7 +354,7 @@ describe("ForkDialog", () => {
     expect(await screen.findByRole("option", { name: /模型仓库/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Flash" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("option", { name: /Cursor · Model/ })).toBeInTheDocument();
-    expect(loadCatalog).toHaveBeenCalledWith(remote);
+    expect(loadCatalog).toHaveBeenCalledWith(remote, expect.objectContaining({ aborted: false }));
     await userEvent.click(screen.getByRole("button", { name: "重建到所选目标" }));
     await waitFor(() => expect(onConfirm).toHaveBeenCalledWith({
       machine: remote,

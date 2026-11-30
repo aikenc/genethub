@@ -43,8 +43,8 @@ export function ForkDialog({
   sourceMediaTags?: string[];
   sourceCatalog: ForkCatalog;
   hasNativeCheckpoint: boolean;
-  listMachines?(): Promise<ForkMachineOption[]>;
-  loadCatalog?(machine: ForkMachineOption): Promise<ForkCatalog>;
+  listMachines?(signal?: AbortSignal): Promise<ForkMachineOption[]>;
+  loadCatalog?(machine: ForkMachineOption, signal?: AbortSignal): Promise<ForkCatalog>;
   onClose(): void;
   onConfirm(selection: ForkSelection): Promise<boolean>;
 }) {

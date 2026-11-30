@@ -280,13 +280,21 @@ describe("ForwardDialog", () => {
     let finishSessions!: (value: SessionSummary[]) => void;
     const oldCatalog = new Promise<ReturnType<typeof catalog>>(resolve => { finishCatalog = resolve; });
     const oldSessions = new Promise<SessionSummary[]>(resolve => { finishSessions = resolve; });
+    const retiredReads = new Set<AbortSignal>();
     const deliver = vi.fn(async () => ({ sessionId: "next-session" }));
     const controller: ForwardController = {
       sourceMachine,
       listMachines: async () => switching ? [sourceMachine, remoteMachine, nextMachine] : [sourceMachine, remoteMachine],
-      loadCatalog: async machine => machine.routeId === remoteMachine.routeId ? oldCatalog : catalog("第二台项目"),
-      loadSessions: async machine => machine.routeId === remoteMachine.routeId ? oldSessions
-        : [session("next-session", "正确会话", "claude", "project")],
+      loadCatalog: async (machine, signal) => {
+        if (machine.routeId !== remoteMachine.routeId) return catalog("第二台项目");
+        retiredReads.add(signal!);
+        return oldCatalog;
+      },
+      loadSessions: async (machine, signal) => {
+        if (machine.routeId !== remoteMachine.routeId) return [session("next-session", "正确会话", "claude", "project")];
+        retiredReads.add(signal!);
+        return oldSessions;
+      },
       deliver,
       jumpTo: vi.fn(),
     };
@@ -304,6 +312,7 @@ describe("ForwardDialog", () => {
       rerender(<ForwardDialog {...props} controller={{ ...controller, listMachines: async () => [sourceMachine, nextMachine] }} />);
     }
     await screen.findByRole("option", { name: /正确会话/ });
+    expect([...retiredReads]).toEqual([expect.objectContaining({ aborted: true })]);
 
     await act(async () => {
       finishCatalog(catalog("旧项目"));
