@@ -13,12 +13,12 @@ import type {
   TimelineItem,
   WorkspaceInfo,
 } from "@genehub/proto";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { useWorkbench } from "./store";
+import { useTimeline, useWorkbench } from "./store";
 import type { Client } from "../protocol/client";
 import {
   COMPOSER_TEXTAREA_DESKTOP_MAX_HEIGHT,
@@ -36,6 +36,21 @@ import { TimelineView } from "./TimelineView";
 import { ToolCallView } from "./ToolCall";
 import { emptyTimeline, type TimelineState } from "./timeline";
 import { applyTimelineFixture as apply } from "../fixtures/timeline";
+
+it("observes summary, execution and narrative with one timeline source listener", () => {
+  const client = {} as Client;
+  setWorkbenchFixture({ client, activeSessionId: "s-view" });
+  const cache = sourceScopeCache(client);
+  const before = cache.listeners?.size ?? 0;
+  const { result, unmount } = renderHook(() => useTimeline(useWorkbench.getState()));
+  expect(cache.listeners?.size).toBe(before + 1);
+
+  const message: TimelineItem = { type: "userMessage", id: "u-1", text: "confirmed", attachments: [] };
+  act(() => updateTimelineNarrative(cache, "s-view", () => ({ items: [message] })));
+  expect(result.current.items).toEqual([message]);
+  unmount();
+  expect(cache.listeners?.size).toBe(before);
+});
 
 const agent = (overrides: Partial<AgentInfo> = {}): AgentInfo => ({
   id: "genet",

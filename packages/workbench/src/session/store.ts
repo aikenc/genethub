@@ -26,6 +26,7 @@ import type {
   WorkspaceInfo,
 } from "@genehub/proto";
 import { create, createStore, useStore, type StoreApi, type UseBoundStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 
 import { takeLandingIntent, type LandingIntent } from "../location/landing";
 import {
@@ -425,9 +426,11 @@ export function timelineOf(state: WorkbenchState, sessionId = state.activeSessio
 
 export function useTimeline(state: WorkbenchState): TimelineState {
   const { client, activeSessionId } = state;
-  const summary = useSourceCache(client, () => catalogSession(client, activeSessionId));
-  const narrative = useSourceCache(client, () => timelineNarrative(client, activeSessionId));
-  const execution = useSourceCache(client, () => timelineExecution(client, activeSessionId));
+  const select = useShallow((source: Client | null) => [
+    catalogSession(source, activeSessionId), timelineNarrative(source, activeSessionId),
+    timelineExecution(source, activeSessionId),
+  ] as const);
+  const [summary, narrative, execution] = useSourceCache(client, () => select(client));
   return { ...runtimeOf(state, activeSessionId, summary, execution), ...narrative };
 }
 
@@ -465,11 +468,6 @@ function endsATurn(type: SessionEvent["type"]): boolean {
 // Only the notice installed by the current source can be withdrawn on recovery.
 const recoveryNotices = new WeakMap<Setter, string>();
 
-/**
- * The message of an error that is a dropped connection speaking, or null for
- * anything else. `ConnectionOutcomeUnknownError` covers requests in flight;
- * the Hello path rejects with a plain Error carrying the same prefix.
- */
 /**
  * Surfaces a failure and remembers it when it is a dropped connection
  * speaking, so the banner can be withdrawn when the connection returns.
