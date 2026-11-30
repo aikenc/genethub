@@ -947,6 +947,7 @@ async fn send_revoked(stream: &mut ServerStream) -> Result<()> {
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     use genehub_proto::registry::{view_registration, ViewMode};
 
+    const INVALID_RECOVERY_HINTS: &str = "invalid recovery hints for this scope";
     let body = stream
         .read_body(genehub_proto::MAX_SYNC_MESSAGE_BYTES)
         .await?;
@@ -959,9 +960,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     if request.watch
         && (!supports_watch(view) || view.mode == ViewMode::Processes && request.query.is_some())
     {
-        return stream
-            .bad_request("invalid recovery hints for this scope")
-            .await;
+        return stream.bad_request(INVALID_RECOVERY_HINTS).await;
     }
     let maximum = if view.bulk_read() {
         genehub_proto::MAX_SYNC_READ_BYTES
@@ -1015,9 +1014,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             (Some((scope, lease)), None)
         }
         _ if !view.indexed && request.known_items.is_some() => {
-            return stream
-                .bad_request("invalid recovery hints for this scope")
-                .await;
+            return stream.bad_request(INVALID_RECOVERY_HINTS).await;
         }
         ViewMode::SessionWatch if request.watch => {
             // Observations are bound to the session; query-specific pages are finite reads.
@@ -1039,9 +1036,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         _ => {
             if view.indexed {
                 if !crate::router::views::valid_query(&request.scope, request.query.as_ref()) {
-                    return stream
-                        .bad_request("invalid recovery hints for this scope")
-                        .await;
+                    return stream.bad_request(INVALID_RECOVERY_HINTS).await;
                 }
                 if request.known_items.as_ref().is_some_and(|known| {
                     known.len() > 16_096
@@ -1089,6 +1084,9 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         maximum,
         view.debounce_ms,
         |after, refs| async move {
+            // A cold workspace read still belongs to the confirmed registration.
+            let source =
+                source.or_else(|| workspace.as_ref().map(|_| &state.workspaces.projection));
             let read = || async {
                 match workspace {
                     Some((scope, lease)) => {
