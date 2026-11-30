@@ -118,60 +118,36 @@ impl Write for LogFile {
 /// than only what we wrote.
 pub fn list(dir: &Path) -> Vec<(String, u64)> {
     #[cfg(not(target_family = "wasm"))]
-    {
-        let Ok(directory) = Dir::open_ambient_dir(dir, ambient_authority()) else {
-            return Vec::new();
-        };
-        let Ok(entries) = directory.read_dir(".") else {
-            return Vec::new();
-        };
-        let mut found: Vec<(String, u64, cap_std::time::SystemTime)> = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let meta = entry.metadata().ok()?;
-                if !meta.is_file() {
-                    return None;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                Some((
-                    name,
-                    meta.len(),
-                    meta.modified()
-                        .unwrap_or(cap_std::time::SystemClock::UNIX_EPOCH),
-                ))
-            })
-            .collect();
-        found.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
-        found
-            .into_iter()
-            .map(|(name, size, _)| (name, size))
-            .collect()
-    }
+    let entries = Dir::open_ambient_dir(dir, ambient_authority())
+        .and_then(|directory| directory.read_dir("."));
     #[cfg(target_family = "wasm")]
-    {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return Vec::new();
-        };
-        let mut found: Vec<(String, u64, std::time::SystemTime)> = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let meta = entry.metadata().ok()?;
-                if !meta.is_file() {
-                    return None;
-                }
-                Some((
-                    entry.file_name().to_string_lossy().to_string(),
+    let entries = std::fs::read_dir(dir);
+    #[cfg(not(target_family = "wasm"))]
+    let epoch = cap_std::time::SystemClock::UNIX_EPOCH;
+    #[cfg(target_family = "wasm")]
+    let epoch = std::time::UNIX_EPOCH;
+
+    let Ok(entries) = entries else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            meta.is_file().then(|| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
                     meta.len(),
-                    meta.modified().unwrap_or(std::time::UNIX_EPOCH),
-                ))
+                    meta.modified().unwrap_or(epoch),
+                )
             })
-            .collect();
-        found.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
-        found
-            .into_iter()
-            .map(|(name, size, _)| (name, size))
-            .collect()
-    }
+        })
+        .collect();
+    found.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
+    found
+        .into_iter()
+        .map(|(name, size, _)| (name, size))
+        .collect()
 }
 
 /// The end of one log file.
@@ -186,23 +162,15 @@ pub fn tail(dir: &Path, name: &str, bytes: usize) -> anyhow::Result<String> {
         anyhow::bail!("{name} 不是一个日志文件名");
     }
     #[cfg(not(target_family = "wasm"))]
-    {
+    let file = {
         let directory = Dir::open_ambient_dir(dir, ambient_authority())?;
-        // Capability-relative open keeps a log-directory symlink from becoming a
-        // read of an arbitrary host file, without a check/open race.
-        let mut file = directory
-            .open(name)
-            .map(cap_std::fs::File::into_std)
-            .map_err(|error| anyhow::anyhow!("打不开 {name}：{error}"))?;
-        tail_from_file(&mut file, bytes)
-    }
+        // Capability-relative open prevents a log symlink from escaping the directory.
+        directory.open(name).map(cap_std::fs::File::into_std)
+    };
     #[cfg(target_family = "wasm")]
-    {
-        let path = dir.join(name);
-        let mut file = std::fs::File::open(&path)
-            .map_err(|error| anyhow::anyhow!("打不开 {name}：{error}"))?;
-        tail_from_file(&mut file, bytes)
-    }
+    let file = std::fs::File::open(dir.join(name));
+    let mut file = file.map_err(|error| anyhow::anyhow!("打不开 {name}：{error}"))?;
+    tail_from_file(&mut file, bytes)
 }
 
 fn tail_from_file(file: &mut std::fs::File, bytes: usize) -> anyhow::Result<String> {
