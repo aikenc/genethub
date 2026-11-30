@@ -605,6 +605,28 @@ describe("a message that has been sent and not yet confirmed", () => {
     expect(timelineOf(useWorkbench.getState()).status).toBe("idle");
   });
 
+  it("saves video attachments when the browser only supplies a filename", async () => {
+    const action = vi.fn(async (name: string, _args: unknown) => {
+      if (name === "session.artifact.begin") return { uploadId: "upload", maxChunkBytes: 1024 };
+      if (name === "session.artifact.finish") return { workspacePath: "workspace/video" };
+      return null;
+    });
+    const client = { act: action, stream: vi.fn().mockResolvedValue(undefined) } as unknown as Client;
+    useWorkbench.setState({ client, activeSessionId: "s1", notice: null });
+    const clip = new File(["clip"], "clip.mov");
+
+    expect(await useWorkbench.getState().saveComposerDraft("draft", [], [clip])).toBe(true);
+    expect(action).toHaveBeenCalledWith("session.artifact.begin", expect.objectContaining({
+      sessionId: "s1", files: [{ name: "video-1.mov", mime: "video/quicktime", bytes: clip.size }],
+    }));
+    expect(action).toHaveBeenCalledWith("session.drafts.edit", expect.objectContaining({
+      sessionId: "s1", operation: "save",
+      draft: expect.objectContaining({
+        attachments: [{ name: "clip.mov", mime: "video/quicktime", bytes: clip.size, path: "workspace/video/video-1.mov" }],
+      }),
+    }));
+  });
+
   it("keeps draft attachments on the admitted machine when switching sources", async () => {
     const finished = deferred<{ workspacePath: string }>();
     const oldAction = vi.fn((name: string) => {

@@ -17,7 +17,14 @@ export function imageFilesFromClipboard(data: DataTransfer | null): File[] {
 }
 
 export const IMAGE_ATTACHMENT_MIMES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
-export const VIDEO_ATTACHMENT_MIMES = ["video/mp4", "video/webm", "video/quicktime", "video/mpeg", "video/x-msvideo"] as const;
+const VIDEO_EXTENSIONS: Record<string, string> = {
+  "video/mp4": "mp4",
+  "video/webm": "webm",
+  "video/quicktime": "mov",
+  "video/mpeg": "mpeg",
+  "video/x-msvideo": "avi",
+};
+export const VIDEO_ATTACHMENT_MIMES = Object.keys(VIDEO_EXTENSIONS);
 
 /** RPC bodies are capped at 2.9 MB. Inline images expand by roughly one third
  * as Base64 and share that body with text and the rest of the request. */
@@ -37,12 +44,8 @@ const EXTENSION_MIMES: Record<string, string> = {
   jpeg: "image/jpeg",
   webp: "image/webp",
   gif: "image/gif",
-  mp4: "video/mp4",
-  webm: "video/webm",
-  mov: "video/quicktime",
+  ...Object.fromEntries(Object.entries(VIDEO_EXTENSIONS).map(([mime, extension]) => [extension, mime])),
   mpg: "video/mpeg",
-  mpeg: "video/mpeg",
-  avi: "video/x-msvideo",
   pdf: "application/pdf",
   txt: "text/plain",
   log: "text/plain",
@@ -103,11 +106,13 @@ export function isSupportedImageMime(mime: string): boolean {
 }
 
 export function isSupportedVideoMime(mime: string): boolean {
-  return (VIDEO_ATTACHMENT_MIMES as readonly string[]).includes(mime.toLowerCase());
+  return Object.hasOwn(VIDEO_EXTENSIONS, mime.toLowerCase());
 }
 
-export function isSupportedMediaMime(mime: string): boolean {
-  return isSupportedImageMime(mime) || isSupportedVideoMime(mime);
+export function videoExtension(mime: string): string {
+  const extension = VIDEO_EXTENSIONS[mime];
+  if (!extension) throw new Error(`视频格式当前不支持：${mime}`);
+  return extension;
 }
 
 /** Declared MIME when it has the `type/subtype` shape; otherwise a small

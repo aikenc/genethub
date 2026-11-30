@@ -44,7 +44,7 @@ import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
 import { ClientRequestTimeoutError, ConnectionOutcomeUnknownError, ProtocolError_ } from "../protocol/client";
 import { accessDenied } from "../protocol/target";
-import { resolveFileMime, stagedFileName } from "./attachments";
+import { resolveFileMime, stagedFileName, videoExtension } from "./attachments";
 import { canStartAgent } from "../presentation/catalog/resolve";
 import {
   configuredMediaInputSupport,
@@ -2116,17 +2116,6 @@ function require_(client: Client | null): Client {
   return client;
 }
 
-function videoExtension(mime: string): string {
-  switch (mime) {
-    case "video/mp4": return "mp4";
-    case "video/webm": return "webm";
-    case "video/quicktime": return "mov";
-    case "video/mpeg": return "mpeg";
-    case "video/x-msvideo": return "avi";
-    default: throw new Error(`视频格式当前不支持：${mime}`);
-  }
-}
-
 async function commitComposerDraft(
   get: () => WorkbenchState, client: Client | null, sessionId: string, videos: File[], files: File[],
   form: (uploaded: Attachment[]) => SessionDraft | undefined, version?: string,
@@ -2147,7 +2136,7 @@ async function uploadChatAttachments(
 ): Promise<Attachment[]> {
   if (!files.length) return [];
   const staged = files.map((file, index) => {
-    const mime = kind === "video" ? file.type : resolveFileMime(file);
+    const mime = resolveFileMime(file);
     const name = kind === "video" ? `video-${index + 1}.${videoExtension(mime)}` : stagedFileName(index, file.name, mime);
     return { name, mime, blob: file };
   });
