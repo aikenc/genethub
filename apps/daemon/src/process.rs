@@ -126,11 +126,8 @@ pub fn exists(pid: u32) -> bool {
 pub async fn end_tree(pid: u32) {
     signal_tree(pid, libc::SIGTERM);
     let deadline = tokio::time::Instant::now() + GRACE;
-    while tokio::time::Instant::now() < deadline {
-        if !tree_exists(pid) {
-            return;
-        }
-        tokio::time::sleep(GRACE_POLL).await;
+    if wait_for_group_exit(deadline, || tree_exists(pid)).await {
+        return;
     }
     // It was asked and it did not go. Note it: a program that regularly needs
     // this is either wedged or does not handle `SIGTERM`, and both are things
@@ -140,7 +137,7 @@ pub async fn end_tree(pid: u32) {
         "a process ignored the request to finish and was stopped"
     );
     signal_tree(pid, libc::SIGKILL);
-    wait_for_tree_exit(pid, tokio::time::Instant::now() + GRACE).await;
+    wait_for_group_exit(tokio::time::Instant::now() + GRACE, || tree_exists(pid)).await;
 }
 
 /// [`end_tree`] for a group leader this daemon started and still holds.
@@ -171,19 +168,24 @@ pub async fn end_own_tree(pid: u32, mut reap: impl FnMut()) {
     );
     signal_group(pid, libc::SIGKILL);
     let deadline = tokio::time::Instant::now() + GRACE;
-    while tokio::time::Instant::now() < deadline {
+    wait_for_group_exit(deadline, || {
         reap();
-        if !group_exists() {
-            return;
+        group_exists()
+    })
+    .await;
+}
+
+async fn wait_for_group_exit(
+    deadline: tokio::time::Instant,
+    mut alive: impl FnMut() -> bool,
+) -> bool {
+    while tokio::time::Instant::now() < deadline {
+        if !alive() {
+            return true;
         }
         tokio::time::sleep(GRACE_POLL).await;
     }
-}
-
-async fn wait_for_tree_exit(pid: u32, deadline: tokio::time::Instant) {
-    while tokio::time::Instant::now() < deadline && tree_exists(pid) {
-        tokio::time::sleep(GRACE_POLL).await;
-    }
+    false
 }
 
 #[cfg(not(unix))]
@@ -402,9 +404,7 @@ impl Group {
         // would wait out the whole grace period every time — including for the
         // processes that did as they were asked at once.
         let _ = tokio::time::timeout_at(deadline, self.wait()).await;
-        while tokio::time::Instant::now() < deadline && tree_exists(pid) {
-            tokio::time::sleep(GRACE_POLL).await;
-        }
+        wait_for_group_exit(deadline, || tree_exists(pid)).await;
 
         signal_group(pid, KILL);
         // `signal_group` is a Unix kill. On Windows nothing else stops the
@@ -417,7 +417,7 @@ impl Group {
         // Wait until the killed group has actually disappeared so callers do
         // not observe a process tree that is already dead but still pending
         // adoption and reaping by the operating system.
-        wait_for_tree_exit(pid, tokio::time::Instant::now() + GRACE).await;
+        wait_for_group_exit(tokio::time::Instant::now() + GRACE, || tree_exists(pid)).await;
         self.status
     }
 
@@ -435,9 +435,7 @@ impl Group {
         let _ = self.child.terminate();
         let deadline = tokio::time::Instant::now() + GRACE;
         let _ = tokio::time::timeout_at(deadline, self.wait()).await;
-        while tokio::time::Instant::now() < deadline && self.child.group_alive() {
-            tokio::time::sleep(GRACE_POLL).await;
-        }
+        wait_for_group_exit(deadline, || self.child.group_alive()).await;
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(GRACE, self.wait()).await;
         self.status
