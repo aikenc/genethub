@@ -1758,25 +1758,34 @@ export class Client {
     return this.endpoint?.state === "open" ? this.endpoint : null;
   }
 
-  private async switchEndpoint(next: DataEndpoint, base: DataEndpoint, epoch: symbol): Promise<boolean> {
-    if (next === base) throw new DataPlaneError("RTC provider must create a fresh endpoint");
-    await next.ready();
-    const identity = await this.identityOn(next);
-    if (this.stopped || this.endpoint !== base || this.epoch !== epoch) return false;
-    // Read-only observers can reopen on the authenticated replacement.
-    // Finish in-flight commands and finite transfers before switching paths.
-    if (this.active.size > 0 || base.hasOpenExchange(head =>
-      head.method !== "live" && head.method !== "pty" &&
-      !(head.method === "sync" && asRecord(head.metadata).watch === true),
-    )) return false;
-    const releaseCarrier = this.takeCarrier();
-    const nextEpoch = Symbol("new-carrier-endpoint");
-    this.endpoint = next; this.epoch = nextEpoch; this.connectionEpoch++;
-    this.bindEndpoint(next, nextEpoch);
-    base.close("connection path replaced; business subscriptions will rebuild");
-    releaseCarrier?.();
-    await this.activateEndpoint(next, nextEpoch, identity);
-    return true;
+  private async switchEndpoint(
+    link: Pick<RtcDataLink, "endpoint" | "close">, base: DataEndpoint, epoch: symbol, wanted: () => boolean,
+  ): Promise<boolean> {
+    const next = link.endpoint;
+    if (next === base || next === this.endpoint) throw new DataPlaneError("RTC provider must create a fresh endpoint");
+    const current = () => this.isCurrentEpoch(epoch) && this.endpoint === base && wanted();
+    try {
+      if (!current()) return false;
+      await next.ready();
+      const identity = await this.identityOn(next);
+      if (!current()) return false;
+      // Read-only observers can reopen on the authenticated replacement.
+      // Finish in-flight commands and finite transfers before switching paths.
+      if (this.active.size > 0 || base.hasOpenExchange(head =>
+        head.method !== "live" && head.method !== "pty" &&
+        !(head.method === "sync" && asRecord(head.metadata).watch === true),
+      )) return false;
+      const releaseCarrier = this.takeCarrier();
+      const nextEpoch = Symbol("new-carrier-endpoint");
+      this.endpoint = next; this.epoch = nextEpoch; this.connectionEpoch++;
+      this.bindEndpoint(next, nextEpoch);
+      base.close("connection path replaced; business subscriptions will rebuild");
+      releaseCarrier?.();
+      await this.activateEndpoint(next, nextEpoch, identity);
+      return this.isCurrentEpoch(nextEpoch) && this.endpoint === next;
+    } finally {
+      if (this.endpoint !== next) link.close();
+    }
   }
 
   private async startRtc(base: DataEndpoint, epoch: symbol): Promise<void> {
@@ -1790,12 +1799,10 @@ export class Client {
     const started = this.now(), requestId = diagnosticId("rtc");
     let outcome = "deferred";
     this.diagnostic("operation", { operation: "rtc.negotiate", requestId, phase: "start" });
-    let link: RtcDataLink | undefined;
     try {
       const factory = this.options.rtcFactory ?? openRtcDataLink;
-      link = await factory(base, requestId, detail => this.diagnostic("rtc", detail), { policy: "relay-allowed" });
-      if (generation !== this.rtcGeneration || !await this.switchEndpoint(link.endpoint, base, epoch)) {
-        link.close();
+      const link = await factory(base, requestId, detail => this.diagnostic("rtc", detail), { policy: "relay-allowed" });
+      if (!await this.switchEndpoint(link, base, epoch, () => generation === this.rtcGeneration)) {
         if (this.rtcEnabled && !this.stopped && this.endpoint === base) this.scheduleRtcRetry();
         return;
       }
@@ -1803,7 +1810,6 @@ export class Client {
       this.rtcFailure_ = null; this.rtcFailures = 0; this.rtcPaused = false; this.rtcRetryDelay = 1000;
       this.setRtcState("connected"); outcome = "ok";
     } catch (error) {
-      if (link?.endpoint !== base) link?.close();
       if (generation !== this.rtcGeneration || this.stopped) return;
       this.report(error);
       this.rtcFailure_ = { phase: rtcPhaseOf(error), message: error instanceof Error ? error.message : String(error), durationMs: Math.round(this.now() - started) };
@@ -1900,12 +1906,10 @@ export class Client {
       const link = await this.openFabric(
         dial, { kind: "hosted", ...dial.channelCredential }, signal,
       );
-      if (!current()) { link.close(); return; }
-      if (!await this.switchEndpoint(link.endpoint, endpoint, epoch)) {
-        link.close();
+      if (!await this.switchEndpoint(link, endpoint, epoch, () => !signal.aborted)) {
         // Keep serving busy work under its original server-enforced lease.
         // No credential/expiry mutation until the replacement is accepted.
-        this.scheduleAuthorizationRenewal(1000);
+        if (current()) this.scheduleAuthorizationRenewal(1000);
         return;
       }
       const { channelCredential, fabricRouteTicket, fabricAuthorizationExpiresAt } = dial;

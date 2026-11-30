@@ -723,6 +723,8 @@ def ownership_report(read_source):
     machine_roster = ts_entry(WORKBENCH_CONNECTIONS, "async targets")
     redial = ts_entry(WORKBENCH_CLIENT, "redial")
     renewal = ts_entry(WORKBENCH_CLIENT, "renewAuthorization")
+    carrier = ts_entry(WORKBENCH_CLIENT, "switchEndpoint")
+    rtc = ts_entry(WORKBENCH_CLIENT, "startRtc")
     checks = {
         "workbench-source-lifecycle": [
             ("owner?.() === bound" in lifetime and "scopeQueryEpoch(cache, prefix) === epoch" in lifetime
@@ -795,6 +797,11 @@ def ownership_report(read_source):
              and "this.routeAdmission = null" in ts_entry(WORKBENCH_CLIENT, "discardLogicalPeer")
              and not re.search(r"\b(?:redialAbort|renewalAbort)\b", production(WORKBENCH_CLIENT)),
              "reconnect and renewal must share one route admission slot retired with the carrier"),
+            ("switchEndpoint(link, base, epoch," in rtc and "switchEndpoint(link, endpoint, epoch," in renewal
+             and "link.close()" not in rtc + renewal
+             and "if (next === base || next === this.endpoint)" in carrier
+             and "if (this.endpoint !== next) link.close();" in carrier,
+             "RTC and Hosted candidate disposal must share ownership and preserve the active carrier"),
             ('client.watchScope("agents")' in repair_agent and "inventory.snapshot()" in repair_agent
              and "inventory.refresh" in repair_agent
              and not re.search(r'readScope(?:<[^>]+>)?\("agents"', repair_agent),

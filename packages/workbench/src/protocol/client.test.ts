@@ -3033,7 +3033,7 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
     client.close();
   });
 
-  it("rejects an RTC provider that tries to reuse the active endpoint", async () => {
+  it.each([false, true])("never disposes the active endpoint as an RTC candidate (canceled: %s)", async canceled => {
     vi.stubGlobal("RTCPeerConnection", class {});
     const secret = "r".repeat(64);
     const queue = socketQueue({
@@ -3046,21 +3046,32 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
       },
     });
     const closeCandidate = vi.fn();
-    const rtcFactory = vi.fn<NonNullable<ClientOptions["rtcFactory"]>>(async base => ({
-      endpoint: base, peer: {} as RTCPeerConnection, close: closeCandidate,
-    }));
+    let release!: () => void;
+    const candidate = new Promise<void>(resolve => { release = resolve; });
+    const finished = vi.fn();
+    const rtcFactory = vi.fn<NonNullable<ClientOptions["rtcFactory"]>>(async base => {
+      await candidate;
+      return { endpoint: base, peer: {} as RTCPeerConnection, close: closeCandidate };
+    });
     const client = new Client({
       url: "wss://relay.example/fabric/v2",
       channelCredential: { capabilityId: "cap-1", secret },
       socketFactory: queue.factory,
       rtcFactory,
       rtcEnabled: true,
+      onDiagnostic: ({ detail }) => {
+        if (detail.operation === "rtc.negotiate" && detail.phase === "finish") finished();
+      },
     });
     client.connect();
     queue.latest().open();
     await waitFor(() => queue.latest().sent.length === 1);
     queue.latest().acceptHandshake();
-    await waitFor(() => client.rtcState === "failed");
+    await waitFor(() => rtcFactory.mock.calls.length === 1);
+    if (canceled) client.setRtcEnabled(false);
+    release();
+    await waitFor(() => finished.mock.calls.length === 1);
+    expect(client.rtcState).toBe(canceled ? "disabled" : "failed");
     expect(rtcFactory).toHaveBeenCalledTimes(1);
     expect(rtcFactory.mock.calls[0]?.[3]).toEqual({ policy: "relay-allowed" });
     expect(client.connectionState).toBe("ready");
