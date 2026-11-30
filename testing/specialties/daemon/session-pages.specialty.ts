@@ -106,7 +106,7 @@ defineSpecialty({ ...shared,
   id: "specialty.daemon.session-pages-contract",
   title: "Session pages are bounded, complete and immediately reflect writes, deletions and registry edits",
   oracle: "Static pages use the same IDs across different page sizes; warm pages reflect real public mutations, external metadata becomes visible after reconciliation, and malformed scope/cursor/size requests never masquerade as successful empty data",
-  catches: ["page boundaries lose a session", "cursor loses equal-time records", "cached deletion resurrects", "scope removal leaves cached sessions visible", "equal-time page boundaries lose records"],
+  catches: ["page boundaries lose a session", "cursor loses equal-time records", "cached deletion resurrects", "scope removal leaves cached sessions visible", "equal-time page boundaries lose records", "a metadata file changes the indexed session identity"],
   expectedDurationMs: 20_000, timeoutMs: 120_000,
 }, async t => {
   const o = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
@@ -163,8 +163,26 @@ defineSpecialty({ ...shared,
     const external = "s_external_page";
     const path = join(t.env.workspace, ".genethub", "sessions", external); mkdirSync(path);
     const model = JSON.parse(readFileSync(join(t.env.workspace, ".genethub", "sessions", ids[1]!, "meta.json"), "utf8"));
-    writeFileSync(join(path, "meta.json"), JSON.stringify({ ...model, id: external, title: "external writer", titleLocked: true, updatedAtMs: Date.now() + 1000 }));
+    const externalFile = join(path, "meta.json");
+    const externalRecord = { ...model, id: external, title: "external writer", titleLocked: true, updatedAtMs: Date.now() + 1000 };
+    writeFileSync(externalFile, JSON.stringify(externalRecord));
     await t.tools.waitUntil(async () => (await all()).includes(external), 12_000);
+
+    const mismatched = "s_different_from_directory";
+    writeFileSync(externalFile, JSON.stringify({ ...externalRecord, id: mismatched }));
+    await t.tools.waitUntil(async () => {
+      const [page] = await request([{ workspaceId: o.workspaceId, limit: 100, cursor: null }]);
+      t.assertions.assert(!page?.sessions.some(row => row.id === mismatched), "the catalog admitted an unopenable session identity");
+      return Boolean(page?.error?.includes("does not match its directory"));
+    }, 12_000);
+    const retained = await o.client.readScope<SessionCounts>("workspace.sessionCounts", { workspaceId: o.workspaceId });
+    t.assertions.assert(retained.unarchived === 25 && retained.archived === 0, "invalid metadata discarded the last confirmed count");
+    writeFileSync(externalFile, JSON.stringify(externalRecord));
+    await t.tools.waitUntil(async () => {
+      const [page] = await request([{ workspaceId: o.workspaceId, limit: 100, cursor: null }]);
+      return !page?.error && Boolean(page?.sessions.some(row => row.id === external));
+    }, 12_000);
+
     const root = join(t.env.root, "other-project"); mkdirSync(root);
     const opened = await act(o.client, "workspace.open", { root });
     if (!opened) throw Error("other project missing");

@@ -2544,6 +2544,7 @@ impl Store {
             ));
         }
         let mut meta: SessionMeta = serde_json::from_str(raw)?;
+        anyhow::ensure!(meta.id == session_id, "ID does not match its directory");
         // A legacy execution binding is interpreted only by this disk reader.
         // No old prompt, native continuation or delivery obligation is executed.
         if header.legacy_execution() {
@@ -3459,7 +3460,7 @@ impl Store {
                         .files
                         .get(&directory.join(session_id).join("meta.json"))
                         .and_then(|observed| observed.file.as_ref()?.meta.as_ref())
-                        .is_some_and(|meta| meta.id == session_id)
+                        .is_some()
                 })
             }
             _ => (Vec::new(), homes),
@@ -3473,16 +3474,14 @@ impl Store {
                 break;
             }
             budget.checkpoint().await;
-            let Some(home) = sessions.parent() else {
-                continue;
-            };
+            let home = sessions.parent().expect("sessions have a home");
             let tombstone = home.join(TOMBSTONES_DIR).join(format!("{session_id}.json"));
             if tombstone.try_exists().unwrap_or(true) {
                 continue;
             }
             let path = sessions.join(session_id).join("meta.json");
             let meta = match self.read_owned_metadata(workspaces, session_id, &path) {
-                Ok(Some(Some(meta))) if meta.id == session_id => meta,
+                Ok(Some(Some(meta))) => meta,
                 Ok(_) => continue,
                 Err(error) => {
                     tracing::warn!(session = %session_id, error = %format_args!("{error:#}"), "skipping a session whose meta could not be read");
