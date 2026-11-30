@@ -1055,7 +1055,9 @@ def main(argv):
             if name not in GROWTH_ALLOWED:
                 row["ceiling"] = min(row["ceiling"], measured[name])
                 row["target"] = min(row["target"], row["ceiling"])
-        BUDGET.write_text(json.dumps(budget, indent=2, ensure_ascii=False) + "\n")
+        rendered = json.dumps(budget, indent=2, ensure_ascii=False) + "\n"
+        if not BUDGET.exists() or BUDGET.read_text() != rendered:
+            BUDGET.write_text(rendered)
         print(json.dumps({name: budget["metrics"][name]["ceiling"] for name in METRICS}, indent=2))
         return 0
     final_phase = final_phase_report(revision)

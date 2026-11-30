@@ -351,6 +351,23 @@ class RustfmtNormalizedLines(unittest.TestCase):
 
 
 class Evaluation(unittest.TestCase):
+    def test_ratchet_writes_only_when_budget_bytes_change(self):
+        raw = json.dumps(BUDGET, indent=2, ensure_ascii=False) + "\n"
+        measured = {name: row["ceiling"] for name, row in BUDGET["metrics"].items()}
+        with patch.object(gate, "BUDGET") as budget_file, \
+             patch.object(gate, "read_blob", return_value=raw), \
+             patch.object(gate, "measure", return_value=measured), patch("builtins.print"):
+            budget_file.exists.return_value = True
+            budget_file.read_text.return_value = raw
+            self.assertEqual(gate.main(["ratchet", "--rev", "INDEX"]), 0)
+            budget_file.write_text.assert_not_called()
+
+            measured["lines.product"] -= 1
+            self.assertEqual(gate.main(["ratchet", "--rev", "INDEX"]), 0)
+            budget_file.write_text.assert_called_once()
+            updated = json.loads(budget_file.write_text.call_args.args[0])
+            self.assertEqual(updated["metrics"]["lines.product"]["ceiling"], measured["lines.product"])
+
     def test_complete_enforces_each_family_even_within_its_ratchet_ceiling(self):
         measured = {name: BUDGET["metrics"][name]["target"] for name in gate.METRICS}
         families = gate.TARGET_REVISIONS["20261127-derived-total"]["targets"].keys() - {"lines.product", "lines.all"}
