@@ -1,5 +1,6 @@
 import type { CallerAuthority, PermissionRequest, ProviderOperationReceipt } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
+import { settleScopeRead } from "../protocol/scope-cache";
 import { useSourceCache } from "../protocol/scopes";
 import { historySource, useWorkbench, useWorkbenchAction } from "../session/store";
 
@@ -33,14 +34,11 @@ export function ProviderConfigurationCard({ request, sessionId }: { request: Per
     if (!client) return;
     let disposed = false;
     const current = historySource(useWorkbench.getState, client, sessionId, () => !disposed);
-    void Promise.all([
+    void settleScopeRead(current, () => Promise.all([
       client.act("provider.operation", { sessionId, type: "get", actionId }),
       client.readScope<CallerAuthority>("caller.authority"),
-    ])
-      .then(([operation, access]) => {
-        if (current()) setRequestView({ actionId, operation, principal: access.principalType, current });
-      })
-      .catch(() => { if (current()) setError("无法读取配置请求，请重新连接后再试。"); });
+    ]), ([operation, access]) => setRequestView({ actionId, operation, principal: access.principalType, current }),
+    () => setError("无法读取配置请求，请重新连接后再试。"));
     return () => { disposed = true; };
   }, [client, instance, sessionId, actionId]);
   const answer = async (approved: boolean) => {
@@ -52,18 +50,16 @@ export function ProviderConfigurationCard({ request, sessionId }: { request: Per
     const credential = key || undefined;
     setKey("");
     try {
-      if (!approved && ["unknown", "applying", "saved"].includes(operation.state)) {
-        await client?.act("session.respondPermission", { sessionId, requestId: request.id, outcome: { outcome: "canceled" } });
-        return;
-      }
-      const receipt = await submit({
-        sessionId, type: "submit", actionId, approved, ...(approved && credential ? { apiKey: credential } : {}),
-      });
-      if (!current()) return;
-      if (receipt) setRequestView({ ...pending, operation: receipt });
-      else setError("未完成提交。请查看上方错误；需要时重新输入密钥。");
-    } catch {
-      if (current()) setError("未完成操作，请重新连接并检查原配置回执。");
+      await settleScopeRead(current, async () => {
+        if (!approved && ["unknown", "applying", "saved"].includes(operation.state)) {
+          await client?.act("session.respondPermission", { sessionId, requestId: request.id, outcome: { outcome: "canceled" } });
+          return null;
+        }
+        return submit({ sessionId, type: "submit", actionId, approved, ...(approved && credential ? { apiKey: credential } : {}) });
+      }, receipt => {
+        if (receipt) setRequestView({ ...pending, operation: receipt });
+        else if (receipt !== null) setError("未完成提交。请查看上方错误；需要时重新输入密钥。");
+      }, () => setError("未完成操作，请重新连接并检查原配置回执。"));
     } finally { inFlight.current = false; setBusy(false); }
   };
   return <section className="rounded-xl border border-accent/60 bg-raised px-4 py-4" aria-label="模型服务配置确认">
