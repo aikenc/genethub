@@ -1955,6 +1955,44 @@ describe("the logical peer connection", () => {
     }
   });
 
+  it.each([false, true])("admits queued history only while its scope is current (retired=%s)", async retired => {
+    const proof = localProof();
+    const queue = socketQueue({ secret: proof.proof, identity: localIdentity });
+    const client = new Client({ url: "ws://127.0.0.1:42123/ws", localServerProof: proof,
+      socketFactory: queue.factory, rtcEnabled: false });
+    client.connect();
+    const socket = queue.latest();
+    const received = vi.fn();
+    const opening = client.stream({
+      method: "live", timeline: { sessionId: "s1" }, onSnapshot: received, onEvent: vi.fn(),
+    });
+    let failed = false;
+    void opening.catch(() => { failed = true; });
+    try {
+      await settle();
+      if (retired) clearHistory(client, ["s1"]);
+      socket.open();
+      await waitFor(() => socket.sent.some(message => message.type === "hello"));
+      socket.acceptHandshake(undefined, { daemonInstanceId: "authenticated" });
+      const live = () => socket.sent.some(message => message.type === "live");
+      await waitFor(() => live() || failed);
+      if (retired) {
+        await expect(opening).rejects.toThrow("live history invalidated during read");
+        expect(live()).toBe(false);
+        expect(received).not.toHaveBeenCalled();
+      } else {
+        if (live()) socket.reply(socket.lastOf("live").id, {
+          type: "history", data: { seq: 4, items: [], summary: { id: "s1" } } as never,
+        });
+        await expect(opening).resolves.toMatchObject({ summary: { id: "s1" }, source: "authenticated" });
+        expect(received).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      client.close();
+      await Promise.allSettled([opening]);
+    }
+  });
+
   it("refuses legacy v3 when protocol.identity is missing", async () => {
     const proof = localProof();
     const queue = socketQueue({

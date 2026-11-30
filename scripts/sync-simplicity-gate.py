@@ -753,7 +753,10 @@ def ownership_report(read_source):
              and "retainScopeObservation(subscription.owned, () => observeViews(this))" in observe_timeline
              and "retainScopeObservation(() => row.watch === followed, observed.subscribe)" in follow_directory,
              "directory and live history must release observations retired during registration"),
-            ("scopeReadFence(subscription.historyCache, historyPrefix(sessionId)" in timeline
+            ("const prefix = historyPrefix(sessionId)" in timeline
+             and "const queued = scopeLifetimeFence(subscription.historyCache, prefix, subscription.owned)" in timeline
+             and re.search(r"this\.submit<TimelineSnapshot>.*?!queued\(\).*?current = scopeReadFence\("
+                           r"subscription\.historyCache, prefix, source,", timeline, re.DOTALL) is not None
              and "() => subscription.owned() ? this.epoch ?? false : false" in timeline
              and "this.connectionEpoch" not in timeline and "carrier === this.epoch" not in timeline
              and "budget, source, current)" in timeline and "sourceCurrent()" in live_open
@@ -767,7 +770,7 @@ def ownership_report(read_source):
              and "!subscription.streams?.current()" in reconnect and "needsResync" not in reconnect
              and "this.subscriptions.get(" not in reconnect
              and "retryScopeSource(() => void this.fillGap(subscription))" in production(WORKBENCH_CLIENT),
-             "opening and recovering history must reuse the same source lifetime and retry policy"),
+             "opening and recovering history must share queued lifetime, authenticated admission and retry"),
             ("return scopeReadFence(" in selection and "(ownsRequest?.() ?? true)" in selection
              and "accessDenied(result.error)" in redial
              and "accessDenied(error)" in renewal

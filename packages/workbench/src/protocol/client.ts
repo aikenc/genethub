@@ -1,4 +1,4 @@
-import { cachedRecovery, clearSourceScopeCache, confirmScopeView, historyPrefix, identifySourceScopeCache, invalidateScopeReads, linkScopeCache, matchesScopeInstance, releaseQueryLocalView, retainScopeObservation, retryScopeSource, scopeQueryCursor, scopeQueryKey, scopeReadFence, scopeView, selectScopeView, sourceScopeCache, type ScopeCache, type ScopeView } from "./scope-cache";
+import { cachedRecovery, clearSourceScopeCache, confirmScopeView, historyPrefix, identifySourceScopeCache, invalidateScopeReads, linkScopeCache, matchesScopeInstance, releaseQueryLocalView, retainScopeObservation, retryScopeSource, scopeLifetimeFence, scopeQueryCursor, scopeQueryKey, scopeReadFence, scopeView, selectScopeView, sourceScopeCache, type ScopeCache, type ScopeView } from "./scope-cache";
 import { confirmLiveHistory, confirmLiveUpdate, type TimelineExecution } from "./history-cache";
 import { accessDenied } from "./target";
 import type {
@@ -912,13 +912,17 @@ export class Client {
 
   private readTimeline(subscription: Subscription, phase: NonNullable<Subscription["pendingRead"]>): Promise<TimelineSnapshot> {
     const { sessionId } = subscription.query;
-    const source = this.identity?.daemonInstanceId;
+    const prefix = historyPrefix(sessionId);
+    const queued = scopeLifetimeFence(subscription.historyCache, prefix, subscription.owned);
     const bytes = encoder.encode(JSON.stringify(subscription.query)).byteLength;
-    const current = scopeReadFence(subscription.historyCache, historyPrefix(sessionId), source,
-      () => subscription.owned() ? this.epoch ?? false : false);
+    let current = () => false;
     subscription.pendingRead = phase;
     return this.submit<TimelineSnapshot>("live", bytes, { sessionId }, {}, () => (endpoint, budget) => {
       if (!subscription.owned()) throw new DOMException("Cancelled", "AbortError");
+      if (!queued()) throw new DataPlaneError("live history invalidated during read");
+      const source = this.identity?.daemonInstanceId;
+      current = scopeReadFence(subscription.historyCache, prefix, source,
+        () => subscription.owned() ? this.epoch ?? false : false);
       if (!current()) throw new DataPlaneError("live history invalidated during read");
       return this.openLive(endpoint, subscription, budget, source, current);
     }).then(snapshot => {

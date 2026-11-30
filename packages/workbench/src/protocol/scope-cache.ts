@@ -210,7 +210,7 @@ export const historyPrefix = (sessionId: string) => `${JSON.stringify(["session-
 
 type SourceOwner = () => boolean | symbol | undefined;
 
-function scopeLifetimeFence(cache: ScopeCache, prefix: string, owner?: SourceOwner): () => boolean {
+export function scopeLifetimeFence(cache: ScopeCache, prefix: string, owner?: SourceOwner): () => boolean {
   const epoch = scopeQueryEpoch(cache, prefix), bound = owner?.();
   return () => bound !== false && owner?.() === bound && scopeQueryEpoch(cache, prefix) === epoch;
 }
