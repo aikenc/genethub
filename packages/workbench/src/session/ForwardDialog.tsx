@@ -1,7 +1,6 @@
 import type { RoundSummary } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
 import { SessionDialogFrame } from "./SessionDialogFrame";
-import { usePendingAction } from "../protocol/scopes";
 
 import {
   CURRENT_MACHINE,
@@ -20,7 +19,7 @@ import {
   type ForwardSource,
 } from "./forwardCapsule";
 import { historySource, useSessions, useAgentPreferences, useAgents, useWorkbench, useWorkspaces } from "./store";
-import { historyFor, loadRoundTrunks, useSourceCache } from "../protocol/scopes";
+import { historyFor, loadRoundTrunks, readBlobObjects, readTrunkObjects, usePendingAction, useSourceCache } from "../protocol/scopes";
 import type { ForwardController, ForwardTarget } from "./TimelineView";
 
 const BUDGET_LABELS: Record<number, string> = {
@@ -74,8 +73,6 @@ export function ForwardDialog({
   const agentPreferences = useAgentPreferences();
   const sessions = useSessions();
   const activeWorkspaceId = useWorkbench((state) => state.activeWorkspaceId);
-  const fetchTrunkDetails = useWorkbench((state) => state.fetchTrunkDetails);
-  const fetchBlobPayloads = useWorkbench((state) => state.fetchBlobPayloads);
   const newSession = useWorkbench((state) => state.newSession);
   const selectSession = useWorkbench((state) => state.selectSession);
   const setForwardDraft = useWorkbench((state) => state.setForwardDraft);
@@ -175,17 +172,17 @@ export function ForwardDialog({
           setPrepared({ capsule, current });
           const { trunks, blobs } = capsule.wanted;
           if (!trunks.length && !blobs.length) break;
-          if (trunks.length && !await fetchTrunkDetails(sessionId, trunks)) break;
-          if (current() && blobs.length && !await fetchBlobPayloads(sessionId, blobs)) break;
+          if (trunks.length && !await readTrunkObjects(client, sessionId, trunks, current)) break;
+          if (current() && blobs.length && !await readBlobObjects(client, sessionId, blobs, current)) break;
         }
       } catch (error) {
-        if (!cancel.signal.aborted) setProblem(error instanceof Error ? error.message : String(error));
+        if (current()) setProblem(error instanceof Error ? error.message : String(error));
       } finally {
         if (!cancel.signal.aborted) setBuilding(false);
       }
     })();
     return () => cancel.abort();
-  }, [client, stableSource, stableMessages, stableRounds, budget, includeToolDetails, includeBlobBodies, fetchTrunkDetails, fetchBlobPayloads]);
+  }, [client, stableSource, stableMessages, stableRounds, budget, includeToolDetails, includeBlobBodies]);
 
   const target: ForwardTarget | null = destination === "existing"
     ? targetSessionId && destinationSessions.some(session => session.id === targetSessionId && !session.archived)

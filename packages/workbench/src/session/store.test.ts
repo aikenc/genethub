@@ -1,5 +1,5 @@
 import { roundLayerKey } from "../protocol/history-cache";
-import { catalogSources, clearHistory, confirmHistorySnapshot, confirmRoundPage, historyFor, sessionObject, timelineNarrative } from "../protocol/scopes";
+import { catalogSources, clearHistory, confirmHistorySnapshot, confirmRoundPage, historyFor, readTrunkObjects, sessionObject, timelineNarrative } from "../protocol/scopes";
 import { clearSourceScopeCache, sourceScopeCache, subscribeScopeCache, updateScopeObjects } from "../protocol/scope-cache";
 import { publishCatalogFixture, setWorkbenchFixture } from "../fixtures/agent-inventory";
 import type { TimelineSnapshot, TimelineUpdate } from "../protocol/client";
@@ -15,7 +15,7 @@ import { ConnectionOutcomeUnknownError } from "../protocol/client";
 import { setLandingIntent } from "../location/landing";
 import { resolveComposerPhase } from "./Composer";
 import { catalogSession } from "../workspace/directory";
-import { readSessions, agentPreferencesOf, readAgents, readWorkspaces, timelineOf, useWorkbench, workbenchForClient } from "./store";
+import { historySource, readSessions, agentPreferencesOf, readAgents, readWorkspaces, timelineOf, useWorkbench, workbenchForClient } from "./store";
 import { emptyTimeline } from "./timeline";
 import { savedInputReceipts, saveInputReceipt } from "./localConversation";
 
@@ -3340,6 +3340,9 @@ describe("batch content reads", () => {
     batches: [],
   } as never;
 
+  const readRequestedTrunk = (client: Client) => readTrunkObjects(client, "s1",
+    [{ roundId: "r1", trunkIndex: 0 }], historySource(useWorkbench.getState, client, "s1"));
+
   it("reports an unsupported batch without issuing individual fetches", async () => {
     const calls: string[] = [];
     const client = {
@@ -3352,11 +3355,10 @@ describe("batch content reads", () => {
         throw new Error("unsupported batch operation");
       },
     } as unknown as Client;
-    useWorkbench.setState({ client });
+    useWorkbench.setState({ client, activeSessionId: "s1" });
 
-    const trunks = await useWorkbench.getState().fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
+    await expect(readRequestedTrunk(client)).rejects.toThrow("unsupported batch operation");
     const blobs = await useWorkbench.getState().fetchBlobPayloads("s1", [{ id: "b1", kind: "toolCall" } as never]);
-    expect(trunks).toBeNull();
     expect(blobs).toBeNull();
     expect(calls).toEqual(["round.trunk.read", "blob.read"]);
     expect(useWorkbench.getState().notice).toContain("unsupported batch operation");
@@ -3373,11 +3375,9 @@ describe("batch content reads", () => {
         return undefined;
       },
     } as unknown as Client;
-    useWorkbench.setState({ client });
+    useWorkbench.setState({ client, activeSessionId: "s1" });
 
-    const trunks = await useWorkbench
-      .getState()
-      .fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
+    const trunks = await readRequestedTrunk(client);
     expect(trunks).toHaveLength(1);
     expect(calls).toEqual(["round.trunk.read"]);
   });
@@ -3387,8 +3387,8 @@ describe("batch content reads", () => {
     const client = {
       readScope: () => new Promise<RoundTrunk[]>(resolve => { reply = resolve; }),
     } as unknown as Client;
-    useWorkbench.setState({ client, connection: "ready" });
-    const pending = useWorkbench.getState().fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
+    useWorkbench.setState({ client, connection: "ready", activeSessionId: "s1" });
+    const pending = readRequestedTrunk(client);
     await Promise.resolve();
     const current = { summary: { index: 0, firstItemId: "i0", title: "confirmed", blobCount: 0, batches: [] }, batches: [] };
     updateScopeObjects(sourceScopeCache(client), [[JSON.stringify(["session-history", "s1", "trunks", "r1:0"]), current]], []);
@@ -3404,8 +3404,8 @@ describe("batch content reads", () => {
       readScope: () => new Promise<RoundTrunk[]>(resolve => { reply = resolve; }),
     } as unknown as Client;
     const next = {} as Client;
-    useWorkbench.setState({ client, connection: "ready" });
-    const pending = useWorkbench.getState().fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
+    useWorkbench.setState({ client, connection: "ready", activeSessionId: "s1" });
+    const pending = readRequestedTrunk(client);
     await Promise.resolve();
     useWorkbench.setState({ client: next });
     reply([TRUNK]);
@@ -3425,9 +3425,9 @@ describe("batch content reads", () => {
       [kind === "trunk" ? "readScope" : "stream"]: () => new Promise(resolve => { deliver = resolve; }),
     };
     const client = source as unknown as Client;
-    useWorkbench.setState({ client, connection: "ready" });
+    useWorkbench.setState({ client, connection: "ready", activeSessionId: "s1" });
     const pending = kind === "trunk"
-      ? useWorkbench.getState().fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }])
+      ? readRequestedTrunk(client)
       : useWorkbench.getState().fetchBlobPayloads("s1", [{ id: "b1", bytes: 1, at: "01:0:1" }]);
     await Promise.resolve();
     if (invalidate === "daemon restart") source.identity = { daemonInstanceId: "after-restart" };
@@ -3447,14 +3447,10 @@ describe("batch content reads", () => {
         throw new Error("connection lost");
       },
     } as unknown as Client;
-    useWorkbench.setState({ client });
+    useWorkbench.setState({ client, activeSessionId: "s1" });
 
-    const trunks = await useWorkbench
-      .getState()
-      .fetchTrunkDetails("s1", [{ roundId: "r1", trunkIndex: 0 }]);
-    expect(trunks).toBeNull();
+    await expect(readRequestedTrunk(client)).rejects.toThrow("connection lost");
     expect(calls).toEqual(["round.trunk.read"]);
-    expect(useWorkbench.getState().notice).toContain("connection lost");
   });
 });
 

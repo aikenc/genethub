@@ -12,8 +12,6 @@ import type {
   PermissionOutcome,
   BlobPayload,
   BlobRef,
-  RoundTrunk,
-  TrunkLocator,
   SessionEvent,
   SessionImportListing,
   SessionDraft,
@@ -370,7 +368,6 @@ interface WorkbenchState {
    * Results are also cached into the session's timeline, which the round
    * layer's own expansion then reuses.
    */
-  fetchTrunkDetails(sessionId: string, refs: TrunkLocator[]): Promise<RoundTrunk[] | null>;
   fetchBlobPayloads(sessionId: string, refs: BlobRef[]): Promise<BlobPayload[] | null>;
   /** Creates an independent Agent context through one completed turn. */
   forkSession(turnId: string, destination?: ForkDestination): Promise<boolean>;
@@ -1128,8 +1125,11 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     set({ completionNotice: notice });
   },
 
-  fetchTrunkDetails: (sessionId, refs) => fetchHistory(get, set, sessionId, refs, readTrunkObjects),
-  fetchBlobPayloads: (sessionId, refs) => fetchHistory(get, set, sessionId, refs, readBlobObjects),
+  async fetchBlobPayloads(sessionId, refs) {
+    if (!refs.length) return [];
+    const client = require_(get().client);
+    return await asked(set, () => readBlobObjects(client, sessionId, refs, historySource(get, client))) ?? null;
+  },
 
   forkSession(turnId, destination = {}) {
     const sessionId = get().activeSessionId;
@@ -1578,15 +1578,6 @@ export function historySource(
       connection !== "closed" && catalogSourceSnapshot(client)?.state !== "denied" &&
       (sessionId === undefined || activeSessionId === sessionId) && (ownsRequest?.() ?? true);
   });
-}
-
-async function fetchHistory<Ref, Body>(
-  get: () => WorkbenchState, set: Setter, id: string, refs: Ref[],
-  read: (client: Client, id: string, refs: Ref[], current: () => boolean) => Promise<Body[] | null>,
-): Promise<Body[] | null> {
-  if (!refs.length) return [];
-  const client = require_(get().client);
-  return await asked(set, () => read(client, id, refs, historySource(get, client))) ?? null;
 }
 
 export function useHistoryObjects<T>(select: (objects: ReturnType<typeof historyFor>) => T): T {

@@ -6,6 +6,7 @@ import type {
   AgentSelectionPreferences,
   RoundLayer,
   RoundSummary,
+  RoundTrunk,
   SessionSummary,
   WorkspaceInfo,
 } from "@genehub/proto";
@@ -424,6 +425,42 @@ describe("ForwardDialog", () => {
     await userEvent.click(screen.getByRole("button", { name: "放入输入框" }));
     expect(useWorkbench.getState().forwardDraft?.capsule).toContain("补充");
     expect(trunkLists).toBe(afterFirstBuild);
+  });
+
+  it.each([
+    ["discards details requested by a retired Forward selection", true],
+    ["shows a current Forward detail failure in the dialog", false],
+  ])("%s", async (_name, retiredSelection) => {
+    const round: RoundSummary = {
+      roundId: "r1", startedAtMs: 0, endedAtMs: 1, outcome: "completed", trunkCount: 1,
+    };
+    const summary = { index: 0, firstItemId: "u1", blobCount: 0, title: "确认轮次", batches: [] };
+    let finish!: (value: RoundTrunk[]) => void;
+    let fail!: (error: Error) => void;
+    const detail = new Promise<RoundTrunk[]>((resolve, reject) => { finish = resolve; fail = reject; });
+    const details = vi.fn(() => detail);
+    const client = stubClient();
+    client.readScope = vi.fn(async (scope: string) => {
+      if (scope === "round.trunk.list") return { round, trunks: [summary] };
+      if (scope === "round.trunk.read") return details();
+    }) as unknown as Client["readScope"];
+    setAgentFixtureState({ client, connection: "ready",
+      agents: [agent("codex", "Codex")], workspaces: [workspace("w1", "GeneHub")] });
+    const messages = MESSAGES.map(message => ({ ...message, roundId: "r1" }));
+    const props = { source: SOURCE, messages, rounds: [round], onClose: vi.fn() };
+    const { unmount } = render(<ForwardDialog {...props} />);
+    await waitFor(() => expect(details).toHaveBeenCalledOnce());
+    if (retiredSelection) {
+      unmount();
+      await act(async () => {
+        finish([{ summary: { ...summary, title: "已退详情" }, batches: [] }]);
+        await detail;
+      });
+    } else {
+      await act(async () => { fail(new Error("轮次正文读取失败")); });
+      expect(await screen.findByText("轮次正文读取失败")).toBeVisible();
+    }
+    expect(historyFor(client, SOURCE.sessionId).trunk("r1:0")).toBeUndefined();
   });
 
   it("never confirms a requested trunk page after the source daemon is replaced", async () => {
