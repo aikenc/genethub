@@ -6,7 +6,7 @@
 // the default conversation list can leave it out. These cases drive the shipped
 // daemon; only the LLM endpoint is replaced.
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 
@@ -84,7 +84,7 @@ function treeCase(
       timeoutMs: 120_000,
       resources: { environments: 1, cpu: 1, memoryMb: 768, io: 1, browser: 0, pool: "standard" },
       surfaces: ["daemon", "builtin-agent", "genet-cli"],
-      productInterfaces: ["workspace.list", "session.create", "session.fork", "session.forkImport", "genet agent run"],
+      productInterfaces: ["workspace.list", "session.create", "session.createRouted", "session.fork", "session.forkImport", "genet agent run"],
     },
     async (t) => {
       hideHostAgentClis(t.env);
@@ -131,6 +131,62 @@ treeCase(
     const thinkCwd = await startingDirectory(t, opened, inThink.id, path.join(t.env.root, "think.cwd"));
     t.assertions.assert(thinkCwd === realpathSync(tree.think), `think session cwd ${thinkCwd}`);
     t.assertions.assert(!inAdmin.labels?.includes("系统发起"), "a session the user started must not carry the system label");
+  },
+);
+
+treeCase(
+  "create-rejects-invalid-cwd",
+  "Invalid execution directories do not create sessions",
+  "Ordinary and routed creation reject a moved agentCwd before recording a session; explicit nonexistent, non-directory and escaping paths also fail; restoring the directory allows normal creation",
+  ["missing agentCwd silently falls back to the root", "explicit invalid paths create unusable sessions"],
+  async (t, opened, tree) => {
+    const admin = byPath(await workspaces(opened), tree.admin);
+    if (!admin) throw new Error("The fixture workspace is not registered");
+    const workspaceId = admin.id;
+    const front = path.join(tree.admin, "front");
+    const moved = path.join(tree.admin, "moved-front");
+    const concrete = (cwd: string | null) => opened.client.call({
+      type: "session.create",
+      payload: { workspaceId, agentId: "genet", modelId: "deepseek/deepseek-v4-flash", modeId: null, title: null, cwd },
+    });
+    const routed = () => opened.client.call({
+      type: "session.createRouted",
+      payload: { workspaceId, tags: [], mediaTags: [], title: null, cwd: null },
+    });
+    const rejects = async (start: () => Promise<unknown>, expected: string) => {
+      let problem: unknown;
+      try {
+        await start();
+      } catch (error) {
+        problem = error;
+      }
+      t.assertions.assert(problem instanceof Error && problem.message.includes(expected),
+        `Expected a directory error about ${expected}, got ${String(problem)}`);
+    };
+
+    renameSync(front, moved);
+    await rejects(() => concrete(null), "agentCwd `front`");
+    await rejects(routed, "agentCwd `front`");
+    await rejects(() => concrete(front), "working directory is unavailable");
+    await rejects(() => concrete(path.join(tree.admin, DESCRIPTOR)), "must be a directory");
+    symlinkSync(t.env.workspace, front, "dir");
+    // WASI may refuse to resolve the link before the workspace boundary check.
+    await rejects(() => concrete(front), "session working directory");
+    unlinkSync(front);
+
+    const listed = await opened.client.call({
+      type: "session.list",
+      payload: { workspaceId, includeArchived: true, lean: true },
+    });
+    t.assertions.assert(listed?.type === "sessions" && listed.data.length === 0,
+      "An invalid directory left a session in the catalog");
+
+    renameSync(moved, front);
+    for (const cwd of [null, "front"]) {
+      const session = await concrete(cwd);
+      t.assertions.assert(session?.type === "session" && session.data.cwd === front,
+        "Restored directory was not used during session creation");
+    }
   },
 );
 

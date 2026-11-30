@@ -673,28 +673,9 @@ async fn dispatch(
                 Err(error) => return failed(error),
             };
             let parameters = serde_json::json!({"kind":"concrete","cwd":cwd,"agentId":agent_id,"modelId":model_id,"effortId":effort_id,"fast":fast,"modeId":mode_id,"runtime":runtime_values,"title":title});
-            let start_in = match cwd {
-                // Any of the workspace's folders, not only the first: a
-                // multi-folder workspace is one project, and a task started in
-                // its second folder is not a different workspace.
-                Some(cwd) => {
-                    let candidate = std::path::Path::new(&cwd);
-                    match workspace
-                        .folders
-                        .iter()
-                        .find_map(|folder| {
-                            crate::session::store::ensure_within(&folder.root, candidate).ok()
-                        })
-                        .or_else(|| {
-                            crate::session::store::ensure_within(&workspace.root, candidate).ok()
-                        }) {
-                        Some(resolved) => resolved,
-                        // Refusing beats clamping to the root: a task quietly
-                        // run in the wrong directory looks like it worked.
-                        None => return failed(anyhow::anyhow!("cwd {cwd} escapes the workspace")),
-                    }
-                }
-                None => state.workspaces.default_cwd(&workspace),
+            let start_in = match state.workspaces.create_cwd(&workspace, cwd.as_deref()) {
+                Ok(cwd) => cwd,
+                Err(error) => return Handled::err(ErrorCode::BadRequest, error.to_string()),
             };
             let model_id = match crate::agent_routing::ensure_concrete_route_allowed(
                 state,
@@ -744,23 +725,9 @@ async fn dispatch(
                 Err(error) => return failed(error),
             };
             let parameters = serde_json::json!({"kind":"routed","cwd":cwd,"tags":tags,"mediaTags":media_tags,"title":title});
-            let start_in = match cwd {
-                Some(cwd) => {
-                    let candidate = std::path::Path::new(&cwd);
-                    match workspace
-                        .folders
-                        .iter()
-                        .find_map(|folder| {
-                            crate::session::store::ensure_within(&folder.root, candidate).ok()
-                        })
-                        .or_else(|| {
-                            crate::session::store::ensure_within(&workspace.root, candidate).ok()
-                        }) {
-                        Some(resolved) => resolved,
-                        None => return failed(anyhow::anyhow!("cwd {cwd} escapes the workspace")),
-                    }
-                }
-                None => state.workspaces.default_cwd(&workspace),
+            let start_in = match state.workspaces.create_cwd(&workspace, cwd.as_deref()) {
+                Ok(cwd) => cwd,
+                Err(error) => return Handled::err(ErrorCode::BadRequest, error.to_string()),
             };
             let routing_tags = match crate::agent_routing::validate_selected_tags(tags) {
                 Ok(tags) => tags,
@@ -1269,7 +1236,7 @@ async fn dispatch(
                 Err(error) => return failed(error),
             };
             let inherited = (workspace_id == source_workspace).then_some(source_cwd.as_path());
-            let cwd = match state.workspaces.fork_cwd(&workspace, inherited) {
+            let cwd = match state.workspaces.execution_cwd(&workspace, inherited) {
                 Ok(cwd) => cwd,
                 Err(error) => return failed(error),
             };
@@ -1324,7 +1291,7 @@ async fn dispatch(
             };
             let same_workspace = source_workspace == workspace_id;
             let inherited = same_workspace.then_some(source_cwd.as_path());
-            let cwd = match state.workspaces.fork_cwd(&workspace, inherited) {
+            let cwd = match state.workspaces.execution_cwd(&workspace, inherited) {
                 Ok(cwd) => cwd,
                 Err(error) => return failed(error),
             };
@@ -1405,7 +1372,7 @@ async fn dispatch(
                 Ok(workspace) => workspace,
                 Err(error) => return failed(error),
             };
-            let cwd = match state.workspaces.fork_cwd(&workspace, None) {
+            let cwd = match state.workspaces.execution_cwd(&workspace, None) {
                 Ok(cwd) => cwd,
                 Err(error) => return failed(error),
             };
@@ -1436,7 +1403,7 @@ async fn dispatch(
                 Ok(workspace) => workspace,
                 Err(error) => return failed(error),
             };
-            let cwd = match state.workspaces.fork_cwd(&workspace, None) {
+            let cwd = match state.workspaces.execution_cwd(&workspace, None) {
                 Ok(cwd) => cwd,
                 Err(error) => return failed(error),
             };

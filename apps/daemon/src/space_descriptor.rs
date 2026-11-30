@@ -190,13 +190,7 @@ fn safe_relative_key(key: &str, text: &str) -> Result<PathBuf, String> {
 
 /// The directory a session in this Space starts in when nothing else is said:
 /// the descriptor's `agentCwd` when it names a real directory inside the Space,
-/// otherwise `None` and the Space root applies. A descriptor that is missing,
-/// broken or points nowhere never prevents a session from starting.
-pub fn agent_cwd(root: &Path) -> Option<PathBuf> {
-    configured_agent_cwd(root).ok().flatten()
-}
-
-/// A fork can distinguish an unconfigured Space from an invalid destination.
+/// `None` if unconfigured, or an error if the configuration is invalid.
 pub(crate) fn configured_agent_cwd(root: &Path) -> Result<Option<PathBuf>, String> {
     let Some(cwd) = read(root)?.and_then(|descriptor| descriptor.agent_cwd) else {
         return Ok(None);
