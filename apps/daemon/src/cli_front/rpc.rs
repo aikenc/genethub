@@ -254,7 +254,10 @@ impl Rpc {
     pub async fn read_scope(&self, read: &SyncRead) -> Result<HashMap<String, Value>, RpcError> {
         let request = serde_json::to_vec(read).map_err(encode_error)?;
         let body = exchange(&self.endpoint, genehub_proto::SYNC_METHOD, request).await?;
-        decode_sync_snapshot(&body).map_err(|error| {
+        let maximum = crate::dataplane::sync_publication::frame_limit(
+            genehub_proto::registry::view_registration(&read.scope),
+        );
+        decode_sync_snapshot(&body, maximum, genehub_proto::MAX_SYNC_READ_BYTES).map_err(|error| {
             RpcError::Transport(format!("decode sync view {}: {error:#}", read.scope))
         })
     }
@@ -620,6 +623,12 @@ async fn exchange(
     method: &str,
     body: Vec<u8>,
 ) -> Result<Vec<u8>, RpcError> {
+    let payload = genehub_proto::MAX_SYNC_READ_BYTES;
+    let wire_limit = if method == genehub_proto::SYNC_METHOD {
+        crate::dataplane::sync_publication::wire_limit(payload)
+    } else {
+        payload + crate::dataplane::frame::MESSAGE_PREFIX_BYTES
+    };
     let response = tokio::time::timeout(
         CALL_TIMEOUT,
         endpoint.exchange_bounded(
@@ -627,7 +636,7 @@ async fn exchange(
             Value::Null,
             body,
             Some(CALL_TIMEOUT.as_millis() as u32),
-            genehub_proto::MAX_SYNC_READ_BYTES + 4,
+            wire_limit,
         ),
     )
     .await
@@ -650,22 +659,32 @@ fn check_status(head: &genehub_proto::ExchangeResponseHead) -> Result<(), RpcErr
     Ok(())
 }
 
-fn decode_sync_snapshot(mut body: &[u8]) -> anyhow::Result<HashMap<String, Value>> {
+fn decode_sync_snapshot(
+    mut body: &[u8],
+    maximum_frame: usize,
+    mut remaining: usize,
+) -> anyhow::Result<HashMap<String, Value>> {
+    use crate::dataplane::frame::{json_message, MESSAGE_PREFIX_BYTES};
+
     let mut version = None;
     let mut objects = HashMap::new();
     loop {
-        let Some(batch) = crate::dataplane::frame::json_message::<SyncBatch>(
-            &mut body,
-            genehub_proto::MAX_SYNC_READ_BYTES,
-            "invalid JSON frame length",
-        )?
+        let before = body.len();
+        let Some(batch) =
+            json_message::<SyncBatch>(&mut body, maximum_frame, "invalid JSON frame length")?
         else {
-            anyhow::bail!(if body.len() < 4 {
+            anyhow::bail!(if body.len() < MESSAGE_PREFIX_BYTES {
                 "missing sync length prefix"
             } else {
                 "truncated sync snapshot"
             });
         };
+        let payload = before - body.len() - MESSAGE_PREFIX_BYTES;
+        anyhow::ensure!(
+            payload <= remaining,
+            "sync publication exceeds total budget"
+        );
+        remaining -= payload;
         anyhow::ensure!(
             batch.base_version.is_none() && version.as_ref().is_none_or(|v| v == &batch.version),
             "invalid sync snapshot"
@@ -715,6 +734,38 @@ mod tests {
             isolation: None,
         };
         (machine, hello)
+    }
+
+    #[test]
+    fn finite_sync_charges_all_payload_across_parts() -> anyhow::Result<()> {
+        use crate::dataplane::frame::{encode_message, MESSAGE_PREFIX_BYTES};
+
+        let part = SyncBatch {
+            version: "snapshot".to_owned(),
+            base_version: None,
+            reset: true,
+            complete: false,
+            ops: vec![SyncOp::Put {
+                key: "part-a".into(),
+                value: json!(1),
+            }],
+        };
+        let first = encode_message(&part)?;
+        let second = encode_message(&SyncBatch {
+            complete: true,
+            ops: vec![SyncOp::Put {
+                key: "part-b".into(),
+                value: json!(2),
+            }],
+            ..part
+        })?;
+        let single = first.len().max(second.len()) - MESSAGE_PREFIX_BYTES;
+        let wire = [first, second].concat();
+        let body = wire.len() - 2 * MESSAGE_PREFIX_BYTES;
+        assert_eq!(decode_sync_snapshot(&wire, single, body)?.len(), 2);
+        assert!(decode_sync_snapshot(&wire, single, body - 1).is_err());
+        assert!(decode_sync_snapshot(&wire, single - 1, body).is_err());
+        Ok(())
     }
 
     #[test]

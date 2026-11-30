@@ -14,6 +14,13 @@ pub(crate) fn frame_limit(view: Option<&ViewRegistration>) -> usize {
 
 const TARGET_FRAME_BYTES: usize = 128 * 1024;
 
+/// Greedy partitioning fills at least one target's worth of payload in each
+/// pair of adjacent parts. Reserve their prefixes outside the payload budget.
+pub(crate) fn wire_limit(payload: usize) -> usize {
+    let maximum_parts = 2 * (payload / TARGET_FRAME_BYTES) + 1;
+    payload + maximum_parts * super::frame::MESSAGE_PREFIX_BYTES
+}
+
 struct ByteCount(usize);
 impl Write for ByteCount {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -131,6 +138,16 @@ mod tests {
             .collect::<Result<Vec<_>>>()
             .unwrap();
         assert_eq!(frames.len(), 3);
+        let wire: usize = frames.iter().map(Vec::len).sum();
+        let prefix = super::super::frame::MESSAGE_PREFIX_BYTES;
+        // The sender counts a conservative header (final "true" is one byte shorter).
+        let ceiling = wire - frames.len() * prefix + 1;
+        assert!(prepare_frames(&input, limit, ceiling, None)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(wire > ceiling + prefix);
+        assert!(wire <= wire_limit(ceiling));
         assert!(frames.iter().all(|message| message.len() <= limit + 4));
         let mut ops = Vec::new();
         for (index, message) in frames.iter().enumerate() {
