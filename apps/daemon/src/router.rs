@@ -1258,16 +1258,26 @@ async fn dispatch(
             turn_id,
             target,
         } => Box::pin(async move {
+            let (source_workspace, source_cwd) = match state.sessions.fork_source_location(&session_id).await {
+                Ok(location) => location,
+                Err(error) => return failed(error),
+            };
+            let destination = target.as_ref().and_then(|target| target.workspace_id.as_deref());
+            let workspace_id = destination.unwrap_or(&source_workspace);
+            let workspace = match state.workspaces.get(workspace_id).await {
+                Ok(workspace) => workspace,
+                Err(error) => return failed(error),
+            };
+            let inherited = (workspace_id == source_workspace).then_some(source_cwd.as_path());
+            let cwd = match state.workspaces.fork_cwd(&workspace, inherited) {
+                Ok(cwd) => cwd,
+                Err(error) => return failed(error),
+            };
             let providers = state.providers().await;
             if let Some(target) = target
                 .as_ref()
                 .filter(|target| target.workspace_id.is_some())
             {
-                let workspace_id = target.workspace_id.as_deref().expect("filtered above");
-                let workspace = match state.workspaces.get(workspace_id).await {
-                    Ok(workspace) => workspace,
-                    Err(error) => return failed(error),
-                };
                 let transfer = match state.sessions.fork_export(&session_id, &turn_id).await {
                     Ok(transfer) => transfer,
                     Err(error) => return failed(error),
@@ -1276,7 +1286,7 @@ async fn dispatch(
                     .sessions
                     .fork_import(
                         workspace_id,
-                        workspace.root,
+                        cwd,
                         transfer,
                         target.clone(),
                         &providers,
@@ -1308,8 +1318,14 @@ async fn dispatch(
                 Ok(workspace) => workspace,
                 Err(error) => return failed(error),
             };
-            let source = match state.sessions.summary(&session_id).await {
-                Ok(source) => source,
+            let (source_workspace, source_cwd) = match state.sessions.fork_source_location(&session_id).await {
+                Ok(location) => location,
+                Err(error) => return failed(error),
+            };
+            let same_workspace = source_workspace == workspace_id;
+            let inherited = same_workspace.then_some(source_cwd.as_path());
+            let cwd = match state.workspaces.fork_cwd(&workspace, inherited) {
+                Ok(cwd) => cwd,
                 Err(error) => return failed(error),
             };
             let transfer = match state.sessions.fork_export(&session_id, &turn_id).await {
@@ -1329,7 +1345,6 @@ async fn dispatch(
                     Ok(route) => route,
                     Err(error) => return failed(error),
                 };
-            let same_workspace = source.workspace_id == workspace_id;
             let target = genehub_proto::ForkTarget {
                 agent_id: route.agent_id,
                 workspace_id: (!same_workspace).then_some(workspace_id.clone()),
@@ -1356,7 +1371,7 @@ async fn dispatch(
                     .sessions
                     .fork_import_routed(
                         &workspace_id,
-                        workspace.root,
+                        cwd,
                         transfer,
                         target,
                         &providers,
@@ -1390,12 +1405,16 @@ async fn dispatch(
                 Ok(workspace) => workspace,
                 Err(error) => return failed(error),
             };
+            let cwd = match state.workspaces.fork_cwd(&workspace, None) {
+                Ok(cwd) => cwd,
+                Err(error) => return failed(error),
+            };
             let providers = state.providers().await;
             match state
                 .sessions
                 .fork_import(
                     &workspace_id,
-                    workspace.root,
+                    cwd,
                     transfer,
                     target,
                     &providers,
@@ -1415,6 +1434,10 @@ async fn dispatch(
         } => Box::pin(async move {
             let workspace = match state.workspaces.get(&workspace_id).await {
                 Ok(workspace) => workspace,
+                Err(error) => return failed(error),
+            };
+            let cwd = match state.workspaces.fork_cwd(&workspace, None) {
+                Ok(cwd) => cwd,
                 Err(error) => return failed(error),
             };
             let routing_tags = match crate::agent_routing::validate_selected_tags(tags) {
@@ -1443,7 +1466,7 @@ async fn dispatch(
                 .sessions
                 .fork_import_routed(
                     &workspace_id,
-                    workspace.root,
+                    cwd,
                     transfer,
                     target,
                     &providers,

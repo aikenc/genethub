@@ -668,6 +668,31 @@ impl Workspaces {
         crate::space_descriptor::agent_cwd(&entry.root).unwrap_or_else(|| entry.root.clone())
     }
 
+    pub(crate) fn fork_cwd(
+        &self,
+        entry: &WorkspaceEntry,
+        inherited: Option<&Path>,
+    ) -> Result<PathBuf> {
+        let cwd = match inherited {
+            Some(cwd) => cwd.to_path_buf(),
+            None => crate::space_descriptor::configured_agent_cwd(&entry.root)
+                .map_err(|error| anyhow!("invalid fork working directory: {error}"))?
+                .unwrap_or_else(|| entry.root.clone()),
+        };
+        let resolved = cwd
+            .canonicalize()
+            .context("fork working directory is unavailable")?;
+        let inside_workspace = std::iter::once(&entry.root)
+            .chain(entry.folders.iter().map(|folder| &folder.root))
+            .filter_map(|root| root.canonicalize().ok())
+            .any(|root| resolved.starts_with(root));
+        anyhow::ensure!(
+            resolved.is_dir() && inside_workspace,
+            "fork working directory must be a directory inside the workspace"
+        );
+        Ok(cwd)
+    }
+
     pub async fn load(&self) {
         let mut entries = self.entries.write().await;
         let config = self.config.read().await;

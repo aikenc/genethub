@@ -775,6 +775,12 @@ impl SessionManager {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
     }
 
+    pub(crate) async fn fork_source_location(&self, session_id: &str) -> Result<(String, PathBuf)> {
+        let live = self.live(session_id).await?;
+        let meta = live.meta.lock().await;
+        Ok((meta.workspace_id.clone(), meta.cwd.clone()))
+    }
+
     pub async fn fork(
         &self,
         session_id: &str,

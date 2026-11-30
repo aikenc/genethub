@@ -193,13 +193,27 @@ fn safe_relative_key(key: &str, text: &str) -> Result<PathBuf, String> {
 /// otherwise `None` and the Space root applies. A descriptor that is missing,
 /// broken or points nowhere never prevents a session from starting.
 pub fn agent_cwd(root: &Path) -> Option<PathBuf> {
-    let descriptor = read(root).ok()??;
-    let relative = safe_relative(descriptor.agent_cwd.as_deref()?).ok()?;
+    configured_agent_cwd(root).ok().flatten()
+}
+
+/// A fork can distinguish an unconfigured Space from an invalid destination.
+pub(crate) fn configured_agent_cwd(root: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(cwd) = read(root)?.and_then(|descriptor| descriptor.agent_cwd) else {
+        return Ok(None);
+    };
+    let relative = safe_relative(&cwd)?;
     let candidate = root.join(relative);
     // A symlink inside the Space must not carry a session out of it.
-    let real = candidate.canonicalize().ok()?;
-    let base = root.canonicalize().ok()?;
-    (real.is_dir() && real.starts_with(&base)).then_some(candidate)
+    let real = candidate
+        .canonicalize()
+        .map_err(|error| format!("agentCwd `{cwd}` is unavailable: {error}"))?;
+    let base = root.canonicalize().map_err(|error| error.to_string())?;
+    if !real.is_dir() || !real.starts_with(&base) {
+        return Err(format!(
+            "agentCwd `{cwd}` must be a directory inside the Space"
+        ));
+    }
+    Ok(Some(candidate))
 }
 
 /// The Space's own `spaceBuilder` script when it names a real file inside the
