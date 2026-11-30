@@ -679,15 +679,7 @@ export class FabricEndpoint {
     const immediate = immediateMessageBytes(data);
     if (immediate) {
       queue.tail = queue.tail
-        .then(() => {
-          if (!this.isCurrent(socket, epoch)) return;
-          const frame = decodeFabricFrame(immediate);
-          if (!frame) {
-            this.protocolClose(socket, epoch, 1002, "malformed Fabric frame");
-            return;
-          }
-          this.receive(frame);
-        })
+        .then(() => this.receiveEncoded(socket, epoch, immediate))
         .catch((cause: unknown) => {
           if (!this.isCurrent(socket, epoch)) return;
           this.protocolClose(socket, epoch, 1002, "malformed Fabric frame", cause);
@@ -708,14 +700,7 @@ export class FabricEndpoint {
     queue.tail = queue.tail
       .then(async () => {
         if (!this.isCurrent(socket, epoch)) return;
-        const bytes = await messageBytes(data);
-        if (!this.isCurrent(socket, epoch)) return;
-        const frame = decodeFabricFrame(bytes);
-        if (!frame) {
-          this.protocolClose(socket, epoch, 1002, "malformed Fabric frame");
-          return;
-        }
-        this.receive(frame);
+        this.receiveEncoded(socket, epoch, await blobMessageBytes(data));
       })
       .catch((cause: unknown) => {
         if (!this.isCurrent(socket, epoch)) return;
@@ -725,6 +710,13 @@ export class FabricEndpoint {
         queue.queuedFrames = Math.max(0, queue.queuedFrames - 1);
         queue.queuedBytes = Math.max(0, queue.queuedBytes - byteLength);
       });
+  }
+
+  private receiveEncoded(socket: FabricSocketLike, epoch: symbol, bytes: Uint8Array): void {
+    if (!this.isCurrent(socket, epoch)) return;
+    const frame = decodeFabricFrame(bytes);
+    if (frame) this.receive(frame);
+    else this.protocolClose(socket, epoch, 1002, "malformed Fabric frame");
   }
 
   private receive(frame: FabricFrame): void {
@@ -1288,11 +1280,7 @@ export class FabricEndpoint {
   }
 }
 
-async function messageBytes(data: unknown): Promise<Uint8Array> {
-  if (data instanceof ArrayBuffer) return new Uint8Array(data).slice();
-  if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
-  }
+async function blobMessageBytes(data: unknown): Promise<Uint8Array> {
   if (typeof Blob !== "undefined" && data instanceof Blob) {
     return new Uint8Array(await data.arrayBuffer());
   }
