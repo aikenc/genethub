@@ -3118,6 +3118,13 @@ describe("the controls offered to the user", () => {
     const dialog = screen.getByRole("dialog", { name: "模型选择" });
     expect(within(dialog).getByRole("button", { name: "Max" })).toBeEnabled();
     expect(within(dialog).getByLabelText("思考强度")).toBeEnabled();
+    const first = within(dialog).getByRole("button", { name: "关闭设置" });
+    const last = within(dialog).getByRole("button", { name: "使用此模型" });
+    first.focus();
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(first).toHaveFocus();
   });
 
   it("asks for approval in the timeline and reports which option was chosen", async () => {

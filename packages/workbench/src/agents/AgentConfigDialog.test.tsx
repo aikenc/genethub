@@ -1,7 +1,7 @@
 import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { NativeAction } from "@genehub/proto";
 import type { AgentInfo, ProviderInfo } from "@genehub/proto";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 
@@ -240,6 +240,18 @@ describe("the 模型与 Agent dialog", () => {
     expect(await screen.findByRole("dialog", { name: "模型与 Agent" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "关闭模型与 Agent" }));
     expect(screen.queryByRole("dialog", { name: "模型与 Agent" })).toBeNull();
+  });
+
+  it("wraps focus inside the model list", () => {
+    open([]);
+    const dialog = screen.getByRole("dialog", { name: "模型与 Agent" });
+    const first = within(dialog).getByRole("button", { name: "重新检查所有 Agent" });
+    const last = within(dialog).getByRole("button", { name: /添加 provider/ });
+    first.focus();
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(first).toHaveFocus();
   });
 
   it("does not take focus away from a box someone is already typing in", async () => {

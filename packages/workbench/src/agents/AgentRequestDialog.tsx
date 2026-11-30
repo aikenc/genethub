@@ -5,9 +5,10 @@ import type {
   AgentUserRequest,
   InteractionAnswer,
 } from "@genehub/proto";
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { controlTabStops, cycleDialogTab } from "../presentation/dialog-focus";
 import { QrCode } from "../devices/QrCode";
 import { usePendingAction, useScope } from "../protocol/scopes";
 import { agentRequestKey, useAgents, useWorkbench, useWorkbenchAction } from "../session/store";
@@ -44,8 +45,7 @@ export function AgentRequestDialog() {
 type Selections = Record<string, string[]>;
 type Texts = Record<string, string>;
 
-const FOCUSABLE =
-  'a[href], button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = `a[href], ${controlTabStops}`;
 
 export function AgentRequestCard({
   request,
@@ -104,21 +104,6 @@ export function AgentRequestCard({
     };
   }, []);
 
-  const trapTab = (event: ReactKeyboardEvent) => {
-    if (event.key !== "Tab" || !panel.current) return;
-    const focusable = Array.from(panel.current.querySelectorAll<HTMLElement>(FOCUSABLE));
-    if (focusable.length === 0) return;
-    const first = focusable[0]!;
-    const last = focusable.at(-1)!;
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
-  };
-
   const answers = (): InteractionAnswer[] =>
     request.questions.map((question) => {
       const text = question.input ? (texts[question.id] ?? "") : "";
@@ -141,7 +126,7 @@ export function AgentRequestCard({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        onKeyDown={trapTab}
+        onKeyDown={event => cycleDialogTab(event, FOCUSABLE)}
         className="flex max-h-[min(88dvh,40rem)] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border border-line-strong bg-surface shadow-2xl md:rounded-2xl"
       >
         <header className="flex items-center gap-3 border-b border-line px-4 py-3">

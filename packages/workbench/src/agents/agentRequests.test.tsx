@@ -431,6 +431,14 @@ describe("AgentRequestCard", () => {
     expect(screen.getByText("ABCD-1234")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("radio", { name: "设备码" }));
+    const first = screen.getByRole("button", { name: "稍后处理" });
+    const last = screen.getByRole("button", { name: "继续" });
+    first.focus();
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(first).toHaveFocus();
+
     const secret = screen.getByLabelText("API Key");
     expect(secret).toHaveAttribute("type", "password");
     expect(secret).toHaveAttribute("autocomplete", "off");

@@ -1,9 +1,10 @@
 import type { AgentInfo } from "@genehub/proto";
 import { Plus, RefreshCw } from "lucide-react";
-import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import { createPortal } from "react-dom";
 
 import { canStartAgent } from "../presentation/catalog/resolve";
+import { cycleDialogTab, formTabStops, visibleTabStop } from "../presentation/dialog-focus";
 import { AgentMark } from "../presentation/AgentMark";
 import { normalizeAgentPreferences } from "../session/capability-preferences";
 import { RuntimeSettings } from "../session/RuntimeSettings";
@@ -12,8 +13,9 @@ import { AgentCard } from "./AgentCard";
 import { agentStatus, sortAgentsForConfig, type AgentStatusKind } from "./agentConfig";
 import { ProviderManager } from "./ProviderManager";
 
-const FOCUSABLE =
-  'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = `a[href], summary, ${formTabStops}`;
+const configurationTabStop = (element: HTMLElement) => visibleTabStop(element)
+  && (element.tagName === "SUMMARY" || element.closest("details:not([open])") === null);
 
 const DOT: Record<AgentStatusKind, string> = {
   ready: "bg-ok",
@@ -83,25 +85,6 @@ function useWindowFocus(
   }, [dismiss, active]);
 }
 
-function trapTab(panel: RefObject<HTMLElement>, event: ReactKeyboardEvent) {
-  if (event.key !== "Tab" || !panel.current) return;
-  const focusable = Array.from(panel.current.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
-    (element) =>
-      !element.hasAttribute("hidden") &&
-      (element.tagName === "SUMMARY" || element.closest("details:not([open])") === null),
-  );
-  if (focusable.length === 0) return;
-  const first = focusable[0]!;
-  const last = focusable.at(-1)!;
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first.focus();
-  }
-}
-
 function ModelList({ covered }: { covered: boolean }) {
   const panel = useRef<HTMLElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -139,7 +122,7 @@ function ModelList({ covered }: { covered: boolean }) {
         aria-label="模型与 Agent"
         aria-hidden={covered ? true : undefined}
         className="flex h-[min(90dvh,54rem)] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border border-line-strong bg-surface shadow-2xl md:rounded-2xl"
-        onKeyDown={(event) => trapTab(panel, event)}
+        onKeyDown={event => cycleDialogTab(event, FOCUSABLE, configurationTabStop)}
       >
         <header className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-3">
           <div className="min-w-0 flex-1">
@@ -269,7 +252,7 @@ function ConfigWindow({ target }: { target: string }) {
         aria-modal="true"
         aria-label={title}
         className="flex max-h-[min(85dvh,46rem)] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border border-line-strong bg-surface shadow-2xl md:rounded-2xl"
-        onKeyDown={(event) => trapTab(panel, event)}
+        onKeyDown={event => cycleDialogTab(event, FOCUSABLE, configurationTabStop)}
       >
         <header className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-3">
           <h2 className="min-w-0 flex-1 truncate text-sm font-medium text-fg">{title}</h2>

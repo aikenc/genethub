@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { AgentConfigEntry } from "../agents/AgentConfigEntry";
+import { cycleDialogTab, formTabStops, visibleTabStop } from "../presentation/dialog-focus";
 import { usePendingAction } from "../protocol/scopes";
 import { definedRuntimeValues, normalizeGroupedTags, routeTarget } from "./capability-preferences";
 import { ModelPicker } from "./ModelPicker";
@@ -41,7 +42,6 @@ export function RuntimeSettingsPanel({
   onClose(): void;
   onPickTarget(target: SessionAgentTarget, filterTags: string[]): Promise<void> | void;
 }) {
-  const panel = useRef<HTMLElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const [filters, setFilters] = useState(() => normalizeGroupedTags(tags, preferences));
   const [target, setTarget] = useState<SessionAgentTarget | null>(() => targetFrom(selection));
@@ -94,15 +94,12 @@ export function RuntimeSettingsPanel({
       }}
     >
       <section
-        ref={panel}
         id={id}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}
         className="flex h-[min(88dvh,52rem)] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border border-line-strong bg-surface shadow-2xl md:rounded-2xl"
-        onKeyDown={(event) => {
-          if (event.key === "Tab") trapTab(event, panel.current);
-        }}
+        onKeyDown={event => cycleDialogTab(event, formTabStops, visibleTabStop)}
       >
         <header className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2">
           <h2 id={`${id}-title`} className="min-w-0 flex-1 truncate text-sm font-medium text-fg">
@@ -197,23 +194,4 @@ function targetFrom(selection: RuntimeSelection): SessionAgentTarget | null {
     ...(typeof selection.fast === "boolean" ? { fast: selection.fast } : {}),
     runtimeValues: selection.runtimeValues,
   };
-}
-
-function trapTab(event: React.KeyboardEvent, container: HTMLElement | null) {
-  if (!container) return;
-  const focusable = Array.from(
-    container.querySelectorAll<HTMLElement>(
-      'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
-    ),
-  ).filter((element) => !element.hasAttribute("hidden"));
-  if (focusable.length === 0) return;
-  const first = focusable[0]!;
-  const last = focusable.at(-1)!;
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first.focus();
-  }
 }
