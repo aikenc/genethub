@@ -287,7 +287,7 @@ export function confirmHistorySnapshot(
   const removals = !windowed
     ? [...cache.objects.keys()].filter(objectKey => objectKey.startsWith(prefix) && !rounds.has(objectKey))
     : [];
-  const puts: [string, unknown][] = [...rounds].filter(([objectKey, round]) => cache.objects.get(objectKey) !== round);
+  const puts: [string, unknown][] = [...rounds];
   puts.push([narrativeKey(id), new ScopeCell({
     windowed: earlier ? prior?.windowed : windowed,
     narrative: confirmNarrative(prior?.narrative ?? null, snapshot, windowed, before),

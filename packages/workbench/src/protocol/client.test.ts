@@ -853,6 +853,14 @@ describe("directory state updates", () => {
     expect(cache.objects).toEqual(new Map<string, unknown>([["kept", 1], ["history", { rounds: [] }]]));
     expect(cache.observed).toEqual(new Map([["kept", observed]]));
     expect(notifications).toBe(2);
+    const objects = cache.objects;
+    expect(updateScopeObjects(cache, [["kept", 1]], [])).toBe(false);
+    expect(cache.objects).toBe(objects);
+    expect(notifications).toBe(2);
+    expect(updateScopeObjects(cache, [["kept", 1]], [], { key: "history", nextCursor: "earlier" })).toBe(false);
+    expect(cache.objects).toBe(objects);
+    expect(scopeQueryCursor(cache, "history")).toBe("earlier");
+    expect(notifications).toBe(3);
     expect(confirmScopeObject(cache, "removed", observed.revision, 3)).toBe(true);
     expect(cache.objects.get("removed")).toBe(3);
   });

@@ -392,7 +392,7 @@ export function batchScopePublication<T>(cache: ScopeCache, install: () => T): T
   }
 }
 
-function installScopeObjects(cache: ScopeCache, objects: Map<string, unknown>, rowsChanged: boolean, metadataChanged = false): boolean {
+function installScopeObjects(cache: ScopeCache, objects: ScopeObjects, rowsChanged: boolean, metadataChanged = false): boolean {
   const changed = rowsChanged || objects.size !== cache.objects.size;
   if (changed) cache.objects = objects;
   if (changed || metadataChanged) notifyScopeCache(cache);
@@ -439,15 +439,18 @@ export function updateScopeObjects(
   query?: QueryContinuation,
 ): boolean {
   if (query && !matchesScopeCursor(cache, query)) return false;
-  const objects = new Map(cache.objects);
-  let changed = false;
+  let objects: Map<string, unknown> | undefined;
+  const edit = () => objects ??= new Map(cache.objects);
   for (const key of removals) {
     cache.observed?.delete(key);
-    changed = objects.delete(key) || changed;
+    if ((objects ?? cache.objects).has(key)) edit().delete(key);
   }
-  for (const [key, value] of puts) { objects.set(key, value); changed = true; }
-  installScopeObjects(cache, objects, changed, query && publishScopeCursor(cache, query, query.nextCursor, true));
-  return changed;
+  for (const [key, value] of puts) {
+    const current = objects ?? cache.objects;
+    if (!current.has(key) || current.get(key) !== value) edit().set(key, value);
+  }
+  return installScopeObjects(cache, objects ?? cache.objects, objects !== undefined,
+    query && publishScopeCursor(cache, query, query.nextCursor, true));
 }
 
 /** Clear source objects and their query state in one confirmation. */
