@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 
 use super::{
     output, query,
-    rpc::{initial_scope, JsonFrames, OpenStream, Rpc},
+    rpc::{JsonFrames, OpenStream, Rpc},
     target::{Routing, Selection},
     EXIT_OK,
 };
@@ -48,19 +48,21 @@ async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i
             if watch {
                 return frames(SYNC_METHOD, rpc.watch_scope(name, payload).await?).await;
             }
-            let read = initial_scope(name, payload, false);
-            let objects = rpc.read_scope(&read).await?;
+            let objects = rpc.read_scope(name, payload).await?;
             Ok(output::succeed("sync", json!(objects)))
         }
         _ => {
-            let (meta, body) = match name.as_str() {
-                "live" | "blob.read" | "session.forkExport" => (
+            use crate::authz::StreamMethod::{
+                self, BlobRead, FileRead, ForkRead, Live, Pty, ShellRun,
+            };
+            let (meta, body) = match StreamMethod::parse(name) {
+                Some(Live | BlobRead | ForkRead) => (
                     Value::Null,
                     serde_json::to_vec(&payload).map_err(invalid_json)?,
                 ),
-                "shell.run" => (payload.unwrap_or(Value::Null), super::caller_stdin()),
-                "pty" => (payload.unwrap_or(Value::Null), terminal_input()?),
-                "file.read" => (payload.unwrap_or(Value::Null), Vec::new()),
+                Some(ShellRun) => (payload.unwrap_or(Value::Null), super::caller_stdin()),
+                Some(Pty) => (payload.unwrap_or(Value::Null), terminal_input()?),
+                Some(FileRead) => (payload.unwrap_or(Value::Null), Vec::new()),
                 _ => return Err(CliFailure::invalid_args(
                     "stream needs live, shell.run, file.read, pty, blob.read or session.forkExport",
                 )),

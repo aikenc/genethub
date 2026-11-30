@@ -251,15 +251,19 @@ impl Rpc {
         json_exchange(&self.endpoint, method, &args).await
     }
 
-    pub async fn read_scope(&self, read: &SyncRead) -> Result<HashMap<String, Value>, RpcError> {
-        let request = serde_json::to_vec(read).map_err(encode_error)?;
+    pub(super) async fn read_scope(
+        &self,
+        scope: &str,
+        query: Option<Value>,
+    ) -> Result<HashMap<String, Value>, RpcError> {
+        let request =
+            serde_json::to_vec(&initial_scope(scope, query, false)).map_err(encode_error)?;
         let body = exchange(&self.endpoint, genehub_proto::SYNC_METHOD, request).await?;
         let maximum = crate::dataplane::sync_publication::frame_limit(
-            genehub_proto::registry::view_registration(&read.scope),
+            genehub_proto::registry::view_registration(scope),
         );
-        decode_sync_snapshot(&body, maximum, genehub_proto::MAX_SYNC_READ_BYTES).map_err(|error| {
-            RpcError::Transport(format!("decode sync view {}: {error:#}", read.scope))
-        })
+        decode_sync_snapshot(&body, maximum, genehub_proto::MAX_SYNC_READ_BYTES)
+            .map_err(|error| RpcError::Transport(format!("decode sync view {scope}: {error:#}")))
     }
 
     pub(super) async fn watch_scope(
@@ -287,7 +291,7 @@ impl Rpc {
         let (key, _) = genehub_proto::registry::view_registration(scope)
             .and_then(|view| view.object)
             .ok_or_else(|| RpcError::Transport(format!("unknown object view {scope}")))?;
-        let mut objects = self.read_scope(&initial_scope(scope, query, false)).await?;
+        let mut objects = self.read_scope(scope, query).await?;
         let value = objects
             .remove(key)
             .ok_or_else(|| RpcError::Transport(format!("sync object missing in {scope}")))?;
@@ -562,11 +566,7 @@ fn verify_remote_identity(
     Ok(())
 }
 
-pub(super) fn initial_scope(
-    scope: impl Into<String>,
-    query: Option<Value>,
-    watch: bool,
-) -> SyncRead {
+fn initial_scope(scope: &str, query: Option<Value>, watch: bool) -> SyncRead {
     SyncRead {
         scope: scope.into(),
         query,
