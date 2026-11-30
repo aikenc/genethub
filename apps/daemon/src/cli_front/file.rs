@@ -414,14 +414,32 @@ struct Opened {
     connection: Arc<Rpc>,
 }
 
-async fn open(from: &str, request: &FileReadRequest) -> Result<Opened, Stop> {
+async fn open_source(
+    transfer: &Transfer,
+    offset: u64,
+    digest: bool,
+    connection: Option<Arc<Rpc>>,
+) -> Result<Opened, Stop> {
+    let request = FileReadRequest {
+        path: transfer.source.clone(),
+        offset,
+        expect: transfer.source_identity.clone(),
+        digest,
+    };
+    // Keep the authenticated peer after the payload, or redial once if it disappeared.
+    if let Some(rpc) = connection {
+        match open_on(rpc, &request).await {
+            Err(Stop::Retry(_)) => {}
+            result => return result,
+        }
+    }
     let rpc = query::connect_selected(&Selection {
-        machine: Some(from.to_string()),
+        machine: Some(transfer.from_machine_id.clone()),
         cwd: None,
     })
     .await
     .map_err(|error| Stop::Retry(error.message))?;
-    open_on(rpc, request).await
+    open_on(rpc, &request).await
 }
 
 async fn open_on(rpc: Arc<Rpc>, request: &FileReadRequest) -> Result<Opened, Stop> {
@@ -440,44 +458,27 @@ async fn open_on(rpc: Arc<Rpc>, request: &FileReadRequest) -> Result<Opened, Sto
 }
 
 async fn receive(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
-    let Transfer {
-        from_machine_id: from,
-        source,
-        partial,
-        source_identity: expected,
-        ..
-    } = live.snapshot();
+    let transfer = live.snapshot();
+    let expected = transfer.source_identity.as_ref();
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(&partial)
+        .open(&transfer.partial)
         .map_err(local)?;
     let mut offset = file.metadata().map_err(local)?.len();
     // Bytes of unknown provenance are not a starting point.
-    if expected
-        .as_ref()
-        .is_none_or(|identity| offset > identity.size)
-    {
+    if expected.is_none_or(|identity| offset > identity.size) {
         file.set_len(0).map_err(local)?;
         offset = 0;
     }
-    let request = FileReadRequest {
-        path: source,
-        offset,
-        expect: expected.clone(),
-        digest: false,
-    };
     let Opened {
         head,
         mut stream,
         connection,
-    } = open(&from, &request).await?;
-    if expected
-        .as_ref()
-        .is_some_and(|identity| *identity != head.identity)
-    {
+    } = open_source(&transfer, offset, false, None).await?;
+    if expected.is_some_and(|identity| *identity != head.identity) {
         return Err(Stop::SourceChanged);
     }
     let total = head.identity.size;
@@ -529,28 +530,7 @@ async fn verify(
     received: &Path,
     connection: Option<Arc<Rpc>>,
 ) -> Result<String, Stop> {
-    let Transfer {
-        from_machine_id: from,
-        source,
-        source_identity: identity,
-        ..
-    } = live.snapshot();
-    let request = FileReadRequest {
-        path: source,
-        offset: 0,
-        expect: identity,
-        digest: true,
-    };
-    let opened = match connection {
-        Some(rpc) => match open_on(rpc, &request).await {
-            Ok(opened) => opened,
-            // A peer can disappear after its last body byte. Preserve the
-            // previous reconnect path only for a retryable transport failure.
-            Err(Stop::Retry(_)) => open(&from, &request).await?,
-            Err(stop) => return Err(stop),
-        },
-        None => open(&from, &request).await?,
-    };
+    let opened = open_source(&live.snapshot(), 0, true, connection).await?;
     let remote = opened
         .head
         .sha256
