@@ -46,6 +46,13 @@ describe("what the relay is allowed to know", () => {
     const offenders: string[] = [];
     for (const file of filesUnder(path.join(SRC, "forward"))) {
       for (const specifier of importsOf(file)) {
+        if (/genet(?:hub)?[\/_-]proto/i.test(specifier)) {
+          const adapter = path.join(SRC, "forward/fabric-frame.ts");
+          if (file !== adapter || specifier !== "@genehub/proto/fabric-frame") {
+            offenders.push(`${path.relative(SRC, file)} -> ${specifier}`);
+          }
+          continue;
+        }
         const local = resolveLocal(file, specifier);
         if (!local) continue;
         const top = local.split(path.sep)[0]!;

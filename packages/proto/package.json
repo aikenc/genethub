@@ -11,7 +11,8 @@
     "./sync-types": "./bindings/sync-types.ts",
     "./stream-wire": "./bindings/stream-wire.ts",
     "./service-preview": "./bindings/service-preview.ts",
-    "./remote-desktop": "./bindings/remote-desktop.ts"
+    "./remote-desktop": "./bindings/remote-desktop.ts",
+    "./fabric-frame": "./fabric-frame.ts"
   },
   "scripts": {
     "generate": "cargo test -p genehub-proto",

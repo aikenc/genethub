@@ -39,13 +39,16 @@ describe("Fabric v2 framing", () => {
       value: 7n,
       payload,
     });
-    const decoded = decodeFabricFrame(encoded);
+    const frameBytes = Buffer.concat([Buffer.from([0, 0]), encoded]).subarray(2);
+    const decoded = decodeFabricFrame(frameBytes);
 
     assert.ok(decoded);
     assert.equal(decoded.kind, FabricKind.Data);
     assert.equal(decoded.streamId, STREAM);
     assert.equal(decoded.value, 7n);
     assert.deepEqual(decoded.payload, payload);
+    frameBytes[FABRIC_HEADER_BYTES] = 42;
+    assert.equal(decoded.payload[0], 42);
   });
 
   it("parses only the route-ticket boundary of OPEN and preserves the hello", () => {

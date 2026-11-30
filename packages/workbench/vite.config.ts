@@ -75,6 +75,7 @@ export default defineConfig({
       "@": fileURLToPath(new URL("./src", import.meta.url)),
       "@genehub/proto/sync-registry": fileURLToPath(new URL("../proto/bindings/sync-registry.json", import.meta.url)),
       "@genehub/proto/stream-wire": fileURLToPath(new URL("../proto/bindings/stream-wire.ts", import.meta.url)),
+      "@genehub/proto/fabric-frame": fileURLToPath(new URL("../proto/fabric-frame.ts", import.meta.url)),
       "@genehub/proto": fileURLToPath(new URL("../proto/bindings/index.ts", import.meta.url)),
     },
   },

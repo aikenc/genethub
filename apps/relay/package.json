@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "tsx watch src/main.ts",
     "start": "node dist/main.js",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && esbuild src/forward/fabric-frame.ts --bundle --platform=node --target=node22 --format=esm --sourcemap --outfile=dist/forward/fabric-frame.js",
     "typecheck": "tsc -p tsconfig.test.json",
     "test": "node --test --import tsx 'test/*.test.ts'"
   },
@@ -21,8 +21,10 @@
     "zod": "^3.24.1"
   },
   "devDependencies": {
+    "@genehub/proto": "file:../../packages/proto",
     "@types/node": "^22.10.2",
     "@types/ws": "^8.5.13",
+    "esbuild": "0.28.1",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   },
