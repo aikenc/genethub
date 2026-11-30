@@ -143,42 +143,48 @@ async fn run(rpc: &Rpc, ask: Ask, selection: &Selection) -> Result<i32, CliFailu
         env: ask.env,
         timeout_ms: ask.timeout_seconds.map(|seconds| seconds * 1_000),
     };
+    let sink = super::flow_output()?;
+    let reply = |kind, data| super::write_flow(&sink, output::envelope(kind, data).to_string());
     let (_, stream) = rpc
         .open_exchange("shell.run", json!(&request), stdin)
         .await?;
     let mut running = super::rpc::JsonFrames::new(stream);
 
-    output::succeed(
+    reply(
         "shell.started",
         json!({
             "argv": request.argv,
             "workspace": request.workspace_id,
             "cwd": request.cwd,
         }),
-    );
+    )
+    .await;
 
     let mut output = Budget::of(ask.max_output_bytes);
-    while let Ok(Some(frame)) = running.next::<ShellFrame>().await {
-        match frame {
-            ShellFrame::Stdout { data } => output.take("stdout", data),
-            ShellFrame::Stderr { data } => output.take("stderr", data),
-            ShellFrame::Exit {
+    let exit = loop {
+        let record = match running.next::<ShellFrame>().await {
+            Ok(Some(ShellFrame::Stdout { data })) => output.take("stdout", data),
+            Ok(Some(ShellFrame::Stderr { data })) => output.take("stderr", data),
+            Ok(Some(ShellFrame::Exit {
                 code,
                 signal,
                 timed_out,
-            } => {
-                output.flush();
-                output::succeed(
-                    "shell.exit",
-                    json!({"exitCode": code, "signal": signal, "timedOut": timed_out}),
-                );
-                // Zero because the command ran, whatever it thought of the
-                // result. Its own verdict is in the record above.
-                return Ok(EXIT_OK);
+            })) => {
+                break Some(json!({"exitCode": code, "signal": signal, "timedOut": timed_out}));
             }
+            _ => break None,
+        };
+        if let Some(record) = record {
+            super::write_flow(&sink, record.into_line()).await;
         }
+    };
+    for record in output.held_back() {
+        super::write_flow(&sink, record.into_line()).await;
     }
-    output.flush();
+    if let Some(exit) = exit {
+        reply("shell.exit", exit).await;
+        return Ok(EXIT_OK);
+    }
     // The stream ended without the machine saying how the command finished, so
     // it may well still be running over there. Saying "it failed" would be a
     // guess, and saying nothing would be worse.
@@ -230,11 +236,10 @@ impl Budget {
         }
     }
 
-    fn take(&mut self, stream: &'static str, data: String) {
+    fn take(&mut self, stream: &'static str, data: String) -> Option<Held> {
         if self.unlimited || self.head_remaining > 0 {
             self.head_remaining = self.head_remaining.saturating_sub(data.len());
-            emit(stream, &data);
-            return;
+            return Some(Held::Output(stream, data));
         }
         self.tail_bytes += data.len();
         self.tail.push_back((stream, data));
@@ -245,24 +250,7 @@ impl Budget {
             self.tail_bytes -= dropped.len();
             self.dropped_bytes += dropped.len();
         }
-    }
-
-    fn flush(&mut self) {
-        for record in self.held_back() {
-            match record {
-                Held::Truncated(dropped) => {
-                    output::succeed(
-                        "shell.truncated",
-                        json!({
-                            "droppedBytes": dropped,
-                            "reason": "the command produced more output than --max-output \
-                                       allows; the beginning and the end are kept",
-                        }),
-                    );
-                }
-                Held::Output(stream, data) => emit(stream, &data),
-            }
-        }
+        None
     }
 
     /// What was kept back, in the order it should be printed: the notice
@@ -293,8 +281,21 @@ enum Held {
     Output(&'static str, String),
 }
 
-fn emit(stream: &str, data: &str) {
-    output::succeed("shell.output", json!({"stream": stream, "data": data}));
+impl Held {
+    fn into_line(self) -> String {
+        let (kind, data) = match self {
+            Self::Truncated(dropped) => (
+                "shell.truncated",
+                json!({
+                    "droppedBytes": dropped,
+                    "reason": "the command produced more output than --max-output \
+                               allows; the beginning and the end are kept",
+                }),
+            ),
+            Self::Output(stream, data) => ("shell.output", json!({"stream": stream, "data": data})),
+        };
+        output::envelope(kind, data).to_string()
+    }
 }
 
 #[cfg(test)]
@@ -389,11 +390,15 @@ mod tests {
         // two go out as they arrive, and from then on only the most recent two
         // are still being held.
         let mut budget = Budget::of(40);
-        budget.take("stdout", "the-first!".into());
-        budget.take("stdout", "the-second".into());
-        budget.take("stdout", "filler-one".into());
-        budget.take("stdout", "filler-two".into());
-        budget.take("stderr", "the-error!".into());
+        for text in ["the-first!", "the-second"] {
+            assert_eq!(
+                budget.take("stdout", text.into()),
+                Some(Held::Output("stdout", text.into()))
+            );
+        }
+        assert!(budget.take("stdout", "filler-one".into()).is_none());
+        assert!(budget.take("stdout", "filler-two".into()).is_none());
+        assert!(budget.take("stderr", "the-error!".into()).is_none());
 
         assert_eq!(
             budget.held_back(),
@@ -409,7 +414,10 @@ mod tests {
     #[test]
     fn output_within_the_limit_is_not_held_back_or_reordered() {
         let mut budget = Budget::of(DEFAULT_MAX_OUTPUT_BYTES);
-        budget.take("stdout", "all of it".into());
+        assert_eq!(
+            budget.take("stdout", "all of it".into()),
+            Some(Held::Output("stdout", "all of it".into()))
+        );
         assert!(
             budget.held_back().is_empty(),
             "output that fitted was delayed to the end anyway"
@@ -420,7 +428,7 @@ mod tests {
     fn a_limit_of_zero_means_all_of_it() {
         let mut budget = Budget::of(0);
         for _ in 0..100 {
-            budget.take("stdout", "x".repeat(1000));
+            assert!(budget.take("stdout", "x".repeat(1000)).is_some());
         }
         assert!(
             budget.held_back().is_empty(),
