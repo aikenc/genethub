@@ -11,6 +11,7 @@ import type {
   RoundLayer,
   RoundTrunk,
   SessionImportListing,
+  SessionSummary,
   TimelineItem,
   WorkspaceInfo,
 } from "@genehub/proto";
@@ -78,6 +79,49 @@ it("ignores retired import listings and errors when returning to the same worksp
   await act(async () => { reads[3]!.reject(new Error("current import listing failed")); });
   expect(screen.getByText("无法读取导入列表。可查看日志后重试。")).toBeVisible();
   expect(useWorkbench.getState().notice).toBe("current import listing failed");
+});
+
+it("only opens imported sessions and reports failures for the current dialog source", async () => {
+  const imports: { resolve(summary: SessionSummary): void; reject(error: Error): void }[] = [];
+  const importCandidate = vi.fn(() => new Promise<SessionSummary>((resolve, reject) => imports.push({ resolve, reject })));
+  const readScope = vi.fn(async (_scope: string, { workspaceId }: { workspaceId: string }): Promise<SessionImportListing> => ({
+    sources: [{
+      agentId: "genet", label: "GeneHub", supported: true,
+      candidates: [{ candidateId: workspaceId, agentId: "genet", title: `Import ${workspaceId}`,
+        preview: "", updatedAtMs: 0, continuation: "native" }],
+    }],
+    filteredDuplicates: 0, expiresAtMs: 0,
+  }));
+  const original = useWorkbench.getState().selectSession;
+  const selectSession = vi.fn(async () => {});
+  const onClose = vi.fn();
+  setWorkbenchFixture({ client: { readScope, act: importCandidate } as unknown as Client, selectSession, notice: null });
+  try {
+    const view = render(<ImportSessionsDialog workspaceId="first" onClose={onClose} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Import first/ }));
+    view.rerender(<ImportSessionsDialog workspaceId="second" onClose={onClose} />);
+    view.rerender(<ImportSessionsDialog workspaceId="first" onClose={onClose} />);
+    await act(async () => imports[0]!.resolve({ id: "retired" } as SessionSummary));
+    expect(selectSession).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(await screen.findByRole("button", { name: /Import first/ }));
+    view.rerender(<ImportSessionsDialog workspaceId="second" onClose={onClose} />);
+    await act(async () => imports[1]!.reject(new Error("retired import failed")));
+    expect(useWorkbench.getState().notice).toBeNull();
+
+    fireEvent.click(await screen.findByRole("button", { name: /Import second/ }));
+    await act(async () => imports[2]!.reject(new Error("current import failed")));
+    expect(useWorkbench.getState().notice).toBe("current import failed");
+
+    fireEvent.click(screen.getByRole("button", { name: /Import second/ }));
+    const summary = { id: "current" } as SessionSummary;
+    await act(async () => imports[3]!.resolve(summary));
+    expect(selectSession).toHaveBeenCalledExactlyOnceWith("current", summary);
+    expect(onClose).toHaveBeenCalledOnce();
+  } finally {
+    setWorkbenchFixture({ selectSession: original });
+  }
 });
 
 const agent = (overrides: Partial<AgentInfo> = {}): AgentInfo => ({

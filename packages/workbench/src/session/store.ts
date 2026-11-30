@@ -373,7 +373,7 @@ interface WorkbenchState {
   forkSession(turnId: string, destination?: ForkDestination): Promise<boolean>;
   listImportableSessions(workspaceId: string, current: () => boolean): Promise<SessionImportListing | null>;
   /** Imports one expiring candidate and opens the resulting GeneHub session. */
-  importSessionCandidate(workspaceId: string, candidateId: string): Promise<boolean>;
+  importSessionCandidate(workspaceId: string, candidateId: string, current: () => boolean): Promise<boolean>;
   interrupt(): Promise<void>;
   setAgentTarget(target: SessionAgentTarget, filterTags: string[]): Promise<void>;
   /** Resolves true once the machine has stored the preferences; false when it refused (the error is already shown). */
@@ -1138,17 +1138,12 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     })) : Promise.resolve(false);
   },
 
-  async listImportableSessions(workspaceId, current) {
-    try {
-      return await require_(get().client).readScope<SessionImportListing>("session.importList", { workspaceId, limit: 30 });
-    } catch (error) {
-      if (current()) reportError(set, error);
-      return null;
-    }
-  },
+  listImportableSessions: async (workspaceId, current) => await asked(set, () =>
+    require_(get().client).readScope<SessionImportListing>("session.importList", { workspaceId, limit: 30 }),
+    current) ?? null,
 
-  importSessionCandidate: (workspaceId, candidateId) => openCreated(get, set,
-    client => client.act("session.import", { workspaceId, candidateId })),
+  importSessionCandidate: (workspaceId, candidateId, current) => openCreated(get, set,
+    client => client.act("session.import", { workspaceId, candidateId }), current),
 
   async interrupt() {
     const sessionId = get().activeSessionId;
@@ -1737,10 +1732,13 @@ function openLandingPreview(get: () => WorkbenchState, set: Setter, intent: Land
   });
 }
 
-async function openCreated(get: () => WorkbenchState, set: Setter, create: (client: Client) => Promise<SessionSummary>) {
+async function openCreated(
+  get: () => WorkbenchState, set: Setter, create: (client: Client) => Promise<SessionSummary>, current = () => true,
+) {
   const client = get().client;
-  const summary = await asked(set, () => create(require_(client)));
-  if (!summary || get().client !== client) return false;
+  const owned = () => get().client === client && current();
+  const summary = await asked(set, () => create(require_(client)), owned);
+  if (!summary || !owned()) return false;
   await get().selectSession(summary.id, summary);
   return true;
 }
@@ -2059,11 +2057,11 @@ function unattended(client: Client, get: () => WorkbenchState, set: Setter) {
 }
 
 /** Report user-initiated failures in the originating machine's UI. */
-async function asked<T>(set: Setter, run: () => Promise<T>): Promise<T | undefined> {
+async function asked<T>(set: Setter, run: () => Promise<T>, current = () => true): Promise<T | undefined> {
   try {
     return await run();
   } catch (error) {
-    reportError(set, error);
+    if (current()) reportError(set, error);
     return undefined;
   }
 }

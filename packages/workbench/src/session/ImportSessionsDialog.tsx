@@ -77,8 +77,9 @@ export function ImportSessionsDialog({
                     className="flex w-full items-start gap-3 rounded-xl border border-line px-3 py-3 text-left hover:border-accent/50 hover:bg-raised disabled:opacity-50"
                     onClick={() => {
                       setCandidateBeingImported(candidate.candidateId);
+                      const current = reads.current();
                       void run(async () => {
-                        if (await importSessionCandidate(workspaceId, candidate.candidateId)) onClose();
+                        if (await importSessionCandidate(workspaceId, candidate.candidateId, current) && current()) onClose();
                       });
                     }}
                   >
