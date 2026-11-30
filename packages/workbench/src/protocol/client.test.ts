@@ -133,6 +133,30 @@ describe("directory state updates", () => {
     expect(confirm.mock.calls).toEqual([["new source", undefined]]);
   });
 
+  it("starts a new daemon's finite read before the retired daemon answers", async () => {
+    const cache: ScopeCache = { objects: new Map(), instance: "previous" };
+    const confirm = vi.fn((value: string) => value);
+    const query = { prefix: historyPrefix("s1"), source: () => true, confirm };
+    let release!: (value: string) => void;
+    const blocked = new Promise<string>(resolve => { release = resolve; });
+    const old = readScopeQuery(cache, { ...query, read: () => blocked });
+    await Promise.resolve();
+
+    identifyScopeCache(cache, "replacement");
+    const read = vi.fn(async () => "new history");
+    const fresh = readScopeQuery(cache, { ...query, read });
+    try {
+      await Promise.resolve();
+      expect(read).toHaveBeenCalledOnce();
+      await expect(fresh).resolves.toBe("new history");
+    } finally {
+      release("obsolete history");
+      await Promise.all([old, fresh]);
+    }
+    await expect(old).resolves.toBeNull();
+    expect(confirm.mock.calls).toEqual([["new history", undefined]]);
+  });
+
   it("discards a queued history read when its session cache is cleared", async () => {
     const cache: ScopeCache = { objects: new Map() };
     const prefix = historyPrefix("session-1");

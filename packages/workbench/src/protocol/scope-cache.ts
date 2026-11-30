@@ -469,6 +469,8 @@ export function identifyScopeCache(cache: ScopeCache, instance?: string): boolea
 
 function clearScopeCache(cache: ScopeCache): void {
   cache.version = cache.observed = cache.queries = undefined;
+  // Reads from the new daemon do not wait on the retired queue.
+  cache.readQueue = undefined;
   invalidateScopeReads(cache);
   for (const view of cache.views?.values() ?? []) {
     view.version = null;
