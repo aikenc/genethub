@@ -520,7 +520,7 @@ pub(crate) async fn execute(
                     next.agents
                         .providers
                         .insert(draft.provider_id.clone(), entry);
-                    state.commit_settings(&mut config, next, true)?;
+                    state.commit_settings(&mut config, next)?;
                     record.receipt.state = "saved".into();
                     record.receipt.updated_at_ms = now();
                     save(&path, record)?;

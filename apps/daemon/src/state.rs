@@ -391,29 +391,23 @@ impl AppState {
             .unwrap()
     }
 
-    async fn write_settings<T>(
-        &self,
-        agents_changed: bool,
-        update: impl FnOnce(&mut Config) -> Result<T>,
-    ) -> Result<T> {
+    async fn write_settings<T>(&self, update: impl FnOnce(&mut Config) -> Result<T>) -> Result<T> {
         let mut current = self.config.write().await;
         let mut next = current.clone();
         let result = update(&mut next)?;
-        self.commit_settings(&mut current, next, agents_changed)?;
+        self.commit_settings(&mut current, next)?;
         Ok(result)
     }
 
-    pub(crate) fn commit_settings(
-        &self,
-        current: &mut Config,
-        next: Config,
-        agents_changed: bool,
-    ) -> Result<()> {
+    pub(crate) fn commit_settings(&self, current: &mut Config, next: Config) -> Result<()> {
         let agents = &self.registry.projection;
-        let source = if current.agents.providers == next.agents.providers {
-            &agents.view
-        } else {
+        let providers_changed = current.agents.providers != next.agents.providers;
+        let agents_changed =
+            providers_changed || current.agent_preferences != next.agent_preferences;
+        let source = if providers_changed {
             &agents.native
+        } else {
+            &agents.view
         };
         let sources = [&self.settings_sync, source];
         let forgotten: Vec<_> = current
@@ -426,11 +420,7 @@ impl AppState {
         current.commit(
             &self.paths.config_file(),
             next,
-            if agents_changed {
-                &sources
-            } else {
-                &sources[..1]
-            },
+            &sources[..1 + usize::from(agents_changed)],
             None,
             || {
                 for id in forgotten {
@@ -445,7 +435,7 @@ impl AppState {
         preferences: AgentSelectionPreferences,
     ) -> Result<()> {
         validate_agent_preferences(&preferences)?;
-        self.write_settings(true, |config| {
+        self.write_settings(|config| {
             config.agent_preferences = Some(preferences);
             Ok(())
         })
@@ -474,7 +464,7 @@ impl AppState {
         };
         let (runtime, confirmed) = registration.unzip();
         let applied = self
-            .write_settings(false, |config| {
+            .write_settings(|config| {
                 if runtime.is_some() {
                     config.speech.stub_enabled = false;
                 }
@@ -507,7 +497,7 @@ impl AppState {
         if let Some(workspace_id) = workspace_id.as_deref() {
             self.workspaces.get(workspace_id).await?;
         }
-        self.write_settings(false, |config| {
+        self.write_settings(|config| {
             if let Some(stub_enabled) = stub_enabled {
                 config.speech.stub_enabled = stub_enabled;
             }
@@ -598,7 +588,7 @@ impl AppState {
                 model_inputs,
                 model_capabilities,
             } => {
-                self.write_settings(true, |config| {
+                self.write_settings(|config| {
                     let mut entry = config
                         .agents
                         .providers
@@ -667,7 +657,7 @@ impl AppState {
     /// Drops a provider entirely. Only ones the user added: removing `deepseek`
     /// would leave a row that comes back on the next start, which reads as a bug.
     async fn forget_provider(&self, provider_id: &str) -> Result<()> {
-        self.write_settings(true, |config| {
+        self.write_settings(|config| {
             if config
                 .agents
                 .providers
@@ -995,6 +985,54 @@ mod machine_state_tests {
     }
 
     #[tokio::test]
+    async fn settings_commit_selects_agent_sources_from_persisted_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::build(Paths::new(dir.path())).await.unwrap();
+        let settings = &state.settings_sync;
+        let agents = &state.registry.projection;
+        let revisions = || {
+            (
+                settings.revision(),
+                agents.view.revision(),
+                agents.native.revision(),
+            )
+        };
+        let (saved, view, native) = revisions();
+
+        let preferences = AgentSelectionPreferences {
+            selected_tags: vec!["Pro".into()],
+            ..Default::default()
+        };
+        state
+            .set_agent_preferences(preferences.clone())
+            .await
+            .unwrap();
+        assert_eq!(revisions(), (saved + 1, view + 1, native));
+        state.set_agent_preferences(preferences).await.unwrap();
+        assert_eq!(revisions(), (saved + 2, view + 1, native));
+
+        state
+            .write_settings(|config| {
+                config
+                    .agents
+                    .providers
+                    .insert("fixture".into(), ProviderConfig::default());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(revisions(), (saved + 3, view + 2, native + 1));
+        state
+            .write_settings(|config| {
+                config.lan_enabled = !config.lan_enabled;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(revisions(), (saved + 4, view + 2, native + 1));
+    }
+
+    #[tokio::test]
     async fn storing_a_provider_cannot_send_its_key_over_non_loopback_http() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::build(Paths::new(dir.path())).await.unwrap();
@@ -1197,7 +1235,7 @@ mod machine_state_tests {
             .await
             .unwrap();
         state
-            .write_settings(false, |config| {
+            .write_settings(|config| {
                 config.lan_enabled = lan_enabled;
                 Ok(())
             })
