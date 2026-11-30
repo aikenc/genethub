@@ -1,8 +1,16 @@
 use std::io::{self, Write};
 
 use anyhow::{ensure, Result};
-use genehub_proto::{SyncBatch, SyncOp};
+use genehub_proto::{registry::ViewRegistration, SyncBatch, SyncOp};
 use serde::Serialize;
+
+pub(crate) fn frame_limit(view: Option<&ViewRegistration>) -> usize {
+    if view.is_some_and(ViewRegistration::bulk_read) {
+        genehub_proto::MAX_SYNC_READ_BYTES
+    } else {
+        genehub_proto::MAX_SYNC_MESSAGE_BYTES
+    }
+}
 
 const TARGET_FRAME_BYTES: usize = 128 * 1024;
 

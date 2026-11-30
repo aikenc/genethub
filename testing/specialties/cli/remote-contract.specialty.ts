@@ -1,6 +1,7 @@
 import { act } from "../../framework/drivers/client.ts";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { waitUntil } from "../../framework/tools/wait.ts";
 import { configureRelay, defineSpecialty, parseJson, runGenetAsync, startRelay, type CaseContext } from "../../framework/public.ts";
 
 type Opened=Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
@@ -246,6 +247,67 @@ check("generic-protocol", "Generic CLI exchanges preserve source, guarded receip
     }
   } finally {
     controller.abort();
+    await watcher;
+  }
+});
+
+check("bulk-watch", "A paired CLI can observe a durable draft larger than the ordinary frame budget", async ({ opened, caller, machine, cli }) => {
+  const { id: sessionId } = await act(opened.client, "session.create", {
+    workspaceId: opened.workspaceId, agentId: "genet", modelId: "deepseek/deepseek-v4-flash",
+    creationId: "bulk-watch", title: null, modeId: null, cwd: null,
+  });
+  await act(opened.client, "session.drafts.edit", {
+    sessionId, operation: "save", draft: { id: "bulk", text: "Initial", attachments: [] }, nameSession: false,
+  });
+
+  const meta = path.join(opened.workspaceRoot, ".genethub", "sessions", sessionId, "meta.json");
+  const durable = JSON.parse(readFileSync(meta, "utf8"));
+  const body = "bulk-draft-".repeat(320_000);
+  durable.drafts[0].text = body;
+  writeFileSync(meta + ".next", JSON.stringify(durable), { mode: 0o600 });
+  renameSync(meta + ".next", meta);
+  await waitUntil(async () => {
+    const drafts = await opened.client.readScope("session.drafts", { sessionId });
+    return drafts[0]?.text === body;
+  }, 20_000);
+  const query = ["sync", "session.drafts", "--query", JSON.stringify({ sessionId }), "--machine", machine];
+  const snapshot = await cli(query);
+  if (snapshot.code !== 0 || !snapshot.stdout.includes(body)) {
+    throw new Error(`the finite read could not confirm the durable draft (exit ${snapshot.code}, stdout ${snapshot.stdout.length} bytes)`);
+  }
+
+  const stop = new AbortController();
+  const chunks: Buffer[] = [];
+  let complete = false;
+  const watcher = runGenetAsync(caller.daemon.genet, [...query, "--watch"], caller.daemon.env, {
+    signal: stop.signal,
+    onStdout(chunk) {
+      chunks.push(chunk);
+      if (chunk.at(-1) === 10) {
+        complete = records(Buffer.concat(chunks).toString("utf8")).some(
+          row => (row as unknown as { complete?: boolean }).complete,
+        );
+      }
+    },
+  }).then(result => {
+    if (!stop.signal.aborted) throw new Error(`bulk watch closed early (${result.code}): ${result.stdout.slice(0, 300)} ${result.stderr}`);
+    return result;
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([watcher, new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 10_000;
+      const check = () => {
+        if (complete) resolve();
+        else if (Date.now() >= deadline) reject(new Error("bulk watch did not receive a complete batch"));
+        else timer = setTimeout(check, 50);
+      };
+      check();
+    })]);
+    if (!Buffer.concat(chunks).includes(body)) throw new Error("watch lost the confirmed draft bytes");
+  } finally {
+    clearTimeout(timer);
+    stop.abort();
     await watcher;
   }
 });

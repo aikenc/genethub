@@ -63,7 +63,7 @@ impl ConnectError {
 }
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) type OpenStream = (genehub_proto::ExchangeResponseHead, ClientStream);
+pub(super) type OpenStream<S = ClientStream> = (genehub_proto::ExchangeResponseHead, S);
 
 pub struct Rpc {
     endpoint: ClientEndpoint,
@@ -263,10 +263,21 @@ impl Rpc {
         &self,
         scope: &str,
         query: Option<Value>,
-    ) -> Result<OpenStream, RpcError> {
+    ) -> Result<OpenStream<JsonFrames>, RpcError> {
         let body = serde_json::to_vec(&initial_scope(scope, query, true)).map_err(encode_error)?;
-        self.open_exchange(genehub_proto::SYNC_METHOD, Value::Null, body)
-            .await
+        let (head, stream) = self
+            .open_exchange(genehub_proto::SYNC_METHOD, Value::Null, body)
+            .await?;
+        let maximum = crate::dataplane::sync_publication::frame_limit(
+            genehub_proto::registry::view_registration(scope),
+        );
+        Ok((
+            head,
+            JsonFrames {
+                maximum,
+                ..JsonFrames::new(stream)
+            },
+        ))
     }
 
     pub async fn read_object(&self, scope: &str, query: Option<Value>) -> Result<Value, RpcError> {
@@ -321,6 +332,7 @@ impl Rpc {
 pub(super) struct JsonFrames {
     stream: crate::dataplane::client::ClientStream,
     buffer: Vec<u8>,
+    maximum: usize,
 }
 
 impl JsonFrames {
@@ -328,6 +340,7 @@ impl JsonFrames {
         Self {
             stream,
             buffer: Vec::new(),
+            maximum: 3 * 1024 * 1024,
         }
     }
 
@@ -341,7 +354,7 @@ impl JsonFrames {
         loop {
             if let Some((frame, size)) = crate::dataplane::frame::json_message(
                 &self.buffer,
-                3 * 1024 * 1024,
+                self.maximum,
                 "invalid JSON frame length",
             )? {
                 self.buffer.drain(..size);

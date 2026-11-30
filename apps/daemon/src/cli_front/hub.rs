@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::channel;
 use genehub_proto::{HubClaim, HubStatus, SyncBatch, SyncOp};
 
-use super::rpc::{JsonFrames, Rpc, RpcError};
+use super::rpc::{Rpc, RpcError};
 use super::{fail, ok, EXIT_FAILED, EXIT_INVALID_ARGS};
 
 /// Pairing codes expire on the Hub side in minutes; this is how long the CLI
@@ -245,12 +245,11 @@ fn login_payload(status: &HubStatus, claim: Option<&HubClaim>) -> serde_json::Va
 
 async fn wait_until_settled(rpc: &Rpc, mut status: HubStatus, initial: serde_json::Value) -> i32 {
     let watch = async {
-        let (head, stream) = rpc.watch_scope("hub-status", None).await?;
+        let (head, mut frames) = rpc.watch_scope("hub-status", None).await?;
         anyhow::ensure!(
             head.metadata["codec"] == "json-u32be",
             "invalid hub status response"
         );
-        let mut frames = JsonFrames::new(stream);
         let mut version = None;
         while let Some(batch) = frames.next::<SyncBatch>().await? {
             // Hub status is one object and fits in a single publication.

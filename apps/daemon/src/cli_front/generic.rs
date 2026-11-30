@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 
 use super::{
     output, query,
-    rpc::{initial_scope, OpenStream, Rpc, RpcError},
+    rpc::{initial_scope, JsonFrames, OpenStream, Rpc},
     target::{Routing, Selection},
     EXIT_OK,
 };
@@ -46,7 +46,7 @@ async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i
         "sync" => {
             let rpc = query::connect_target(selection, watch).await?;
             if watch {
-                return frames(SYNC_METHOD, rpc.watch_scope(name, payload).await).await;
+                return frames(SYNC_METHOD, rpc.watch_scope(name, payload).await?).await;
             }
             let read = initial_scope(name, payload, false);
             let objects = rpc.read_scope(&read).await?;
@@ -66,7 +66,8 @@ async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i
                 )),
             };
             let rpc = query::connect_target(selection, true).await?;
-            frames(name, rpc.open_exchange(name, meta, body).await).await
+            let (head, stream) = rpc.open_exchange(name, meta, body).await?;
+            frames(name, (head, JsonFrames::new(stream))).await
         }
     }
 }
@@ -171,11 +172,11 @@ fn terminal_input() -> Result<Vec<u8>, CliFailure> {
     Ok(body)
 }
 
-async fn frames(method: &str, opened: Result<OpenStream, RpcError>) -> Result<i32, CliFailure> {
+async fn frames(
+    method: &str,
+    (head, mut stream): OpenStream<JsonFrames>,
+) -> Result<i32, CliFailure> {
     use base64::Engine;
-
-    let (head, stream) = opened?;
-    let mut stream = super::rpc::JsonFrames::new(stream);
     let framed = head.metadata["codec"] == "json-u32be";
     let sink = super::flow_output()?;
     if method != SYNC_METHOD

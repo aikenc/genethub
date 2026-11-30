@@ -962,11 +962,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     {
         return stream.bad_request(INVALID_RECOVERY_HINTS).await;
     }
-    let maximum = if view.bulk_read() {
-        genehub_proto::MAX_SYNC_READ_BYTES
-    } else {
-        genehub_proto::MAX_SYNC_MESSAGE_BYTES
-    };
+    let maximum = super::sync_publication::frame_limit(Some(view));
     let state = &services.state;
     let caller = services.principal();
     if view.human_only && caller.session_controller_id().is_some() {
