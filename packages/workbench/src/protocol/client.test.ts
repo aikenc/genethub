@@ -3045,8 +3045,9 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
         rtcSupported: true,
       },
     });
+    const closeCandidate = vi.fn();
     const rtcFactory = vi.fn<NonNullable<ClientOptions["rtcFactory"]>>(async base => ({
-      endpoint: base, peer: {} as RTCPeerConnection, close() {},
+      endpoint: base, peer: {} as RTCPeerConnection, close: closeCandidate,
     }));
     const client = new Client({
       url: "wss://relay.example/fabric/v2",
@@ -3063,6 +3064,7 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
     expect(rtcFactory).toHaveBeenCalledTimes(1);
     expect(rtcFactory.mock.calls[0]?.[3]).toEqual({ policy: "relay-allowed" });
     expect(client.connectionState).toBe("ready");
+    expect(closeCandidate).not.toHaveBeenCalled();
     client.setRtcEnabled(false);
     expect(client.rtcState).toBe("disabled");
     client.close();

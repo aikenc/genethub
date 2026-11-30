@@ -1803,7 +1803,7 @@ export class Client {
       this.rtcFailure_ = null; this.rtcFailures = 0; this.rtcPaused = false; this.rtcRetryDelay = 1000;
       this.setRtcState("connected"); outcome = "ok";
     } catch (error) {
-      link?.close();
+      if (link?.endpoint !== base) link?.close();
       if (generation !== this.rtcGeneration || this.stopped) return;
       this.report(error);
       this.rtcFailure_ = { phase: rtcPhaseOf(error), message: error instanceof Error ? error.message : String(error), durationMs: Math.round(this.now() - started) };
