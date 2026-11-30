@@ -5,7 +5,7 @@ import { warnOp } from "../session/op-log";
 import { currentWorkspace, useWorkbench } from "../session/store";
 import { fileTreeFromSync } from "../protocol/sync";
 import type { Client } from "../protocol/client";
-import { useAction, usePendingAction, useScopeReadLifetime } from "../protocol/scopes";
+import { useAction, usePendingAction } from "../protocol/scopes";
 import { FileTree, fileTreeQuery, useFileTree } from "./FileTree";
 
 type Clipboard = {
@@ -23,12 +23,11 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const activeWorkspaceId = useWorkbench(state => workspaceId ?? currentWorkspace(state));
   const [viewError, setViewError] = useState<string | null>(null);
   const source = { client, workspaceId: activeWorkspaceId ?? "", report: setViewError };
-  const { tree, refresh: refreshTree } = useFileTree(source, null);
+  const { tree, refresh: refreshTree, reads } = useFileTree(source, null);
   const editFile = useAction(client, "file.edit");
   const [focusPath, setFocusPath] = useState<string | null>(null);
   const [focusIsDir, setFocusIsDir] = useState(false);
   const { busy: refreshing, run: runRefresh } = usePendingAction();
-  const reads = useScopeReadLifetime(client, activeWorkspaceId);
   const { busy, run: runPending } = usePendingAction();
   const [error, setError] = useState<string | null>(null);
   const [savedClipboard, setClipboard] = useState<Clipboard | null>(null);
@@ -38,11 +37,6 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const [newFolderName, setNewFolderName] = useState("新建文件夹");
   const [selectIntent, setSelectIntent] = useState<SelectIntent | null>(null);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
-  const refresh = () => {
-    if (!client || !activeWorkspaceId || refreshing) return;
-    return runRefresh(refreshTree);
-  };
-
   const open = (path: string) => {
     const deviceHandle = client?.identity?.machineId;
     if (!deviceHandle || !activeWorkspaceId) return;
@@ -270,7 +264,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
           type="button"
           className="shrink-0 rounded px-2 py-1 text-accent hover:bg-raised disabled:text-faint"
           disabled={refreshing || busy || !client || !activeWorkspaceId}
-          onClick={() => void refresh()}
+          onClick={() => void runRefresh(refreshTree)}
         >
           {refreshing ? "刷新中…" : "刷新"}
         </button>

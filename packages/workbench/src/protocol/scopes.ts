@@ -49,7 +49,7 @@ export function useScopeHandle<Name extends Scope>(
       onError(String(error));
     });
   }, [subscription, lifetime, onError]);
-  return { value, refresh };
+  return { value, refresh, reads: lifetime };
 }
 
 export function useScope<Name extends Scope>(

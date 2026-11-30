@@ -7,19 +7,22 @@ export function FileAccessSettings({client}: {client: Client}) {
   const [problem, setProblem] = useState("");
   const { busy, run } = usePendingAction();
   const [edit, setEdit] = useState<{ text: string; revision: string } | null>(null);
-  const { value: info, refresh } = useScopeHandle(client, "file-access", undefined, setProblem);
+  const { value: info, refresh, reads } = useScopeHandle(client, "file-access", undefined, setProblem);
   const configure = useAction(client, "fileAccess.configure");
   const text = edit?.text ?? info?.additionalDirectories.join("\n") ?? "";
   useEffect(() => { setEdit(null); setProblem(""); }, [client]);
 
   const save = async () => {
     if (!info) return;
+    const current = reads.current();
     setProblem("");
     await run(async () => {
       await configure({ expectedRevision: edit?.revision ?? info.revision,
         additionalDirectories: text.split("\n").map(path => path.trim()).filter(Boolean) });
-      setEdit(current => current === edit ? null : current);
-    }).catch(error => setProblem(error instanceof Error ? error.message : String(error)));
+      if (current()) setEdit(value => value === edit ? null : value);
+    }).catch(error => {
+      if (current()) setProblem(error instanceof Error ? error.message : String(error));
+    });
   };
   const reload = () => {
     setEdit(null);

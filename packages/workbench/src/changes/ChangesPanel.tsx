@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 
 import { collectBody, finishRequest } from "../dataplane/exchange";
 import { MAX_RPC_BODY_BYTES, ProtocolError_ } from "../protocol/client";
-import { usePendingAction, useScopeHandle, useScopeReadLifetime } from "../protocol/scopes";
+import { usePendingAction, useScopeHandle } from "../protocol/scopes";
 import { gitStatusFromSync } from "../protocol/sync";
 import { currentWorkspace, useWorkbench } from "../session/store";
 import { DiffLines } from "../ui/DiffLines";
@@ -20,12 +20,11 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const target = useWorkbench(state => workspaceId ?? currentWorkspace(state));
   const [diff, setDiff] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const reads = useScopeReadLifetime(client, target);
   const [selected, setSelected] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const { busy, run } = usePendingAction();
 
-  const { value: objects, refresh } = useScopeHandle(target ? client : null,
+  const { value: objects, refresh, reads } = useScopeHandle(target ? client : null,
     "git-status", { workspaceId: target }, setError);
   const git = objects ? gitStatusFromSync(objects) : null;
 

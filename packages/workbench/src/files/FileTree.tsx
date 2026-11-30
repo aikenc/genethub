@@ -9,7 +9,7 @@ export const fileTreeQuery = (workspaceId: string, path: string | null) => ({ wo
 type FileTreeSource = { client: Client | null; workspaceId: string; report(problem: string | null): void };
 
 export function useFileTree({ client, workspaceId, report }: FileTreeSource, path: string | null) {
-  const { value: objects, refresh } = useScopeHandle(workspaceId ? client : null,
+  const { value: objects, refresh, reads } = useScopeHandle(workspaceId ? client : null,
     "file-tree", fileTreeQuery(workspaceId, path), report);
   const decoded = useMemo(() => {
     if (!objects) return { tree: null, problem: null };
@@ -22,7 +22,7 @@ export function useFileTree({ client, workspaceId, report }: FileTreeSource, pat
   useEffect(() => {
     if (objects) report(decoded.problem);
   }, [objects, decoded, report]);
-  return { tree: decoded.tree, refresh };
+  return { tree: decoded.tree, refresh, reads };
 }
 
 type TreeControls = {

@@ -13,6 +13,7 @@ import { fileViewObjects } from "../protocol/fake-socket";
 import type { Client, RtcState } from "../protocol/client";
 import { clearSourceScopeCache } from "../protocol/scope-cache";
 import { SettingsPanel } from "../settings/SettingsPanel";
+import { FileAccessSettings } from "../settings/FileAccessSettings";
 import { CHANNEL, type BuildIdentity } from "../channel";
 import { PROVIDERS_TARGET, useWorkbench } from "../session/store";
 import { UI_SCALE_KEY, useUiScale } from "../theme/scale";
@@ -707,6 +708,35 @@ function renderKeys() {
   useWorkbench.getState().openAgentConfig(PROVIDERS_TARGET);
   render(<AgentConfigDialog />);
 }
+
+it("only reports a file policy write failure in the visit that issued it", async () => {
+  let rejectRetired!: (error: Error) => void;
+  const save = vi.fn()
+    .mockImplementationOnce(() => new Promise<never>((_, reject) => { rejectRetired = reject; }))
+    .mockRejectedValueOnce(new Error("current file policy write failed"));
+  const source = (revision: string) => {
+    const policy = { revision, directories: [], additionalDirectories: ["/workspace"] };
+    return {
+      act: save,
+      watchScope: () => ({
+        snapshot: () => policy, subscribe: () => () => {}, refresh: async () => {},
+      }),
+    } as unknown as Client;
+  };
+  const first = source("a"), second = source("b");
+  const { rerender } = render(<FileAccessSettings client={first} />);
+  await userEvent.click(screen.getByRole("button", { name: "保存目录配置" }));
+  expect(save).toHaveBeenCalledWith("fileAccess.configure", {
+    expectedRevision: "a", additionalDirectories: ["/workspace"],
+  });
+  rerender(<FileAccessSettings client={second} />);
+  rerender(<FileAccessSettings client={first} />);
+  await act(async () => rejectRetired(new Error("retired file policy write failed")));
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  await userEvent.click(screen.getByRole("button", { name: "保存目录配置" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("current file policy write failed");
+});
 
 describe("the settings panel", () => {
   it("sends a key without ever showing one back", async () => {
