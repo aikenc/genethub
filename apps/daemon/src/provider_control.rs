@@ -47,12 +47,7 @@ fn operation_lock(state: &Shared, path: &Path) -> Result<std::sync::Arc<tokio::s
 fn file_lock(path: &Path) -> Result<crate::locked_file::LockedFile> {
     let path = path.with_extension("lock");
     std::fs::create_dir_all(path.parent().expect("operation directory"))?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)?;
+    let file = crate::locked_file::open_for_lock(&path)?;
     crate::config::restrict_to_owner(&path)?;
     crate::locked_file::LockedFile::take(file, path, crate::fs_lock::try_lock_exclusive).map_err(
         |_| {

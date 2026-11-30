@@ -1058,12 +1058,7 @@ fn claim_file(
     lock: fn(&File, &Path) -> std::io::Result<()>,
     contended: impl FnOnce() -> anyhow::Error,
 ) -> Result<LockedFile> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
+    let file = crate::locked_file::open_for_lock(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     LockedFile::take(file, path.clone(), lock).map_err(|error| {
         if crate::lifecycle::lock_contended(&error) {

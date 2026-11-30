@@ -1,6 +1,16 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// Opening a lock must preserve any metadata written by its current holder.
+pub(crate) fn open_for_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
 
 /// Owns the file and the path-addressed Host lock for the same lifetime.
 pub(crate) struct LockedFile {

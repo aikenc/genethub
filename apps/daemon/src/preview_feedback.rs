@@ -909,12 +909,7 @@ pub(crate) async fn handle(
             &crate::config::sensitive_metadata(&lock_path)?,
         )?;
     }
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
+    let lock_file = crate::locked_file::open_for_lock(&lock_path)?;
     crate::config::restrict_to_owner(&lock_path)?;
     let _disk_lock = crate::locked_file::LockedFile::take(
         lock_file,

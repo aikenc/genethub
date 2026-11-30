@@ -811,19 +811,14 @@ fn lock_file(path: &Path) -> std::io::Result<Option<FileGuard>> {
         ));
     }
     std::fs::create_dir_all(parent)?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?;
+    let file = crate::locked_file::open_for_lock(path)?;
     match crate::fs_lock::try_lock_exclusive(&file, path) {
         Ok(()) => Ok(Some(FileGuard {
             file,
             path: path.to_path_buf(),
             local: None,
         })),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) if crate::lifecycle::lock_contended(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }
