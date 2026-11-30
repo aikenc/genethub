@@ -24,7 +24,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const activeWorkspaceId = useWorkbench(state => workspaceId ?? currentWorkspace(state));
   const [viewError, setViewError] = useState<string | null>(null);
   const source = { client, workspaceId: activeWorkspaceId ?? "", report: setViewError };
-  const { tree, refresh: refreshTree, reads } = useFileTree(source, null);
+  const { value: tree, refresh: refreshTree, reads } = useFileTree(source, null);
   const editFile = useAction(client, "file.edit");
   const [focusPath, setFocusPath] = useState<string | null>(null);
   const [focusIsDir, setFocusIsDir] = useState(false);

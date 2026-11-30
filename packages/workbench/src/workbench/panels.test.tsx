@@ -569,6 +569,23 @@ describe("the files panel", () => {
 });
 
 describe("the changes panel", () => {
+  it("reports an invalid status view and recovers on refresh", async () => {
+    let valid = false;
+    const { client, calls } = stubDaemon({
+      "git.status": () => valid
+        ? { type: "gitStatus", data: { branch: "main", clean: true, changes: [] } }
+        : { type: "ack" },
+    }, undefined, async () => { valid = true; });
+    install(client);
+
+    render(<ChangesPanel />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("git status scope result missing");
+    await userEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(await screen.findByText("工作区干净")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(calls.filter(call => call.type === "git.status")).toHaveLength(1);
+  });
+
   it("shows a file's diff when it is picked", async () => {
     const { client } = stubDaemon({
       "git.status": () => ({

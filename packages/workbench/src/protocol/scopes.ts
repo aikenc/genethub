@@ -1,7 +1,7 @@
 import type { BlobPayload, BlobRef, RoundLayer, RoundTrunk, SessionNarrativePage, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
 import type { RegisteredRawScope, RegisteredViews } from "@genehub/proto/sync-types";
 import type { MachineSummary } from "../workspace/directory";
-import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
 import { confirmNarrative, confirmedRoundEntry, historyKey, readCachedRoundLayer, roundLayerKey, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
 export { clearHistory, confirmHistorySnapshot, confirmNarrative, historyFor, readEarlierHistory, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
@@ -56,6 +56,21 @@ export function useScope<Name extends Scope>(
   client: Client | null, name: Name, query?: ScopeQuery<Name>, onError?: (message: string) => void,
 ) {
   return useScopeHandle(client, name, query, onError).value;
+}
+
+/** Decode a confirmed raw view and report an unusable snapshot without losing its subscription. */
+export function useScopeSelection<T>(
+  client: Client | null, name: RegisteredRawScope, query: unknown,
+  select: (objects: ReadonlyMap<string, unknown>) => T, report: (message: string | null) => void,
+) {
+  const { value: objects, ...handle } = useScopeHandle(client, name, query, report);
+  const selected = useMemo(() => {
+    if (!objects) return;
+    try { return { value: select(objects), problem: null }; }
+    catch (error) { return { value: undefined, problem: String(error) }; }
+  }, [objects, select]);
+  useEffect(() => { if (selected) report(selected.problem); }, [selected, report]);
+  return { ...handle, value: selected?.value };
 }
 
 /** Retire interactive replies when their view leaves a source, even if it returns. */

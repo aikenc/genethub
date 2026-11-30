@@ -1,7 +1,7 @@
 import type { FileNode } from "@genehub/proto";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useState } from "react";
 import type { Client } from "../protocol/client";
-import { useScopeHandle } from "../protocol/scopes";
+import { useScopeSelection } from "../protocol/scopes";
 import { fileTreeFromSync } from "../protocol/sync";
 
 export const fileTreeQuery = (workspaceId: string, path: string | null) => ({ workspaceId, path, depth: 1 });
@@ -9,20 +9,8 @@ export const fileTreeQuery = (workspaceId: string, path: string | null) => ({ wo
 type FileTreeSource = { client: Client | null; workspaceId: string; report(problem: string | null): void };
 
 export function useFileTree({ client, workspaceId, report }: FileTreeSource, path: string | null) {
-  const { value: objects, refresh, reads } = useScopeHandle(workspaceId ? client : null,
-    "file-tree", fileTreeQuery(workspaceId, path), report);
-  const decoded = useMemo(() => {
-    if (!objects) return { tree: null, problem: null };
-    try {
-      return { tree: fileTreeFromSync(objects, path), problem: null };
-    } catch (error) {
-      return { tree: null, problem: String(error) };
-    }
-  }, [objects, path]);
-  useEffect(() => {
-    if (objects) report(decoded.problem);
-  }, [objects, decoded, report]);
-  return { tree: decoded.tree, refresh, reads };
+  const select = useCallback((objects: ReadonlyMap<string, unknown>) => fileTreeFromSync(objects, path), [path]);
+  return useScopeSelection(workspaceId ? client : null, "file-tree", fileTreeQuery(workspaceId, path), select, report);
 }
 
 type TreeControls = {
@@ -137,7 +125,7 @@ function Node({ node, depth, source, ...controls }: TreeNodeProps) {
 }
 
 function FolderChildren({ node, depth, source, ...controls }: TreeNodeProps) {
-  const { tree: branch } = useFileTree(source, node.path);
+  const { value: branch } = useFileTree(source, node.path);
   const children = branch?.children ?? node.children;
   return children ? (
     <ul role="group">
