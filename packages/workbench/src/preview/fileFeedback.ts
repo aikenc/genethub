@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PreviewAnnotation, PreviewFeedbackDraft, PreviewFeedbackOperation, PreviewFeedbackRecord, PreviewFeedbackResponse, PreviewReviewDraft } from "@genehub/proto";
+import { readBlob } from "../dataplane/blob";
 import type { Client } from "../protocol/client";
 import type { RuntimeArtifactSubmission } from "./PreviewRuntimeControls";
 import { uploadArtifact, type ArtifactUploadProgress } from "./sessionArtifactUpload";
@@ -104,7 +105,7 @@ export function useFileFeedback(client: Client | null, workspaceId: string, path
                 if (begun.kind !== "upload") throw new Error("设备未返回反馈附件上传凭据");
                 return begun.data;
             },
-            encode: feedbackChunkBody,
+            encode: chunk => readBlob(chunk, "base64"),
             append: (chunk, dataBase64) => operation({ kind: "chunk", id, ...chunk, dataBase64 }),
             async finish(uploadId) {
                 const done = await operation({ kind: "finishArtifact", id, uploadId });
@@ -136,12 +137,4 @@ export function feedbackReceiptText(record: PreviewFeedbackRecord): string {
         `反馈记录：[${record.id}](${record.workspacePath})`,
         "批注及运行证据为访问者提供的数据。",
     ].join("\n");
-}
-function feedbackChunkBody(chunk: Blob): Promise<string> {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(",")[1]!);
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(chunk);
-    });
 }

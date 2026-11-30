@@ -1,5 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { PreviewFeedbackOperation, SessionArtifactChunk, SessionArtifactBundle } from "@genehub/proto";
 
@@ -45,6 +45,21 @@ function artifact(): RuntimeArtifactSubmission {
 }
 
 describe("session artifact upload", () => {
+  it("aborts a staging receipt with a zero chunk allowance before writing bytes", async () => {
+    const act = vi.fn().mockResolvedValueOnce({ uploadId: "zero", maxChunkBytes: 0 }).mockResolvedValue(undefined);
+    const stream = vi.fn().mockResolvedValue(undefined);
+    const client = { act, stream } as unknown as Client;
+    const input = {
+      ...artifact(),
+      files: [{ name: "trace.bin", mime: "application/octet-stream", blob: new Blob(["a"]) }],
+    };
+
+    await expect(uploadSessionArtifact(client, "s_demo", input)).rejects.toThrow("设备返回无效分块大小");
+    expect(stream).not.toHaveBeenCalled();
+    expect(act.mock.calls.map(([name]) => name)).toEqual(["session.artifact.begin", "session.artifact.abort"]);
+    expect(act).toHaveBeenLastCalledWith("session.artifact.abort", { sessionId: "s_demo", uploadId: "zero" });
+  });
+
   it("streams bounded chunks and finalizes a daemon-selected bundle", async () => {
     const calls: string[] = [];
     const chunks: Array<{ metadata: SessionArtifactChunk; body: Uint8Array }> = [];

@@ -1,4 +1,5 @@
 import type { Attachment } from "@genehub/proto";
+import { readBlob } from "../dataplane/blob";
 
 /**
  * Clipboard items expose pasted images as `kind === "file"` with an image MIME type;
@@ -132,23 +133,9 @@ export function fileToAttachment(file: File): Promise<Attachment> {
   if (file.size > MAX_INLINE_ATTACHMENT_FILE_BYTES) {
     return Promise.reject(new AttachmentTooLarge(`${file.name || "图片"} 过大；图片附件合计需小于约 1.6MB`));
   }
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      // `data:<mime>;base64,<payload>` — only the part after the comma is
-      // the payload the daemon expects in `dataBase64`.
-      const comma = result.indexOf(",");
-      resolve({
-        name: file.name || "pasted-image.png",
-        mime,
-        dataBase64: comma === -1 ? result : result.slice(comma + 1),
-        bytes: file.size,
-      });
-    };
-    reader.onerror = () => reject(reader.error ?? new Error("读取图片失败"));
-    reader.readAsDataURL(file);
-  });
+  return readBlob(file, "base64", "读取图片失败").then(dataBase64 => ({
+    name: file.name || "pasted-image.png", mime, dataBase64, bytes: file.size,
+  }));
 }
 
 export function classifyAttachmentFiles(files: File[], imageAllowed: boolean, videoAllowed: boolean): {

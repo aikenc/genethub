@@ -1,5 +1,6 @@
 import type { SessionArtifactBundle, SessionArtifactChunk, SessionArtifactFile, SessionArtifactUpload } from "@genehub/proto";
 
+import { readBlob } from "../dataplane/blob";
 import { ConnectionOutcomeUnknownError, type Client } from "../protocol/client";
 import type { RuntimeArtifactSubmission } from "./PreviewRuntimeControls";
 
@@ -30,7 +31,7 @@ export async function uploadArtifact<Bytes>(
   const chunkBytes = Math.min(maxChunkBytes, 512 * 1024);
   let uploadedBytes = 0;
   try {
-    if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0) throw new Error("设备返回无效分块大小");
+    if (!Number.isSafeInteger(maxChunkBytes) || maxChunkBytes <= 0) throw new Error("设备返回无效分块大小");
     for (const [fileIndex, { name, blob }] of artifact.files.entries()) {
       for (let offset = 0; offset < blob.size; offset += chunkBytes) {
         const chunk = blob.slice(offset, offset + chunkBytes);
@@ -56,9 +57,9 @@ export function uploadSessionArtifact(
     async begin(files, metadata) {
       const upload = await client.act("session.artifact.begin", { sessionId, files, metadata });
       if (!upload?.uploadId) throw new Error("daemon 未返回运行产物上传凭据");
-      return { ...upload, maxChunkBytes: Math.max(1, upload.maxChunkBytes) };
+      return upload;
     },
-    encode: readChunk,
+    encode: blob => readBlob(blob, "bytes", "读取运行产物分块失败"),
     append: (chunk, body) => client.stream({
       method: "session.artifact.chunk", metadata: { sessionId, ...chunk }, body,
     }),
@@ -83,13 +84,4 @@ async function retryUnknownOutcome<T>(operation: () => Promise<T>): Promise<T> {
 /** One concise draft line. It is appended to the composer and never auto-sent. */
 export function runtimeArtifactDraftLine(workspacePath: string): string {
   return `运行产物Bundle：\`${workspacePath}\``;
-}
-
-function readChunk(blob: Blob): Promise<Uint8Array> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
-    reader.onerror = () => reject(reader.error ?? new Error("读取运行产物分块失败"));
-    reader.readAsArrayBuffer(blob);
-  });
 }
