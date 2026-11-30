@@ -26,6 +26,7 @@ defineSpecialty(
       "open file tree never receives confirmed root membership",
       "open directory never receives confirmed preview pin changes",
       "parallel preview edits overwrite a confirmed entry",
+      "CLI confirms a new preview pin beyond the directory's manifest limits",
       "a malformed preview manifest breaks the directory or loses the CLI error",
       "a directory read racing a root change cannot confirm the workspace page",
     ],
@@ -95,13 +96,13 @@ defineSpecialty(
         await t.tools.waitUntil(() => catalogRow !== undefined && !catalogRow.workspace.previewEntries?.length, 5000);
         writeFileSync(path.join(first, "other-pin.md"), "# Another entry");
         const siblings = await Promise.all(["pin.md", "other-pin.md"].map(entry =>
-          cli(["preview", "add", "--workspace", id, "--title", "Parallel entry", "--entry", entry])));
+          cli(["preview", "add", "--workspace", id, "--title", "__Parallel__中 Entry--", "--entry", entry])));
         t.assertions.assert(siblings.every(result => result.code === 0), "parallel preview pins did not both succeed");
         const addedEntries = siblings.map(result =>
           (cliEnvelope(result.stdout)?.data?.entry as { id: string; entry: string } | undefined));
         t.assertions.assert(addedEntries.every(Boolean) &&
-          new Set(addedEntries.map(entry => entry?.id)).size === 2,
-          "parallel preview pins allocated the same id");
+          JSON.stringify(addedEntries.map(entry => entry?.id).sort()) === '["parallel-entry","parallel-entry-2"]',
+          "parallel preview pins lost the canonical slug or allocated the same id");
         await t.tools.waitUntil(() => catalogRow?.workspace.previewEntries?.length === 2, 5000);
         const concurrentList = cliEnvelope((await cli(["preview", "list"])).stdout);
         t.assertions.assert(Array.isArray(concurrentList?.data?.entries) && concurrentList.data.entries.length === 2,
@@ -110,6 +111,30 @@ defineSpecialty(
         const manifest = path.join(opened.workspaceRoot, ".genethub", "preview-entries.json");
         const original = readFileSync(manifest);
         try {
+          const extraPin = "over-the-limit.md";
+          writeFileSync(path.join(first, extraPin), "# A pin outside the limit");
+          const manifestOf = (entries: object[]) => JSON.stringify({ schema: "genet.preview-entries.v1", entries });
+          const full = Array.from({ length: 32 }, (_, i) => {
+            const entry = `pin-${i}.md`;
+            writeFileSync(path.join(first, entry), "# Confirmed pin");
+            return { id: `pin-${i}`, title: `Pin ${i}`, entry };
+          });
+          const nearSizeLimit = { id: "large", title: "Large", entry: "pin.md", padding: "" };
+          nearSizeLimit.padding = "x".repeat(64 * 1024 - Buffer.byteLength(manifestOf([nearSizeLimit])));
+          for (const entries of [full, [nearSizeLimit]]) {
+            const before = manifestOf(entries);
+            writeFileSync(manifest, before);
+            await t.tools.waitUntil(() => catalogRow?.workspace.previewEntries?.length === entries.length, 5000);
+            const overflow = await cli(["preview", "add", "--workspace", id, "--title", "Overflow", "--entry", extraPin]);
+            t.assertions.assert(overflow.code !== 0 && cliEnvelope(overflow.stdout)?.error?.code === "previewEntryError",
+              "preview add confirmed a pin the directory cannot display");
+            t.assertions.assert(readFileSync(manifest, "utf8") === before, "a refused preview pin changed the confirmed manifest");
+          }
+          const legacy = [...full, nearSizeLimit, { ...nearSizeLimit, id: "legacy" }];
+          writeFileSync(manifest, manifestOf(legacy));
+          const trimmed = await cli(["preview", "remove", "legacy", "--workspace", id]);
+          t.assertions.assert(trimmed.code === 0 && cliEnvelope(trimmed.stdout)?.data?.total === 33,
+            "an over-limit legacy manifest could no longer be repaired");
           writeFileSync(manifest, "{");
           const invalid = await cli(["preview", "list"]);
           t.assertions.assert(invalid.code !== 0 && cliEnvelope(invalid.stdout)?.error?.code === "previewEntryError",

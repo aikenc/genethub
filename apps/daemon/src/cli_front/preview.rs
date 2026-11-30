@@ -8,7 +8,10 @@ use std::path::Path;
 use genehub_proto::WorkspaceInfo;
 use serde_json::{json, Map, Value};
 
-use crate::workspace::{owning_project_dir, read_preview_manifest, PREVIEW_ENTRIES_FILE};
+use crate::workspace::{
+    owning_project_dir, read_preview_manifest, MAX_PREVIEW_ENTRIES, MAX_PREVIEW_ENTRIES_FILE_BYTES,
+    PREVIEW_ENTRIES_FILE,
+};
 
 use super::output::CliFailure;
 
@@ -57,14 +60,23 @@ fn edit_entries<T>(
     state.workspaces.projection.commit_confirmed(
         || {
             let mut entries = read_entries(path)?;
+            let previous_count = entries.len();
             let result = edit(&mut entries)?;
+            let count = entries.len();
+            let body =
+                json!({"schema": "genet.preview-entries.v1", "entries": entries}).to_string();
+            if count > previous_count
+                && (count > MAX_PREVIEW_ENTRIES
+                    || body.len() as u64 > MAX_PREVIEW_ENTRIES_FILE_BYTES)
+            {
+                return Err(business("入口清单已达上限，请先移除不再使用的入口"));
+            }
             let directory = path
                 .parent()
                 .ok_or_else(|| business("入口清单没有父目录"))?;
             std::fs::create_dir_all(directory)
                 .map_err(|error| business(format!("创建 .genethub 失败：{error}")))?;
-            let body = json!({"schema": "genet.preview-entries.v1", "entries": entries});
-            crate::config::save_private_confirmed(path, body.to_string().as_bytes())
+            crate::config::save_private_confirmed(path, body.as_bytes())
                 .map_err(|error| business(format!("写入入口清单失败：{error}")))?;
             Ok(result)
         },
@@ -197,16 +209,10 @@ pub(super) fn remove(info: &WorkspaceInfo, args: Value) -> Result<Value, CliFail
 }
 
 fn slug(value: &str) -> String {
-    let mut out = String::new();
-    let mut dash = false;
-    for character in value.chars() {
-        if character.is_ascii_alphanumeric() {
-            out.push(character.to_ascii_lowercase());
-            dash = false;
-        } else if !dash && !out.is_empty() {
-            out.push('-');
-            dash = true;
-        }
-    }
-    out.trim_matches('-').to_string()
+    value
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase()
 }

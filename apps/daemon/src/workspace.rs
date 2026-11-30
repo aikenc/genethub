@@ -2110,8 +2110,8 @@ fn workspace_priority(entry: &WorkspaceEntry) -> (bool, bool, &str) {
 }
 
 pub(crate) const PREVIEW_ENTRIES_FILE: &str = ".genethub/preview-entries.json";
-const MAX_PREVIEW_ENTRIES_FILE_BYTES: u64 = 64 * 1024;
-const MAX_PREVIEW_ENTRIES: usize = 32;
+pub(crate) const MAX_PREVIEW_ENTRIES_FILE_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_PREVIEW_ENTRIES: usize = 32;
 
 pub(crate) fn read_preview_manifest<T: serde::de::DeserializeOwned, E>(
     path: &Path,
