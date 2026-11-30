@@ -255,24 +255,12 @@ fn websocket_base(relay_url: &str) -> Result<String> {
         format!("wss://{trimmed}")
     };
     let mut parsed = crate::http::Url::parse(&address).context("reading the relay address")?;
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
+    if !crate::http::credential_base_allowed(&parsed) {
         return Err(anyhow!(
             "the relay address cannot contain credentials, a query, or a fragment"
         ));
     }
-    let loopback = parsed
-        .host_str()
-        .and_then(|host| {
-            host.trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .ok()
-        })
-        .is_some_and(|address| address.is_loopback());
+    let loopback = crate::http::has_literal_loopback_host(&parsed);
     let secure = match parsed.scheme() {
         "https" => {
             parsed.set_scheme("wss").expect("wss is a valid URL scheme");

@@ -149,23 +149,9 @@ pub fn validate_credential_url(value: &str) -> Result<()> {
 }
 
 fn credential_url_allowed(parsed: &crate::http::Url) -> bool {
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return false;
-    }
-    let loopback = parsed
-        .host_str()
-        .and_then(|host| {
-            host.trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .ok()
-        })
-        .is_some_and(|address| address.is_loopback());
-    parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback)
+    crate::http::credential_base_allowed(parsed)
+        && (parsed.scheme() == "https"
+            || parsed.scheme() == "http" && crate::http::has_literal_loopback_host(parsed))
 }
 
 fn credential_redirect_policy() -> crate::http::redirect::Policy {

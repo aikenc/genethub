@@ -5,7 +5,6 @@
 //! that does have a browser. Once approved it enrolls, which is what earns it
 //! an uplink address and a credential.
 
-use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -723,27 +722,15 @@ fn validate_channel_secret(secret: &str) -> Result<()> {
 }
 
 fn validate_control_url(url: &crate::http::Url) -> Result<()> {
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    if !crate::http::credential_base_allowed(url) {
         return Err(anyhow!(
             "Hub URLs cannot contain credentials, query parameters, or fragments"
         ));
     }
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("the Hub URL has no host"))?
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let loopback = host
-        .parse::<IpAddr>()
-        .ok()
-        .is_some_and(|address| address.is_loopback());
+    anyhow::ensure!(url.host_str().is_some(), "the Hub URL has no host");
     match url.scheme() {
         "https" => Ok(()),
-        "http" if loopback => Ok(()),
+        "http" if crate::http::has_literal_loopback_host(url) => Ok(()),
         "http" => Err(anyhow!(
             "remote Hub credentials require https; plaintext http is allowed only for a literal loopback IP"
         )),

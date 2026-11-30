@@ -6,7 +6,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -908,7 +907,7 @@ fn decode(bytes: &[u8]) -> Option<Frame> {
 /// capability; every other query stays fail-closed.
 pub(crate) fn validate_fabric_url(value: &str) -> Result<()> {
     let url = crate::http::Url::parse(value).context("parsing the Fabric endpoint URL")?;
-    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+    if crate::http::has_url_credentials(&url) || url.fragment().is_some() {
         anyhow::bail!("Fabric endpoint URLs cannot contain credentials or fragments");
     }
     let mut ticket = None;
@@ -929,18 +928,13 @@ pub(crate) fn validate_fabric_url(value: &str) -> Result<()> {
     if ticket.is_none() {
         anyhow::bail!("Fabric endpoint URL must contain exactly one bounded ticket");
     }
-    let host = url
-        .host_str()
-        .context("the Fabric endpoint URL has no host")?
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let loopback = host
-        .parse::<IpAddr>()
-        .ok()
-        .is_some_and(|address| address.is_loopback());
+    anyhow::ensure!(
+        url.host_str().is_some(),
+        "the Fabric endpoint URL has no host"
+    );
     match url.scheme() {
         "wss" => Ok(()),
-        "ws" if loopback => Ok(()),
+        "ws" if crate::http::has_literal_loopback_host(&url) => Ok(()),
         "ws" => anyhow::bail!(
             "remote Fabric admissions require wss; ws is allowed only for a literal loopback IP"
         ),
