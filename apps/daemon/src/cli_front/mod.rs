@@ -139,8 +139,27 @@ fn flow_output() -> Result<mpsc::UnboundedSender<CliRecord>, output::CliFailure>
 }
 
 async fn write_flow(sink: &mpsc::UnboundedSender<CliRecord>, line: String) -> bool {
+    confirm_flow(&mut queue_flow(sink, line)).await
+}
+
+fn queue_flow(
+    sink: &mpsc::UnboundedSender<CliRecord>,
+    line: String,
+) -> Option<tokio::sync::oneshot::Receiver<()>> {
     let (accepted, read) = tokio::sync::oneshot::channel();
-    sink.send(CliRecord::Frame { line, accepted }).is_ok() && read.await.is_ok()
+    sink.send(CliRecord::Frame { line, accepted })
+        .is_ok()
+        .then_some(read)
+}
+
+/// An interrupted wait keeps the outstanding acknowledgement in place.
+async fn confirm_flow(receipt: &mut Option<tokio::sync::oneshot::Receiver<()>>) -> bool {
+    let Some(waiting) = receipt.as_mut() else {
+        return false;
+    };
+    let accepted = waiting.await.is_ok();
+    *receipt = None;
+    accepted
 }
 
 pub fn emit_stdout(line: impl AsRef<str>) {

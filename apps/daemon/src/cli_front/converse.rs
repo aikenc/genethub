@@ -639,7 +639,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
                 }),
             );
         }
-        Some((frames, base, seq))
+        Some((frames, base, seq, super::flow_output()?))
     } else {
         if !run.prepare_only {
             opened(&session, None, run.session_id.is_some());
@@ -675,7 +675,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     )
     .await?;
 
-    let Some((mut frames, base, seq)) = live else {
+    let Some((mut frames, base, seq, sink)) = live else {
         return Ok(output::succeed(
             "session.result",
             json!({"sessionId": session.id, "messageId": run.message_id, "status": if run.message_id.is_some() { "accepted" } else { "running" }, "waited": false}),
@@ -687,8 +687,8 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
         &session.id,
         run.auto_approve,
         run.timeout,
-        base,
-        seq,
+        (base, seq),
+        &sink,
     )
     .await;
     Ok(report(&session.id, outcome))
@@ -831,15 +831,19 @@ async fn pump(
     session_id: &str,
     auto_approve: bool,
     timeout: Option<u64>,
-    mut revision: u64,
-    snapshot_revision: u64,
+    (mut revision, snapshot_revision): (u64, u64),
+    sink: &tokio::sync::mpsc::UnboundedSender<super::CliRecord>,
 ) -> Outcome {
     let mut interrupts = 0u8;
     let deadline =
         timeout.map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
+    let mut receipt = None;
     loop {
         let event = tokio::select! {
-            event = frames.next::<SessionEvent>() => event,
+            event = async {
+                super::confirm_flow(&mut receipt).await;
+                frames.next::<SessionEvent>().await
+            } => event,
             _ = wait_interrupt() => {
                 interrupts += 1;
                 // The session runs in the daemon, so quitting here would leave
@@ -864,9 +868,13 @@ async fn pump(
         if revision <= snapshot_revision {
             continue;
         }
-        output::succeed(
-            "session.event",
-            json!({"seq": revision, "sessionId": session_id, "event": event}),
+        receipt = super::queue_flow(
+            sink,
+            output::envelope(
+                "session.event",
+                json!({"seq": revision, "sessionId": session_id, "event": event}),
+            )
+            .to_string(),
         );
         match event {
             SessionEvent::TurnCompleted { turn_id, .. } => return Outcome::Completed { turn_id },
@@ -976,6 +984,27 @@ async fn wait_interrupt() {
 mod tests {
     use super::*;
     use genehub_proto::PermissionOption;
+
+    #[tokio::test]
+    async fn interrupting_output_admission_keeps_the_already_queued_event() {
+        let (sink, mut records) = tokio::sync::mpsc::unbounded_channel();
+        let mut receipt = super::super::queue_flow(&sink, "one event".into());
+
+        tokio::select! {
+            biased;
+            _ = super::super::confirm_flow(&mut receipt) => panic!("output was not acknowledged"),
+            _ = std::future::ready(()) => {},
+        }
+
+        let super::super::CliRecord::Frame { line, accepted } = records.try_recv().unwrap() else {
+            panic!("expected an acknowledged output record");
+        };
+        assert_eq!(line, "one event");
+        assert!(records.is_empty());
+        accepted.send(()).unwrap();
+        assert!(super::super::confirm_flow(&mut receipt).await);
+        assert!(receipt.is_none());
+    }
 
     fn words(input: &[&str]) -> Vec<String> {
         input.iter().map(|word| (*word).to_string()).collect()
