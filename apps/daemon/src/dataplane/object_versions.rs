@@ -186,13 +186,9 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
 
     fn put_in_commit(&mut self, key: K, sort: S, value: V, sources: &[&Projection]) {
         self.revision += 1;
-        if let Some((previous, old_sort, _)) = self
-            .latest
-            .insert(key.clone(), (self.revision, sort.clone(), value))
-        {
-            self.order.remove(&previous);
-            self.sorted.remove(&old_sort);
-        }
+        self.evict(&key);
+        self.latest
+            .insert(key.clone(), (self.revision, sort.clone(), value));
         self.sorted.insert(sort, key.clone());
         self.order.insert(self.revision, key.clone());
         self.publish(&key, sources);
