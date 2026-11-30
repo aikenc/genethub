@@ -815,12 +815,15 @@ def ownership_report(read_source):
              "indexed directory still has its own outer revision sampling and version assignment"),
             ("summary_objects().await?" in body(VIEWS_ROUTER, "read_directory")
              and re.search(
-                 r'self\s*\.projection\s*\.snapshot\("directory\.workspace-rows",\s*\|\|\s*async\s*\{\s*'
-                 r'let summary = self\s*\.observe_summary\(ReconcileSnapshot::Cached\)',
+                 r"let summary = self\s*\.observe_summary\(ReconcileSnapshot::Cached\)\s*"
+                 r'\.await\?\s*\.expect\("[^"]*"\);\s*'
+                 r"summary\s*\.directory\s*\.get_or_try_init\(",
                  workspace_rows,
              ) is not None
+             and "in &summary.workspaces" in workspace_rows
+             and not re.search(r"\.(snapshot|reconcile_snapshot)\(", workspace_rows)
              and ".reconcile_snapshot(SUMMARY_SCOPE," in body(WORKSPACE_REGISTRY, "observe_summary")
-             and ".get_or_try_init(" not in workspace_rows
+             and "Ok(WorkspaceSummary {" in body(WORKSPACE_REGISTRY, "observe_summary")
              and "observe_summary(ReconcileSnapshot::Refresh)" in body(WORKSPACE_REGISTRY, "confirmed_list"),
              "directory workspace rows must be derived from the confirmed workspace summary in its owning projection"),
             ("scope.activity_page(" in body(SESSION_MANAGER, "read_page")

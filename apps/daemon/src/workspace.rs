@@ -11,7 +11,7 @@ use genehub_proto::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::{OnceCell, RwLock};
 
 use crate::config::{
     AgentSpaceEntry, AgentSpaceReceipt, Config, WorkspaceEntry, WorkspaceFolderEntry,
@@ -103,6 +103,18 @@ pub struct Workspaces {
     terminations: Arc<std::sync::Mutex<Arc<HashMap<PathBuf, i64>>>>,
     pub(crate) projection: crate::dataplane::sync::Projection,
     pub(crate) views: crate::dataplane::workspace_views::WorkspaceViews,
+}
+
+// The encoding is derived from these immutable facts, so it shares their lifetime.
+struct WorkspaceSummary {
+    workspaces: Vec<WorkspaceInfo>,
+    directory: OnceCell<Arc<Snapshot>>,
+}
+
+impl PartialEq for WorkspaceSummary {
+    fn eq(&self, other: &Self) -> bool {
+        self.workspaces == other.workspaces
+    }
 }
 
 #[derive(Default)]
@@ -699,7 +711,7 @@ impl Workspaces {
     async fn observe_summary(
         &self,
         mode: ReconcileSnapshot,
-    ) -> Result<Option<Arc<Vec<WorkspaceInfo>>>> {
+    ) -> Result<Option<Arc<WorkspaceSummary>>> {
         self.projection
             .reconcile_snapshot(SUMMARY_SCOPE, mode, None::<&()>, None, |_| async {
                 let config = self.config.read().await;
@@ -710,21 +722,25 @@ impl Workspaces {
                     .collect();
                 drop(config);
                 workspaces.sort_by(|a, b| a.name.cmp(&b.name));
-                Ok(workspaces)
+                Ok(WorkspaceSummary {
+                    workspaces,
+                    directory: OnceCell::new(),
+                })
             })
             .await
     }
 
     /// Encode the directory rows once per confirmed workspace summary.
     pub(crate) async fn summary_objects(&self) -> Result<Arc<Snapshot>> {
-        self.projection
-            .snapshot("directory.workspace-rows", || async {
-                let summary = self
-                    .observe_summary(ReconcileSnapshot::Cached)
-                    .await?
-                    .expect("cached workspace observation loads missing workspaces");
+        let summary = self
+            .observe_summary(ReconcileSnapshot::Cached)
+            .await?
+            .expect("cached workspace observation loads missing workspaces");
+        summary
+            .directory
+            .get_or_try_init(|| async {
                 let mut snapshot = Snapshot::indexed(None);
-                for workspace in summary.iter() {
+                for workspace in &summary.workspaces {
                     let key = serde_json::to_string(&["workspace", &workspace.id])?;
                     let version = crate::dataplane::object_versions::object_version(workspace)?;
                     snapshot.put(
@@ -736,9 +752,10 @@ impl Workspaces {
                         version,
                     )?;
                 }
-                Ok(snapshot)
+                Ok(Arc::new(snapshot))
             })
             .await
+            .cloned()
     }
 
     pub(crate) async fn confirmed_list(&self) -> Result<Vec<WorkspaceInfo>> {
@@ -746,7 +763,7 @@ impl Workspaces {
             .observe_summary(ReconcileSnapshot::Refresh)
             .await?
             .expect("explicit workspace observation always reads");
-        Ok(summary.as_ref().clone())
+        Ok(summary.workspaces.clone())
     }
 
     /// Publish externally observed descriptors, markers, and preview entries
