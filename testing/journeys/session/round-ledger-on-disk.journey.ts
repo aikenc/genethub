@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { defineJourney } from "../../framework/public.ts";
@@ -7,8 +7,9 @@ defineJourney(
   {
     id: "journey.session.round-ledger-on-disk",
     title: "A completed round is recorded in the round ledger on disk",
-    oracle: "the built-in Agent's completed round and its trunk/batch LLM timing are available through the public session API",
-    catches: ["ledger only in memory", "built-in LLM round progress missing from process summaries"],
+    oracle: "the completed round and its trunk timing are available through the public session API, and a malformed legacy index row does not hide other confirmed trunks",
+    catches: ["ledger only in memory", "built-in LLM round progress missing from process summaries",
+      "a damaged legacy index line hides the body of a still-visible trunk"],
     tags: ["core", "session", "parity"],
     llm: { default: "mock" },
     expectedDurationMs: 25_000,
@@ -52,7 +53,7 @@ defineJourney(
       t.assertions.assert(!existsSync(indexFile), "new-format trunk unexpectedly wrote a separate summary index");
       const trunkFile = path.join(opened.workspaceRoot, ".genethub", "sessions", sessionId, "rounds", "r-000", "t-0000.jsonl");
       const trunkRaw = existsSync(trunkFile) ? readFileSync(trunkFile, "utf8") : "";
-      const header = trunkRaw.split("\n", 1)[0];
+      const header = trunkRaw.split("\n", 1)[0] ?? "";
       const trunkHeader = header ? JSON.parse(header) as { t?: string; round_id?: string } : null;
       t.assertions.assert(trunkHeader?.t === "header" && trunkHeader.round_id === roundId, "t-0000.jsonl summary header lacks its round_id");
       t.assertions.assert(trunkRaw.includes(`"round_id":"${roundId}"`), "t-0000.jsonl body rows lack round_id");
@@ -66,6 +67,17 @@ defineJourney(
       t.assertions.assert(batch?.llmRounds === 1, `built-in batch rounds: ${String(batch?.llmRounds)}`);
       t.assertions.assert(trunk?.startedAtMs != null && trunk?.durationMs != null, "built-in trunk timing is missing");
       t.assertions.assert(batch?.startedAtMs != null && batch?.durationMs != null, "built-in batch timing is missing");
+
+      // Model a legacy trunk with one unreadable index line next to a confirmed row.
+      writeFileSync(trunkFile, trunkRaw.slice(header.length + 1));
+      writeFileSync(indexFile, Buffer.concat([Buffer.from(JSON.stringify(trunk) + "\n"), Buffer.from([0xff, 0x0a])]));
+      const legacy = await opened.client.readScope<import("@genehub/proto").RoundLayer>("round.trunk.list",
+        { sessionId, roundId: roundId!, limit: 20 });
+      t.assertions.assert(legacy.trunks.some(row => row.index === trunk!.index), "the still-readable legacy trunk disappeared from the list");
+      const bodies = await opened.client.readScope<import("@genehub/proto").RoundTrunk[]>("round.trunk.read",
+        { sessionId, refs: [{ roundId: roundId!, trunkIndex: trunk!.index }] });
+      t.assertions.assert(bodies.length === 1 && bodies[0]?.batches[0]?.summary.llmRounds === 1,
+        "the still-visible legacy trunk lost its process body");
     } finally {
       opened.client.close();
       opened.daemon.stop();

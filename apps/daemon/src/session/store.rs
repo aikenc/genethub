@@ -680,6 +680,7 @@ fn open_history_file(path: &Path) -> Result<Option<File>> {
 #[derive(Clone, Copy)]
 enum HistoryRead {
     Legacy,
+    LegacyIndex,
     Recovery,
     Trunk(usize),
 }
@@ -701,6 +702,12 @@ fn history_rows<T: serde::de::DeserializeOwned>(
     reader.lines().enumerate().filter_map(move |(index, line)| {
         let line = match line {
             Ok(line) => line,
+            Err(error)
+                if matches!(mode, HistoryRead::LegacyIndex)
+                    && error.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                return None;
+            }
             Err(error) => return Some(Err(error.into())),
         };
         let blank = match mode {
@@ -721,7 +728,7 @@ fn history_rows<T: serde::de::DeserializeOwned>(
                         path.display()
                     )
                 })),
-                HistoryRead::Legacy => {
+                HistoryRead::Legacy | HistoryRead::LegacyIndex => {
                     tracing::warn!(
                         "skipping unreadable line {} of {}: {error}",
                         index + 1,
@@ -2264,7 +2271,7 @@ impl Store {
 
     fn trunk_index_entry(path: &Path, trunk: u32) -> Result<Option<TrunkIndexEntry>> {
         let mut entry = None;
-        for row in read_history_rows::<LegacyTrunkSummary>(path, HistoryRead::Legacy)?
+        for row in read_history_rows::<LegacyTrunkSummary>(path, HistoryRead::LegacyIndex)?
             .into_iter()
             .flatten()
         {
@@ -3937,24 +3944,12 @@ impl Store {
         let dir = self.round_dir(workspace_id, session_id, ord)?;
         let index_path = dir.join(TRUNK_INDEX_FILE);
         let mut summaries = BTreeMap::new();
-        for row in read_history_rows::<LegacyTrunkSummary>(&index_path, HistoryRead::Legacy)?
+        for row in read_history_rows::<LegacyTrunkSummary>(&index_path, HistoryRead::LegacyIndex)?
             .into_iter()
             .flatten()
         {
-            let summary = match row {
-                Ok((_, row)) => row.summary,
-                Err(error)
-                    if error.chain().any(|source| {
-                        source
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData)
-                    }) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            summaries.insert(summary.index, summary);
+            let (_, row) = row?;
+            summaries.insert(row.summary.index, row.summary);
         }
         let entries = crate::config::ignore_not_found(fs::read_dir(&dir))
             .with_context(|| format!("reading {}", dir.display()))?;
