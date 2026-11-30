@@ -1223,6 +1223,30 @@ describe("the version section", () => {
     expect(screen.getByTestId("check-update")).toBeEnabled();
   });
 
+  it("allows a new update check after the previous check finishes off screen", async () => {
+    const { client } = connected({
+      "update.check": () => ({
+        type: "update", data: { current: "0.1.17", latest: "0.1.17", newer: false },
+      }),
+    });
+    let rejectApp!: (error: Error) => void;
+    const pending = new Promise<never>((_, reject) => { rejectApp = reject; });
+    const realAct = client.act.bind(client);
+    const actions = vi.spyOn(client, "act").mockImplementation((name, args) =>
+      name === "update.check" && args === "app" ? pending : realAct(name, args));
+    render(<SettingsPanel host={desktopish("0.1.17")} />);
+
+    await userEvent.click(screen.getByTestId("check-update"));
+    expect(await screen.findByText("daemon 已经是最新的了。")).toBeTruthy();
+    act(() => useWorkbench.setState({ client: null }));
+    await act(async () => rejectApp(new Error("inactive machine update failed")));
+    act(() => useWorkbench.setState({ client }));
+
+    expect(useWorkbench.getState().notice).toBeNull();
+    expect(screen.getByTestId("check-update")).toBeEnabled();
+    actions.mockRestore();
+  });
+
   it("does not apply a signed guest update when the confirm is cancelled", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     const { calls } = connected({

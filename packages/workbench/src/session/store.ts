@@ -1278,19 +1278,18 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     }
     const cache = sourceScopeCache(client);
     if (updateCheck(client)?.pending) return;
-    const current = scopeReadFence(cache, updateCheckKey, client.identity?.daemonInstanceId, () => get().client === client);
+    const ownsCheck = scopeReadFence(cache, updateCheckKey, client.identity?.daemonInstanceId);
+    const current = () => get().client === client && ownsCheck();
+    if (!current()) return;
     set({ notice: null });
     updateScopeCell(cache, updateCheckKey, { pending: true });
-    const check = async (component: UpdateComponent) => {
-      const result = await client.act("update.check", component).catch(error => {
-        if (current()) reportError(set, error);
-      });
+    await Promise.all((["daemon", "app"] as const).map(async component => {
+      const result = await asked(set, () => client.act("update.check", component), current);
       if (result && current()) {
         updateScopeCell(cache, updateCheckKey, { ...updateCheck(client), pending: true, [component]: result });
       }
-    };
-    await Promise.all([check("daemon"), check("app")]);
-    if (current()) updateScopeCell(cache, updateCheckKey, { ...updateCheck(client), pending: false });
+    }));
+    if (ownsCheck()) updateScopeCell(cache, updateCheckKey, { ...updateCheck(client), pending: false });
   },
 
   async probeSpeechRuntime() {
