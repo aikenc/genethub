@@ -528,9 +528,10 @@ export class MachineSummaryDirectory {
   }
 
   private async restore(row: SourceRow, signal: AbortSignal): Promise<void> {
-    row.hydrated = true;
     const cached = await restoreScope(scopeCacheKey(this.owner, row.target), validRows);
-    if (cached && row.cache?.version === undefined && !signal.aborted && this.canPublish(row)) {
+    if (signal.aborted || !this.canPublish(row)) return;
+    row.hydrated = true;
+    if (cached && row.cache?.version === undefined) {
       seedScopeObjects(cacheOf(row), cached.objects);
       Object.assign(row, { cached: true, updatedAt: cached.updatedAt });
     }

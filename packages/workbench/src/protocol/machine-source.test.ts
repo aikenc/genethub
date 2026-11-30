@@ -126,6 +126,45 @@ describe("machine source identity", () => {
     }
   });
 
+  it("restores offline directory rows after a previous refresh retires", async () => {
+    const target: Target = {
+      id: "offline", deviceHandle: "offline", fingerprint: "FP-OFFLINE",
+      label: "Offline machine", kind: "remote", online: false,
+    };
+    const summary = {
+      id: "s_saved", workspaceId: "project", agentId: "genet",
+      createdAtMs: 1, updatedAtMs: 1, status: "idle", archived: false,
+    };
+    const saved = {
+      updatedAt: "2026-11-30T00:00:00.000Z",
+      objects: [[JSON.stringify(["session", "project", summary.id]), { summary, active: false }]],
+    };
+    let finish!: () => void;
+    const delayed = new Promise<typeof saved>(resolve => { finish = () => resolve(saved); });
+    const restore = vi.spyOn(await import("./scope-cache"), "restoreScope")
+      .mockReturnValueOnce(delayed).mockResolvedValue(saved);
+    const directory = new MachineSummaryDirectory({
+      targets: async () => [target],
+      openTarget: async () => { throw new Error("offline directory must not open a peer"); },
+    }, { cacheScope: async () => "owner" });
+    const retired = directory.refresh().catch(error => error);
+    try {
+      await vi.waitFor(() => expect(restore).toHaveBeenCalledOnce());
+      const latest = await directory.refresh();
+      expect(latest.sources[0]).toMatchObject({
+        state: "offline", cached: true, sessions: [summary],
+      });
+      finish();
+      expect(await retired).toMatchObject({ name: "AbortError" });
+      expect(directory.snapshot()).toBe(latest);
+    } finally {
+      finish();
+      await retired;
+      directory.close();
+      restore.mockRestore();
+    }
+  });
+
   it("cancels a project read while its directory source is still arriving", async () => {
     const readScope = vi.fn();
     const client = { readScope } as unknown as Client;
