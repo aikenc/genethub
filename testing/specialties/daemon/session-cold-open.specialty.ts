@@ -58,7 +58,7 @@ defineSpecialty({
   id: "specialty.daemon.cold-session-read-boundaries",
   title: "Cold lookup retains project identity, future-format refusal and deletion fences",
   oracle: "After persistent copies are written while stopped, a real restart selects the newest correctly owned native ID, ignores a newer foreign-project-key copy, retains the destination's own conversation, and refuses a future layout, deleted leftover and path traversal.",
-  catches: ["point lookup chooses a different project than the catalog", "a deleted directory resurrects", "an unsupported layout opens", "a session ID becomes a filesystem path"],
+  catches: ["point lookup chooses a different project than the catalog", "a deleted directory resurrects", "an unsupported layout opens", "a session ID becomes a filesystem path", "a warm session remains readable from a removed project"],
   tags: ["core", "session-read", "recovery-depth"], llm: { default: "none" },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   productInterfaces: ["workspace.open", "session.create", "session.get", "session.delete", "session.list"],
@@ -124,5 +124,22 @@ defineSpecialty({
     const catalog = await readAllSessions(o.client, null, true);
     t.assertions.assert(Array.isArray(catalog) && catalog.some(s => s.id === future && Boolean(s.unsupported)) && !catalog.some(s => s.id === deleted), "catalog lost future-format visibility or deletion fence");
     t.assertions.assert(Array.isArray(catalog) && catalog.find(row => row.id === target)?.workspaceId === opened.id && catalog.find(row => row.id === target)?.title === copy.title, "cold point lookup and catalog disagreed on copied conversation ownership");
+
+    // All reads above left this idle session in memory. Removing its project
+    // retires that binding for new reads even without stopping idle runners.
+    const detached = await act(o.client, "workspace.lifecycle", { operation: "remove", workspaceId: opened.id });
+    t.assertions.assert(detached.includes(opened.id), "the idle project's removal was not confirmed");
+    for (const scope of ["session.summary", "session.history", "session.drafts"] as const) {
+      let refused = false;
+      try { await o.client.readScope(scope, { sessionId: other }); }
+      catch (error) { refused = error instanceof ProtocolError_ && error.detail.code === "notFound"; }
+      t.assertions.assert(refused, `${scope} served a warm session from a removed project`);
+    }
+    const stillRegistered = await o.client.readScope("session.summary", { sessionId: foreign });
+    t.assertions.assert(stillRegistered?.workspaceId === o.workspaceId, "removal retired an unrelated session");
+    const reopened = await act(o.client, "workspace.open", { root: otherRoot });
+    const restored = await o.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: other });
+    t.assertions.assert(reopened?.id === opened.id && restored?.summary?.workspaceId === opened.id,
+      "reopening the project did not restore its original session");
   } finally { o.client.close(); o.daemon.stop(); await o.mock.stop(); }
 });

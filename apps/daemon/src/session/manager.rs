@@ -1542,14 +1542,14 @@ impl SessionManager {
         ));
         *live.turn_items.lock().await = unsaved;
         *live.active_round.lock().await = restored_round;
-        let mut sessions = self.sessions.write().await;
-        if let Some(existing) = sessions.get(session_id) {
-            let existing = existing.clone();
-            drop(sessions);
-            return self.check_live_binding(existing, bound).await;
-        }
-        sessions.insert(session_id.to_string(), live.clone());
-        Ok(live)
+        let admitted = self
+            .sessions
+            .write()
+            .await
+            .entry(session_id.to_string())
+            .or_insert(live)
+            .clone();
+        self.check_live_binding(admitted, bound).await
     }
 
     fn require_bound_workspace(&self, key: &CatalogSessionRef) -> Result<()> {
@@ -1564,12 +1564,11 @@ impl SessionManager {
         live: Arc<Live>,
         bound: Option<&CatalogSessionRef>,
     ) -> Result<Arc<Live>> {
-        if let Some(key) = bound {
-            self.require_bound_workspace(key)?;
-            if live.meta.lock().await.catalog_ref() != *key {
-                return Err(SessionMissing(key.id.clone()).into());
-            }
+        let owner = live.meta.lock().await.catalog_ref();
+        if let Some(key) = bound.filter(|key| *key != &owner) {
+            return Err(SessionMissing(key.id.clone()).into());
         }
+        self.require_bound_workspace(&owner)?;
         Ok(live)
     }
 
