@@ -635,8 +635,10 @@ async fn handle() {
         self.assertTrue(before[chain]["ok"], before[chain])
         mutations = (
             (gate.VIEWS_ROUTER, b"async fn session_pages(", b"async fn session_pages_legacy("),
-            (gate.SESSION_MANAGER, b"let resumed = read.decode(since).unwrap_or_default();",
-             b"let resumed = SourceTokens::new(machine).decode(since).ok();"),
+            (gate.SESSION_MANAGER, b"cursor: changes.cursor,",
+             b"cursor: read.encode(&changes.cursor),"),
+            (gate.SESSION_STORE, b"read.changes(since, async |since|",
+             b"legacy_change_page(since, async |since|"),
             (gate.OBJECT_STORE, b"match (source.filter(|_| !view.indexed), query_key)",
              b"if view.indexed { source.confirmed_read(|_| read()).await; }\n"
              b"            match (source.filter(|_| !view.indexed), query_key)"),

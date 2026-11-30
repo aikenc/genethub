@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex};
 
 use super::endpoint::{send_error, send_error_at, PeerServices, ServerStream};
+use super::object_versions::{continuation, ChangePage, ObjectRows};
 use super::sync_publication::prepare_frames;
 use crate::authz::StreamMethod;
 
@@ -66,6 +67,29 @@ impl SourceRead<'_> {
             fingerprint: &self.fingerprint,
             cursor,
         })
+    }
+
+    /// A foreign continuation restarts the view. A malformed local continuation
+    /// still fails, so callers cannot mistake a broken token for a valid cut.
+    pub(crate) async fn changes<K, V>(
+        &self,
+        since: Option<&str>,
+        select: impl AsyncFnOnce(Option<(&str, u64)>) -> Result<ChangePage<K, V>>,
+    ) -> Result<ChangePage<K, V>> {
+        let resumed = self.decode(since).unwrap_or_default();
+        let mut page = select(resumed.as_deref().map(continuation).transpose()?).await?;
+        page.cursor = self.encode(&page.cursor);
+        page.reset |= since.is_some() && resumed.is_none();
+        Ok(page)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_source(machine_id: &str) -> SourceRead<'_> {
+        SourceRead {
+            revision: 0,
+            machine_id,
+            fingerprint: "test-key".into(),
+        }
     }
 
     pub(crate) fn page(
@@ -615,8 +639,6 @@ impl Projection {
         S: Send + Sync + 'static,
         V: Send + Sync + 'static,
     {
-        use crate::dataplane::object_versions::ObjectRows;
-
         let rows = self.source_entry(name, || {
             std::sync::Mutex::new(ObjectRows::<K, S, V>::default())
         });

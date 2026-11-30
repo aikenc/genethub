@@ -654,7 +654,7 @@ def ownership_report(read_source):
     query_routes = {
         "read_directory": ("query_directory", "confirmed_window(", "read.directory("),
         "session_pages": ("read_page", "metadata_page(", "read.page("),
-        "session_changes": ("changes", "catalog_changes(", "read.encode("),
+        "session_changes": ("changes", "catalog_changes(read,", "cursor: changes.cursor,"),
     }
     catalog_query = re.sub(r"\s+", "", body(OBJECT_STORE, "query_source"))
     indexed_dispatch = re.sub(r"\s+", "", body(OBJECT_STORE, "handle"))
@@ -671,6 +671,18 @@ def ownership_report(read_source):
             and selection in handler and admission in handler,
             f"{route} still bypasses the confirmed catalog query or its shared result admission",
         ))
+    changed_page = body(SESSION_STORE, "catalog_changes")
+    token_admission = body(OBJECT_STORE, "changes")
+    routed_queries.append((
+        all(fragment in token_admission for fragment in (
+            "self.decode(since)", "select(resumed.as_deref().map(continuation).transpose()?).await?",
+            "self.encode(&page.cursor)", "page.reset |=",
+        )) and "read.changes(since, async |since|" in changed_page
+        and "rows.page(since, limit," in changed_page
+        and not re.search(r"read\.(?:decode|encode)\(", changes + changed_page),
+        "session changes must decode, admit, reset, and encode at one shared source boundary",
+    ))
+
     def ts_entry(path, name):
         match = re.search(
             rf"(?ms)^(?P<indent> *)(?:(?:export|private|async|function) )*{name}(?=\s*[<(]).*?^(?P=indent)\}}",

@@ -41,10 +41,8 @@ use sha2::{Digest, Sha256};
 
 use super::rounds::{self, RoundRecord};
 use crate::adapter::PersistHandle;
-use crate::dataplane::object_versions::{
-    continuation, ChangePage, ObjectRows, ObjectView, ObjectWindow,
-};
-use crate::dataplane::sync::{Projection, SessionPageAnchor, SessionPageScope};
+use crate::dataplane::object_versions::{ChangePage, ObjectRows, ObjectView, ObjectWindow};
+use crate::dataplane::sync::{Projection, SessionPageAnchor, SessionPageScope, SourceRead};
 use crate::locked_file::LockedFile;
 
 #[cfg(test)]
@@ -2811,17 +2809,20 @@ impl Store {
     /// writers appear once the background sweep has looked at them.
     pub(super) async fn catalog_changes(
         &self,
+        read: &SourceRead<'_>,
         workspaces: &HashSet<&str>,
         since: Option<&str>,
         limit: usize,
     ) -> Result<ChangePage<CatalogSessionRef, Arc<SessionMeta>>> {
-        let since = since.map(continuation).transpose()?;
-        let cache = self.confirmed_catalog(None).await?;
-        Ok(cache.objects.read(|rows| {
-            rows.page(since, limit, |key| {
-                workspaces.contains(key.workspace_id.as_str())
-            })
-        }))
+        read.changes(since, async |since| {
+            let cache = self.confirmed_catalog(None).await?;
+            Ok(cache.objects.read(|rows| {
+                rows.page(since, limit, |key| {
+                    workspaces.contains(key.workspace_id.as_str())
+                })
+            }))
+        })
+        .await
     }
 
     pub(super) fn confirmed_metadata(&self, key: &CatalogSessionRef) -> Option<Arc<SessionMeta>> {
@@ -6553,12 +6554,13 @@ mod project_home_tests {
             })
             .unwrap();
         let scope = ["w1"].into();
+        let read = SourceRead::test_source("root");
 
-        let first = store.catalog_changes(&scope, None, 2).await.unwrap();
+        let first = store.catalog_changes(&read, &scope, None, 2).await.unwrap();
         assert_eq!(first.changed.len(), 2);
         assert!(!first.complete && !first.reset);
         let rest = store
-            .catalog_changes(&scope, Some(&first.cursor), 2)
+            .catalog_changes(&read, &scope, Some(&first.cursor), 2)
             .await
             .unwrap();
         assert!(rest.complete);
@@ -6567,7 +6569,7 @@ mod project_home_tests {
         assert_eq!(all, ["s_a", "s_b", "s_c"], "pages cover the scope once");
 
         let quiet = store
-            .catalog_changes(&scope, Some(&rest.cursor), 50)
+            .catalog_changes(&read, &scope, Some(&rest.cursor), 50)
             .await
             .unwrap();
         assert!(quiet.changed.is_empty() && quiet.removed.is_empty());
@@ -6596,7 +6598,7 @@ mod project_home_tests {
         assert_eq!(source.revision(), activity.1 + 2);
         store.delete("w1", "s_a").unwrap();
         let next = store
-            .catalog_changes(&scope, Some(&quiet.cursor), 50)
+            .catalog_changes(&read, &scope, Some(&quiet.cursor), 50)
             .await
             .unwrap();
         assert_eq!(ids(&next), ["s_b", "s_c"]);
@@ -6609,14 +6611,20 @@ mod project_home_tests {
             }]
         );
 
+        let unrelated = SourceRead::test_source("other").encode("another-daemon:3");
         let foreign = store
-            .catalog_changes(&scope, Some("another-daemon:3"), 50)
+            .catalog_changes(&read, &scope, Some(&unrelated), 50)
             .await
             .unwrap();
         assert!(foreign.reset && foreign.removed.is_empty());
         let mut restarted = ids(&foreign);
         restarted.sort_unstable();
         assert_eq!(restarted, ["s_b", "s_c"]);
+        let malformed = read.encode("invalid");
+        assert!(store
+            .catalog_changes(&read, &scope, Some(&malformed), 50)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -6634,17 +6642,21 @@ mod project_home_tests {
         };
         let session = store.metadata_source(key.clone());
         let scopes = HashSet::from(["w1"]);
-        let initial = store.catalog_changes(&scopes, None, 10).await.unwrap();
+        let read = SourceRead::test_source("root");
+        let initial = store
+            .catalog_changes(&read, &scopes, None, 10)
+            .await
+            .unwrap();
         let directory = store.summary_source.subscribe();
         let before = store.summary_source.revision();
         let (revision, after) = store
             .summary_source
             .confirmed_read(|revision| {
-                let (store, scopes, initial, key, session) =
-                    (&store, &scopes, &initial, &key, &session);
+                let (store, read, scopes, initial, key, session) =
+                    (&store, &read, &scopes, &initial, &key, &session);
                 async move {
                     let page = store
-                        .catalog_changes(&scopes, Some(&initial.cursor), 10)
+                        .catalog_changes(read, scopes, Some(&initial.cursor), 10)
                         .await
                         .unwrap();
                     if revision == before {

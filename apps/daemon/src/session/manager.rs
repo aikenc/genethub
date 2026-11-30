@@ -1865,10 +1865,9 @@ impl SessionManager {
         limit: u32,
     ) -> Result<genehub_proto::SessionChangesResult> {
         let workspaces = workspace_ids.iter().map(String::as_str).collect();
-        let resumed = read.decode(since).unwrap_or_default();
         let changes = self
             .store
-            .catalog_changes(&workspaces, resumed.as_deref(), limit as usize)
+            .catalog_changes(read, &workspaces, since, limit as usize)
             .await?;
         let mut removed = changes.removed;
         let mut sessions = Vec::with_capacity(changes.changed.len());
@@ -1886,9 +1885,9 @@ impl SessionManager {
         Ok(genehub_proto::SessionChangesResult {
             sessions,
             removed,
-            cursor: read.encode(&changes.cursor),
+            cursor: changes.cursor,
             complete: changes.complete,
-            reset: changes.reset || since.is_some() && resumed.is_none(),
+            reset: changes.reset,
         })
     }
 
