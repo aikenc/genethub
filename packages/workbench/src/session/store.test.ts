@@ -2953,11 +2953,22 @@ describe("returning after a disconnection", () => {
     const { client, go } = reconnectable({ code: 1000, reason: "channel receive queue exceeded" });
     await useWorkbench.getState().attach(client);
 
-    go("reconnecting");
-    expect(useWorkbench.getState().notice).toContain("正在重连");
-
-    go("ready");
-    expect(useWorkbench.getState().notice).toBeNull();
+    const observed: Array<{ connection: string; notice: string | null }> = [];
+    const stop = useWorkbench.subscribe(state => {
+      observed.push({ connection: state.connection, notice: state.notice });
+    });
+    try {
+      go("reconnecting");
+      go("ready");
+      expect(observed).toContainEqual({ connection: "ready", notice: null });
+      expect(observed).toContainEqual({ connection: "reconnecting", notice: expect.stringContaining("正在重连") });
+      for (const { connection, notice } of observed) {
+        if (connection === "ready") expect(notice).toBeNull();
+        if (connection === "reconnecting") expect(notice).toEqual(expect.stringContaining("正在重连"));
+      }
+    } finally {
+      stop();
+    }
   });
 
   it("publishes the revoked connection and cleared selection together", async () => {

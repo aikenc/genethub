@@ -470,21 +470,15 @@ const recoveryNotices = new WeakMap<Setter, string>();
  * anything else. `ConnectionOutcomeUnknownError` covers requests in flight;
  * the Hello path rejects with a plain Error carrying the same prefix.
  */
-function connectionLossMessage(error: unknown): string | null {
-  const message = error instanceof Error ? error.message : String(error);
-  return error instanceof ConnectionOutcomeUnknownError ||
-    message.startsWith("the connection was lost")
-    ? message
-    : null;
-}
-
 /**
  * Surfaces a failure and remembers it when it is a dropped connection
  * speaking, so the banner can be withdrawn when the connection returns.
  */
 function reportError(set: Setter, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
-  if (connectionLossMessage(error)) recoveryNotices.set(set, message);
+  if (error instanceof ConnectionOutcomeUnknownError || message.startsWith("the connection was lost")) {
+    recoveryNotices.set(set, message);
+  }
   set({ notice: message });
 }
 
@@ -576,37 +570,22 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     let wasReady = false;
     attachedListeners.push(client.onStateChange((connection) => {
       if (get().client !== client) return;
-      // A connection that was refused knows why — wrong credential, revoked
-      // device, protocol mismatch — and none of those are fixed by waiting. Say
-      // it, instead of leaving a spinner and a guess about ports.
       const failure = connection === "closed" ? client.failure : null;
-      const patch = failure ? { connection, notice: failure.message } : { connection };
+      const closed = connection === "reconnecting" ? client.lastCloseReason : null;
+      const reconnecting = closed?.reason ? `连接被断开（${closed.code ?? "?"} ${closed.reason}），正在重连` : undefined;
+      if (reconnecting) recoveryNotices.set(set, reconnecting);
+      // Only withdraw the notice produced by this connection's previous loss.
+      const ready = connection === "ready";
+      const stale = ready ? recoveryNotices.get(set) : undefined;
+      if (ready) recoveryNotices.delete(set);
+      const notice = get().notice;
+      const patch = { connection, notice: failure?.message ?? reconnecting ?? (notice === stale ? null : notice) };
       if (failure && accessDenied(failure)) revoke(patch);
       else set(patch);
-      // A reconnect on its own is routine and worth no words. One the far side
-      // explained is not: that sentence is the only account anyone will ever
-      // get of why the work in flight was lost.
-      if (connection === "reconnecting") {
-        const closed = client.lastCloseReason;
-        if (closed?.reason) {
-          const notice = `连接被断开（${closed.code ?? "?"} ${closed.reason}），正在重连`;
-          recoveryNotices.set(set, notice);
-          set({ notice });
-        }
-      }
-      // Once the socket is back, a banner still saying "正在重连" is no longer
-      // a report of anything — it is the reason someone writes in to say the
-      // app is stuck reconnecting when it reconnected a minute ago. The same
-      // goes for a request the drop took down: the timeline has since said
-      // what became of it. Only these lines' own sentences are withdrawn;
-      // anything said since stands.
-      if (connection === "ready") {
+      if (ready && get().client === client) {
         // The Agent view supplies the initial inventory.
         if (wasReady) void get().refreshAgents();
         wasReady = true;
-        const stale = recoveryNotices.get(set);
-        recoveryNotices.delete(set);
-        if (stale) set(state => state.notice === stale ? { notice: null } : {});
       }
     }));
     attachedListeners.push(client.watchScope("settings").subscribe(() => {
