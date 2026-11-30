@@ -134,22 +134,24 @@ impl SessionManager {
         let live = self.live(session_id).await?;
         let _interaction = live.interaction_lock.lock().await;
         let _admission = live.inbox_lock.lock().await;
-        let mut meta = live.meta.lock().await;
-        let mut next = meta.clone();
-        let mut changed = false;
-        for entry in &mut next.inbox.entries {
-            if entry.source == "workflow"
-                && entry.task_run_id.as_deref() == Some(run_id)
-                && entry.state != "handled"
-            {
-                entry.state = "handled".into();
-                changed = true;
-            }
-        }
-        if changed {
-            live.commit_meta(&mut meta, next)?;
-        }
-        Ok(())
+        live.edit_user_meta(
+            || None,
+            |_, _, next| {
+                let mut changed = false;
+                for entry in &mut next.inbox.entries {
+                    if entry.source == "workflow"
+                        && entry.task_run_id.as_deref() == Some(run_id)
+                        && entry.state != "handled"
+                    {
+                        entry.state = "handled".into();
+                        changed = true;
+                    }
+                }
+                Ok(changed)
+            },
+        )
+        .await
+        .map(drop)
     }
     /// The ACK covers the original chat item and its delivery obligation.
     #[allow(clippy::too_many_arguments)]
@@ -223,34 +225,26 @@ impl SessionManager {
                     return Ok(());
                 }
             } else {
-                let (_, mut next) = meta.editing(&live.store);
-                if conversational(source) {
-                    retire_failed_human_inputs(&mut next.inbox);
-                }
-                if next.inbox.entries.len() >= MAX_RECEIPTS
-                    || next
-                        .inbox
-                        .entries
-                        .iter()
-                        .filter(|entry| entry.state != "handled")
-                        .count()
-                        >= MAX_PENDING_INPUTS
-                {
-                    bail!(
-                        "the session input ledger or pending queue is full; resolve pending inputs before sending more"
-                    );
-                }
-                next.inbox.entries.push(InboxEntry {
-                    message_id: message_id.clone(),
-                    received_at_ms: now_ms(),
-                    digest,
-                    source: source.into(),
-                    task_run_id,
-                    state: "receiving".into(),
-                    turn_id: None,
-                });
-                next.format = SESSION_FORMAT;
-                live.commit_meta(&mut meta, next)?;
+                live.edit_locked_meta(&mut meta, |_, _, next| {
+                    if conversational(source) {
+                        retire_failed_human_inputs(&mut next.inbox);
+                    }
+                    if next.inbox.entries.len() >= MAX_RECEIPTS
+                        || next.inbox.entries.iter().filter(|entry| entry.state != "handled").count() >= MAX_PENDING_INPUTS
+                    {
+                        bail!("the session input ledger or pending queue is full; resolve pending inputs before sending more");
+                    }
+                    next.inbox.entries.push(InboxEntry {
+                        message_id: message_id.clone(),
+                        received_at_ms: now_ms(),
+                        digest,
+                        source: source.into(),
+                        task_run_id,
+                        state: "receiving".into(),
+                        turn_id: None,
+                    });
+                    Ok(((), true))
+                })?;
             }
         }
         let item = TimelineItem::UserMessage {
@@ -753,10 +747,10 @@ impl Live {
             return Ok(());
         }
         let chat = self.store.load_chat(&meta.workspace_id, &meta.id)?;
-        let (_, mut next) = meta.editing(&self.store);
-        let mut changed = recover_reserved(&mut next.inbox, &chat)?;
+        let mut inbox = meta.inbox.clone();
+        let mut changed = recover_reserved(&mut inbox, &chat)?;
         if restarting {
-            for entry in &mut next.inbox.entries {
+            for entry in &mut inbox.entries {
                 if entry.state == "sent" && chat.items.iter().any(|item| matches!(
                     item, TimelineItem::TurnSummary { stats, .. }
                         if entry.turn_id.as_ref() == Some(&stats.turn_id) && stats.outcome == TurnOutcome::Completed
@@ -766,10 +760,14 @@ impl Live {
                 }
             }
         }
-        if changed {
-            self.commit_meta(&mut meta, next)?;
+        if !changed {
+            return Ok(());
         }
-        Ok(())
+        self.edit_locked_meta(&mut meta, |_, _, next| {
+            next.inbox = inbox;
+            Ok(((), true))
+        })
+        .map(drop)
     }
 
     pub(super) async fn mark_inputs(
@@ -800,13 +798,12 @@ impl Live {
 
 /// An explicit user stop/close blocks queued delivery until new user input.
 pub(super) async fn pause_delivery(live: &Live) -> Result<()> {
-    let mut meta = live.meta.lock().await;
-    if meta.inbox.paused {
-        return Ok(());
-    }
-    let mut next = meta.clone();
-    next.inbox.paused = true;
-    live.commit_meta(&mut meta, next)
+    live.edit_user_meta(
+        || None,
+        |_, _, next| Ok(!std::mem::replace(&mut next.inbox.paused, true)),
+    )
+    .await
+    .map(drop)
 }
 
 pub(super) async fn settle_inputs(

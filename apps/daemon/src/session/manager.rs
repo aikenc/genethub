@@ -192,11 +192,10 @@ impl LiveMeta {
     }
 
     /// Preserve live execution fields while preparing an edit to durable user facts.
-    fn editing(&self, store: &Store) -> (Arc<SessionMeta>, SessionMeta) {
-        let published = self.confirmed(store);
+    fn editing(&self, published: &Arc<SessionMeta>) -> SessionMeta {
         let candidate = self.staged.as_ref().unwrap_or(&self.installed);
         let mut next = (**candidate).clone();
-        if !Arc::ptr_eq(&published, candidate) {
+        if !Arc::ptr_eq(published, candidate) {
             next.title.clone_from(&published.title);
             next.title_locked = published.title_locked;
             next.archived = published.archived;
@@ -204,7 +203,7 @@ impl LiveMeta {
             next.description.clone_from(&published.description);
             next.drafts.clone_from(&published.drafts);
         }
-        (published, next)
+        next
     }
 }
 
@@ -2976,9 +2975,9 @@ impl SessionManager {
         {
             // Pin the selected default unless a seed requires the original binding.
             let mut shared = live.meta.lock().await;
+            let pin = !self.has_pending_migration_seed(&shared)?;
             live.edit_locked_meta(&mut shared, |_, _, next| {
-                let pinned =
-                    !self.has_pending_migration_seed(next)? && pin_default_model(next, &offered);
+                let pinned = pin && pin_default_model(next, &offered);
                 let normalized =
                     !adapter.owns_runtime_selection() && normalize_runtime_selection(next, &offered);
                 if normalized {
@@ -4626,16 +4625,6 @@ fn draft_title(drafts: &[SessionDraft]) -> Option<String> {
 }
 
 impl Live {
-    fn commit_meta(&self, published: &mut LiveMeta, next: SessionMeta) -> Result<()> {
-        self.store
-            .save_live_meta_confirmed(next, &self.projection, |confirmed| {
-                *published = LiveMeta {
-                    installed: confirmed,
-                    staged: None,
-                };
-            })
-    }
-
     fn checkpoint_meta(&self, current: &mut LiveMeta) -> Result<()> {
         self.edit_locked_meta(current, |_, _, _| Ok(((), true)))
             .map(drop)
@@ -4675,10 +4664,12 @@ impl Live {
         edit: impl FnOnce(&mut SessionMeta) -> T,
     ) -> Result<T> {
         let mut current = self.meta.lock().await;
+        let generation = match seed {
+            Some(seed) => Some(self.store.stage_context_seed(&current, seed)?),
+            None => current.context_seed_generation,
+        };
         self.edit_locked_meta(&mut current, |_, _, next| {
-            if let Some(seed) = seed {
-                self.store.stage_context_seed(next, seed)?;
-            }
+            next.context_seed_generation = generation;
             Ok((edit(next), true))
         })
         .map(|(_, result)| result)
@@ -4706,12 +4697,21 @@ impl Live {
         current: &mut LiveMeta,
         edit: impl FnOnce(&SessionMeta, &SessionMeta, &mut SessionMeta) -> Result<(T, bool)>,
     ) -> Result<(Arc<SessionMeta>, T)> {
-        let (known, mut next) = current.editing(&self.store);
+        let mut authority = self.store.edit_metadata()?;
+        let known = authority
+            .confirmed(&current.installed.catalog_ref())
+            .unwrap_or_else(|| current.installed.clone());
+        let mut next = current.editing(&known);
         let (value, changed) = edit(&known, current, &mut next)?;
         if !changed {
             return Ok((known, value));
         }
-        self.commit_meta(current, next)?;
+        authority.save_live_meta_confirmed(next, &self.projection, |installed| {
+            *current = LiveMeta {
+                installed,
+                staged: None,
+            };
+        })?;
         Ok((current.installed.clone(), value))
     }
 
@@ -7821,13 +7821,12 @@ mod tests {
 
         let mut proposal = before;
         proposal.routing_tags = vec!["fast".into()];
-        {
-            let mut latest = live.meta.lock().await;
-            let mut edited = latest.clone();
+        live.edit_meta(|edited| {
             edited.title = Some("title edited while choosing an Agent".into());
             edited.mode_id = Some("read-only".into());
-            live.commit_meta(&mut latest, edited).unwrap();
-        }
+        })
+        .await
+        .unwrap();
         let summary = live
             .commit_agent_binding(proposal.clone(), SessionStatus::Idle, None, None)
             .await
@@ -8221,6 +8220,36 @@ mod tests {
         let confirmed = sessions.store.load_meta("w1", "s1").unwrap();
         assert_eq!(confirmed.drafts, saved.drafts);
         assert!(confirmed.archived);
+    }
+
+    #[tokio::test]
+    async fn metadata_edits_hold_the_store_admission_through_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let original = meta();
+        store.save_meta(&original).unwrap();
+        let live = Live::new(original.clone(), store.clone());
+        live.edit_user_meta(
+            || None,
+            |known, _, next| {
+                assert_eq!(known.title, original.title);
+                std::thread::scope(|scope| {
+                    assert!(!scope
+                        .spawn(|| store.metadata_admission_available())
+                        .join()
+                        .unwrap());
+                });
+                next.title = Some("confirmed".into());
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(store.metadata_admission_available());
+        assert_eq!(
+            store.load_meta("w1", "s1").unwrap().title.as_deref(),
+            Some("confirmed")
+        );
     }
 
     #[tokio::test]

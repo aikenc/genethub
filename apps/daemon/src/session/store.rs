@@ -1454,6 +1454,34 @@ fn select_metadata_page(
     scope.page(visible, limit, None, |meta| meta.catalog_position())
 }
 
+/// Hold the same metadata authority through candidate preparation and publication.
+pub(super) struct MetadataEdit<'a> {
+    store: &'a Store,
+    catalog: std::sync::MutexGuard<'a, PageCatalog>,
+}
+
+impl MetadataEdit<'_> {
+    pub(super) fn confirmed(&self, key: &CatalogSessionRef) -> Option<Arc<SessionMeta>> {
+        self.catalog.objects.get(key)
+    }
+
+    /// Commit metadata to the catalog and its live-session projection together.
+    pub(super) fn save_live_meta_confirmed(
+        &mut self,
+        meta: SessionMeta,
+        source: &Projection,
+        install_live: impl FnOnce(Arc<SessionMeta>),
+    ) -> Result<()> {
+        self.store.commit_metadata(
+            meta,
+            None,
+            Some(source),
+            Some(&mut self.catalog),
+            install_live,
+        )
+    }
+}
+
 impl PageCatalog {
     fn new(source: &crate::dataplane::sync::Projection) -> Self {
         Self {
@@ -2394,17 +2422,14 @@ impl Store {
     /// says what wrote it" cannot be forgotten at one of the dozen places a
     /// session is touched.
     pub fn save_meta(&self, meta: &SessionMeta) -> Result<()> {
-        self.commit_metadata(meta.clone(), None, None, |_| {})
+        self.commit_metadata(meta.clone(), None, None, None, |_| {})
     }
 
-    /// Commit metadata to the catalog and its live-session projection together.
-    pub(super) fn save_live_meta_confirmed(
-        &self,
-        meta: SessionMeta,
-        source: &Projection,
-        install_live: impl FnOnce(Arc<SessionMeta>),
-    ) -> Result<()> {
-        self.commit_metadata(meta, None, Some(source), install_live)
+    pub(super) fn edit_metadata(&self) -> Result<MetadataEdit<'_>> {
+        Ok(MetadataEdit {
+            store: self,
+            catalog: self.catalog()?,
+        })
     }
 
     fn commit_metadata(
@@ -2412,6 +2437,7 @@ impl Store {
         mut candidate: SessionMeta,
         expected: Option<&SessionMeta>,
         additional_source: Option<&Projection>,
+        authority: Option<&mut PageCatalog>,
         install_additional: impl FnOnce(Arc<SessionMeta>),
     ) -> Result<()> {
         candidate.format = SESSION_FORMAT;
@@ -2421,7 +2447,14 @@ impl Store {
         let mut value = serde_json::to_value(meta)?;
         value["projectKey"] = Value::String(workspace.project_key.clone());
         let body = serde_json::to_vec_pretty(&value)?;
-        let mut cache = self.catalog()?;
+        let mut acquired;
+        let cache = match authority {
+            Some(cache) => cache,
+            None => {
+                acquired = self.catalog()?;
+                &mut *acquired
+            }
+        };
         self.ensure_not_deleted(&meta.workspace_id, &meta.id)?;
         // Hold registration through publication of the installed record.
         let mut registration = None;
@@ -2568,25 +2601,27 @@ impl Store {
     /// selects the new bytes; a stopped or rejected commit cannot change the seed.
     pub(super) fn stage_context_seed(
         &self,
-        next: &mut SessionMeta,
+        current: &SessionMeta,
         mut seed: ContextSeed,
-    ) -> Result<()> {
-        seed.generation = Some(
-            next.context_seed_generation
-                .unwrap_or(0)
-                .checked_add(1)
-                .context("context seed generation exhausted")?,
-        );
-        let path =
-            self.writable_session_file(&next.workspace_id, &next.id, seed_file(seed.generation))?;
-        let saved = self.load_meta(&next.workspace_id, &next.id)?;
+    ) -> Result<u64> {
+        let generation = current
+            .context_seed_generation
+            .unwrap_or(0)
+            .checked_add(1)
+            .context("context seed generation exhausted")?;
+        seed.generation = Some(generation);
+        let path = self.writable_session_file(
+            &current.workspace_id,
+            &current.id,
+            seed_file(seed.generation),
+        )?;
+        let saved = self.load_meta(&current.workspace_id, &current.id)?;
         anyhow::ensure!(
-            saved.context_seed_generation == next.context_seed_generation,
+            saved.context_seed_generation == current.context_seed_generation,
             "confirmed context seed changed; reload the Session"
         );
         Self::write_seed(&path, &seed)?;
-        next.context_seed_generation = seed.generation;
-        Ok(())
+        Ok(generation)
     }
 
     pub(super) fn save_seed(&self, owner: &CatalogSessionRef, seed: &ContextSeed) -> Result<()> {
@@ -4433,7 +4468,7 @@ impl Store {
                 title: Some(title),
                 ..meta.clone()
             };
-            self.commit_metadata(next.clone(), Some(meta), None, |_| {})?;
+            self.commit_metadata(next.clone(), Some(meta), None, None, |_| {})?;
             Ok(Some(next))
         })();
         repair.unwrap_or_else(|error| {
@@ -4479,6 +4514,12 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod project_home_tests {
     use super::*;
+
+    impl Store {
+        pub(in crate::session) fn metadata_admission_available(&self) -> bool {
+            self.page_catalog.try_lock().is_ok()
+        }
+    }
 
     #[test]
     fn the_trunk_row_codec_preserves_the_existing_flat_disk_fields() {
@@ -5720,7 +5761,7 @@ mod project_home_tests {
             .join("meta.json");
         let before = store.summary_source.revision();
         store
-            .commit_metadata(candidate, None, None, |installed| {
+            .commit_metadata(candidate, None, None, None, |installed| {
                 assert!(path.is_file());
                 assert_eq!(installed.catalog_ref(), key);
                 assert_eq!(store.summary_source.revision(), before);

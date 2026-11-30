@@ -592,8 +592,11 @@ def metadata_installed_by_commit(writer, typed=False):
 def confirmed_metadata_editor(user_edit, locked_edit):
     return (
         "self.edit_locked_meta(" in user_edit
-        and "current.editing(&self.store)" in locked_edit
-        and "self.commit_meta(current, next)" in locked_edit
+        and re.search(
+            r"let mut (\w+) = self\.store\.edit_metadata\(\)\?;.*?\1\s*\.confirmed\("
+            r".*?current\.editing\(&known\).*?\1\.save_live_meta_confirmed\(",
+            locked_edit, re.S,
+        ) is not None
     )
 
 
@@ -618,7 +621,6 @@ def ownership_report(read_source):
     locked_edit = body(SESSION_MANAGER, "edit_locked_meta")
     startup = body(SESSION_MANAGER, "ensure_started_with_permission")
     runtime_edit = body(SESSION_MANAGER, "confirm_runtime")
-    live_commit = body(SESSION_MANAGER, "commit_meta")
     details = body(SESSION_MANAGER, "metadata_summary")
     selected_metadata = body(SESSION_MANAGER, "session_metadata")
     detail_delegates = re.search(
@@ -636,15 +638,16 @@ def ownership_report(read_source):
     save_entry = body(SESSION_STORE, "save_meta")
     checked_entry = body(SESSION_STORE, "save_meta_checked")
     live_writer = body(SESSION_STORE, "save_live_meta_confirmed")
-    typed_metadata = "self.commit_metadata(" in save_entry
+    typed_metadata = ".commit_metadata(" in save_entry
     if typed_metadata:
         writer = body(SESSION_STORE, "commit_metadata")
         durable_entry = re.fullmatch(
-            r"\s*self\.commit_metadata\(meta\.clone\(\),\s*None,\s*None,\s*\|_\|\s*\{\}\)\s*",
+            r"\s*self\.commit_metadata\(meta\.clone\(\),\s*None,\s*None,\s*None,\s*\|_\|\s*\{\}\)\s*",
             save_entry,
         )
         live_delegates = re.fullmatch(
-            r"\s*self\.commit_metadata\(meta,\s*None,\s*Some\(source\),\s*install_live\)\s*",
+            r"\s*self\.store\.commit_metadata\(\s*meta,\s*None,\s*Some\(source\),"
+            r"\s*Some\(&mut self\.catalog\),\s*install_live,?\s*\)\s*",
             live_writer,
         ) and re.search(
             r"let summary = &self\.summary_source;\s*"
@@ -868,8 +871,7 @@ def ownership_report(read_source):
         ],
         "session-metadata": [
             ('"session.updateMeta"' in registry
-             and ("commit_meta(" in action or (
-                 ".edit_user_meta(" in action and confirmed_metadata_editor(user_edit, locked_edit)))
+             and ".edit_user_meta(" in action and confirmed_metadata_editor(user_edit, locked_edit)
              and ".projection.commit(" not in action + user_edit + locked_edit,
              "registered metadata action still has a separate projection publisher or lacks the shared commit"),
             ("self.edit_user_meta(" in runtime_edit and "self.meta.lock(" not in runtime_edit
@@ -881,7 +883,7 @@ def ownership_report(read_source):
             (durable_entry and metadata_installed_by_commit(writer, typed_metadata)
              and not re.search(r"\.objects\.put(?:_in_commit)?\(|summary_source\.invalidate\(", metadata_delegation),
              "metadata file writer must exit the independent directory commit and publish path"),
-            (live_delegates and "save_live_meta_confirmed(" in live_commit,
+            (live_delegates and "save_live_meta_confirmed(" in locked_edit,
              "live metadata and directory metadata must enter one multi-projection confirmation"),
             (ordered_source_commit(commit_many, body(OBJECT_STORE, "commit_sources"))
              and re.search(r"self\.0\s*\.commit\s*\.lock\(\)", body(OBJECT_STORE, "lock_commit")) is not None,

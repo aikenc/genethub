@@ -582,18 +582,22 @@ async fn edit_drafts() {
 }
 async fn update_meta() { live.edit_user_meta(change); }
 async fn edit_user_meta() { self.edit_locked_meta(change); }
-fn edit_locked_meta() { current.editing(&self.store); self.commit_meta(current, next)?; }
+fn edit_locked_meta() {
+    let mut authority = self.store.edit_metadata()?;
+    let known = authority.confirmed(key);
+    current.editing(&known);
+    authority.save_live_meta_confirmed(next)?;
+}
 async fn ensure_started_with_permission() { live.edit_locked_meta(startup); }
 async fn confirm_runtime() { self.edit_user_meta(confirmation); }
-fn commit_meta() { self.store.save_live_meta_confirmed(); }
 async fn metadata_summary() { store.confirmed_metadata(); }
 async fn changes() { self.project_meta(&record).await; }
 """
-        for writer in (b"self.commit_meta(current, next)?;", b"shadow.store(next);"):
+        for writer in (b"authority.save_live_meta_confirmed(next)?;", b"shadow.store(next);"):
             with self.subTest(writer=writer):
-                candidate = manager.replace(b"self.commit_meta(current, next)?;", writer)
+                candidate = manager.replace(b"authority.save_live_meta_confirmed(next)?;", writer)
                 report = self.audit(**{gate.SESSION_MANAGER: candidate})
-                confirmed = writer.startswith(b"self.commit_meta")
+                confirmed = writer.startswith(b"authority.")
                 self.assertEqual(report["session-metadata"]["ok"], confirmed)
                 self.assertEqual(report["draft-keyed-commit"]["ok"], confirmed)
         direct_runtime = manager.replace(b"self.edit_user_meta(confirmation);",
@@ -601,6 +605,8 @@ async fn changes() { self.project_meta(&record).await; }
         self.assertFalse(self.audit(**{gate.SESSION_MANAGER: direct_runtime})["session-metadata"]["ok"])
         direct_startup = manager.replace(b"live.edit_locked_meta(startup);", b"live.commit_meta(startup);")
         self.assertFalse(self.audit(**{gate.SESSION_MANAGER: direct_startup})["session-metadata"]["ok"])
+        uncoupled_read = manager.replace(b"authority.confirmed(key)", b"self.store.confirmed_metadata(key)")
+        self.assertFalse(self.audit(**{gate.SESSION_MANAGER: uncoupled_read})["session-metadata"]["ok"])
 
     def audit(self, **edits):
         sources = {
@@ -624,12 +630,16 @@ async fn session_read() {
         live.commit_meta(&mut current, next)
     }
     async fn update_meta() {
-        live.commit_meta()?;
+        live.edit_user_meta(change)?;
     }
     async fn confirm_runtime() { self.edit_user_meta(confirmation); }
     async fn ensure_started_with_permission() { live.edit_locked_meta(startup); }
-    fn commit_meta() {
-        store.save_live_meta_confirmed();
+    async fn edit_user_meta() { self.edit_locked_meta(change); }
+    fn edit_locked_meta() {
+        let mut authority = self.store.edit_metadata()?;
+        let known = authority.confirmed(key);
+        current.editing(&known);
+        authority.save_live_meta_confirmed(next)?;
     }
     async fn metadata_summary() {
         store.confirmed_metadata();
@@ -795,10 +805,10 @@ async fn handle() {
     def test_typed_metadata_wiring_preserves_both_confirmed_consumers(self):
         store = b"""
 fn save_meta() {
-    self.commit_metadata(meta.clone(), None, None, |_| {})
+    self.commit_metadata(meta.clone(), None, None, None, |_| {})
 }
 fn save_live_meta_confirmed() {
-    self.commit_metadata(meta, None, Some(source), install_live)
+    self.store.commit_metadata(meta, None, Some(source), Some(&mut self.catalog), install_live)
 }
 fn commit_metadata() {
     let summary = &self.summary_source;
@@ -827,12 +837,13 @@ fn apply_home() {
         variants = (
             (store, True),
             (store.replace(b"Some(source)", b"None"), False),
+            (store.replace(b"Some(&mut self.catalog)", b"None"), False),
             (store.replace(b"additional_source.unwrap_or(summary)", b"summary"), False),
             (store.replace(b"save_private_confirmed", b"save_without_confirmation"), False),
             (store.replace(b"                sources,", b"                &[],"), False),
             (store.replace(b"install_additional(confirmed);", b"install_additional(draft);"), False),
-            (store.replace(b"    self.commit_metadata(meta,",
-                           b"    self.summary_source.invalidate();\n    self.commit_metadata(meta,"), False),
+            (store.replace(b"    self.store.commit_metadata(meta,",
+                           b"    self.summary_source.invalidate();\n    self.store.commit_metadata(meta,"), False),
         )
         for candidate, expected in variants:
             with self.subTest(candidate=candidate):
@@ -841,12 +852,16 @@ fn apply_home() {
     def test_metadata_summary_can_delegate_to_the_confirmed_selector(self):
         manager = b"""
 async fn update_meta() {
-    live.commit_meta()?;
+    live.edit_user_meta(change)?;
 }
 async fn confirm_runtime() { self.edit_user_meta(confirmation); }
 async fn ensure_started_with_permission() { live.edit_locked_meta(startup); }
-fn commit_meta() {
-    store.save_live_meta_confirmed();
+async fn edit_user_meta() { self.edit_locked_meta(change); }
+fn edit_locked_meta() {
+    let mut authority = self.store.edit_metadata()?;
+    let known = authority.confirmed(key);
+    current.editing(&known);
+    authority.save_live_meta_confirmed(next)?;
 }
 async fn metadata_summary() {
     let (live, meta) = self.session_metadata(session_id).await?;
