@@ -122,13 +122,15 @@ impl Run {
         self.stop.is_some() && !self.queued
     }
 
-    fn published(&self, durable: Option<&RunStatus>) -> Option<RunStatus> {
-        durable
-            .is_none_or(|other| self.status.last_started_at_ms >= other.last_started_at_ms)
-            .then(|| RunStatus {
-                running: self.stop.is_some(),
-                ..self.status.clone()
+    fn published(local: Option<&Self>, durable: Option<&RunStatus>) -> Option<RunStatus> {
+        let started = durable.and_then(|status| status.last_started_at_ms);
+        local
+            .filter(|run| run.status.last_started_at_ms >= started)
+            .map(|run| RunStatus {
+                running: run.stop.is_some(),
+                ..run.status.clone()
             })
+            .or_else(|| durable.cloned())
     }
 }
 
@@ -197,12 +199,11 @@ impl Hooks {
             .iter()
             .map(|entry| {
                 let id = entry.id().to_owned();
-                let shared = persisted.get(&id);
-                let status = runs
-                    .get(&(workspace_id.to_owned(), id.clone()))
-                    .and_then(|run| run.published(shared))
-                    .or_else(|| shared.cloned())
-                    .unwrap_or_default();
+                let status = Run::published(
+                    runs.get(&(workspace_id.to_owned(), id.clone())),
+                    persisted.get(&id),
+                )
+                .unwrap_or_default();
                 let mut info = HookInfo {
                     id,
                     status,
@@ -742,17 +743,14 @@ fn write_status_file(workspace_id: &str, project_root: &Path, runs: &HashMap<Key
         let Some(_guard) = lock_file(&directory.join(".locks").join(".status.lock"))? else {
             return Ok(());
         };
-        let mut map = read_status_file(&directory);
-        let present: HashSet<_> = file::present(&directory)?.collect();
-        map.retain(|id, _| present.contains(id));
-        for ((workspace, id), run) in runs {
-            if workspace != workspace_id {
-                continue;
-            }
-            if let Some(status) = run.published(map.get(id)) {
-                map.insert(id.clone(), status);
-            }
-        }
+        let persisted = read_status_file(&directory);
+        let map: HashMap<_, _> = file::present(&directory)?
+            .filter_map(|id| {
+                let key = (workspace_id.to_owned(), id);
+                let status = Run::published(runs.get(&key), persisted.get(&key.1))?;
+                Some((key.1, status))
+            })
+            .collect();
         let bytes = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
         crate::config::save_private_confirmed(&directory.join(".status.json"), &bytes)
             .map_err(std::io::Error::other)
@@ -972,9 +970,22 @@ mod tests {
         local.last_started_at_ms = Some(11);
         local.runs = 4;
         local.last_error = Some("fixture timeout".into());
+        let (stop, _running) = watch::channel(false);
+        runs.insert(
+            ("w".into(), "removed".into()),
+            Run {
+                stop: Some(stop),
+                ..Run::default()
+            },
+        );
         write_status_file("w", root.path(), &runs);
         drop(runs);
-        let persisted = &read_status_file(&directory)["team"];
+        let status = read_status_file(&directory);
+        assert!(
+            !status.contains_key("removed"),
+            "a retained run must not republish a removed hook"
+        );
+        let persisted = &status["team"];
         assert_eq!(persisted.runs, 4);
         assert_eq!(hooks.list("w", root.path()).hooks[0].status, *persisted);
     }
