@@ -1552,15 +1552,20 @@ impl SessionManager {
         Ok(live)
     }
 
+    fn require_bound_workspace(&self, key: &CatalogSessionRef) -> Result<()> {
+        self.store
+            .workspace_root(&key.workspace_id)
+            .map(drop)
+            .map_err(|_| SessionMissing(key.id.clone()).into())
+    }
+
     async fn check_live_binding(
         &self,
         live: Arc<Live>,
         bound: Option<&CatalogSessionRef>,
     ) -> Result<Arc<Live>> {
         if let Some(key) = bound {
-            self.store
-                .workspace_root(&key.workspace_id)
-                .map_err(|_| SessionMissing(key.id.clone()))?;
+            self.require_bound_workspace(key)?;
             if live.meta.lock().await.catalog_ref() != *key {
                 return Err(SessionMissing(key.id.clone()).into());
             }
@@ -1623,23 +1628,19 @@ impl SessionManager {
         bound: Option<&CatalogSessionRef>,
     ) -> Result<(Option<Arc<Live>>, Arc<SessionMeta>)> {
         let loaded = self.loaded_binding(session_id).await;
+        if let Some(key) = bound {
+            self.require_bound_workspace(key)?;
+        }
         let meta = match bound.or(loaded.as_ref().map(|(_, key)| key)) {
-            Some(key) => {
-                if bound.is_some() {
-                    self.store
-                        .workspace_root(&key.workspace_id)
-                        .map_err(|_| SessionMissing(key.id.clone()))?;
-                }
-                match self.store.confirmed_metadata(key) {
-                    Some(meta) => Some(meta),
-                    None if bound.is_some() => self.store.find_bound_meta(key).await.map(Arc::new),
-                    None => self
-                        .store
-                        .load_meta(&key.workspace_id, &key.id)
-                        .ok()
-                        .map(Arc::new),
-                }
-            }
+            Some(key) => match self.store.confirmed_metadata(key) {
+                Some(meta) => Some(meta),
+                None if bound.is_some() => self.store.find_bound_meta(key).await.map(Arc::new),
+                None => self
+                    .store
+                    .load_meta(&key.workspace_id, &key.id)
+                    .ok()
+                    .map(Arc::new),
+            },
             None => self.store.find_meta(session_id).await.map(Arc::new),
         }
         .ok_or_else(|| SessionMissing(session_id.to_string()))?;
@@ -8279,6 +8280,16 @@ mod tests {
                 .workspace_id,
             replacement.workspace_id
         );
+
+        // A hot history watch still loses its original registration.
+        homes.attach_project("w1", "first", first.path());
+        sessions.bound_live("s1", Some(&bound)).await.unwrap();
+        homes.detach("w1");
+        assert!(sessions
+            .read_round_layer("s1", Some(&bound), None, None, None)
+            .await
+            .err()
+            .is_some_and(|error| error.is::<SessionMissing>()));
     }
 
     #[tokio::test]
