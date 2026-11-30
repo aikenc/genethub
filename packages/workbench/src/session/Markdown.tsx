@@ -129,7 +129,6 @@ for (const [name, language] of [
 
 const LANGUAGE_ALIASES: Record<string, string> = {
   cc: "cpp",
-  cjs: "javascript",
   cs: "csharp",
   ex: "elixir",
   exs: "elixir",
@@ -152,12 +151,16 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   rb: "ruby",
   rs: "rust",
   sh: "bash",
-  shell: "bash",
-  text: "plaintext",
   ts: "typescript",
   tsx: "typescript",
   wat: "wasm",
   yml: "yaml",
+};
+
+const FENCE_ONLY_LANGUAGES: Record<string, string> = {
+  cjs: "javascript",
+  shell: "bash",
+  text: "plaintext",
 };
 
 const FILE_LANGUAGES: Record<string, string> = {
@@ -171,89 +174,69 @@ const FILE_LANGUAGES: Record<string, string> = {
   "pnpm-lock.yaml": "yaml",
 };
 
+
+const FILE_EXTENSIONS: Record<string, string> = {
+  bash: "bash",
+  c: "c",
+  cfg: "ini",
+  clj: "clojure",
+  cljs: "clojure",
+  cmake: "cmake",
+  conf: "ini",
+  cpp: "cpp",
+  css: "css",
+  dart: "dart",
+  diff: "diff",
+  env: "ini",
+  erl: "erlang",
+  fish: "bash",
+  go: "go",
+  gradle: "gradle",
+  gql: "graphql",
+  graphql: "graphql",
+  groovy: "groovy",
+  hs: "haskell",
+  htm: "xml",
+  http: "http",
+  ini: "ini",
+  java: "java",
+  json: "json",
+  json5: "json",
+  jsonc: "json",
+  jsonl: "json",
+  lisp: "lisp",
+  lock: "ini",
+  lua: "lua",
+  markdown: "markdown",
+  mdown: "markdown",
+  nginx: "nginx",
+  php: "php",
+  properties: "properties",
+  r: "r",
+  scala: "scala",
+  sql: "sql",
+  swift: "swift",
+  toml: "ini",
+  wasm: "wasm",
+  workspace: "json",
+  xml: "xml",
+  yaml: "yaml",
+  zsh: "bash",
+};
+
+function languageAlias(table: Record<string, string>, name: string): string | undefined {
+  return Object.hasOwn(table, name) ? table[name] : undefined;
+}
+
 /** Best-effort language hint shared by standalone text Preview and Markdown code. */
 export function languageForPath(path: string): string | undefined {
   const file = path.split("/").at(-1)?.toLowerCase() ?? "";
   if (file.endsWith(".code-workspace")) return "json";
-  if (FILE_LANGUAGES[file]) return FILE_LANGUAGES[file];
+  const named = languageAlias(FILE_LANGUAGES, file);
+  if (named) return named;
   const extension = file.includes(".") ? file.split(".").at(-1) : undefined;
   if (!extension) return undefined;
-  const direct: Record<string, string> = {
-    bash: "bash",
-    c: "c",
-    cc: "cpp",
-    cfg: "ini",
-    clj: "clojure",
-    cljs: "clojure",
-    cmake: "cmake",
-    conf: "ini",
-    cpp: "cpp",
-    cs: "csharp",
-    css: "css",
-    dart: "dart",
-    diff: "diff",
-    env: "ini",
-    erl: "erlang",
-    ex: "elixir",
-    exs: "elixir",
-    fish: "bash",
-    go: "go",
-    gradle: "gradle",
-    gql: "graphql",
-    graphql: "graphql",
-    groovy: "groovy",
-    h: "c",
-    hpp: "cpp",
-    hs: "haskell",
-    htm: "xml",
-    html: "xml",
-    http: "http",
-    ini: "ini",
-    java: "java",
-    js: "javascript",
-    json: "json",
-    json5: "json",
-    jsonc: "json",
-    jsonl: "json",
-    jsx: "javascript",
-    kt: "kotlin",
-    kts: "kotlin",
-    lisp: "lisp",
-    lock: "ini",
-    lua: "lua",
-    m: "objectivec",
-    markdown: "markdown",
-    md: "markdown",
-    mdown: "markdown",
-    mjs: "javascript",
-    mm: "objectivec",
-    nginx: "nginx",
-    php: "php",
-    pl: "perl",
-    pm: "perl",
-    properties: "properties",
-    proto: "protobuf",
-    ps1: "powershell",
-    py: "python",
-    r: "r",
-    rb: "ruby",
-    rs: "rust",
-    scala: "scala",
-    sh: "bash",
-    sql: "sql",
-    swift: "swift",
-    toml: "ini",
-    ts: "typescript",
-    tsx: "typescript",
-    wasm: "wasm",
-    wat: "wasm",
-    workspace: "json",
-    xml: "xml",
-    yaml: "yaml",
-    yml: "yaml",
-    zsh: "bash",
-  };
-  return direct[extension];
+  return languageAlias(LANGUAGE_ALIASES, extension) ?? languageAlias(FILE_EXTENSIONS, extension);
 }
 
 export type MarkdownVariant = "chat" | "document";
@@ -877,7 +860,9 @@ function highlight(text: string, requested?: string): { html: string; language?:
     return { html: escapeHtml(text), language: requested };
   }
   const normalized = requested?.toLowerCase();
-  const language = normalized ? (LANGUAGE_ALIASES[normalized] ?? normalized) : undefined;
+  const language = normalized
+    ? (languageAlias(FENCE_ONLY_LANGUAGES, normalized) ?? languageAlias(LANGUAGE_ALIASES, normalized) ?? normalized)
+    : undefined;
   try {
     if (language && hljs.getLanguage(language)) {
       return { html: hljs.highlight(text, { language }).value, language };

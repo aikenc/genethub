@@ -310,18 +310,25 @@ describe("an agent's reply", () => {
   });
 
   it("syntax-highlights fenced source code", () => {
-    const { container } = render(
+    const { container, rerender } = render(
       <Markdown text={"```typescript\nconst answer: number = 42;\n```"} variant="document" />,
     );
 
     expect(container.querySelector(".hljs-keyword")).toHaveTextContent("const");
     expect(screen.getByText("typescript")).toBeInTheDocument();
+    rerender(<Markdown text={"```tsx\nconst answer: number = 42;\n```"} variant="document" />);
+    expect(container.querySelector(".hljs-keyword")).toHaveTextContent("const");
+    expect(screen.getByText("tsx")).toBeInTheDocument();
   });
 
   it("infers common source and config languages for standalone text Preview", () => {
     expect(languageForPath("src/main.cpp")).toBe("cpp");
     expect(languageForPath("infra/Dockerfile")).toBe("dockerfile");
     expect(languageForPath("suite.code-workspace")).toBe("json");
+    expect(languageForPath("src/query.TSX")).toBe("typescript");
+    expect(languageForPath("data/spec.jsonl")).toBe("json");
+    expect(languageForPath("scripts/build.shell")).toBeUndefined();
+    expect(languageForPath("sample.constructor")).toBeUndefined();
     expect(languageForPath("data/new-language")).toBeUndefined();
 
     const { container } = render(
