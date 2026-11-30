@@ -685,13 +685,15 @@ enum HistoryRead {
     Trunk(usize),
 }
 
-/// Settled history can skip damaged rows. Keep the source line for readers
+/// An absent history file contains no rows. Keep the source line for readers
 /// that must compare the exact index record after another file read.
 fn read_history_rows<T: serde::de::DeserializeOwned>(
     path: &Path,
     mode: HistoryRead,
-) -> Result<Option<impl Iterator<Item = Result<(String, T)>> + '_>> {
-    Ok(open_history_file(path)?.map(|file| history_rows(BufReader::new(file), path, mode)))
+) -> Result<impl Iterator<Item = Result<(String, T)>> + '_> {
+    Ok(open_history_file(path)?
+        .into_iter()
+        .flat_map(move |file| history_rows(BufReader::new(file), path, mode)))
 }
 
 fn history_rows<T: serde::de::DeserializeOwned>(
@@ -2265,10 +2267,7 @@ impl Store {
 
     fn trunk_index_entry(path: &Path, trunk: u32) -> Result<Option<TrunkIndexEntry>> {
         let mut entry = None;
-        for row in read_history_rows::<LegacyTrunkSummary>(path, HistoryRead::LegacyIndex)?
-            .into_iter()
-            .flatten()
-        {
+        for row in read_history_rows::<LegacyTrunkSummary>(path, HistoryRead::LegacyIndex)? {
             let (
                 line,
                 LegacyTrunkSummary {
@@ -3857,13 +3856,11 @@ impl Store {
             .join(OPEN_TURN_FILE);
         let rows = read_history_rows::<ChatRow>(&path, HistoryRead::Recovery)
             .context("reading the interrupted answer before accepting new writes")?;
-        rows.into_iter()
-            .flatten()
-            .map(|row| match row?.1 {
-                ChatRow::Item { item } => Ok(item),
-                _ => anyhow::bail!("unexpected row in the interrupted answer"),
-            })
-            .collect()
+        rows.map(|row| match row?.1 {
+            ChatRow::Item { item } => Ok(item),
+            _ => anyhow::bail!("unexpected row in the interrupted answer"),
+        })
+        .collect()
     }
 
     pub fn clear_open_turn(&self, workspace_id: &str, session_id: &str) {
@@ -3936,10 +3933,7 @@ impl Store {
         let dir = self.round_dir(workspace_id, session_id, ord)?;
         let index_path = dir.join(TRUNK_INDEX_FILE);
         let mut summaries = BTreeMap::new();
-        for row in read_history_rows::<LegacyTrunkSummary>(&index_path, HistoryRead::LegacyIndex)?
-            .into_iter()
-            .flatten()
-        {
+        for row in read_history_rows::<LegacyTrunkSummary>(&index_path, HistoryRead::LegacyIndex)? {
             let (_, row) = row?;
             summaries.insert(row.summary.index, row.summary);
         }
