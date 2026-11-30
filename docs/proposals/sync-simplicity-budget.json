@@ -53,14 +53,14 @@
       "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
       "main": 193475,
       "adopted": 195708,
-      "ceiling": 183937,
+      "ceiling": 183934,
       "target": 174969
     },
     "lines.all": {
       "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
       "main": 198384,
       "adopted": 200617,
-      "ceiling": 188846,
+      "ceiling": 188843,
       "target": 179878
     },
     "lines.generated": {
