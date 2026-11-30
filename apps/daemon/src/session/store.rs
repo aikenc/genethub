@@ -1423,7 +1423,7 @@ struct PageCatalog {
     objects: ObjectView<CatalogSessionRef, SummaryOrder, Arc<SessionMeta>>,
 }
 
-fn metadata_page(
+fn select_metadata_page(
     rows: &CatalogRows,
     scope: &SessionPageScope,
     before: Option<SummaryOrder>,
@@ -2635,15 +2635,15 @@ impl Store {
         &self,
         workspace: &str,
     ) -> Result<genehub_proto::SessionCounts> {
-        let catalog = self.confirmed_catalog(Some(workspace)).await?;
-        Ok(catalog.objects.read(|rows| {
+        self.read_catalog(Some(workspace), |_, rows| {
             let mut counts = genehub_proto::SessionCounts::default();
             for meta in rows.ordered().filter(|meta| meta.workspace_id == workspace) {
                 counts.archived += u32::from(meta.archived);
                 counts.unarchived += u32::from(!meta.archived);
             }
             counts
-        }))
+        })
+        .await
     }
 
     fn commit_deleted(
@@ -2694,12 +2694,12 @@ impl Store {
         before: Option<&SessionPageAnchor>,
         limit: usize,
     ) -> Result<(Vec<Arc<SessionMeta>>, Option<String>)> {
-        let workspace = scope.workspace();
-        let cache = self.confirmed_catalog(workspace).await?;
-        cache.check_scope(workspace)?;
-        Ok(cache
-            .objects
-            .read(|rows| metadata_page(rows, scope, before.map(SessionPageAnchor::order), limit)))
+        let (workspace, before) = (scope.workspace(), before.map(SessionPageAnchor::order));
+        self.read_catalog(workspace, |cache, rows| {
+            cache.check_scope(workspace)?;
+            Ok(select_metadata_page(rows, scope, before, limit))
+        })
+        .await?
     }
 
     async fn with_activity<T>(
@@ -2725,9 +2725,8 @@ impl Store {
                 }));
             }
         }
-        let cache = self.confirmed_catalog(workspace).await?;
-        keys.extend(cache.pending.iter().cloned());
-        cache.objects.read(|rows| {
+        self.read_catalog(workspace, |cache, rows| {
+            keys.extend(cache.pending.iter().cloned());
             // An unavailable coordinator makes its entire scope unknown.
             if !unknown.is_empty() {
                 keys.extend(
@@ -2741,8 +2740,9 @@ impl Store {
                     scope.is_none_or(|scope| scope.includes(&meta.workspace_id, meta.archived))
                 })
             });
-            select(&cache, rows, keys)
+            select(cache, rows, keys)
         })
+        .await?
     }
 
     pub(super) async fn activity_metadata(
@@ -2813,12 +2813,12 @@ impl Store {
         limit: usize,
     ) -> Result<ChangePage<CatalogSessionRef, Arc<SessionMeta>>> {
         read.changes(since, async |since| {
-            let cache = self.confirmed_catalog(None).await?;
-            Ok(cache.objects.read(|rows| {
+            self.read_catalog(None, |_, rows| {
                 rows.page(since, limit, |key| {
                     workspaces.contains(key.workspace_id.as_str())
                 })
-            }))
+            })
+            .await
         })
         .await
     }
@@ -2854,7 +2854,7 @@ impl Store {
                 .filter(|_| errors.is_empty())
                 .map(|archived| {
                     let scope = SessionPageScope::new(None, archived, false);
-                    metadata_page(index, &scope, None, limit)
+                    select_metadata_page(index, &scope, None, limit)
                 })
                 .unwrap_or_default();
             let mut head_keys = HashSet::with_capacity(head.len());
@@ -2878,10 +2878,13 @@ impl Store {
         .await
     }
 
-    async fn confirmed_catalog(
+    /// Select from one cut of the observed roster and its confirmed object rows.
+    async fn read_catalog<T>(
         &self,
         workspace: Option<&str>,
-    ) -> Result<std::sync::MutexGuard<'_, PageCatalog>> {
+        select: impl FnOnce(&PageCatalog, &CatalogRows) -> T,
+    ) -> Result<T> {
+        let read = |cache: &PageCatalog| cache.objects.read(|rows| select(cache, rows));
         // Once the registered homes are loaded, all-scope reads use the confirmed
         // projection. Only a scoped read validates its physical home on demand.
         if workspace.is_none() {
@@ -2890,11 +2893,11 @@ impl Store {
                 .reconciled
                 .is_some_and(|(observed, _)| observed == self.homes_revision())
             {
-                return Ok(cache);
+                return Ok(read(&cache));
             }
         }
         self.reconcile_observation(workspace).await?;
-        self.catalog()
+        Ok(read(&*self.catalog()?))
     }
 
     pub(super) async fn observe_catalog(&self) -> Result<()> {
@@ -5972,7 +5975,7 @@ mod project_home_tests {
         let mut original = meta("s_copy", "w_first", first.path());
         original.updated_at_ms = 10;
         store.save_meta(&original).unwrap();
-        drop(store.confirmed_catalog(None).await.unwrap());
+        store.read_catalog(None, |_, _| ()).await.unwrap();
 
         let mut copy = meta("s_copy", "w_second", second.path());
         copy.updated_at_ms = 20;
@@ -6226,16 +6229,18 @@ mod project_home_tests {
     }
 
     async fn title_of(store: &Store, workspace: Option<&str>, id: &str) -> Option<String> {
-        let cached = store.confirmed_catalog(workspace).await.unwrap();
-        cached.objects.read(|rows| {
-            rows.window(None)
-                .find(|meta| {
-                    meta.id == id
-                        && workspace.is_none_or(|workspace| workspace == meta.workspace_id)
-                })?
-                .title
-                .clone()
-        })
+        store
+            .read_catalog(workspace, |_, rows| {
+                rows.window(None)
+                    .find(|meta| {
+                        meta.id == id
+                            && workspace.is_none_or(|workspace| workspace == meta.workspace_id)
+                    })?
+                    .title
+                    .clone()
+            })
+            .await
+            .unwrap()
     }
 
     impl Store {

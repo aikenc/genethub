@@ -1858,29 +1858,26 @@ impl SessionManager {
     pub(crate) async fn changes(
         &self,
         read: &SourceRead<'_>,
-        workspace_ids: &[String],
-        since: Option<&str>,
-        include_archived: bool,
-        lean: bool,
-        limit: u32,
+        workspaces: &HashSet<&str>,
+        query: &genehub_proto::SessionChangesQuery,
     ) -> Result<genehub_proto::SessionChangesResult> {
-        let workspaces = workspace_ids.iter().map(String::as_str).collect();
+        let (since, limit) = (query.since.as_deref(), query.limit as usize);
         let changes = self
             .store
-            .catalog_changes(read, &workspaces, since, limit as usize)
+            .catalog_changes(read, workspaces, since, limit)
             .await?;
         let mut removed = changes.removed;
         let mut sessions = Vec::with_capacity(changes.changed.len());
         let mut budget = crate::blocking::WorkBudget::new();
         for indexed in changes.changed {
             budget.checkpoint().await;
-            if indexed.archived && !include_archived {
+            if indexed.archived && !query.include_archived {
                 if !changes.reset {
                     removed.push(indexed.catalog_ref());
                 }
                 continue;
             }
-            sessions.push(self.project_meta(&indexed, lean).await);
+            sessions.push(self.project_meta(&indexed, query.lean).await);
         }
         Ok(genehub_proto::SessionChangesResult {
             sessions,

@@ -682,6 +682,13 @@ def ownership_report(read_source):
         and not re.search(r"read\.(?:decode|encode)\(", changes + changed_page),
         "session changes must decode, admit, reset, and encode at one shared source boundary",
     ))
+    routed_queries.append((
+        "cache.objects.read(" in body(SESSION_STORE, "read_catalog")
+        and all("self.read_catalog(" in body(SESSION_STORE, name) for name in (
+            "session_counts", "metadata_page", "with_activity", "catalog_changes",
+        )),
+        "counts, ordinary pages, directory activity and changes must share the confirmed catalog cut",
+    ))
 
     def ts_entry(path, name):
         match = re.search(

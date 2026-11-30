@@ -639,6 +639,10 @@ async fn handle() {
              b"cursor: read.encode(&changes.cursor),"),
             (gate.SESSION_STORE, b"read.changes(since, async |since|",
              b"legacy_change_page(since, async |since|"),
+            (gate.SESSION_STORE, b"self.read_catalog(None, |_, rows|",
+             b"self.legacy_catalog(None, |_, rows|"),
+            (gate.SESSION_STORE, b"self.read_catalog(workspace, |cache, rows|",
+             b"self.legacy_catalog(workspace, |cache, rows|"),
             (gate.OBJECT_STORE, b"match (source.filter(|_| !view.indexed), query_key)",
              b"if view.indexed { source.confirmed_read(|_| read()).await; }\n"
              b"            match (source.filter(|_| !view.indexed), query_key)"),

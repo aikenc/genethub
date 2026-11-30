@@ -435,37 +435,26 @@ async fn session_pages(
 async fn session_changes(
     state: &Shared,
     _: &Principal,
-    SessionChangesQuery {
-        workspace_ids,
-        since,
-        include_archived,
-        lean,
-        limit,
-    }: SessionChangesQuery,
+    query: SessionChangesQuery,
 ) -> Result<genehub_proto::SessionChangesResult, ProtocolError> {
-    let unique: std::collections::HashSet<_> = workspace_ids.iter().collect();
-    if !(1..=100).contains(&workspace_ids.len())
-        || unique.len() != workspace_ids.len()
-        || !(1..=500).contains(&limit)
+    let workspaces: std::collections::HashSet<_> =
+        query.workspace_ids.iter().map(String::as_str).collect();
+    if !(1..=100).contains(&workspaces.len())
+        || workspaces.len() != query.workspace_ids.len()
+        || !(1..=500).contains(&query.limit)
     {
         return rejected(
             ErrorCode::BadRequest,
             "session changes need 1..100 distinct projects and a limit of 1..500",
         );
     }
-    let key = serde_json::to_string(&(&workspace_ids, &since, include_archived, lean, limit))
-        .map_err(|error| protocol_failure(error.into()))?;
+    let key = serde_json::to_string(&query).map_err(|error| protocol_failure(error.into()))?;
     state
         .sessions
         .summary_source()
         .query_source(&state.machine, Some(&key), |read| {
-            let (workspace_ids, since) = (&workspace_ids, since.as_deref());
-            async move {
-                state
-                    .sessions
-                    .changes(&read, workspace_ids, since, include_archived, lean, limit)
-                    .await
-            }
+            let (workspaces, query) = (&workspaces, &query);
+            async move { state.sessions.changes(&read, workspaces, query).await }
         })
         .await
         .map_err(protocol_failure)
