@@ -104,6 +104,7 @@ for (const scenario of ["pending-entry", "reply-read"] as const) {
         await row.getByLabel("有未读新回复").waitFor();
         await row.getByRole("button").first().click();
         await page.getByText("ATTENTION_REPLY_2：已处理本次要求。", { exact: true }).waitFor();
+        await t.tools.waitUntil(async () => await row.getByLabel("有未读新回复").count() === 0, 15_000);
         // Conversation actions now live in the opened conversation header.
         // Viewing the reply also marks it read; the header action stays available.
         await page.getByRole("button", { name: "会话菜单", exact: true }).click();

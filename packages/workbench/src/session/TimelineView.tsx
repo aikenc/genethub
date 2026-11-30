@@ -15,7 +15,7 @@ import type {
   TurnStats,
   Usage,
 } from "@genehub/proto";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { stringify as toYaml } from "yaml";
 
 import {
@@ -252,36 +252,40 @@ export function TimelineView({
   const pinnedRef = useRef(!restorePending.current);
   const [pinned, setPinned] = useState(!restorePending.current);
   const visibleRef = useRef(visible); visibleRef.current = visible;
-  const persistReading = () => {
+  const activeClient = useWorkbench(state => state.client);
+  const activeSessionId = useWorkbench(state => state.activeSessionId);
+  const observeReading = useCallback(() => {
     const el = scroller.current;
-    if (!el || !readingKey || !visibleRef.current || !el.clientHeight) return;
-    const top = el.getBoundingClientRect().top;
-    const anchor = [...el.querySelectorAll<HTMLElement>("[data-reading-anchor]")].find(node => node.getBoundingClientRect().bottom > top);
-    if (anchor && !restorePending.current) saveLocalValue(`position:${readingKey}`, {anchor: anchor.dataset.readingAnchor, offset: anchor.getBoundingClientRect().top-top, bottom: pinnedRef.current});
-  };
+    if (!el || !visibleRef.current || !el.clientHeight) return;
+    const viewport = el.getBoundingClientRect();
+    if (readingKey && !restorePending.current) {
+      const anchor = [...el.querySelectorAll<HTMLElement>("[data-reading-anchor]")]
+        .find(node => node.getBoundingClientRect().bottom > viewport.top);
+      if (anchor) saveLocalValue(`position:${readingKey}`, {
+        anchor: anchor.dataset.readingAnchor,
+        offset: anchor.getBoundingClientRect().top - viewport.top,
+        bottom: pinnedRef.current,
+      });
+    }
+    if (document.visibilityState !== "visible") return;
+    const { client, activeSessionId: selected } = useWorkbench.getState();
+    if (client !== activeClient || selected !== activeSessionId) return;
+    const summary = catalogSession(client, selected);
+    const reply = summary?.latestReply;
+    if (!summary || !reply || !client?.identity) return;
+    const node = [...el.querySelectorAll<HTMLElement>("[data-message-id]")]
+      .find(item => item.dataset.messageId === reply.itemId);
+    const message = node?.getBoundingClientRect();
+    if (message && message.height > 0 && message.bottom > viewport.top && message.bottom <= viewport.bottom + 2) {
+      markContentRead(client.identity.machineId, summary.id, reply);
+    }
+  }, [activeClient, activeSessionId, readingKey]);
   useLayoutEffect(() => {
     if (!visible || !savedReading || !restorePending.current || !scroller.current) return;
     const el = scroller.current;
     const anchor = [...el.querySelectorAll<HTMLElement>("[data-reading-anchor]")].find(node => node.dataset.readingAnchor === savedReading.anchor);
     if (anchor) { el.scrollTop += anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - savedReading.offset; restorePending.current = false; }
   }, [visible, savedReading, state.items]);
-  useEffect(() => {
-    const timer = setInterval(() => {
-      persistReading();
-      if (!visibleRef.current || document.visibilityState !== "visible" || !scroller.current?.clientHeight) return;
-      const wb = useWorkbench.getState(); const summary = catalogSession(wb.client, wb.activeSessionId);
-      if (!summary?.latestReply || !wb.client?.identity) return;
-      const node = [...scroller.current.querySelectorAll<HTMLElement>("[data-message-id]")]
-        .find(item => item.dataset.messageId === summary.latestReply!.itemId);
-      if (!node) return;
-      const viewport = scroller.current.getBoundingClientRect();
-      const message = node.getBoundingClientRect();
-      if (message.height > 0 && message.bottom > viewport.top && message.bottom <= viewport.bottom + 2) {
-        markContentRead(wb.client.identity.machineId, summary.id, summary.latestReply);
-      }
-    }, 500);
-    return () => clearInterval(timer);
-  }, [readingKey]);
   const [adrift, setAdrift] = useState(false);
   const [forkRequest, setForkRequest] = useState<{
     turnId: string;
@@ -301,7 +305,6 @@ export function TimelineView({
     rounds: RoundSummary[];
   } | null>(null);
   const { rounds, trunk: trunkBody, layers: roundLayers, before } = useHistoryObjects(objects => objects);
-  const activeSessionId = useWorkbench((workbench) => workbench.activeSessionId);
   const agents = useAgents();
   const workspaces = useWorkspaces();
   const agentPreferences = useAgentPreferences();
@@ -470,20 +473,30 @@ export function TimelineView({
   // even when the visible process cards had not changed, which made the
   // scrollbar jump independently of the content.
   useEffect(() => {
-    const root = content.current;
-    if (!root || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      const element = scroller.current;
-      if (visibleRef.current && pinnedRef.current && element) element.scrollTo?.({ top: element.scrollHeight });
+    const root = content.current, element = scroller.current;
+    if (!root || !element) return;
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
+      if (visibleRef.current && pinnedRef.current) element.scrollTo?.({ top: element.scrollHeight });
+      observeReading();
     });
-    observer.observe(root);
-    return () => observer.disconnect();
-  }, []);
+    observer?.observe(root);
+    observer?.observe(element);
+    document.addEventListener("visibilitychange", observeReading);
+    return () => {
+      observer?.disconnect();
+      document.removeEventListener("visibilitychange", observeReading);
+    };
+  }, [observeReading]);
 
   useEffect(() => {
     const element = scroller.current;
     if (visible && pinned && element) element.scrollTo?.({ top: element.scrollHeight });
-  }, [pinned, bottomInset, visible]);
+    observeReading();
+  }, [pinned, bottomInset, visible, observeReading]);
+
+  const replyId = activeSession?.latestReply?.itemId;
+  const replyRendered = replyId !== undefined && items.some(item => item.id === replyId);
+  useEffect(observeReading, [observeReading, replyId, replyRendered]);
 
   useEffect(() => {
     if (!selection) return;
@@ -521,7 +534,7 @@ export function TimelineView({
           const distance = element.scrollHeight - element.scrollTop - element.clientHeight;
           const home = distance < 40;
           pinnedRef.current = home;
-          persistReading();
+          observeReading();
           setPinned(home);
           setAdrift(showsReturnToBottom(distance, adrift));
           if (home && !pinned) onReturnToBottom?.();
