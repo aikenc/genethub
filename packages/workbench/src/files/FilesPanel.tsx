@@ -6,6 +6,7 @@ import { currentWorkspace, useWorkbench } from "../session/store";
 import { fileTreeFromSync } from "../protocol/sync";
 import type { Client } from "../protocol/client";
 import { useAction, usePendingAction } from "../protocol/scopes";
+import { settleScopeRead } from "../protocol/scope-cache";
 import { FileTree, fileTreeQuery, useFileTree } from "./FileTree";
 import { FolderNameEditor } from "./FolderNameEditor";
 
@@ -81,15 +82,8 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     if (!client || !activeWorkspaceId) return;
     const current = reads.current();
     setError(null);
-    return runPending(async () => {
-      try {
-        const value = await action(activeWorkspaceId, client);
-        if (current()) accepted(value);
-      } catch (failure) {
-        const message = warnOp(op, failure);
-        if (current()) setError(message);
-      }
-    });
+    return runPending(() => settleScopeRead(current, () => action(activeWorkspaceId, client), accepted,
+      failure => setError(String(failure)), failure => warnOp(op, failure)));
   };
 
   const createFolder = async (name: string) => {

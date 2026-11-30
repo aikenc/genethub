@@ -418,10 +418,10 @@ export function scopeCellValue<T>(cache: ScopeCache, key: string): T | undefined
   return cell instanceof ScopeCell ? cell.value as T : undefined;
 }
 
-/** Publish a finite result or failure only to the source that requested it. */
+/** Publish a finite result or failure only to its source, while still observing retired failures. */
 export async function settleScopeRead<T>(
   admitted: () => boolean, load: () => Promise<T>, confirm?: (value: T) => void,
-  onError?: (error: unknown) => void,
+  onError?: (error: unknown) => void, prepareError?: (error: unknown) => unknown,
 ): Promise<T | undefined> {
   try {
     const value = await load();
@@ -429,9 +429,10 @@ export async function settleScopeRead<T>(
     confirm?.(value);
     return admitted() ? value : undefined;
   } catch (error) {
+    const failure = prepareError ? prepareError(error) : error;
     if (!admitted()) return;
-    if (!onError) throw error;
-    onError(error);
+    if (!onError) throw failure;
+    onError(failure);
   }
 }
 
