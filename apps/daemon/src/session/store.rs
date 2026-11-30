@@ -3086,6 +3086,7 @@ impl Store {
         let mut counts = SweepCounts::default();
         let mut looked = Vec::new();
         let mut scanned = Vec::new();
+        let mut scoped_publish_guard = None;
         for (projects, sessions) in registered {
             counts.checkpoint(&mut budget).await;
             let gate = {
@@ -3107,11 +3108,11 @@ impl Store {
                 crate::blocking::shared_entry(&mut cache.sweep_locks, Some(sessions.clone()))
             };
             let lock_started = std::time::Instant::now();
-            let _home = crate::diagnostics::read::observe(
+            let home_guard = crate::diagnostics::read::observe(
                 "catalog_home_lock",
                 scope,
                 Some(&sessions),
-                async { Ok(gate.lock().await) },
+                async { Ok(gate.lock_owned().await) },
             )
             .await?;
             lock_wait += lock_started.elapsed();
@@ -3190,19 +3191,20 @@ impl Store {
             if validate_durable {
                 scanned.push(home);
             } else {
-                let observation = (home, write_revision, observation_revision);
-                if registered_dirs.is_some() {
-                    looked.push(observation);
-                } else if !self.publish_catalog(revision, generation, [observation], None)? {
-                    return Ok(None);
+                looked.push((home, write_revision, observation_revision));
+                if scope.is_some() {
+                    // A scoped sweep reads one physical home. Keep its lock
+                    // until the short reuse window is confirmed.
+                    scoped_publish_guard = Some(home_guard);
                 }
             }
         }
-        let stable = if let Some(registered) = registered_dirs {
-            self.publish_catalog(revision, generation, looked, Some(registered))?
-        } else {
+        let stable = if looked.is_empty() && registered_dirs.is_none() {
             self.catalog_generation_matches(&*self.catalog()?, revision, generation)
+        } else {
+            self.publish_catalog(revision, generation, looked, registered_dirs)?
         };
+        drop(scoped_publish_guard);
         if !stable {
             return Ok(None);
         }
