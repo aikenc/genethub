@@ -13,6 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::adapter::registry::RegistryProjection;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -545,36 +546,11 @@ impl AgentHost {
             .lock()
             .expect("never poisoned")
             .running_revision = revision;
-        let boot = self.layout.sdk_dir().join("boot.py");
-
-        let mut command = Command::new(&python);
-        command
-            .arg("-I")
-            .arg("-X")
-            .arg("utf8")
-            .arg(crate::guest_paths::host_path(&boot))
-            .arg(crate::guest_paths::host_path(&resolved.dir))
-            .arg("serve")
-            .current_dir(&state_dir)
-            .env("GENEHUB_AGENT_ID", &self.id)
-            .env(
-                "GENEHUB_AGENT_STATE",
-                crate::guest_paths::host_path(&state_dir),
-            )
-            .env_remove("GENEHUB_SESSION_ID")
-            .env_remove("GENEHUB_CONTROLLER_TOKEN")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let mut command = self.agent_command(&python, &resolved.dir, &state_dir, "serve");
+        command.stdin(Stdio::piped());
         crate::adapter::apply_process_identity(&mut command);
-        match &self.env.front_door_cli {
-            Some(cli) => {
-                command.env("GENEHUB_CLI", cli);
-            }
-            None => {
-                command.env_remove("GENEHUB_CLI");
-            }
+        if let Some(cli) = &self.env.front_door_cli {
+            command.env("GENEHUB_CLI", cli);
         }
         crate::adapter::owned_child(&mut command);
         let child = command
@@ -1181,6 +1157,27 @@ impl AgentHost {
         }
     }
 
+    fn agent_command(&self, python: &Path, agent: &Path, state: &Path, verb: &str) -> Command {
+        let mut command = Command::new(python);
+        command
+            .args(["-I", "-X", "utf8"])
+            .arg(crate::guest_paths::host_path(
+                &self.layout.sdk_dir().join("boot.py"),
+            ))
+            .arg(crate::guest_paths::host_path(agent))
+            .arg(verb)
+            .current_dir(state)
+            .env("GENEHUB_AGENT_ID", &self.id)
+            .env("GENEHUB_AGENT_STATE", crate::guest_paths::host_path(state))
+            .env_remove("GENEHUB_SESSION_ID")
+            .env_remove("GENEHUB_CONTROLLER_TOKEN")
+            .env_remove("GENEHUB_CLI")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
     /// Runs `agent.py test` as a separate short process.
     pub async fn test(&self, live: bool) -> Result<(bool, String)> {
         // What a repair edits is `user/<id>`, so that is what gets tested even
@@ -1194,33 +1191,11 @@ impl AgentHost {
         let python = self.runtime.python()?;
         let state_dir = self.layout.state_dir(&self.id);
         std::fs::create_dir_all(&state_dir)?;
-        let mut command = Command::new(&python);
-        command
-            .arg("-I")
-            .arg("-X")
-            .arg("utf8")
-            .arg(crate::guest_paths::host_path(
-                &self.layout.sdk_dir().join("boot.py"),
-            ))
-            .arg(crate::guest_paths::host_path(&resolved.dir))
-            .arg("test");
+        let mut command = self.agent_command(&python, &resolved.dir, &state_dir, "test");
         if live {
             command.arg("--live");
         }
-        command
-            .current_dir(&state_dir)
-            .env("GENEHUB_AGENT_ID", &self.id)
-            .env(
-                "GENEHUB_AGENT_STATE",
-                crate::guest_paths::host_path(&state_dir),
-            )
-            .env_remove("GENEHUB_SESSION_ID")
-            .env_remove("GENEHUB_CONTROLLER_TOKEN")
-            .env_remove("GENEHUB_CLI")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        command.stdin(Stdio::null());
         crate::adapter::owned_child(&mut command);
         // The tests themselves stay inside the budget a CLI call gets, so
         // whoever asked sees the answer rather than a dropped request.
