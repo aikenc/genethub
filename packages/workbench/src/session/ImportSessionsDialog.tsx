@@ -1,5 +1,5 @@
 import type { SessionImportListing } from "@genehub/proto";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { SessionDialogFrame } from "./SessionDialogFrame";
 
 import { usePendingAction } from "../protocol/scopes";
@@ -18,7 +18,6 @@ export function ImportSessionsDialog({
   const [loading, setLoading] = useState(true);
   const [candidateBeingImported, setCandidateBeingImported] = useState<string | null>(null);
   const { busy, run } = usePendingAction();
-  const close = useRef<HTMLButtonElement>(null);
 
   const refresh = () => {
     setLoading(true);
@@ -35,17 +34,6 @@ export function ImportSessionsDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceId]);
 
-  useEffect(() => {
-    const dismiss = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busy) return;
-      event.preventDefault();
-      onClose();
-    };
-    document.addEventListener("keydown", dismiss);
-    close.current?.focus();
-    return () => document.removeEventListener("keydown", dismiss);
-  }, [busy, onClose]);
-
   const total = listing?.sources.reduce((count, source) => count + source.candidates.length, 0) ?? 0;
 
   return (
@@ -56,7 +44,7 @@ export function ImportSessionsDialog({
       closeLabel="关闭导入历史"
       size="max-h-[min(82dvh,46rem)] max-w-2xl"
       busy={busy}
-      closeRef={close}
+      initialFocus="close"
       onClose={onClose}
     >
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">

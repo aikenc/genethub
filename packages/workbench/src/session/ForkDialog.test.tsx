@@ -214,6 +214,7 @@ describe("ForkDialog", () => {
     const dialog = screen.getByRole("dialog", { name: "Fork 会话" });
     expect(within(dialog).getByRole("button", { name: "关闭 Fork 设置" })).toBeDisabled();
     fireEvent.mouseDown(dialog.parentElement!);
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
     await act(async () => finish(true));
     expect(onClose).toHaveBeenCalled();

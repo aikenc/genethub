@@ -138,7 +138,6 @@ export function ForwardDialog({
   const [previewOpen, setPreviewOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const { busy, run } = usePendingAction();
-  const dialog = useRef<HTMLElement>(null);
 
   const onSourceMachine = selectedMachine.id === sourceMachine.id;
 
@@ -187,20 +186,6 @@ export function ForwardDialog({
     })();
     return () => cancel.abort();
   }, [client, stableSource, stableMessages, stableRounds, budget, includeToolDetails, includeBlobBodies, fetchTrunkDetails, fetchBlobPayloads]);
-
-  useEffect(() => {
-    const dismiss = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busy) return;
-      event.preventDefault();
-      if (optionsOpen) {
-        setOptionsOpen(false);
-        return;
-      }
-      onClose();
-    };
-    document.addEventListener("keydown", dismiss);
-    return () => document.removeEventListener("keydown", dismiss);
-  }, [busy, onClose, optionsOpen]);
 
   const target: ForwardTarget | null = destination === "existing"
     ? targetSessionId && destinationSessions.some(session => session.id === targetSessionId && !session.archived)
@@ -267,7 +252,7 @@ export function ForwardDialog({
         closeLabel="关闭转发"
         size="max-h-[min(92dvh,44rem)] max-w-lg md:max-w-2xl"
         busy={busy}
-        dialogRef={dialog}
+        onEscape={() => optionsOpen ? setOptionsOpen(false) : onClose()}
         onClose={onClose}
       >
 

@@ -149,6 +149,21 @@ async function waitForBuilt() {
 }
 
 describe("ForwardDialog", () => {
+  it("closes only the budget details on the first Escape", async () => {
+    const onClose = vi.fn();
+    render(<ForwardDialog source={SOURCE} messages={MESSAGES} rounds={[]} onClose={onClose} />);
+    await userEvent.click(screen.getByRole("button", { name: /预算和细节/ }));
+    expect(screen.getByRole("dialog", { name: "预算和细节" })).toBeInTheDocument();
+
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "预算和细节" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "转发 1 条消息" })).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it("parks the capsule on the draft composer for a same-machine new session", async () => {
     const onConfirmed = vi.fn();
     const onNewSession = vi.fn();

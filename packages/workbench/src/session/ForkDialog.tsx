@@ -1,5 +1,4 @@
 import type { ForkTarget } from "@genehub/proto";
-import { useEffect, useRef } from "react";
 import { SessionDialogFrame } from "./SessionDialogFrame";
 import { usePendingAction } from "../protocol/scopes";
 
@@ -77,27 +76,6 @@ export function ForkDialog({
     loadCatalog,
   });
   const { busy, run } = usePendingAction();
-  const dialog = useRef<HTMLElement>(null);
-  const close = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    const dismiss = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busy) return;
-      event.preventDefault();
-      onClose();
-    };
-    document.addEventListener("keydown", dismiss);
-    const frame = window.requestAnimationFrame(() => {
-      const checked = dialog.current?.querySelector<HTMLInputElement>(
-        'input[type="radio"]:checked:not(:disabled)',
-      );
-      (checked ?? close.current)?.focus();
-    });
-    return () => {
-      document.removeEventListener("keydown", dismiss);
-      window.cancelAnimationFrame(frame);
-    };
-  }, [busy, onClose]);
 
   const selectedWorkspace = catalog.workspaces.find(
     (workspace) => workspace.id === selectedWorkspaceId,
@@ -124,8 +102,7 @@ export function ForkDialog({
       closeLabel="关闭 Fork 设置"
       size="max-h-[min(88dvh,52rem)] max-w-2xl"
       busy={busy}
-      dialogRef={dialog}
-      closeRef={close}
+      initialFocus="checked-radio"
       onClose={onClose}
     >
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4">
