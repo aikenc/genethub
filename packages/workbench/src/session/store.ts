@@ -564,24 +564,25 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       ...clearedSessionContent, rightPanel: null,
       completionNotice: null,
       hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
+    const requests = client.watchScope("agent-requests");
+    const revoke = (patch: Partial<WorkbenchState>) => {
+      discardSource(client);
+      if (get().client === client) set({ ...clearedSessionContent, ...patch });
+    };
     attachedListeners.push(observeCatalogSource(client, row => {
       if (get().client !== client || row.state !== "denied") return;
-      discardSource(client);
-      set({ ...clearedSessionContent,
-        hiddenAgentRequests: client.watchScope("agent-requests").snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? [] });
+      revoke({ hiddenAgentRequests: requests.snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? [] });
     }));
     let wasReady = false;
     attachedListeners.push(client.onStateChange((connection) => {
       if (get().client !== client) return;
-      set({ connection });
       // A connection that was refused knows why — wrong credential, revoked
       // device, protocol mismatch — and none of those are fixed by waiting. Say
       // it, instead of leaving a spinner and a guess about ports.
-      if (connection === "closed" && client.failure) {
-        const denied = accessDenied(client.failure);
-        if (denied) discardSource(client);
-        set({ notice: client.failure.message, ...(denied ? clearedSessionContent : {}) });
-      }
+      const failure = connection === "closed" ? client.failure : null;
+      const patch = failure ? { connection, notice: failure.message } : { connection };
+      if (failure && accessDenied(failure)) revoke(patch);
+      else set(patch);
       // A reconnect on its own is routine and worth no words. One the far side
       // explained is not: that sentence is the only account anyone will ever
       // get of why the work in flight was lost.
@@ -621,7 +622,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       if (landWhenAgentsReady && agents.some(canStartAgent)) landWhenAgentsReady();
     }));
     let previousRequests = new Set<string>();
-    attachedListeners.push(client.watchScope("agent-requests").subscribe((requests, initial) => {
+    attachedListeners.push(requests.subscribe((requests, initial) => {
       if (get().client !== client) return;
       const live = new Set(requests.map(request => agentRequestKey(request.agentId, request.id)));
       const hidden = new Set(get().hiddenAgentRequests.filter(key => live.has(key)));

@@ -2960,6 +2960,28 @@ describe("returning after a disconnection", () => {
     expect(useWorkbench.getState().notice).toBeNull();
   });
 
+  it("publishes the revoked connection and cleared selection together", async () => {
+    const { client, go } = reconnectable({ code: 1008, reason: "revoked" });
+    await useWorkbench.getState().attach(client);
+    useWorkbench.setState({ activeSessionId: "s1", activeWorkspaceId: "w1", connection: "ready" });
+    Object.assign(client, { failure: { code: "forbidden", message: "设备授权已撤销" } });
+    const closedSelections: Array<{ id: string | null; notice: string | null }> = [];
+    const stop = useWorkbench.subscribe(state => {
+      if (state.connection === "closed") {
+        closedSelections.push({ id: state.activeSessionId, notice: state.notice });
+      }
+    });
+    try {
+      go("closed");
+      expect(closedSelections.length).toBeGreaterThan(0);
+      closedSelections.forEach(selection =>
+        expect(selection).toEqual({ id: null, notice: "设备授权已撤销" }));
+    } finally {
+      stop();
+      useWorkbench.getState().detach(client);
+    }
+  });
+
   it("leaves anything said since the drop alone", async () => {
     const { client, go } = reconnectable({ code: 1001, reason: "relay shutting down" });
     await useWorkbench.getState().attach(client);

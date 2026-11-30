@@ -692,6 +692,7 @@ def ownership_report(read_source):
     directory_page = ts_entry(WORKBENCH_DIRECTORY, "loadMore")
     directory_repair = ts_entry(WORKBENCH_DIRECTORY, "repairVisible")
     selection = ts_entry(WORKBENCH_STATE, "historySource")
+    connect_source = ts_entry(WORKBENCH_STATE, "async connectSource")
     repair_agent = ts_entry(WORKBENCH_STATE, "async repairAgent")
     read_pages = ts_entry(WORKBENCH_SCOPE_READS, "readSessionPages")
     acquire_connection = ts_entry(WORKBENCH_CONNECTIONS, "open")
@@ -744,7 +745,14 @@ def ownership_report(read_source):
              and "accessDenied(result.error)" in redial
              and "accessDenied(error)" in renewal
              and "accessDenied(this.failure)" in ts_entry(WORKBENCH_CLIENT, "close")
-             and "accessDenied(client.failure)" in workbench
+             and 'const failure = connection === "closed" ? client.failure : null;' in connect_source
+             and re.search(r"if \(failure && accessDenied\(failure\)\) revoke\(patch\);\s*else set\(patch\);",
+                           connect_source) is not None
+             and re.search(r'row\.state !== "denied"\) return;\s*revoke\(', connect_source) is not None
+             and re.search(r"const revoke = \(patch:[^\n]+\n\s*discardSource\(client\);\n"
+                           r"\s*if \(get\(\)\.client === client\) set\(\{ \.\.\.clearedSessionContent, \.\.\.patch \}\);",
+                           connect_source) is not None
+             and "set({ connection })" not in connect_source
              and "beginScopeRead(cache, key, instance, wanted)" in ts_entry(WORKBENCH_SCOPE_CACHE, "refreshScopeCell"),
              "history selection and machine authorization retirement must use the shared source checks"),
             ("this.beginRouteAdmission(" in redial and "this.beginRouteAdmission(" in renewal
