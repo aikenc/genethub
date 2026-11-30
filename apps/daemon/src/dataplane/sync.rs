@@ -651,9 +651,11 @@ impl Projection {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        self.snapshot_if(scope, || async {
-            read().await.map(|snapshot| (snapshot, true))
-        })
+        self.snapshot_if(
+            scope,
+            || async { None::<String> },
+            || async { read().await.map(|snapshot| (snapshot, true)) },
+        )
         .await
     }
 
@@ -683,15 +685,23 @@ impl Projection {
         .await
     }
 
-    /// Cache a complete projection while allowing incomplete source scans to
-    /// return their current facts without making that partial result canonical.
-    pub(crate) async fn snapshot_if<E, F, Fut, T>(&self, scope: &str, read: F) -> Result<Arc<T>, E>
+    /// Cache only a complete projection at the confirmed source and dependency
+    /// revisions. An incomplete scan can still return the facts it found.
+    pub(crate) async fn snapshot_if<T, E, Tag, F, Fut, V, Vut>(
+        &self,
+        scope: &str,
+        version: V,
+        read: F,
+    ) -> Result<Arc<T>, E>
     where
         T: Send + Sync + 'static,
+        Tag: Eq + Send + Sync + 'static,
         F: Fn() -> Fut,
         Fut: Future<Output = Result<(T, bool), E>>,
+        V: Fn() -> Vut,
+        Vut: Future<Output = Option<Tag>>,
     {
-        self.snapshot_versioned_if(scope, || async { None::<String> }, read, false)
+        self.snapshot_versioned_if(scope, version, read, false)
             .await
     }
 
@@ -1832,7 +1842,11 @@ mod tests {
         assert_eq!(*latest, 4);
         assert_eq!(source.revision(), 3);
         let cached = source
-            .snapshot_if("view", || async { Ok::<_, anyhow::Error>((5, true)) })
+            .snapshot_if(
+                "view",
+                || async { None::<String> },
+                || async { Ok::<_, anyhow::Error>((5, true)) },
+            )
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&latest, &cached));
@@ -2038,9 +2052,11 @@ mod tests {
     async fn incomplete_snapshot_is_returned_but_not_cached() {
         let source = Projection::default();
         let reads = std::sync::atomic::AtomicUsize::new(0);
+        let registration = std::sync::atomic::AtomicUsize::new(1);
+        let version = || async { Some(registration.load(std::sync::atomic::Ordering::SeqCst)) };
         for _ in 0..2 {
             source
-                .snapshot_if::<anyhow::Error, _, _, _>("session.inherited-rounds", || async {
+                .snapshot_if("session.inherited-rounds", version, || async {
                     let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Snapshot::single("rounds", &vec![read]).map(|snapshot| (snapshot, false))
                 })
@@ -2050,20 +2066,31 @@ mod tests {
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         let complete = source
-            .snapshot_if::<anyhow::Error, _, _, _>("session.inherited-rounds", || async {
+            .snapshot_if("session.inherited-rounds", version, || async {
                 let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Snapshot::single("rounds", &vec![read]).map(|snapshot| (snapshot, true))
             })
             .await
             .unwrap();
         let cached = source
-            .snapshot_if::<anyhow::Error, _, _, Snapshot>("session.inherited-rounds", || async {
-                panic!("a complete projection should be reused")
-            })
+            .snapshot_if::<Snapshot, anyhow::Error, _, _, _, _, _>(
+                "session.inherited-rounds",
+                version,
+                || async { panic!("a complete projection should be reused") },
+            )
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&complete, &cached));
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        registration.store(2, std::sync::atomic::Ordering::SeqCst);
+        let rebound = source
+            .snapshot_if("session.inherited-rounds", version, || async {
+                Snapshot::single("rounds", &vec![3]).map(|snapshot| (snapshot, false))
+            })
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&cached, &rebound));
     }
 
     #[tokio::test]

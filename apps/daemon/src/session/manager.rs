@@ -2326,17 +2326,17 @@ impl SessionManager {
         };
         // A fork owns its new rounds, while its inherited narrative refers to
         // immutable completed turns in its ancestry. Resolve those rounds from
-        // their actual storage owner; never widen access beyond captured turns.
+        // the current workspace registration without widening captured turns.
         if lineage.is_some() {
+            let registration = || async { Some(self.store.homes_revision()) };
             let inherited = live
                 .inherited_rounds_source
-                .snapshot_if("session.inherited-rounds", || async {
+                .snapshot_if("session.inherited-rounds", registration, || async {
                     let mut inherited = Vec::new();
                     let mut known: HashSet<String> = views
                         .iter()
                         .map(|view| view.summary.round_id.clone())
                         .collect();
-                    let mut complete = true;
                     let captured: HashSet<String> = live.items.read(|rows| {
                         rows.ordered()
                             .filter_map(|item| match item.as_ref() {
@@ -2356,15 +2356,13 @@ impl SessionManager {
                         let Some(parent) =
                             self.store.find_meta_latest(&origin.source_session_id).await
                         else {
-                            complete = false;
-                            break;
+                            return Ok((inherited, false));
                         };
                         let Ok(rounds) = self
                             .store
                             .load_round_records(&parent.workspace_id, &parent.id)
                         else {
-                            complete = false;
-                            break;
+                            return Ok((inherited, false));
                         };
                         let parent_owner = Arc::new(parent.catalog_ref());
                         inherited.extend(
@@ -2383,7 +2381,7 @@ impl SessionManager {
                         );
                         lineage = parent.lineage;
                     }
-                    Ok::<_, anyhow::Error>((inherited, complete))
+                    Ok::<_, anyhow::Error>((inherited, true))
                 })
                 .await?;
             views.extend(inherited.iter().cloned());
@@ -14302,8 +14300,16 @@ mod tests {
     #[tokio::test]
     async fn a_blob_batch_reads_only_captured_rounds_of_its_parent() {
         let dir = tempfile::tempdir().unwrap();
-        let (sessions, _events, _) = wired(dir.path()).await;
+        let fork_dir = tempfile::tempdir().unwrap();
+        let homes = crate::session::WorkspaceHomes::default();
+        homes.attach("w1", dir.path());
+        homes.attach("fork-workspace", fork_dir.path());
+        let sessions = SessionManager::new(
+            Store::new(homes.clone()),
+            Arc::new(Registry::builtin_only()),
+        );
         let store = &sessions.store;
+        store.save_meta(&meta()).unwrap();
         let write_parent = |ord, turn: &str| {
             let blob = store
                 .put_blob("w1", "s1", serde_json::json!({ "turn": turn }))
@@ -14346,6 +14352,8 @@ mod tests {
         let hidden = write_parent(1, "uncaptured");
         let child = SessionMeta {
             id: "s-child".into(),
+            workspace_id: "fork-workspace".into(),
+            cwd: fork_dir.path().into(),
             lineage: Some(SessionLineage {
                 source_session_id: "s1".into(),
                 source_turn_id: "source-turn".into(),
@@ -14357,10 +14365,14 @@ mod tests {
         };
         store.save_meta(&child).unwrap();
         store
-            .append_chat_items(None, "w1", &child.id, &completed_turn(None))
+            .append_chat_items(None, &child.workspace_id, &child.id, &completed_turn(None))
             .unwrap();
         let local = store
-            .put_blob("w1", &child.id, serde_json::json!({ "child": true }))
+            .put_blob(
+                &child.workspace_id,
+                &child.id,
+                serde_json::json!({ "child": true }),
+            )
             .unwrap();
 
         // A transiently unavailable parent's metadata must not permanently
@@ -14375,7 +14387,10 @@ mod tests {
         std::fs::rename(withheld, meta_path).unwrap();
 
         let payloads = sessions
-            .blobs(&child.id, &[inherited.clone(), local.clone(), inherited])
+            .blobs(
+                &child.id,
+                &[inherited.clone(), local.clone(), inherited.clone()],
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -14384,7 +14399,21 @@ mod tests {
         );
         assert_eq!(payloads[1].value, serde_json::json!({ "child": true }));
         assert_eq!(payloads[2], payloads[0]);
-        assert!(sessions.blobs(&child.id, &[local, hidden]).await.is_err());
+        assert!(sessions
+            .blobs(&child.id, &[local, hidden.clone()])
+            .await
+            .is_err());
+
+        // Re-registering an ancestor must not strand a fork's warm history
+        // on the retired registration or widen its captured-round boundary.
+        homes.detach("w1");
+        homes.attach("moved-parent", dir.path());
+        let recovered = sessions
+            .blobs(&child.id, &[inherited])
+            .await
+            .expect("warm fork resolves the new registration of its parent");
+        assert_eq!(recovered[0], payloads[0]);
+        assert!(sessions.blobs(&child.id, &[hidden]).await.is_err());
     }
 
     /// The proposal's central claim: an approval mid-turn is not a new round,

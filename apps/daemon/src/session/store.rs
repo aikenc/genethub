@@ -3048,7 +3048,7 @@ impl Store {
         }
     }
 
-    fn homes_revision(&self) -> u64 {
+    pub(super) fn homes_revision(&self) -> u64 {
         self.homes.registration_source.revision()
     }
 
