@@ -34,6 +34,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 
+use crate::diagnostics::work::{observe_write, FileWork};
 use crate::state::Shared;
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -441,7 +442,7 @@ impl Hooks {
                 guard.file.seek(SeekFrom::Start(8))?;
                 guard.file.write_all(&now.to_le_bytes())?;
                 guard.file.set_len(16)?;
-                guard.file.sync_all()?;
+                observe_write(FileWork::HookLeaseSync, &path, 8, || guard.file.sync_all())?;
                 recovered_completion = true;
                 return Ok(None);
             }
@@ -461,7 +462,7 @@ impl Hooks {
             guard.file.write_all(&now.to_le_bytes())?;
             guard.file.write_all(&0i64.to_le_bytes())?;
             guard.file.set_len(16)?;
-            guard.file.sync_all()?;
+            observe_write(FileWork::HookLeaseSync, &path, 16, || guard.file.sync_all())?;
             Ok(Some(guard))
         });
         let mut ownership = match ownership {
@@ -854,8 +855,13 @@ fn write_status_file(workspace_id: &str, project_root: &Path, runs: &HashMap<Key
             }
         }
         let bytes = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
-        crate::config::save_private(&directory.join(".status.json"), &bytes)
-            .map_err(std::io::Error::other)
+        observe_write(
+            FileWork::HookStatusCommit,
+            workspace_id,
+            bytes.len(),
+            || crate::config::save_private(&directory.join(".status.json"), &bytes),
+        )
+        .map_err(std::io::Error::other)
     })();
     if let Err(error) = result {
         tracing::warn!(%error, "could not persist hook status");
@@ -874,7 +880,9 @@ impl Drop for FileGuard {
             let saved = (|| -> std::io::Result<()> {
                 self.file.seek(SeekFrom::Start(8))?;
                 self.file.write_all(&now_ms().to_le_bytes())?;
-                self.file.sync_all()
+                observe_write(FileWork::HookLeaseSync, &self.path, 8, || {
+                    self.file.sync_all()
+                })
             })();
             if let Err(error) = saved {
                 tracing::warn!(%error, "could not persist hook finish time");

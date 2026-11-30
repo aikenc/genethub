@@ -6,7 +6,7 @@ import { defineSpecialty, parseJson, runGenetAsync } from "../../framework/publi
 defineSpecialty({
   id: "specialty.cli.daemon.identity-with-missing-pid",
   title: "Transient stalls and missing PID diagnostics retain authenticated control without trusting foreign listeners",
-  oracle: "the real owner recovers after a brief scheduling stall; with its kernel lock held missing PID diagnostics do not hide it or start another; unsigned and unanswered foreign listeners grant no authority even if their port later closes; authenticated stop retires the original host",
+  oracle: "the real owner recovers after a brief scheduling stall; a longer stall keeps the lock observable with unresponsive readiness; missing PID diagnostics do not hide it or start another; unsigned and unanswered foreign listeners grant no authority even if their port later closes; authenticated stop retires the original host",
   catches: ["brief scheduling stall reported as daemon down", "empty PID diagnostics strand a live daemon", "start adopts an unready instance", "foreign listener receives daemon authority", "unanswered then closed listener authorizes stopping an unverified PID"],
   tags: ["core", "genet-cli", "daemon-control"], llm: { default: "none" },
   expectedDurationMs: 10_000, timeoutMs: 90_000,
@@ -49,6 +49,19 @@ defineSpecialty({
         clearTimeout(resume);
         process.kill(endpoint.pid, "SIGCONT");
       }
+      process.kill(endpoint.pid, "SIGSTOP");
+      try {
+        const result = await cli(["daemon", "status"]);
+        const facts = parseJson(result.stdout);
+        t.assertions.assert(result.code === 0 && facts.instanceLockHeld === true && facts.readiness === "unresponsive"
+          && facts.running === false && facts.pid === endpoint.pid && facts.daemonVersion === null,
+          "status could not distinguish a stalled instance from a stopped one");
+      } finally {
+        process.kill(endpoint.pid, "SIGCONT");
+      }
+      const restored = parseJson((await cli(["daemon", "status"])).stdout);
+      t.assertions.assert(restored.running === true && restored.readiness === "ready" && restored.pid === endpoint.pid,
+        "the same instance did not report readiness after resuming");
     }
     // Mandatory-lock systems can already prevent the guest's diagnostic write.
     if (process.platform !== "win32") writeFileSync(path.join(t.env.data, "daemon.lock"), "");
@@ -59,6 +72,7 @@ defineSpecialty({
     const refused = await cli(["daemon", "endpoint"]);
     t.assertions.assert(healthRequests > 0, "the foreign health listener was not exercised");
     t.assertions.assert(refused.code === 0 && parseJson(refused.stdout).wsUrl == null, "foreign listener gained an admission URL");
+    t.assertions.assert(parseJson(refused.stdout).readiness === "identity-mismatch", "foreign proof was reported as an ordinary outage");
     t.assertions.assert((await cli(["daemon", "stop"])).code !== 0 && foreign.listening, "unsigned listener was trusted by stop");
     t.assertions.assert((await opened.client.call({ type: "workspace.list" }))?.type === "workspaces", "refused stop killed the real daemon");
     if (process.platform === "linux") {
