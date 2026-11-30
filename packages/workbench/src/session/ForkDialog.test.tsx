@@ -3,7 +3,7 @@ import type {
   AgentSelectionPreferences,
   WorkspaceInfo,
 } from "@genehub/proto";
-import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { useLayoutEffect } from "react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -162,7 +162,8 @@ describe("ForkDialog", () => {
   });
 
   it("keeps the same-Agent native contract and reconstructs after switching tags", async () => {
-    const onConfirm = vi.fn(async () => true);
+    let finish!: (opened: boolean) => void;
+    const onConfirm = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
     const onClose = vi.fn();
     render(
       <ForkDialog
@@ -210,7 +211,12 @@ describe("ForkDialog", () => {
         runtimeValues: {},
       },
     }));
-    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    const dialog = screen.getByRole("dialog", { name: "Fork 会话" });
+    expect(within(dialog).getByRole("button", { name: "关闭 Fork 设置" })).toBeDisabled();
+    fireEvent.mouseDown(dialog.parentElement!);
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => finish(true));
+    expect(onClose).toHaveBeenCalled();
   });
 
   it("reconstructs onto the original Agent when native Fork is unavailable", async () => {

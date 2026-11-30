@@ -1,6 +1,6 @@
 import type { ForkTarget } from "@genehub/proto";
 import { useEffect, useRef } from "react";
-import { createPortal } from "react-dom";
+import { SessionDialogFrame } from "./SessionDialogFrame";
 import { usePendingAction } from "../protocol/scopes";
 
 import {
@@ -116,124 +116,100 @@ export function ForkDialog({
       selectedRoute,
   );
 
-  if (typeof document === "undefined") return null;
-  return createPortal(
-    <div
-      className="fixed inset-0 z-[80] flex items-end justify-center bg-black/60 md:items-center md:p-4"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
+  return (
+    <SessionDialogFrame
+      titleId="fork-title"
+      title="Fork 会话"
+      subtitle={<p className="text-xs text-faint">当前 Agent 有原生 checkpoint 时走原生 Fork；否则重建会话，包括 Fork 回原 Agent。</p>}
+      closeLabel="关闭 Fork 设置"
+      size="max-h-[min(88dvh,52rem)] max-w-2xl"
+      busy={busy}
+      dialogRef={dialog}
+      closeRef={close}
+      onClose={onClose}
     >
-      <section
-        ref={dialog}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="fork-title"
-        className="flex max-h-[min(88dvh,52rem)] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border border-line-strong bg-surface shadow-2xl md:rounded-2xl"
-      >
-        <header className="flex items-center gap-3 border-b border-line px-4 py-3">
-          <div className="min-w-0 flex-1">
-            <h2 id="fork-title" className="font-medium text-fg">Fork 会话</h2>
-            <p className="text-xs text-faint">
-              当前 Agent 有原生 checkpoint 时走原生 Fork；否则重建会话，包括 Fork 回原 Agent。
-            </p>
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4">
+        <MachineGrid
+          machines={machines}
+          selectedMachineId={selectedMachine.id}
+          sourceMachineId={sourceMachine.id}
+          disabled={busy || loadingMachines}
+          loading={loadingMachines}
+          onPick={pickMachine}
+        />
+
+        <WorkspaceList
+          workspaces={catalog.workspaces}
+          selectedWorkspaceId={selectedWorkspaceId}
+          disabled={busy || loadingCatalog}
+          loading={loadingCatalog}
+          onSelect={setSelectedWorkspaceId}
+        />
+
+        <fieldset disabled={busy || loadingCatalog}>
+          <legend className="text-xs font-medium uppercase tracking-wide text-faint">模型选择</legend>
+          <div className="mt-2">
+            <ModelPicker
+              agents={catalog.agents}
+              preferences={preferences}
+              filterTags={selectedTags}
+              automaticTags={sourceMediaTags}
+              disabled={busy || loadingCatalog}
+              selected={{
+                agentId: selectedRoute?.agent.id ?? null,
+                modelId: selectedRoute?.modelId ?? null,
+              }}
+              onFilterTags={setSelectedTags}
+              onSelect={pickRoute}
+            />
           </div>
-          <button
-            ref={close}
-            type="button"
-            aria-label="关闭 Fork 设置"
-            disabled={busy}
-            className="flex h-10 w-10 items-center justify-center rounded-full text-xl text-muted hover:bg-raised hover:text-fg disabled:opacity-50"
-            onClick={onClose}
-          >
-            ×
-          </button>
-        </header>
+        </fieldset>
 
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4">
-          <MachineGrid
-            machines={machines}
-            selectedMachineId={selectedMachine.id}
-            sourceMachineId={sourceMachine.id}
-            disabled={busy || loadingMachines}
-            loading={loadingMachines}
-            onPick={pickMachine}
-          />
+        {problem ? <p role="alert" className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-sm text-danger">{problem}</p> : null}
 
-          <WorkspaceList
-            workspaces={catalog.workspaces}
-            selectedWorkspaceId={selectedWorkspaceId}
-            disabled={busy || loadingCatalog}
-            loading={loadingCatalog}
-            onSelect={setSelectedWorkspaceId}
-          />
-
-          <fieldset disabled={busy || loadingCatalog}>
-            <legend className="text-xs font-medium uppercase tracking-wide text-faint">模型选择</legend>
-            <div className="mt-2">
-          <ModelPicker
-            agents={catalog.agents}
-            preferences={preferences}
-            filterTags={selectedTags}
-            automaticTags={sourceMediaTags}
-            disabled={busy || loadingCatalog}
-            selected={{
-              agentId: selectedRoute?.agent.id ?? null,
-              modelId: selectedRoute?.modelId ?? null,
-            }}
-            onFilterTags={setSelectedTags}
-            onSelect={pickRoute}
-          />
-            </div>
-          </fieldset>
-
-          {problem ? <p role="alert" className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-sm text-danger">{problem}</p> : null}
-
-          <div className={`rounded-xl border px-3 py-3 text-sm ${
-            native ? "border-accent/40 bg-accent/10" : "border-line bg-raised/50"
-          }`}>
-            <p className="font-medium text-fg">
-              {native ? "原生分支" : "重建会话"}
-            </p>
-            <p className="mt-1 text-xs text-muted">
-              {native
-                ? "保留当前 Agent 的 checkpoint 和原生线程状态。"
-                : "完整历史仍留在 GeneHub；目标 Agent 接收受预算约束的可见历史胶囊，默认不超过上下文窗口的 35%。没有原生 Fork 的 Agent 也会走这条路径。"}
-            </p>
-          </div>
+        <div className={`rounded-xl border px-3 py-3 text-sm ${
+          native ? "border-accent/40 bg-accent/10" : "border-line bg-raised/50"
+        }`}>
+          <p className="font-medium text-fg">
+            {native ? "原生分支" : "重建会话"}
+          </p>
+          <p className="mt-1 text-xs text-muted">
+            {native
+              ? "保留当前 Agent 的 checkpoint 和原生线程状态。"
+              : "完整历史仍留在 GeneHub；目标 Agent 接收受预算约束的可见历史胶囊，默认不超过上下文窗口的 35%。没有原生 Fork 的 Agent 也会走这条路径。"}
+          </p>
         </div>
+      </div>
 
-        <footer className="flex justify-end gap-2 border-t border-line px-4 py-3">
-          <button
-            type="button"
-            disabled={busy}
-            className="rounded-lg px-4 py-2 text-sm text-muted hover:bg-raised hover:text-fg disabled:opacity-50"
-            onClick={onClose}
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            disabled={busy || loadingCatalog || !valid}
-            className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:cursor-not-allowed disabled:opacity-50"
-            onClick={() => {
-              if (!selectedRoute) return;
-              const { fast: _fast, ...runtime } = routeTarget(selectedRoute);
-              setProblem(null);
-              void run(async () => {
-                if (await onConfirm({
-                  machine: selectedMachine,
-                  workspaceId: selectedWorkspaceId,
-                  target: native ? null : { ...runtime, workspaceId: selectedWorkspaceId },
-                })) onClose();
-              }).catch(error => setProblem(error instanceof Error ? error.message : String(error)));
-            }}
-          >
-            {busy ? "正在创建…" : native ? "创建原生分支" : "重建到所选目标"}
-          </button>
-        </footer>
-      </section>
-    </div>,
-    document.body,
+      <footer className="flex justify-end gap-2 border-t border-line px-4 py-3">
+        <button
+          type="button"
+          disabled={busy}
+          className="rounded-lg px-4 py-2 text-sm text-muted hover:bg-raised hover:text-fg disabled:opacity-50"
+          onClick={onClose}
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          disabled={busy || loadingCatalog || !valid}
+          className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:cursor-not-allowed disabled:opacity-50"
+          onClick={() => {
+            if (!selectedRoute) return;
+            const { fast: _fast, ...runtime } = routeTarget(selectedRoute);
+            setProblem(null);
+            void run(async () => {
+              if (await onConfirm({
+                machine: selectedMachine,
+                workspaceId: selectedWorkspaceId,
+                target: native ? null : { ...runtime, workspaceId: selectedWorkspaceId },
+              })) onClose();
+            }).catch(error => setProblem(error instanceof Error ? error.message : String(error)));
+          }}
+        >
+          {busy ? "正在创建…" : native ? "创建原生分支" : "重建到所选目标"}
+        </button>
+      </footer>
+    </SessionDialogFrame>
   );
 }
