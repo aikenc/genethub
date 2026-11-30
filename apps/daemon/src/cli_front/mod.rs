@@ -226,88 +226,112 @@ async fn dispatch(args: Vec<String>) -> i32 {
             return code;
         }
     }
+    let head = args.first().map(String::as_str);
     let invocation = target::invocation(&args);
-    if let Err(error) = target::enforce(
-        &selection,
-        invocation.as_ref().map(|(name, _)| name.as_str()),
-    ) {
+    let (explicit, words) = invocation.as_ref().map_or(
+        (None, args.get(1..).unwrap_or_default()),
+        |(name, words)| (Some(name.as_str()), *words),
+    );
+    // Bare hook and hook --workspace keep their legacy selector behavior.
+    let name =
+        explicit.or((head == Some("hook") && selection.machine.is_none()).then_some("hook.list"));
+    let metadata = name.and_then(generic::command_metadata);
+    if let Err(error) = target::enforce(&selection, explicit, metadata.as_ref()) {
         return output::fail(error);
     }
-    if let Some((command, words)) = invocation {
-        if command == "preview.feedback" && args.get(2).is_none_or(|verb| verb != "show") {
-            return output::fail(output::CliFailure::invalid_args(
-                "genet preview feedback show <id> [--workspace <workspace-id>]",
-            ));
+    if let Some((name, metadata)) = name.zip(metadata) {
+        if name == "preview.feedback" && args.get(2).is_none_or(|verb| verb != "show") {
+            return output::fail(output::CliFailure::invalid_args(metadata.synopsis));
         }
-        if let Some(code) = generic::run_alias(&command, words, &selection).await {
+        if let Some(code) = generic::run_alias(name, words, &selection, metadata).await {
             return code;
         }
     }
-    match args.first().map(String::as_str) {
+    let message = match head {
         Some(verb @ ("sync" | "call" | "stream")) => {
-            Box::pin(generic::run(verb, &args[1..], &selection)).await
+            return Box::pin(generic::run(verb, &args[1..], &selection)).await;
         }
-        Some("workspace" | "file-access" | "access") => output::fail(query::unknown_arguments()),
-        Some("preview") => output::fail(preview::usage_error(
+        Some(head @ ("session" | "agent")) if head == "agent" || args.len() > 1 => {
+            return Box::pin(converse::dispatch(head, &args[1..], &selection)).await;
+        }
+        Some("workspace" | "file-access" | "access" | "session") => {
+            return output::fail(query::unknown_arguments());
+        }
+        Some("preview") => return output::fail(preview::usage_error(
             args.get(1).map(String::as_str),
             selection.machine.is_some(),
         )),
-        Some("session") if args.len() == 1 => output::fail(query::unknown_arguments()),
-        Some(head @ ("session" | "agent")) => {
-            Box::pin(converse::dispatch(head, &args[1..], &selection)).await
+        Some("provider") => "genet provider <list|configure|get|verify>",
+        Some("shell") => return Box::pin(shell::shell(&args[1..], &selection)).await,
+        Some("file") => return Box::pin(file::file(&args[1..], &selection)).await,
+        Some("client") => "genet schema client.list",
+        Some("speech") => "genet speech runtime <status|probe|register|unregister>",
+        Some("space") if selection.machine.is_some() => {
+            "space 命令只在当前根会话所在机器执行，不能使用 --machine"
         }
-        Some("provider") => output::fail(output::CliFailure::invalid_args(
-            "genet provider <list|configure|get|verify>",
-        )),
-        Some("shell") => Box::pin(shell::shell(&args[1..], &selection)).await,
-        Some("file") => Box::pin(file::file(&args[1..], &selection)).await,
-        Some("client") => {
-            output::fail(output::CliFailure::invalid_args("genet schema client.list"))
+        Some("space") => {
+            "usage: genet space open <dir>|inspect|children|component set|component remove|parent set|lifecycle set"
         }
-        Some("speech") => output::fail(output::CliFailure::invalid_args(
-            "genet speech runtime <status|probe|register|unregister>",
-        )),
-        Some("space") => output::fail(output::CliFailure::invalid_args(
-            if selection.machine.is_none() {
-                "usage: genet space open <dir>|inspect|children|component set|component remove|parent set|lifecycle set"
-            } else {
-                "space 命令只在当前根会话所在机器执行，不能使用 --machine"
-            },
-        )),
-        Some("process") => output::fail(output::CliFailure::invalid_args(
-            "genet process <list|kill|kill-all>",
-        )),
+        Some("process") => "genet process <list|kill|kill-all>",
+        Some("hook") if selection.machine.is_some() => "hook 命令只在当前机器执行，不能使用 --machine",
         Some("hook") => {
-            if selection.machine.is_some() {
-                return output::fail(output::CliFailure::invalid_args(
-                    "hook 命令只在当前机器执行，不能使用 --machine",
-                ));
-            }
-            if let Some(verb) = args.get(1).filter(|verb| !verb.starts_with('-')) {
-                return output::fail(output::CliFailure::invalid_args(format!(
-                    "`hook {verb}` is not a command; the only one is list. Hooks are files in .genethub/hooks/: write or delete the file. usage: {}",
-                    generic::command_synopsis("hook.list"),
-                )));
-            }
-            Box::pin(generic::run_alias("hook.list", &args[1..], &selection))
-                .await
-                .expect("registered hook listing")
+            let Some(verb) = args.get(1) else { return usage() };
+            return output::fail(output::CliFailure::invalid_args(format!(
+                "`hook {verb}` is not a command; the only one is list. Hooks are files in .genethub/hooks/: write or delete the file. usage: {}",
+                generic::command_synopsis("hook.list"),
+            )));
         }
-        Some("machine") => Box::pin(machine::machine(&args[1..])).await,
-        Some("device") => output::fail(output::CliFailure::invalid_args(
-            "genet device <list|invite|revoke>",
-        )),
-        Some("hub") => Box::pin(hub::hub(&args[1..])).await,
-        Some("desktop") => Box::pin(desktop::desktop(&args[1..])).await,
-        Some("update") => Box::pin(update::update(&args[1..])).await,
-        Some("status" | "daemon" | "agent-serve") => fail(
+        Some("machine") => return Box::pin(machine::machine(&args[1..])).await,
+        Some("device") => "genet device <list|invite|revoke>",
+        Some("hub") => return Box::pin(hub::hub(&args[1..])).await,
+        Some("desktop") => return Box::pin(desktop::desktop(&args[1..])).await,
+        Some("update") => return Box::pin(update::update(&args[1..])).await,
+        Some("status" | "daemon" | "agent-serve") => return fail(
             "invalid_args",
             "this verb stays on the native CLI and is not forwarded",
             EXIT_INVALID_ARGS,
         ),
         Some(head) if !head.starts_with('-') && args.len() > 1 => {
-            Box::pin(converse::dispatch(head, &args[1..], &selection)).await
+            return Box::pin(converse::dispatch(head, &args[1..], &selection)).await;
         }
-        _ => usage(),
+        _ => return usage(),
+    };
+    output::fail(output::CliFailure::invalid_args(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn implicit_hook_and_preview_feedback_keep_their_usage_replies() {
+        for (argv, message) in [
+            (
+                &["hook", "--machine", "m_remote"][..],
+                "hook 命令只在当前机器执行，不能使用 --machine",
+            ),
+            (
+                &["hook", "run"][..],
+                "`hook run` is not a command; the only one is list. Hooks are files in .genethub/hooks/: write or delete the file. usage: genet hook list [--workspace <id>]",
+            ),
+            (
+                &["preview", "feedback", "list", "--machine", "m_remote"][..],
+                "genet preview feedback show <id> [--workspace <workspace-id>]",
+            ),
+        ] {
+            let (sink, mut records) = mpsc::unbounded_channel();
+            let argv: Vec<_> = argv.iter().map(|word| (*word).into()).collect();
+            let command = Invocation { argv: vec![], cwd: PathBuf::new(), stdin: vec![] };
+            let code = COMMAND.scope((command, sink), dispatch(argv)).await;
+            assert_eq!(code, 2);
+            assert!(matches!(records.recv().await, Some(CliRecord::Stderr { text }) if text == format!("error: {message}")));
+            let expected = serde_json::json!({
+                "type": "error",
+                "schema": "genet.cli/v1",
+                "error": { "code": "invalidArgs", "message": message, "retryable": false, "details": null },
+            });
+            assert!(matches!(records.recv().await, Some(CliRecord::Stdout { line }) if line == expected.to_string()));
+            assert!(records.recv().await.is_none());
+        }
     }
 }

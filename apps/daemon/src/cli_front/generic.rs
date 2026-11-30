@@ -723,8 +723,12 @@ impl CommandMetadata {
     }
 }
 
-pub(super) async fn run_alias(name: &str, words: &[String], selection: &Selection) -> Option<i32> {
-    let command = command_metadata(name)?;
+pub(super) async fn run_alias(
+    name: &str,
+    words: &[String],
+    selection: &Selection,
+    command: CommandMetadata,
+) -> Option<i32> {
     let alias = command.alias?;
     let mut kind = command.envelope_kind(name);
     let result = async {

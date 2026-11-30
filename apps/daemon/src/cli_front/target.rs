@@ -8,7 +8,7 @@
 //! directory — an agent that typed a command in `/tmp` must not have it
 //! mysteriously act on `/tmp`.
 
-use super::output::CliFailure;
+use super::{generic::CommandMetadata, output::CliFailure};
 
 // Parsing `--machine` and `--cwd` is front-door work: it happens before any
 // verb exists. The table below — which verbs a selector *means* something for —
@@ -70,14 +70,15 @@ pub(super) fn canonical(args: &[String]) -> Option<String> {
 /// The one place that decides what a selector means for a command it does not
 /// apply to. Keeping it central is why the classification cannot drift into
 /// scattered `if` statements.
-pub fn enforce(selection: &Selection, command: Option<&str>) -> Result<(), CliFailure> {
-    let metadata = command.and_then(super::generic::command_metadata);
+pub(super) fn enforce(
+    selection: &Selection,
+    command: Option<&str>,
+    metadata: Option<&CommandMetadata>,
+) -> Result<(), CliFailure> {
     genet_frontdoor::selectors::enforce(
         selection,
         command,
-        metadata
-            .as_ref()
-            .map_or(Routing::LocalOnly, |entry| entry.routing),
+        metadata.map_or(Routing::LocalOnly, |entry| entry.routing),
         metadata.is_some_and(|entry| entry.cwd),
     )
 }
@@ -85,6 +86,11 @@ pub fn enforce(selection: &Selection, command: Option<&str>) -> Result<(), CliFa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn enforce(selection: &Selection, command: Option<&str>) -> Result<(), CliFailure> {
+        let metadata = command.and_then(super::super::generic::command_metadata);
+        super::enforce(selection, command, metadata.as_ref())
+    }
 
     fn words(input: &[&str]) -> Vec<String> {
         input.iter().map(|word| (*word).to_string()).collect()
