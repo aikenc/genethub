@@ -1480,6 +1480,7 @@ name = "genet-native"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "image",
  "libc",
  "notify",
  "windows-sys 0.61.2",

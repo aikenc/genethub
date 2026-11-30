@@ -49,6 +49,7 @@ url = "2"
 genet-http = { path = "../../packages/http" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+genet-native = { path = "../../packages/native", features = ["image-preview"] }
 fs2.workspace = true
 tokio.workspace = true
 cap-std = "4.0.2"

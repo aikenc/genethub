@@ -10,13 +10,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 
-use crate::bindings::genehub::host::image_preview::ImageResult;
+use genet_native::image_preview::{ImageResult, MAX_OUTPUT_BYTES};
 
 const CACHE_VERSION: &str = "image-preview-v1";
 const CACHE_MAGIC: &[u8; 8] = b"GHIMG001";
 const HEADER_BYTES: usize = 8 + 1 + 4 + 4 + 8 + 32;
 const DISK_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_OUTPUT_BYTES: usize = 12 * 1024 * 1024;
 static CACHE_DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 pub fn get_or_resize(

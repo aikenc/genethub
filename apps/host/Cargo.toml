@@ -20,7 +20,7 @@ sha2 = "0.10"
 # on the Windows and macOS build matrix (`docs/cli-thin-forwarder.md` §6).
 genehub-identity = { path = "../../packages/identity" }
 genet-frontdoor = { path = "../../packages/frontdoor" }
-genet-native = { path = "../../packages/native" }
+genet-native = { path = "../../packages/native", features = ["image-preview"] }
 
 anyhow.workspace = true
 base64.workspace = true

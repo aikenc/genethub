@@ -2,25 +2,21 @@
 //! the decoder; dropping a job releases its result, while the worker finishes
 //! under the same global two-job limit.
 
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use image::imageops::FilterType;
-use image::{ImageDecoder, ImageReader};
+use genet_native::image_preview::{resize, ImageResult, MAX_INPUT_BYTES};
 use wasmtime::component::Resource;
 
 use crate::bindings::genehub::host::image_preview as wit;
 
-const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
-const MAX_PIXELS: u64 = 40_000_000;
-const MAX_OUTPUT_BYTES: usize = 12 * 1024 * 1024;
 const MAX_JOBS: usize = 2;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Job {
-    receiver: Receiver<Result<wit::ImageResult, String>>,
+    receiver: Receiver<Result<ImageResult, String>>,
 }
 
 struct JobPermit;
@@ -40,72 +36,18 @@ fn reserve() -> Result<JobPermit, String> {
     Ok(JobPermit)
 }
 
-fn resize(bytes: &[u8], edge: u16) -> Result<wit::ImageResult, String> {
-    if bytes.is_empty() || bytes.len() > MAX_INPUT_BYTES || !(1..=4096).contains(&edge) {
-        return Err("image input exceeds the preview budget".into());
-    }
-    let reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| "unsupported image".to_string())?;
-    let (width, height) = reader
-        .into_dimensions()
-        .map_err(|_| "cannot read image dimensions".to_string())?;
-    if width == 0 || height == 0 || (width as u64) * (height as u64) > MAX_PIXELS {
-        return Err("image dimensions exceed the preview budget".into());
-    }
-    let orientation = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| "unsupported image".to_string())?
-        .into_decoder()
-        .and_then(|mut decoder| decoder.orientation())
-        .map_err(|_| "cannot read image orientation".to_string())?;
-    let mut decode_reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| "unsupported image".to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(32_768);
-    limits.max_image_height = Some(32_768);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    decode_reader.limits(limits);
-    let mut decoded = decode_reader
-        .decode()
-        .map_err(|_| "cannot decode image".to_string())?;
-    decoded.apply_orientation(orientation);
-    let scaled = if width.max(height) > u32::from(edge) {
-        decoded.resize(u32::from(edge), u32::from(edge), FilterType::Triangle)
-    } else {
-        decoded
-    };
-    let has_alpha = scaled.color().has_alpha();
-    let media_type = if has_alpha { "image/png" } else { "image/jpeg" };
-    let mut output = Cursor::new(Vec::new());
-    scaled
-        .write_to(
-            &mut output,
-            if has_alpha {
-                image::ImageFormat::Png
-            } else {
-                image::ImageFormat::Jpeg
-            },
-        )
-        .map_err(|_| "cannot encode preview image".to_string())?;
-    let bytes = output.into_inner();
-    if bytes.len() > MAX_OUTPUT_BYTES {
-        return Err("preview image exceeds the output budget".into());
-    }
-    Ok(wit::ImageResult {
-        bytes,
-        media_type: media_type.into(),
-        width: scaled.width(),
-        height: scaled.height(),
-    })
-}
-
 impl wit::HostJob for crate::load::Host {
     async fn poll(&mut self, this: Resource<Job>) -> Result<Option<wit::ImageResult>, String> {
         let job = self.table.get(&this).map_err(|error| error.to_string())?;
         match job.receiver.try_recv() {
-            Ok(result) => result.map(Some),
+            Ok(result) => result.map(|image| {
+                Some(wit::ImageResult {
+                    bytes: image.bytes,
+                    media_type: image.media_type,
+                    width: image.width,
+                    height: image.height,
+                })
+            }),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err("image worker stopped".into()),
         }
@@ -211,6 +153,7 @@ pub fn thumbnail_cli(mut args: impl Iterator<Item = String>) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn jpeg_preview_applies_exif_orientation() {

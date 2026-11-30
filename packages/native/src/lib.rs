@@ -12,6 +12,9 @@
 //! native syscalls, and `PATH` is a native concept the guest cannot even split. The guest asks the shell over the `genehub:host` imports, and
 //! the shell answers from here.
 
+#[cfg(all(feature = "image-preview", not(target_family = "wasm")))]
+pub mod image_preview;
+
 pub mod isolation;
 
 #[cfg(not(target_family = "wasm"))]
