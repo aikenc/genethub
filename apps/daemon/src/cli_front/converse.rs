@@ -18,6 +18,8 @@ use genehub_proto::{
 };
 use serde_json::{json, Value};
 
+use crate::agent_routing::missing_tags;
+
 use super::generic::{command_arguments, required_session_id};
 use super::output::{self, CliFailure};
 use super::query;
@@ -387,10 +389,7 @@ pub(super) fn routes_of(agents: &[genehub_proto::AgentInfo], required: Vec<Strin
     let mut routes = Vec::new();
     for agent in agents {
         for route in agent.routes.as_deref().unwrap_or_default() {
-            if required
-                .iter()
-                .all(|need| route.tags.iter().any(|tag| tag.eq_ignore_ascii_case(need)))
-            {
+            if missing_tags(&route.tags, &required).next().is_none() {
                 routes.push(json!({
                     "agentId": agent.id,
                     "modelId": route.model_id,

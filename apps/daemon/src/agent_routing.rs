@@ -220,16 +220,7 @@ pub(crate) fn select_tag_route_excluding(
             ));
             return false;
         }
-        let missing: Vec<&str> = required
-            .iter()
-            .filter(|required| {
-                !candidate
-                    .tags
-                    .iter()
-                    .any(|offered| tags_equal(offered, required))
-            })
-            .map(String::as_str)
-            .collect();
+        let missing: Vec<_> = missing_tags(&candidate.tags, &required).collect();
         if missing.is_empty() {
             return true;
         }
@@ -461,10 +452,7 @@ pub(crate) fn ensure_concrete_route_supports_media_in_preferences(
     if profile.tags.is_empty() {
         return Ok(());
     }
-    let missing: Vec<String> = required
-        .into_iter()
-        .filter(|need| !profile.tags.iter().any(|offered| tags_equal(offered, need)))
-        .collect();
+    let missing: Vec<_> = missing_tags(&profile.tags, &required).collect();
     if !missing.is_empty() {
         let model_label = match model_id {
             Some(model) => format!("{agent_id}/{model}"),
@@ -798,6 +786,16 @@ fn tag_key(tag: &str) -> String {
 
 fn tags_equal(left: &str, right: &str) -> bool {
     tag_key(left) == tag_key(right)
+}
+
+pub(crate) fn missing_tags<'a>(
+    offered: &'a [String],
+    required: &'a [String],
+) -> impl Iterator<Item = &'a str> {
+    required
+        .iter()
+        .filter(move |need| !offered.iter().any(|tag| tags_equal(tag, need)))
+        .map(String::as_str)
 }
 
 #[cfg(test)]

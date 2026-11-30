@@ -141,7 +141,7 @@ modelCase(
     "a medium filter that ignores what the machine configured",
     "an unknown medium silently treated as no filter",
   ],
-  async (t, { cli }) => {
+  async (t, { cli, client }) => {
     const all = routesOf(t, cli(["agent", "list", "--routes"]));
     const flash = all.find((route) => route.modelId === FLASH);
     const pro = all.find((route) => route.modelId === PRO);
@@ -165,6 +165,15 @@ modelCase(
     const implicit = routesOf(t, cli(["agent", "list", "--tag", "Pro"]));
     t.assertions.assert(implicit.length === 1 && implicit[0]?.modelId === PRO, `implicit route mode: ${JSON.stringify(implicit)}`);
     refused(t, cli(["agent", "list", "--routes", "--media", "audio"]), 2, "invalidArgs", "an unknown medium");
+
+    await act(client, "settings.setAgentPreferences", {
+      runtimes: {}, selectedTags: ["Flash"],
+      modelProfiles: [{ agentId: "genet", modelId: FLASH, tags: ["Flash", "été"], cost: "low" }],
+    });
+    const lower = routesOf(t, cli(["agent", "list", "--tag", "Flash", "--tag", "été"]));
+    const upper = routesOf(t, cli(["agent", "list", "--tag", "Flush", "--tag", "ÉTÉ"]));
+    t.assertions.assert(lower.length === 1 && lower[0]?.modelId === FLASH, "the configured custom route is missing");
+    t.assertions.assert(JSON.stringify(upper) === JSON.stringify(lower), "CLI discovery disagrees with canonical custom tag matching");
   },
 );
 
