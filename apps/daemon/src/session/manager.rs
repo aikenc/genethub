@@ -1993,17 +1993,14 @@ impl SessionManager {
         let limit = request.limit as usize;
         let (metadata, next_cursor) =
             crate::diagnostics::read::observe("page_metadata", workspace, None, async {
-                if active_only {
-                    let active = self
-                        .store
-                        .activity_metadata(&scope, self.live_session_refs(DIRECTORY_ACTIVITY).await)
-                        .await?;
-                    Ok((active, None))
+                let live = if active_only {
+                    Some(self.live_session_refs(DIRECTORY_ACTIVITY).await)
                 } else {
-                    self.store
-                        .metadata_page(&scope, cursor.as_ref(), limit)
-                        .await
-                }
+                    None
+                };
+                self.store
+                    .metadata_page(&scope, cursor.as_ref(), limit, live)
+                    .await
             })
             .await?;
         let mut budget = crate::blocking::WorkBudget::new();
@@ -10453,12 +10450,15 @@ mod tests {
 
         let active = sessions
             .store
-            .activity_metadata(
+            .metadata_page(
                 &SessionPageScope::new(None, false, true),
-                sessions.live_session_refs(DIRECTORY_ACTIVITY).await,
+                None,
+                100,
+                Some(sessions.live_session_refs(DIRECTORY_ACTIVITY).await),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(
             active
                 .iter()

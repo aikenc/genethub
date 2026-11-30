@@ -717,6 +717,14 @@ def ownership_report(read_source):
         "counts, ordinary pages, directory activity and changes must share the confirmed catalog cut",
     ))
 
+    metadata_page = body(SESSION_STORE, "metadata_page")
+    routed_queries.append((
+        "self.with_activity(" in metadata_page and "self.read_catalog(" in metadata_page
+        and metadata_page.count("cache.check_scope(") == 1
+        and not re.search(r"\bactivity_metadata\b", production(SESSION_STORE) + production(SESSION_MANAGER)),
+        "ordinary and active metadata pages must share one confirmed result admission",
+    ))
+
     def ts_entry(path, name):
         match = re.search(
             rf"(?ms)^(?P<indent> *)(?:(?:export|private|async|function) )*{name}(?=\s*[<(]).*?^(?P=indent)\}}",

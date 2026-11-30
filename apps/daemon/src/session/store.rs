@@ -2744,13 +2744,27 @@ impl Store {
         scope: &SessionPageScope,
         before: Option<&SessionPageAnchor>,
         limit: usize,
+        live: Option<Vec<CatalogSessionRef>>,
     ) -> Result<(Vec<Arc<SessionMeta>>, Option<String>)> {
-        let (workspace, before) = (scope.workspace(), before.map(SessionPageAnchor::order));
-        self.read_catalog(workspace, |cache, rows| {
+        let workspace = scope.workspace();
+        let select = |cache: &PageCatalog, rows: &CatalogRows, active: Option<HashSet<_>>| {
             cache.check_scope(workspace)?;
-            Ok(select_metadata_page(rows, scope, before, limit))
-        })
-        .await?
+            Ok(match active {
+                Some(keys) => (rows.newest_subset(&keys), None),
+                None => {
+                    select_metadata_page(rows, scope, before.map(SessionPageAnchor::order), limit)
+                }
+            })
+        };
+        if let Some(live) = live {
+            self.with_activity(Some(scope), live, |cache, rows, keys| {
+                select(cache, rows, Some(keys))
+            })
+            .await
+        } else {
+            self.read_catalog(workspace, |cache, rows| select(cache, rows, None))
+                .await?
+        }
     }
 
     async fn with_activity<T>(
@@ -2794,18 +2808,6 @@ impl Store {
             select(cache, rows, keys)
         })
         .await?
-    }
-
-    pub(super) async fn activity_metadata(
-        &self,
-        scope: &SessionPageScope,
-        live: Vec<CatalogSessionRef>,
-    ) -> Result<Vec<Arc<SessionMeta>>> {
-        self.with_activity(Some(scope), live, |cache, rows, keys| {
-            cache.check_scope(scope.workspace())?;
-            Ok(rows.newest_subset(&keys))
-        })
-        .await
     }
 
     pub(super) fn writes_session(&self, workspace_id: &str, session_id: &str) -> bool {
@@ -5868,7 +5870,8 @@ mod project_home_tests {
                 .metadata_page(
                     &SessionPageScope::new(Some("w1".into()), true, false),
                     None,
-                    10
+                    10,
+                    None
                 )
                 .await
                 .unwrap()
@@ -5879,7 +5882,7 @@ mod project_home_tests {
         assert!(store.confirmed_metadata(&unrelated.catalog_ref()).is_none());
         assert_eq!(
             store
-                .metadata_page(&SessionPageScope::new(None, true, false), None, 10)
+                .metadata_page(&SessionPageScope::new(None, true, false), None, 10, None)
                 .await
                 .unwrap()
                 .0
@@ -6422,7 +6425,8 @@ mod project_home_tests {
             .metadata_page(
                 &SessionPageScope::new(Some("w1".into()), true, false),
                 None,
-                10
+                10,
+                None
             )
             .await
             .is_err());
@@ -6495,7 +6499,8 @@ mod project_home_tests {
             .metadata_page(
                 &SessionPageScope::new(Some("w1".into()), true, false),
                 None,
-                10
+                10,
+                None
             )
             .await
             .is_err());
@@ -6516,6 +6521,7 @@ mod project_home_tests {
                 &SessionPageScope::new(Some("w1".into()), true, false),
                 None,
                 10,
+                None,
             )
             .await
             .unwrap();
