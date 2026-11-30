@@ -15,7 +15,7 @@ const subscribeVisibility = (change: () => void) => {
   document.addEventListener("visibilitychange", change);
   return () => document.removeEventListener("visibilitychange", change);
 };
-const pageVisible = () => document.visibilityState !== "hidden";
+export const pageVisible = () => document.visibilityState === "visible";
 
 export function usePageVisible() {
   return useSyncExternalStore(subscribeVisibility, pageVisible, () => false);

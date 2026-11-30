@@ -3,6 +3,7 @@ import { ChevronDown, MoreHorizontal, Pin, Plus, Search } from "lucide-react";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "../host";
 import { MachineConnections } from "../protocol/machine-connections";
+import { pageVisible, usePageVisible } from "../protocol/scopes";
 import { catalogWorkspaceSessions, machineReady as fresh, MachineSummaryDirectory, pointCheckedAt, type MachineSummary, type SummaryDirectory } from "../workspace/directory";
 import { changeWorkspaceLifecycle, updateSessionMetadata, useWorkbench, workbenchForClient } from "../session/store";
 import { hasUnreadReply, initializeReplyReads, useConversationLocalChanges } from "../session/localConversation";
@@ -46,6 +47,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
 }) {
   const client = useWorkbench(state => state.client), connection = useWorkbench(state => state.connection);
   const activeId = useWorkbench(state => state.activeSessionId);
+  const visiblePage = usePageVisible();
   useConversationLocalChanges(); useProjectPreferences(); useSessionPreferences();
   const [machineId, setMachineId] = useState("");
   const [searching, setSearching] = useState(false);
@@ -90,38 +92,27 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     initialized.current = true; void refresh();
   }, [client, connection, refresh]);
   useEffect(() => {
-    let suspendedAfter: ReturnType<typeof setTimeout> | undefined;
-    let stopTargets: (() => void) | undefined;
-    const wake = () => { if (initialized.current && document.visibilityState === "visible") void refresh(); };
-    const visibilityChanged = () => {
-      clearTimeout(suspendedAfter);
-      stopTargets?.(); stopTargets = undefined;
-      if (document.visibilityState === "visible") {
-        stopTargets = connections.watchTargets(wake);
-        wake();
-      } else {
-        suspendedAfter = setTimeout(() => {
-          pendingRefresh.current = null;
-          sharedDirectory.suspend();
-        }, 10_000);
-      }
-    };
-    document.addEventListener("visibilitychange", visibilityChanged);
-    visibilityChanged();
-    return () => {
-      clearTimeout(suspendedAfter);
-      stopTargets?.();
-      document.removeEventListener("visibilitychange", visibilityChanged);
-    };
-  }, [connections, refresh, sharedDirectory]);
+    if (visiblePage) {
+      const wake = () => { if (initialized.current && pageVisible()) void refresh(); };
+      const stopTargets = connections.watchTargets(wake);
+      wake();
+      return stopTargets;
+    }
+    const timer = setTimeout(() => {
+      if (pageVisible()) return;
+      pendingRefresh.current = null;
+      sharedDirectory.suspend();
+    }, 10_000);
+    return () => clearTimeout(timer);
+  }, [visiblePage, connections, refresh, sharedDirectory]);
   useEffect(() => {
     const next = sharedDirectory.nextRetry();
-    if (next === undefined || document.visibilityState !== "visible") return;
+    if (next === undefined || !visiblePage) return;
     const scheduled = setTimeout(() => {
-      if (document.visibilityState === "visible") void refresh();
+      if (pageVisible()) void refresh();
     }, Math.max(next - Date.now(), 500));
     return () => clearTimeout(scheduled);
-  }, [directory, sharedDirectory, refresh]);
+  }, [visiblePage, directory, sharedDirectory, refresh]);
   useEffect(() => { setSelection(new Set()); setConfirming(false); }, [machineId, query, filter, projectFilter, section, includeArchived]);
   const sources = directory.sources;
   useEffect(() => { for (const row of directory.sources) if (fresh(row)) initializeReplyReads(row.target.deviceHandle ?? row.target.id, row.sessions); }, [directory]);
@@ -135,7 +126,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
       lock.current = false;
       if (mounted.current) {
         setBusy(false);
-        if (pendingRefresh.current !== null && document.visibilityState === "visible") void refresh(pendingRefresh.current);
+        if (pendingRefresh.current !== null && pageVisible()) void refresh(pendingRefresh.current);
       }
     }
   };

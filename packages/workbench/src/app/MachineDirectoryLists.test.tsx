@@ -1,6 +1,6 @@
 import { publishCatalogFixture, setWorkbenchFixture } from "../fixtures/agent-inventory";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
-import { cleanup, render, renderHook, screen, within } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -40,15 +40,15 @@ const row = {
   workspaces: [root, child, plain],
 } as unknown as import("../workspace/directory").MachineSummary;
 
-const prefer = vi.fn();
+const prefer = vi.fn(), suspend = vi.fn(), unwatch = vi.fn();
 const directory = {
   refresh: vi.fn(async () => {}), nextRetry: () => undefined,
   // Main's directory keeps preferred sources' live subscriptions first.
-  prefer,
+  prefer, suspend,
 } as unknown as MachineSummaryDirectory;
 
 const connections = {
-  watchTargets: () => undefined, use: vi.fn(async () => {}), acquire: vi.fn(), targets: vi.fn(async () => []),
+  watchTargets: vi.fn(() => unwatch), use: vi.fn(async () => {}), acquire: vi.fn(), targets: vi.fn(async () => []),
 } as unknown as import("../protocol/machine-connections").MachineConnections;
 
 const host = {label: "本机"} as unknown as import("../host").Endpoint;
@@ -66,7 +66,7 @@ beforeEach(() => {
   vi.useFakeTimers({shouldAdvanceTime: true});
 });
 
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 function renderList(section: "sessions" | "projects", sources = [row]) {
   return render(<MachineDirectoryLists connections={connections} directory={directory}
@@ -74,6 +74,33 @@ function renderList(section: "sessions" | "projects", sources = [row]) {
     endpoint={host} section={section} open hidden={false}
     onOpen={onOpen} onNewSession={onNewSession} onAddProject={onAddProject} />);
 }
+
+it("waits before suspending a hidden directory and refreshes it on return", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const show = (state: DocumentVisibilityState) => act(() => {
+    visibility.mockReturnValue(state);
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  setWorkbenchFixture({ client: null, connection: "closed", sessions: [] });
+  renderList("projects");
+  await act(async () => {});
+  expect(connections.watchTargets).toHaveBeenCalledTimes(1);
+  show("hidden");
+  expect(unwatch).toHaveBeenCalledTimes(1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+  expect(suspend).not.toHaveBeenCalled();
+  show("visible");
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+  expect(suspend).not.toHaveBeenCalled();
+  expect(connections.watchTargets).toHaveBeenCalledTimes(2);
+  const refreshes = vi.mocked(directory.refresh).mock.calls.length;
+  show("hidden");
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+  expect(suspend).toHaveBeenCalledTimes(1);
+  show("visible");
+  await act(async () => {});
+  expect(directory.refresh).toHaveBeenCalledTimes(refreshes + 1);
+});
 
 it("takes published activity for directory rows and the observed state for selected details", () => {
   const client = {} as Client;
