@@ -621,10 +621,9 @@ impl Workspaces {
             workspaces: next.workspaces,
             workspace_roots: next.workspace_roots,
             agent_spaces: next.agent_spaces,
-            workspace_catalog_revision: next.workspace_catalog_revision,
             ..config.clone()
         };
-        if let Err(error) = self.confirm_changes(&mut config, committed, None) {
+        if let Err(error) = self.confirm_changes(&mut config, committed, None, false) {
             tracing::warn!(%error, "registering scanned Spaces failed");
             return false;
         }
@@ -915,7 +914,7 @@ impl Workspaces {
                 next.agent_space_receipts.pop_front();
             }
         }
-        self.confirm_changes(&mut config, next, None)?;
+        self.confirm_changes(&mut config, next, None, false)?;
         Ok(workspace)
     }
 
@@ -1079,7 +1078,7 @@ impl Workspaces {
             let (entry, changed) = stage_candidate(&mut next, candidate, name, true)
                 .expect("explicitly opening a project restores it");
             if changed {
-                self.confirm_changes(&mut config, next, None)?;
+                self.confirm_changes(&mut config, next, None, false)?;
             }
             entry
         };
@@ -1170,8 +1169,8 @@ impl Workspaces {
         definition: Option<(&Path, &str, &str)>,
     ) -> Result<WorkspaceInfo> {
         let mut next = config.clone();
-        if stage_project(&mut next, &mut entry, report_roots) || definition.is_some() {
-            self.confirm_changes(config, next, definition)?;
+        if stage_project(&mut next, &mut entry) || definition.is_some() {
+            self.confirm_changes(config, next, definition, report_roots)?;
         }
         Ok(self.describe_with_space(&entry, config))
     }
@@ -1183,17 +1182,26 @@ impl Workspaces {
     fn confirm_changes(
         &self,
         config: &mut Config,
-        next: Config,
+        mut next: Config,
         definition: Option<(&Path, &str, &str)>,
+        report_roots: bool,
     ) -> Result<()> {
         let mut prior: HashMap<_, _> = config
             .registered_workspaces()
             .map(|entry| (entry.id.as_str(), entry))
             .collect();
+        let mut catalog_changed = false;
         let rebound: Vec<_> = next
             .registered_workspaces()
             .filter(|entry| {
-                prior.remove(entry.id.as_str()).is_none_or(|previous| {
+                let prior = prior.remove(entry.id.as_str());
+                // Explicit root edits also refresh Hub's registered roster.
+                catalog_changed |= prior.is_none_or(|old| {
+                    old.name != entry.name
+                        || old.is_git_repo != entry.is_git_repo
+                        || (report_roots && old != *entry)
+                });
+                prior.is_none_or(|previous| {
                     previous.root != entry.root
                         || previous.folders != entry.folders
                         || previous.workspace_file != entry.workspace_file
@@ -1202,6 +1210,9 @@ impl Workspaces {
             .cloned()
             .collect();
         let detached: Vec<_> = prior.into_keys().map(str::to_owned).collect();
+        if catalog_changed || !detached.is_empty() {
+            next.workspace_catalog_revision = config.workspace_catalog_revision.saturating_add(1);
+        }
         config.commit(
             &self.config_path,
             next,
@@ -1330,8 +1341,7 @@ impl Workspaces {
             next.agent_spaces
                 .retain(|space| !removed.contains(&space.workspace_id));
         }
-        next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-        self.confirm_changes(config, next, None)
+        self.confirm_changes(config, next, None, false)
     }
 
     /// Records, durably and before anything is stopped, that the user
@@ -1646,17 +1656,17 @@ fn stage_candidate(
         candidate.name = name.unwrap_or_else(|| existing.name.clone());
         candidate.removed = false;
     }
-    let changed = stage_project(config, &mut candidate, false);
+    let changed = stage_project(config, &mut candidate);
     Some((candidate, changed))
 }
 
-fn stage_project(config: &mut Config, entry: &mut WorkspaceEntry, report_roots: bool) -> bool {
+fn stage_project(config: &mut Config, entry: &mut WorkspaceEntry) -> bool {
     for folder in &mut entry.folders {
         if folder.root_handle.is_empty() {
             folder.root_handle = config.ensure_workspace_root(&folder.root);
         }
     }
-    let catalog_changed = if let Some(saved) = config
+    if let Some(saved) = config
         .workspaces
         .iter_mut()
         .find(|saved| saved.id == entry.id)
@@ -1664,19 +1674,9 @@ fn stage_project(config: &mut Config, entry: &mut WorkspaceEntry, report_roots: 
         if saved == entry {
             return false;
         }
-        // Explicit root updates retain their existing Hub refresh contract.
-        let changed = saved.removed
-            || saved.name != entry.name
-            || saved.is_git_repo != entry.is_git_repo
-            || report_roots;
         *saved = entry.clone();
-        changed
     } else {
         config.workspaces.push(entry.clone());
-        true
-    };
-    if catalog_changed {
-        config.workspace_catalog_revision = config.workspace_catalog_revision.saturating_add(1);
     }
     true
 }
@@ -3675,6 +3675,20 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+
+        let discovered = dir.path().join("spaces");
+        write_verified_pipe_space(dir.path(), &discovered.join("alpha"));
+        write_verified_pipe_space(dir.path(), &discovered.join("beta"));
+        assert_eq!(spaces.scan_spaces(&discovered, true).await.opened, 2);
+        let after = spaces.catalog_after(None).await.unwrap().unwrap();
+        assert_eq!(after.revision, latest.revision + 1);
+        assert_eq!(after.workspaces.len(), latest.workspaces.len() + 2);
+        assert_eq!(
+            Config::load(&dir.path().join("config.json"))
+                .unwrap()
+                .workspace_catalog_revision,
+            after.revision
+        );
     }
 
     #[tokio::test]
