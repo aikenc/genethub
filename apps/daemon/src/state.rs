@@ -12,6 +12,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::adapter::registry::Registry;
 use crate::adapter::ProviderMap;
+use crate::agent_routing::{canonical_tag, tags_fit_groups, BUILTIN_TAGS};
 use crate::config::{Config, MachineState, Paths, ProviderConfig};
 use crate::dataplane::{object_versions::ObjectView, sync::Projection};
 use crate::devices::Devices;
@@ -767,15 +768,6 @@ fn validate_tag_groups(preferences: &AgentSelectionPreferences) -> Result<()> {
     if preferences.tag_groups.len() > 32 {
         anyhow::bail!("最多配置 32 个标签组");
     }
-    let builtins = [
-        "ultra",
-        "max",
-        "pro",
-        "flash",
-        "mini",
-        "视频理解",
-        "图片理解",
-    ];
     let mut ids = std::collections::BTreeSet::new();
     let mut grouped_tags = std::collections::BTreeSet::new();
     for group in &preferences.tag_groups {
@@ -792,13 +784,11 @@ fn validate_tag_groups(preferences: &AgentSelectionPreferences) -> Result<()> {
         }
         validate_tags(&group.tags, false)?;
         for tag in &group.tags {
-            let key = tag.trim().to_lowercase();
-            let key = if key == "flush" {
-                "flash".to_string()
-            } else {
-                key
-            };
-            if builtins.contains(&key.as_str()) {
+            let key = canonical_tag(tag).to_lowercase();
+            if BUILTIN_TAGS
+                .iter()
+                .any(|builtin| builtin.eq_ignore_ascii_case(&key))
+            {
                 anyhow::bail!("内置标签不能加入自定义标签组");
             }
             if !grouped_tags.insert(key) {
@@ -813,31 +803,10 @@ fn validate_tag_group_selection(
     tags: &[String],
     preferences: &AgentSelectionPreferences,
 ) -> Result<()> {
-    let mut claimed = std::collections::BTreeSet::new();
-    for tag in tags {
-        let key = tag.trim().to_lowercase();
-        let key = if key == "flush" {
-            "flash"
-        } else {
-            key.as_str()
-        };
-        let group = if ["ultra", "max", "pro", "flash", "mini"].contains(&key) {
-            Some("builtin-intelligence")
-        } else {
-            preferences.tag_groups.iter().find_map(|group| {
-                group
-                    .tags
-                    .iter()
-                    .any(|member| member.trim().eq_ignore_ascii_case(tag.trim()))
-                    .then_some(group.id.as_str())
-            })
-        };
-        if let Some(group) = group {
-            if !claimed.insert(group) {
-                anyhow::bail!("同一个标签组只能选择一个标签");
-            }
-        }
-    }
+    anyhow::ensure!(
+        tags_fit_groups(tags, preferences),
+        "同一个标签组只能选择一个标签"
+    );
     Ok(())
 }
 
@@ -951,6 +920,19 @@ mod machine_state_tests {
             .expect_err("a custom group is exclusive too")
             .to_string();
         assert!(custom.contains("只能选择一个"), "{custom}");
+
+        preferences.tag_groups[0].tags = vec!["été".into(), "soir".into()];
+        preferences.model_profiles = vec![profile(vec!["ÉTÉ", "SOIR"])];
+        let unicode = validate_agent_preferences(&preferences)
+            .expect_err("custom tags use the same Unicode case matching as dispatch")
+            .to_string();
+        assert!(unicode.contains("只能选择一个"), "{unicode}");
+
+        preferences.model_profiles = vec![profile(vec!["Flush", "Flash"])];
+        let alias = validate_agent_preferences(&preferences)
+            .expect_err("the legacy tier spelling claims the same group")
+            .to_string();
+        assert!(alias.contains("只能选择一个"), "{alias}");
 
         preferences.tag_groups = vec![genehub_proto::AgentTagGroup {
             id: "builtin-intelligence".into(),

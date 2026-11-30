@@ -39,7 +39,7 @@ struct Candidate {
 }
 
 /// `Flush` was the previous spelling of the Flash intelligence tier.
-fn canonical_tag(tag: &str) -> &str {
+pub(crate) fn canonical_tag(tag: &str) -> &str {
     let trimmed = tag.trim();
     if trimmed.eq_ignore_ascii_case("flush") {
         TAG_FLASH
@@ -373,7 +373,10 @@ pub(crate) async fn resolve_live_route_excluding(
     // Read after catalog lookup: a cost changed while the catalog was being
     // obtained must affect this dispatch, not the next one.
     let preferences = state.agent_preferences().await;
-    validate_exclusive_tags(required_tags, &preferences)?;
+    anyhow::ensure!(
+        tags_fit_groups(&normalize_tags(required_tags.iter().cloned()), &preferences),
+        "agentTagInvalid: 同一个标签组只能选择一个标签"
+    );
     let route = select_tag_route_excluding(
         &preferences,
         required_tags,
@@ -521,27 +524,24 @@ pub(crate) async fn agent_offering_model(
         .map(|agent| agent.id)
 }
 
-fn validate_exclusive_tags(tags: &[String], preferences: &AgentSelectionPreferences) -> Result<()> {
+pub(crate) fn tags_fit_groups(tags: &[String], preferences: &AgentSelectionPreferences) -> bool {
     let mut claimed = BTreeSet::new();
-    for tag in normalize_tags(tags.iter().cloned()) {
-        let group = if INTELLIGENCE_TAGS.iter().any(|tier| tags_equal(tier, &tag)) {
-            Some("builtin-intelligence")
-        } else {
-            preferences.tag_groups.iter().find_map(|group| {
-                group
-                    .tags
+    tags.iter()
+        .filter_map(|tag| {
+            if INTELLIGENCE_TAGS
+                .iter()
+                .any(|tier| tags_equal(tier, canonical_tag(tag)))
+            {
+                Some("builtin-intelligence")
+            } else {
+                preferences
+                    .tag_groups
                     .iter()
-                    .any(|member| tags_equal(member, &tag))
-                    .then_some(group.id.as_str())
-            })
-        };
-        if let Some(group) = group {
-            if !claimed.insert(group) {
-                anyhow::bail!("agentTagInvalid: 同一个标签组只能选择一个标签");
+                    .find(|group| group.tags.iter().any(|member| tags_equal(member, tag)))
+                    .map(|group| group.id.as_str())
             }
-        }
-    }
-    Ok(())
+        })
+        .all(|group| claimed.insert(group))
 }
 
 /// Re-evaluates one ordinary Session and migrates it in place if the cheapest
