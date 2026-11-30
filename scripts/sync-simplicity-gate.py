@@ -607,6 +607,7 @@ def ownership_report(read_source):
     registry = production(ACTION_REGISTRY)
     action = body(SESSION_MANAGER, "update_meta")
     user_edit = body(SESSION_MANAGER, "edit_user_meta")
+    runtime_edit = body(SESSION_MANAGER, "confirm_runtime")
     live_commit = body(SESSION_MANAGER, "commit_meta")
     details = body(SESSION_MANAGER, "metadata_summary")
     selected_metadata = body(SESSION_MANAGER, "session_metadata")
@@ -859,6 +860,9 @@ def ownership_report(read_source):
                  ".edit_user_meta(" in action and "self.commit_meta(&mut current, next)" in user_edit))
              and ".projection.commit(" not in action + user_edit,
              "registered metadata action still has a separate projection publisher or lacks the shared commit"),
+            ("self.edit_user_meta(" in runtime_edit and "self.meta.lock(" not in runtime_edit
+             and "self.commit_meta(" not in runtime_edit,
+             "runtime acknowledgments and native runtime reports must share the confirmed metadata editor"),
             ("commit_confirmed_many(" in commit or bool(re.search(r"persist\(.*?\)\?.*?install_confirmed\(.*?(?:self|source)\.invalidate\(\)", commit, re.S)),
              "shared object commit must persist before installing and publishing"),
             (durable_entry and metadata_installed_by_commit(writer, typed_metadata)

@@ -3279,7 +3279,7 @@ impl SessionManager {
         change: SessionDraftEdit,
     ) -> Result<()> {
         let live = self.live(session_id).await?;
-        live.edit_user_meta(|known, next| match change {
+        let edit = |known: &SessionMeta, _: &SessionMeta, next: &mut SessionMeta| match change {
             SessionDraftEdit::Save {
                 draft,
                 version,
@@ -3324,9 +3324,8 @@ impl SessionManager {
                 }
                 Ok(next.drafts.len() != known.drafts.len())
             }
-        })
-        .await
-        .map(drop)
+        };
+        live.edit_user_meta(|| Some(now_ms()), edit).await.map(drop)
     }
 
     pub(crate) async fn preview_annotations(
@@ -3665,7 +3664,7 @@ impl SessionManager {
             }
         };
         let confirmed = live
-            .confirm_runtime(&event, catalog.as_ref(), Some(now_ms()), SessionMeta::clone)
+            .confirm_runtime(&event, catalog.as_ref(), Some(now_ms()))
             .await?;
         Ok(self.project_summary(&confirmed, Some(&live)).await)
     }
@@ -4194,31 +4193,30 @@ impl SessionManager {
             .transpose()
             .map_err(|error| anyhow!("invalid session description: {error}"))?;
         let live = self.live(session_id).await?;
-        let meta = live
-            .edit_user_meta(|known, next| {
-                if patch.add.is_some() || patch.remove.is_some() {
-                    next.labels = super::store::apply_session_labels(
-                        &next.labels,
-                        patch.add.as_deref().unwrap_or_default(),
-                        patch.remove.as_deref().unwrap_or_default(),
-                    )
-                    .map_err(|error| anyhow!("invalid session label: {error}"))?;
-                }
-                if let Some(description) = description {
-                    next.description = description;
-                }
-                if let Some(title) = title {
-                    next.title = Some(title);
-                    next.title_locked = true;
-                }
-                next.archived = patch.archived.unwrap_or(next.archived);
-                Ok(known.title != next.title
-                    || known.title_locked != next.title_locked
-                    || known.archived != next.archived
-                    || known.labels != next.labels
-                    || known.description != next.description)
-            })
-            .await?;
+        let edit = |known: &SessionMeta, _: &SessionMeta, next: &mut SessionMeta| {
+            if patch.add.is_some() || patch.remove.is_some() {
+                next.labels = super::store::apply_session_labels(
+                    &next.labels,
+                    patch.add.as_deref().unwrap_or_default(),
+                    patch.remove.as_deref().unwrap_or_default(),
+                )
+                .map_err(|error| anyhow!("invalid session label: {error}"))?;
+            }
+            if let Some(description) = description {
+                next.description = description;
+            }
+            if let Some(title) = title {
+                next.title = Some(title);
+                next.title_locked = true;
+            }
+            next.archived = patch.archived.unwrap_or(next.archived);
+            Ok(known.title != next.title
+                || known.title_locked != next.title_locked
+                || known.archived != next.archived
+                || known.labels != next.labels
+                || known.description != next.description)
+        };
+        let meta = live.edit_user_meta(|| Some(now_ms()), edit).await?;
         let status = live.status().await;
         Ok(meta.summary(status))
     }
@@ -4685,70 +4683,68 @@ impl Live {
         Ok(result)
     }
 
-    /// Check and publish a user-facing metadata edit against one confirmed value.
+    /// Publish edits against the confirmed user facts and the current execution state.
     async fn edit_user_meta(
         &self,
-        edit: impl FnOnce(&SessionMeta, &mut SessionMeta) -> Result<bool>,
+        updated_at: impl FnOnce() -> Option<i64>,
+        edit: impl FnOnce(&SessionMeta, &SessionMeta, &mut SessionMeta) -> Result<bool>,
     ) -> Result<Arc<SessionMeta>> {
         let mut current = self.meta.lock().await;
         let (known, mut next) = current.editing(&self.store);
-        if !edit(&known, &mut next)? {
+        if !edit(&known, &current, &mut next)? {
             return Ok(known);
         }
-        next.updated_at_ms = now_ms();
+        if let Some(at) = updated_at() {
+            next.updated_at_ms = at;
+        }
         self.commit_meta(&mut current, next)?;
         Ok(current.installed.clone())
     }
 
     /// User controls and native observations install the same durable binding.
-    async fn confirm_runtime<T>(
+    async fn confirm_runtime(
         &self,
         event: &SessionEvent,
         catalog: Option<&Catalog>,
         confirmed_at: Option<i64>,
-        receipt: impl FnOnce(&SessionMeta) -> T,
-    ) -> Result<T> {
-        let mut current = self.meta.lock().await;
-        let (published, mut next) = current.editing(&self.store);
-        match event {
-            SessionEvent::ModelChanged { model_id } => {
-                next.model_id = Some(model_id.clone());
-                if let Some((catalog, model)) = catalog.and_then(|catalog| {
-                    catalog
-                        .models
-                        .iter()
-                        .find(|model| &model.id == model_id)
-                        .map(|model| (catalog, model))
-                }) {
-                    if !model.supports_fast && next.fast == Some(true) {
-                        next.fast = Some(false);
-                    }
-                    if next
-                        .effort_id
-                        .as_ref()
-                        .is_some_and(|level| !model.efforts.contains(level))
-                    {
-                        next.effort_id.clone_from(&catalog.default_effort);
+    ) -> Result<Arc<SessionMeta>> {
+        let edit = |_: &SessionMeta, current: &SessionMeta, next: &mut SessionMeta| {
+            match event {
+                SessionEvent::ModelChanged { model_id } => {
+                    next.model_id = Some(model_id.clone());
+                    if let Some((catalog, model)) = catalog.and_then(|catalog| {
+                        catalog
+                            .models
+                            .iter()
+                            .find(|model| &model.id == model_id)
+                            .map(|model| (catalog, model))
+                    }) {
+                        if !model.supports_fast && next.fast == Some(true) {
+                            next.fast = Some(false);
+                        }
+                        if next
+                            .effort_id
+                            .as_ref()
+                            .is_some_and(|level| !model.efforts.contains(level))
+                        {
+                            next.effort_id.clone_from(&catalog.default_effort);
+                        }
                     }
                 }
+                SessionEvent::ModeChanged { mode_id } => next.mode_id = Some(mode_id.clone()),
+                SessionEvent::EffortChanged { effort_id } => {
+                    next.effort_id = Some(effort_id.clone())
+                }
+                SessionEvent::FastChanged { fast } => next.fast = Some(*fast),
+                SessionEvent::RuntimeAxisChanged { axis_id, value_id } => {
+                    next.runtime_values
+                        .insert(axis_id.clone(), value_id.clone());
+                }
+                _ => return Ok(false),
             }
-            SessionEvent::ModeChanged { mode_id } => next.mode_id = Some(mode_id.clone()),
-            SessionEvent::EffortChanged { effort_id } => next.effort_id = Some(effort_id.clone()),
-            SessionEvent::FastChanged { fast } => next.fast = Some(*fast),
-            SessionEvent::RuntimeAxisChanged { axis_id, value_id } => {
-                next.runtime_values
-                    .insert(axis_id.clone(), value_id.clone());
-            }
-            _ => return Ok(receipt(&published)),
-        }
-        if next != **current {
-            if let Some(at) = confirmed_at {
-                next.updated_at_ms = at;
-            }
-            self.commit_meta(&mut current, next)?;
-            return Ok(receipt(&current));
-        }
-        Ok(receipt(&published))
+            Ok(*next != *current)
+        };
+        self.edit_user_meta(|| confirmed_at, edit).await
     }
 
     async fn commit_agent_binding(
@@ -7103,7 +7099,7 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
         | SessionEvent::EffortChanged { .. }
         | SessionEvent::FastChanged { .. }
         | SessionEvent::RuntimeAxisChanged { .. } => {
-            if let Err(error) = live.confirm_runtime(&event, None, None, |_| ()).await {
+            if let Err(error) = live.confirm_runtime(&event, None, None).await {
                 tracing::warn!(%error, "failed to persist Agent runtime selection");
             }
             return None;
@@ -7114,19 +7110,18 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
         }
         SessionEvent::TitleChanged { title } => {
             let title = normalize_session_title(title)?;
-            let saved = live
-                .edit_user_meta(|_, next| {
-                    if next.title_locked
-                        || next.title.as_deref() == Some(title.as_str())
-                        || is_catalog_noise_title(&title)
-                        || !agent_title_fits_current(next.title.as_deref(), &title)
-                    {
-                        return Ok(false);
-                    }
-                    next.title = Some(title);
-                    Ok(true)
-                })
-                .await;
+            let edit = |_: &SessionMeta, _: &SessionMeta, next: &mut SessionMeta| {
+                if next.title_locked
+                    || next.title.as_deref() == Some(title.as_str())
+                    || is_catalog_noise_title(&title)
+                    || !agent_title_fits_current(next.title.as_deref(), &title)
+                {
+                    return Ok(false);
+                }
+                next.title = Some(title);
+                Ok(true)
+            };
+            let saved = live.edit_user_meta(|| Some(now_ms()), edit).await;
             if let Err(error) = saved {
                 tracing::warn!(error = %error, "failed to persist an agent title");
             }

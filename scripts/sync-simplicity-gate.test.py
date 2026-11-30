@@ -582,6 +582,7 @@ async fn edit_drafts() {
 }
 async fn update_meta() { live.edit_user_meta(change); }
 async fn edit_user_meta() { self.commit_meta(&mut current, next)?; }
+async fn confirm_runtime() { self.edit_user_meta(confirmation); }
 fn commit_meta() { self.store.save_live_meta_confirmed(); }
 async fn metadata_summary() { store.confirmed_metadata(); }
 async fn changes() { self.project_meta(&record).await; }
@@ -593,6 +594,9 @@ async fn changes() { self.project_meta(&record).await; }
                 confirmed = writer.startswith(b"self.commit_meta")
                 self.assertEqual(report["session-metadata"]["ok"], confirmed)
                 self.assertEqual(report["draft-keyed-commit"]["ok"], confirmed)
+        direct_runtime = manager.replace(b"self.edit_user_meta(confirmation);",
+                                         b"self.meta.lock().await; self.commit_meta(confirmation);")
+        self.assertFalse(self.audit(**{gate.SESSION_MANAGER: direct_runtime})["session-metadata"]["ok"])
 
     def audit(self, **edits):
         sources = {
@@ -618,6 +622,7 @@ async fn session_read() {
     async fn update_meta() {
         live.commit_meta()?;
     }
+    async fn confirm_runtime() { self.edit_user_meta(confirmation); }
     fn commit_meta() {
         store.save_live_meta_confirmed();
     }
@@ -831,6 +836,7 @@ fn apply_home() {
 async fn update_meta() {
     live.commit_meta()?;
 }
+async fn confirm_runtime() { self.edit_user_meta(confirmation); }
 fn commit_meta() {
     store.save_live_meta_confirmed();
 }
