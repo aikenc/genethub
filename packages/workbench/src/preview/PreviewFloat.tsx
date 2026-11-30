@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 
-import { previewIconButton } from "./PreviewToolbar";
+import { PreviewShell, previewIconButton } from "./PreviewToolbar";
 import { CornerUpLeft } from "lucide-react";
 import { PreviewShareButton } from "./PreviewShareButton";
 import type { Host } from "../host";
@@ -254,12 +254,22 @@ export function PreviewFloat({
                 {copyLinkMode ? <LinkIcon /> : <ExternalLinkIcon />}
               </button>;
 
-  if (prefersIndependent && source.independentTab && !stayEmbedded) return <div role="status" className="safe-area-page fixed inset-0 z-40 flex items-center justify-center bg-bg p-6 text-fg">
-    <div className="space-y-2 text-center text-sm">
-      <p>正在打开独立预览…</p>
-      <button type="button" className="underline" onClick={onClose}>返回对话</button>
-    </div>
-  </div>;
+  if (prefersIndependent && source.independentTab && !stayEmbedded) {
+    const close = () => {
+      cancelIndependentPreviewTab(source.independentTab);
+      onClose();
+    };
+    return <div role="dialog" aria-modal="true" aria-label="文件预览"
+      className="safe-area-page fixed inset-0 z-40 flex flex-col bg-bg text-fg"
+      onKeyDown={event => { if (event.key === "Escape" && !event.defaultPrevented) close(); }}>
+      <PreviewShell showFeedback={false} information="正在检查源机上的预览方式。"
+        navigation={<button type="button" aria-label="返回对话" title="返回对话" className={previewIconButton} onClick={close}>
+          <CornerUpLeft size={16} />
+        </button>}>
+        <p role="status" className="m-auto text-sm text-muted">正在打开独立预览…</p>
+      </PreviewShell>
+    </div>;
+  }
 
   return <div role="dialog" aria-modal="true" aria-label="文件预览"
     className="safe-area-page fixed inset-0 z-40 flex flex-col bg-bg text-fg"

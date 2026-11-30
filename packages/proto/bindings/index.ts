@@ -1122,7 +1122,7 @@ export type PreviewAnnotationSource = { root: PreviewAnnotationRoot, relativePat
 /**
  * Where on a preview the person pointed. Coordinates are original-image pixels.
  */
-export type PreviewAnnotationTarget = { "kind": "videoTime", timeMs: number, } | { "kind": "markdownLines", startLine: number, endLine: number, excerpt: string, } | { "kind": "htmlElement", selector: string, tag: string, excerpt: string, domFingerprint: string, } | { "kind": "imageRect", x: number, y: number, width: number, height: number, naturalWidth: number, naturalHeight: number, };
+export type PreviewAnnotationTarget = { "kind": "videoTime", timeMs: number, } | { "kind": "markdownLines", startLine: number, endLine: number, column?: number, excerpt: string, } | { "kind": "htmlElement", selector: string, tag: string, excerpt: string, domFingerprint: string, } | { "kind": "imageRect", x: number, y: number, width: number, height: number, naturalWidth: number, naturalHeight: number, };
 
 /**
  * One project-pinned entry shown in the Workbench entry strip.

@@ -759,6 +759,15 @@ def publish(t, root):
         return _publish(t, root)
 
 
+def projection_content(sessions, references):
+    if not isinstance(sessions, dict) or any(not isinstance(row, dict) for row in sessions.values()):
+        return None
+    return dict(sessions={
+        sid: {key: value for key, value in row.items() if key != 'updatedAtMs'}
+        for sid, row in sessions.items()
+    }, references=references)
+
+
 def _publish(t, root):
     """A single indexed snapshot of durable obligations; no remote history scans."""
     now = t.now_ms()
@@ -830,20 +839,38 @@ def _publish(t, root):
                          for sid in [(task.get('owner') or {}).get('sessionId')] + [x['sessionId'] for x in task.get('collaborators', [])] + [x['sessionId'] for x in task.get('previousOwners', [])] if sid})
     markers_path = t.state_dir(root, 'projection-targets.json')
     markers = t.read_dispatch_record(markers_path) or {}
-    previous = t.read_json(os.path.join(root, '.genethub', 'session-coordination.json'), {}) or {}
-    revision = max(markers.get('_revision', 0), previous.get('revision', 0)) + 1
-    markers['_revision'] = revision
-    # Counter survives deletion/corruption of the replaceable projection.
-    t.write_json(markers_path, markers)
-    snapshot = dict(version=1, source=source, revision=revision, receivedAtMs=now, updatedAtMs=now, sessions=projected, references=references)
-    t.write_json(os.path.join(root, '.genethub', 'session-coordination.json'), snapshot)
+    snapshot_path = os.path.join(root, '.genethub', 'session-coordination.json')
+    previous = t.read_json(snapshot_path, {}) or {}
+    content = projection_content(projected, references)
+    marker_revision = markers.get('_revision', 0)
+    old_revision = previous.get('revision', 0)
+    if (old_revision > 0 and old_revision == marker_revision
+            and previous.get('version') == 1 and previous.get('source') == source
+            and 0 <= now - previous.get('updatedAtMs', 0) < 60_000
+            and projection_content(previous.get('sessions'), previous.get('references')) == content):
+        snapshot = previous
+        revision = old_revision
+    else:
+        revision = max(marker_revision, old_revision) + 1
+        markers['_revision'] = revision
+        # Reserve the revision before publishing any replaceable projection.
+        t.write_json(markers_path, markers)
+        snapshot = dict(version=1, source=source, revision=revision, receivedAtMs=now, updatedAtMs=now, sessions=projected, references=references)
+        t.write_json(snapshot_path, snapshot)
+    pointer = dict(version=1, source=source, projection='session-coordination.json')
     for target in roots:
         if os.path.isdir(target) and os.path.realpath(target) != os.path.realpath(root):
-            t.write_json(os.path.join(target, '.genethub', 'coordination-source.json'), dict(version=1, source=source, projection='session-coordination.json'))
+            pointer_path = os.path.join(target, '.genethub', 'coordination-source.json')
+            target_snapshot = os.path.join(target, '.genethub', 'session-coordination.json')
+            old = t.read_dispatch_record(target_snapshot) or {}
+            if old.get('revision', 0) >= revision and t.read_json(pointer_path) == pointer:
+                continue
             with t.inbox_lock(target, 'projection', purpose='本地协作投影'):
-                old = t.read_dispatch_record(os.path.join(target, '.genethub', 'session-coordination.json')) or {}
+                if t.read_json(pointer_path) != pointer:
+                    t.write_json(pointer_path, pointer)
+                old = t.read_dispatch_record(target_snapshot) or {}
                 if old.get('revision', 0) < revision:
-                    t.write_json(os.path.join(target, '.genethub', 'session-coordination.json'), snapshot)
+                    t.write_json(target_snapshot, snapshot)
     # Changed projections or a one-minute heartbeat only, and only to bindings
     # with an actual task/pending execution. Empty views clear previous hints.
     remote_roles = {(x.get('machine'), x.get('kind')) for x in records(t, root, 'pending') if x.get('machine')}
@@ -851,20 +878,22 @@ def _publish(t, root):
         owner = task.get('owner') or {}
         if owner.get('machine'): remote_roles.add((owner['machine'], owner.get('space')))
     bindings = t.remote_targets(root)
-    content = identity(json.dumps(dict(sessions={sid: {k: v for k, v in row.items() if k != 'updatedAtMs'} for sid, row in projected.items()}, references=references), sort_keys=True))
+    content_id = identity(json.dumps(content, sort_keys=True))
+    previous_markers = dict(markers)
     for role, target in bindings.items():
         key = identity(json.dumps(target, sort_keys=True))
         before = markers.get(key, {})
         if (target.get('machineId'), role) not in remote_roles and not before:
             continue
-        if before.get('content') == content and 0 <= now - before.get('atMs', 0) < 60_000:
+        if before.get('content') == content_id and 'error' not in before and 0 <= now - before.get('atMs', 0) < 60_000:
             continue
         try:
             t.remote_receive(target, dict(id=source, operation='coordination', workspaceId=target['workspaceId'], role=role, snapshot={k:v for k,v in snapshot.items() if k != 'receivedAtMs'}))
-            markers[key] = dict(content=content, atMs=now)
+            markers[key] = dict(content=content_id, atMs=now)
         except t.ExpertError as error:
             markers[key] = dict(before, error=error.what)
-    t.write_json(t.state_dir(root, 'projection-targets.json'), markers)
+    if markers != previous_markers:
+        t.write_json(markers_path, markers)
     return snapshot
 
 

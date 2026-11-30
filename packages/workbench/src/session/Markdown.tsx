@@ -289,14 +289,14 @@ const MarkdownRenderContext = createContext<MarkdownRender>({
 type MarkdownChildren = { children?: ReactNode; className?: string };
 type PositionedNode = { position?: { start: { line: number }; end: { line: number } } };
 
-export type MarkdownBlockPick = { startLine: number; endLine: number; excerpt: string };
+export type MarkdownBlockPick = { startLine: number; endLine: number; excerpt: string; column?: number };
 
 /** Set only while a preview is in annotation mode. Chat markdown leaves this null. */
 export const MarkdownAnnotationContext = createContext<((pick: MarkdownBlockPick) => void) | null>(null);
 
 /** Saved notes for the open preview. Chat markdown leaves this null. */
 export const MarkdownAnnotationMarksContext = createContext<{
-  notes: { id: string; startLine: number; endLine: number }[];
+  notes: { id: string; startLine: number; endLine: number; column?: number }[];
   open: (id: string) => void;
 } | null>(null);
 
@@ -317,7 +317,7 @@ function AnnotationBlock({
   const end = node?.position?.end.line;
   const clickable = Boolean(pick && start && end);
   const marked = start && end
-    ? marks?.notes.find((note) => note.startLine <= end && note.endLine >= start)
+    ? marks?.notes.find((note) => note.column == null && note.startLine <= end && note.endLine >= start)
     : undefined;
   const onClick = clickable
     ? (event: MouseEvent<HTMLElement>) => {
@@ -327,7 +327,7 @@ function AnnotationBlock({
         pick?.({
           startLine: start!,
           endLine: end!,
-          excerpt: event.currentTarget.innerText.replace(/\s+/g, " ").trim().slice(0, 256),
+          excerpt: markdownExcerpt(event.currentTarget),
         });
       }
     : undefined;
@@ -437,12 +437,76 @@ function MarkdownTable({ children, node }: MarkdownChildren & { node?: Positione
     </div>
   );
 }
-function MarkdownTh({ children }: MarkdownChildren) {
-  return <th>{children}</th>;
+const MarkdownTableRowContext = createContext<{
+  line: number | undefined;
+  pick: ((pick: MarkdownBlockPick) => void) | null;
+  notes: { id: string; column?: number }[];
+  open?: (id: string) => void;
+} | null>(null);
+
+function markdownExcerpt(element: HTMLElement): string {
+  const selection = element.ownerDocument.getSelection();
+  const selected = selection?.anchorNode && selection.focusNode
+    && element.contains(selection.anchorNode) && element.contains(selection.focusNode)
+    ? selection.toString() : "";
+  const text = selected || element.innerText || element.textContent || "";
+  return text.replace(/\s+/g, " ").trim().slice(0, 256);
 }
-function MarkdownTd({ children }: MarkdownChildren) {
-  return <td>{children}</td>;
+
+function MarkdownTr({ children, node }: MarkdownChildren & { node?: PositionedNode }) {
+  const pick = useContext(MarkdownAnnotationContext);
+  const marks = useContext(MarkdownAnnotationMarksContext);
+  const line = node?.position?.start.line;
+  if (!pick && !marks?.notes.length) return <tr>{children}</tr>;
+  const notes = line ? marks?.notes.filter(note => note.startLine === line && note.endLine === line) ?? [] : [];
+  return <MarkdownTableRowContext.Provider value={{ line, pick, notes, open: marks?.open }}>
+    <tr className={notes.some(note => note.column == null) ? "outline outline-1 -outline-offset-1 outline-accent" : undefined}>
+      {children}
+    </tr>
+  </MarkdownTableRowContext.Provider>;
 }
+
+function MarkdownTableCell({ children, node, tag: Tag }: MarkdownChildren & { node?: PositionedNode; tag: "th" | "td" }) {
+  const row = useContext(MarkdownTableRowContext);
+  const ref = useRef<HTMLTableCellElement>(null);
+  const [column, setColumn] = useState<number>();
+  useEffect(() => {
+    if (row?.line && ref.current) setColumn(ref.current.cellIndex + 1);
+  }, [row?.line, node?.position?.start]);
+  if (!row?.line) return <Tag>{children}</Tag>;
+  const line = row.line;
+  const cellNote = column == null ? undefined : row.notes.find(note => note.column === column);
+  const rowNote = column === 1 ? row.notes.find(note => note.column == null) : undefined;
+  return <Tag ref={ref} className={`${row.pick ? "cursor-pointer hover:bg-accent/10" : ""} ${cellNote ? "outline outline-2 -outline-offset-2 outline-accent" : ""}`}
+    onClick={row.pick ? event => {
+      if (event.target instanceof Element && event.target.closest("a, button, input, textarea, select")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      row.pick?.({ startLine: line, endLine: line, column: event.currentTarget.cellIndex + 1, excerpt: markdownExcerpt(event.currentTarget.querySelector<HTMLElement>("[data-cell-text]") ?? event.currentTarget) });
+    } : undefined}>
+    <span data-cell-text="">{children}</span>
+    {column === 1 && row.pick ? <button type="button" className="ml-2 rounded border border-line px-1 text-xs"
+      onClick={event => {
+        event.stopPropagation();
+        const parent = event.currentTarget.closest("tr");
+        if (!parent) return;
+        const excerpt = Array.from(parent.cells, cell => markdownExcerpt(cell.querySelector<HTMLElement>("[data-cell-text]") ?? cell)).join(" ");
+        row.pick?.({ startLine: line, endLine: line, excerpt: excerpt.slice(0, 256) });
+      }}>选整行</button> : null}
+    {cellNote && <button type="button" aria-label="查看单元格批注" className="ml-2 rounded border border-line px-1 text-xs text-accent"
+      onClick={event => { event.stopPropagation(); row.open?.(cellNote.id); }}>批注</button>}
+    {rowNote && <button type="button" aria-label="查看行批注" className="ml-2 rounded border border-line px-1 text-xs text-accent"
+      onClick={event => { event.stopPropagation(); row.open?.(rowNote.id); }}>行批注</button>}
+  </Tag>;
+}
+
+function MarkdownTh(props: MarkdownChildren & { node?: PositionedNode }) {
+  return <MarkdownTableCell {...props} tag="th" />;
+}
+function MarkdownTd(props: MarkdownChildren & { node?: PositionedNode }) {
+  return <MarkdownTableCell {...props} tag="td" />;
+}
+
 function MarkdownInput({
   type,
   checked,
@@ -554,6 +618,7 @@ const MARKDOWN_COMPONENTS: Components = {
   code: MarkdownCode,
   pre: MarkdownPre,
   table: MarkdownTable,
+  tr: MarkdownTr,
   th: MarkdownTh,
   td: MarkdownTd,
   input: MarkdownInput,

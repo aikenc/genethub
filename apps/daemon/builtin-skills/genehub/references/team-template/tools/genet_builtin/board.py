@@ -483,13 +483,13 @@ function renderBoard(data, source) {
 
 let refreshing = false;
 let rendered = false;
-async function refreshBoard() {
-  if (refreshing) return;
+async function refreshBoard(manual = false) {
+  if (refreshing || (!manual && document.hidden)) return;
   refreshing = true;
   try {
-    // The service also refreshes this ordinary file. Reading it first keeps
-    // stopped/unregistered services usable through static Asset Preview.
-    const sources = [["./live.json", "snapshot"], ["/api/board/live", "live"]];
+    // Live Service Preview collects on demand. Static Asset Preview can
+    // still read the last successful file when the service is unavailable.
+    const sources = [["/api/board/live", "live"], ["./live.json", "snapshot"]];
     for (const [path, source] of sources) {
       const abort = new AbortController();
       const timer = setTimeout(() => abort.abort(), 10000);
@@ -519,7 +519,10 @@ async function refreshBoard() {
 }
 
 refreshBoard();
-setInterval(refreshBoard, 3000);
+setInterval(refreshBoard, 10000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshBoard();
+});
 </script>
 </body>
 </html>
@@ -886,15 +889,24 @@ def build_board_live_data(team_root):
     return result
 
 
+def ensure_board_entry(index_path, force=False):
+    # Upgrade the previous generated entry while preserving custom boards.
+    previous_default = "5ec6df303b5d834bb7fb657384b95acbab29e9b31cd496a45433ebffbb9e4205"
+    if not force and os.path.isfile(index_path):
+        with open(index_path, "rb") as handle:
+            if hashlib.sha256(handle.read(len(BOARD_HTML.encode("utf-8")) + 1)).hexdigest() != previous_default:
+                return
+    with open(index_path, "w", encoding="utf-8") as handle:
+        handle.write(BOARD_HTML)
+
+
 def ensure_team_board(team_root, start_service=True, force_sync=False):
     """Ensure `datas/board/index.html` and `datas/board/live.json` exist and optionally start the background daemon."""
     team_root = os.path.realpath(team_root)
     board_dir = os.path.join(team_root, "datas", "board")
     os.makedirs(board_dir, exist_ok=True)
     index_path = os.path.join(board_dir, "index.html")
-    if not os.path.isfile(index_path) or force_sync:
-        with open(index_path, "w", encoding="utf-8") as handle:
-            handle.write(BOARD_HTML)
+    ensure_board_entry(index_path, force=force_sync)
 
     if start_service:
         ensure_board_daemon(team_root)
@@ -983,7 +995,7 @@ def data_frame(rid, chunk):
     return ws_encode_frame(b"\x01" + bytes([len(rid_b)]) + rid_b + chunk, opcode=0x02)
 
 
-async def handle_ws_client(reader, writer, team_root, run_id, secret_str, stop_event):
+async def handle_ws_client(reader, writer, live_response, run_id, secret_str, stop_event):
     try:
         req_data = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
         headers = {}
@@ -1056,15 +1068,19 @@ async def handle_ws_client(reader, writer, team_root, run_id, secret_str, stop_e
                 stop_event.set()
                 break
             if kind in ("http", "request"):
-                live_path = os.path.join(team_root, "datas", "board", "live.json")
-                live_data = read_json(live_path) or await asyncio.to_thread(build_board_live_data, team_root)
-                body = json.dumps(live_data, ensure_ascii=False).encode("utf-8")
+                if (msg.get("method", "GET") == "GET"
+                        and (msg.get("path") or "").partition("?")[0] == "/api/board/live"):
+                    status, body = await live_response()
+                else:
+                    status, body = 404, b"{}"
                 writer.write(ctrl_frame({
-                    "kind": "headers",
-                    "status": 200,
+                    "kind": "head",
+                    "status": status,
                     "headers": {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"},
                 }))
-                writer.write(ws_encode_frame(b"\x01" + body, opcode=0x02))
+                for start in range(0, len(body), 32 * 1024):
+                    writer.write(ws_encode_frame(b"\x01" + body[start:start + 32 * 1024], opcode=0x02))
+                    await writer.drain()
                 writer.write(ctrl_frame({"kind": "end"}))
                 await writer.drain()
     except Exception:
@@ -1083,16 +1099,37 @@ async def serve_board(team_root):
     board_dir = os.path.join(team_root, "datas", "board")
     os.makedirs(board_dir, exist_ok=True)
     entry_path = os.path.realpath(os.path.join(board_dir, "index.html"))
-    if not os.path.isfile(entry_path):
-        with open(entry_path, "w", encoding="utf-8") as handle:
-            handle.write(BOARD_HTML)
+    ensure_board_entry(entry_path)
 
     run_id = secrets.token_hex(16)   # 32 hex chars
     secret_str = secrets.token_hex(32)  # 64 hex chars
     stop_event = asyncio.Event()
+    refresh_lock = asyncio.Lock()
+    cached_response = None
+    refresh_after = 0.0
+
+    def collect():
+        live = build_board_live_data(team_root)
+        write_json_atomic(os.path.join(board_dir, "live.json"), live)
+        return json.dumps(live, ensure_ascii=False).encode("utf-8")
+
+    async def live_response():
+        nonlocal cached_response, refresh_after
+        async with refresh_lock:
+            if time.monotonic() < refresh_after:
+                return cached_response
+            try:
+                body = await asyncio.get_running_loop().run_in_executor(None, collect)
+                cached_response = (200, body)
+                refresh_after = time.monotonic() + _DAEMON_QUERY_TTL
+            except Exception as error:
+                print("Team board collection failed: %s" % error, file=sys.stderr, flush=True)
+                cached_response = (503, b"{}")
+                refresh_after = time.monotonic() + 5
+            return cached_response
 
     server = await asyncio.start_server(
-        lambda r, w: handle_ws_client(r, w, team_root, run_id, secret_str, stop_event),
+        lambda r, w: handle_ws_client(r, w, live_response, run_id, secret_str, stop_event),
         host="127.0.0.1",
         port=0,
     )
@@ -1116,7 +1153,7 @@ async def serve_board(team_root):
         "secret": secret_str,
         "port": port,
         "name": "%s · 实时团队看板服务" % tname,
-        "routes": ["/api/board/"],
+        "routes": [{"prefix": "/api/board/", "websocket": False}],
         "media": [],
     })
     os.chmod(reg_path, 0o600)
@@ -1138,23 +1175,9 @@ async def serve_board(team_root):
         except NotImplementedError:
             pass
 
-    async def periodic_refresh():
-        while not stop_event.is_set():
-            try:
-                live = await asyncio.to_thread(build_board_live_data, team_root)
-                write_json_atomic(os.path.join(team_root, "datas", "board", "live.json"), live)
-            except Exception:
-                pass
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=6.0)
-            except asyncio.TimeoutError:
-                pass
-
-    refresh_task = asyncio.create_task(periodic_refresh())
     try:
         await stop_event.wait()
     finally:
-        refresh_task.cancel()
         server.close()
         await server.wait_closed()
         for p in (reg_path, state_file):

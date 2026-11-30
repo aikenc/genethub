@@ -110,6 +110,26 @@ html[data-ui-scale="xlarge"] {
   --gh-font-nudge: 4px;
 }
 
+/* Standalone preview chrome keeps the font preference without scaling the canvas. */
+html[data-preview-page] {
+  zoom: 1;
+  --gh-ui-scale: 1;
+}
+
+/* The workbench itself can still be zoomed around an embedded preview. */
+.gh-preview-viewport {
+  zoom: calc(1 / var(--gh-ui-scale));
+}
+
+.gh-preview-reader {
+  --gh-preview-font-nudge: var(--gh-font-nudge);
+}
+.gh-preview-reader[data-reading-size="xsmall"] { --gh-preview-font-nudge: -4px; }
+.gh-preview-reader[data-reading-size="small"] { --gh-preview-font-nudge: -2px; }
+.gh-preview-reader[data-reading-size="medium"] { --gh-preview-font-nudge: 0px; }
+.gh-preview-reader[data-reading-size="large"] { --gh-preview-font-nudge: 2px; }
+.gh-preview-reader[data-reading-size="xlarge"] { --gh-preview-font-nudge: 4px; }
+
 /* Chrome sizes that would otherwise stay put while only `body` grew. */
 .text-xs {
   font-size: calc(0.75rem + var(--gh-font-nudge));
@@ -315,7 +335,7 @@ input:focus-visible {
 }
 
 .gh-markdown-document {
-  font-size: 15px;
+  font-size: calc(15px + var(--gh-preview-font-nudge, 0px));
   line-height: 1.75;
 }
 
@@ -477,7 +497,7 @@ input:focus-visible {
 }
 
 .gh-code-document code {
-  font-size: 13px;
+  font-size: calc(13px + var(--gh-preview-font-nudge, 0px));
 }
 
 .hljs-comment,
@@ -625,10 +645,11 @@ input:focus-visible {
 .gh-mermaid [role="alert"] pre { margin-top: 0.6rem; overflow: auto; color: #333; font-size: 12px; }
 
 @media (max-width: 699px) {
-  .gh-markdown-document { font-size: 16px; }
+  .gh-markdown-document { font-size: calc(16px + var(--gh-preview-font-nudge, 0px)); }
   .gh-markdown h1 { font-size: 1.55em; }
   .gh-markdown h2 { font-size: 1.3em; }
   .gh-code-block code { font-size: 13px; }
+  .gh-code-document code { font-size: calc(13px + var(--gh-preview-font-nudge, 0px)); }
   /*
    * A diagram squeezed into a phone's width is a grey smudge with lettering
    * nobody can read. Below the tablet breakpoint it keeps its own size and the
@@ -707,7 +728,15 @@ input:focus-visible {
  * sizing to direct toolbar controls so feedback/share dialogs retain their
  * normal touch targets. Nine controls still fit in a 320px viewport. */
 .gh-preview-toolbar { gap: 2px; padding-inline: 4px; }
+.gh-preview-toolbar [data-preview-slot="controls"] { min-width: min-content; }
 .gh-preview-toolbar :is(button, summary) { flex-shrink: 0; }
+@media (max-width: 359px) {
+  .genehub-ui .gh-preview-toolbar .gh-preview-compact-action {
+    width: 36px;
+    min-width: 36px;
+    min-height: 32px;
+  }
+}
 .genehub-ui .gh-preview-toolbar :is([data-preview-slot="navigation"] > button, button[title="返回对话"], button[title="预览信息"], button[aria-label="新窗口打开"], button[aria-label="在浏览器打开预览"], button[aria-label="复制预览链接"]) {
   width: 32px;
   height: 32px;

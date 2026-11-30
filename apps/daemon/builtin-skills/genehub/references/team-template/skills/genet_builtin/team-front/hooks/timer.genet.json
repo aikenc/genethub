@@ -1,7 +1,7 @@
 {
   "schema": "genet.hook.v1",
   "event": "timer",
-  "every": "5s",
+  "every": "15s",
   "exec": [
     "${GENEHUB_PYTHON}",
     "tools/run.py",
