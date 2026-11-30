@@ -698,8 +698,6 @@ pub struct SessionManager {
     registry: Arc<Registry>,
     diagnostics: Arc<Diagnostics>,
     sessions: RwLock<HashMap<String, Arc<Live>>>,
-    /// Serializes disk rehydration without holding the map's write lock.
-    live_load: Mutex<()>,
     creation_gate: Mutex<()>,
     /// What each session's agent has left running. Owned here because that is
     /// where the ownership is: a stray process belongs to the conversation
@@ -786,7 +784,6 @@ impl SessionManager {
             registry,
             diagnostics,
             sessions: RwLock::new(HashMap::new()),
-            live_load: Mutex::new(()),
             creation_gate: Mutex::new(()),
             processes: crate::processes::Processes::new(),
             import_candidates: Mutex::new(HashMap::new()),
@@ -1482,16 +1479,12 @@ impl SessionManager {
         session_id: &str,
         bound: Option<&CatalogSessionRef>,
     ) -> Result<Arc<Live>> {
-        let known = self.sessions.read().await.get(session_id).cloned();
-        if let Some(live) = known {
+        let cached = async || self.sessions.read().await.get(session_id).cloned();
+        if let Some(live) = cached().await {
             return self.check_live_binding(live, bound).await;
         }
-        // One rehydration at a time, but not under the map's write lock: the
-        // metadata lookup and chat read can be slow, and other Session readers must not
-        // queue behind them.
-        let _loading = self.live_load.lock().await;
-        let known = self.sessions.read().await.get(session_id).cloned();
-        if let Some(live) = known {
+        let _loading = self.rehydration_gate(session_id).lock_owned().await;
+        if let Some(live) = cached().await {
             return self.check_live_binding(live, bound).await;
         }
         // Not in memory: rehydrate from disk so a restart does not lose access
@@ -1550,6 +1543,14 @@ impl SessionManager {
             .or_insert(live)
             .clone();
         self.check_live_binding(admitted, bound).await
+    }
+
+    /// Share concurrent opens of the same ID without blocking other sessions.
+    fn rehydration_gate(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let source = self.summary_source();
+        let gates = source.source_entry("session.rehydration", std::sync::Mutex::default);
+        let mut gates = gates.lock().expect("session rehydration gates");
+        crate::blocking::shared_entry(&mut gates, session_id.to_owned())
     }
 
     fn require_bound_workspace(&self, key: &CatalogSessionRef) -> Result<()> {
@@ -8209,6 +8210,35 @@ mod tests {
         let confirmed = sessions.store.load_meta("w1", "s1").unwrap();
         assert_eq!(confirmed.drafts, saved.drafts);
         assert!(confirmed.archived);
+    }
+
+    #[tokio::test]
+    async fn a_cold_session_does_not_wait_for_an_unrelated_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = manager(directory.path());
+        manager.store.save_meta(&meta()).unwrap();
+        manager
+            .store
+            .save_meta(&SessionMeta {
+                id: "s2".into(),
+                ..meta()
+            })
+            .unwrap();
+        let held = manager.rehydration_gate("s1").lock_owned().await;
+        let waiting = manager.live("s1");
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+                .await
+                .is_err()
+        );
+        let unrelated = tokio::time::timeout(Duration::from_secs(1), manager.live("s2"))
+            .await
+            .expect("unrelated cold session waited for the first lookup")
+            .unwrap();
+        assert_eq!(unrelated.meta.lock().await.id, "s2");
+        drop(held);
+        assert_eq!(waiting.await.unwrap().meta.lock().await.id, "s1");
     }
 
     #[tokio::test]
