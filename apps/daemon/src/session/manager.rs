@@ -3376,19 +3376,20 @@ impl SessionManager {
                         meta.workspace_id == workspace_id,
                         "工作区已变化，请重新打开预览后再批注"
                     );
-                    let evidence = super::preview_review::ensure_image_snapshot(
-                        dir,
-                        &meta.id,
-                        &annotation,
-                        &mut source,
-                        stored,
-                    )?;
                     let changed = super::preview_review::apply_upsert(
                         stored,
                         *annotation,
                         expected_revision,
                         now_ms(),
-                        evidence,
+                        |stored, annotation| {
+                            super::preview_review::ensure_image_snapshot(
+                                dir,
+                                &meta.id,
+                                annotation,
+                                &mut source,
+                                stored,
+                            )
+                        },
                     )?;
                     Ok((changed, Vec::new()))
                 })
@@ -8434,6 +8435,21 @@ mod tests {
             .unwrap()
             .join("preview-review-images")
             .join(format!("{}-dot.png", image.metadata.version));
+        let stale_revision = preview_upsert(
+            preview_image("ann-img", "design/dot.png", &image.metadata.version),
+            0,
+        );
+        assert!(sessions
+            .edit_preview_annotations(None, "s1", stale_revision)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("revision 冲突"));
+        assert!(
+            !evidence_file.exists(),
+            "unconfirmed edit wrote image evidence"
+        );
+        assert_eq!(live.projection.revision(), version + 1);
         let image_edit = || {
             preview_upsert(
                 preview_image("ann-img", "design/dot.png", &image.metadata.version),
@@ -8466,6 +8482,17 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("preview-review-images"));
+        let image_revision = live.projection.revision();
+        std::fs::remove_file(&evidence_file).unwrap();
+        sessions
+            .edit_preview_annotations(None, "s1", image_edit())
+            .await
+            .unwrap();
+        assert_eq!(live.projection.revision(), image_revision);
+        assert!(
+            evidence_file.is_file(),
+            "a replay should repair its evidence"
+        );
         assert!(workspace
             .path()
             .join(".genethub/sessions/s1/preview-review.json")

@@ -219,61 +219,50 @@ pub fn apply_upsert(
     annotation: PreviewAnnotation,
     expected_revision: u64,
     now_ms: i64,
-    evidence_path: Option<String>,
+    evidence: impl FnOnce(&mut StoredReview, &PreviewAnnotation) -> Result<Option<String>>,
 ) -> Result<bool> {
     validate_shape(&annotation)?;
-    if let Some(index) = stored
+    let existing = stored
         .annotations
         .iter()
-        .position(|item| item.id == annotation.id)
-    {
-        let same = same_body(&stored.annotations[index], &annotation);
-        let anchor_matches = stored.annotations[index].source == annotation.source
-            && stored.annotations[index].target == annotation.target;
-        let marker_no = stored.annotations[index].marker_no;
-        let created_at_ms = stored.annotations[index].created_at_ms;
-        let kept_evidence = stored.annotations[index].evidence_path.clone();
-        if same {
-            return Ok(false);
-        }
-        if !anchor_matches {
+        .position(|item| item.id == annotation.id);
+    if let Some(prior) = existing.map(|index| &stored.annotations[index]) {
+        if prior.source != annotation.source || prior.target != annotation.target {
             bail!("已保存的位置不能改；请删除后重新选择");
         }
-        if stored.revision != expected_revision {
-            bail!("preview annotation revision 冲突：请重新读取后再保存");
+        if prior.comment == annotation.comment {
+            evidence(stored, &annotation)?;
+            return Ok(false);
         }
-        note_write(stored, now_ms)?;
-        let slot = &mut stored.annotations[index];
-        slot.comment = annotation.comment;
-        slot.marker_no = marker_no;
-        slot.created_at_ms = created_at_ms;
-        slot.evidence_path = kept_evidence;
-        stored.revision = stored.revision.saturating_add(1);
-        return Ok(true);
     }
     if stored.revision != expected_revision {
         bail!("preview annotation revision 冲突：请重新读取后再保存");
     }
-    if stored.annotations.len() >= MAX_ANNOTATIONS {
+    if existing.is_none() && stored.annotations.len() >= MAX_ANNOTATIONS {
         bail!("一份预览批注草稿最多 40 条，请删除或先发送");
     }
     note_write(stored, now_ms)?;
-    let mut created = annotation;
-    created.evidence_path = evidence_path;
-    created.marker_no = None;
-    if matches!(created.target, PreviewAnnotationTarget::ImageRect { .. }) {
-        let key = group_key(
-            &created.source.relative_path,
-            &created.source.content_version,
-        );
-        let next = stored.next_marker.get(&key).copied().unwrap_or(1);
-        if next == 0 || next > 10_000 {
-            bail!("这张图片的区域编号已用完");
+    if let Some(index) = existing {
+        evidence(stored, &annotation)?;
+        stored.annotations[index].comment = annotation.comment;
+    } else {
+        let mut created = annotation;
+        created.marker_no = None;
+        if matches!(created.target, PreviewAnnotationTarget::ImageRect { .. }) {
+            let key = group_key(
+                &created.source.relative_path,
+                &created.source.content_version,
+            );
+            let next = stored.next_marker.get(&key).copied().unwrap_or(1);
+            if next == 0 || next > 10_000 {
+                bail!("这张图片的区域编号已用完");
+            }
+            created.marker_no = Some(next);
+            stored.next_marker.insert(key, next.saturating_add(1));
         }
-        created.marker_no = Some(next);
-        stored.next_marker.insert(key, next.saturating_add(1));
+        created.evidence_path = evidence(stored, &created)?;
+        stored.annotations.push(created);
     }
-    stored.annotations.push(created);
     stored.revision = stored.revision.saturating_add(1);
     Ok(true)
 }
@@ -290,12 +279,8 @@ pub fn apply_remove(
     if ids.iter().any(|id| !valid_id(id)) {
         bail!("批注编号无效");
     }
-    let present: Vec<_> = ids
-        .iter()
-        .filter(|id| stored.annotations.iter().any(|item| item.id == **id))
-        .cloned()
-        .collect();
-    if present.is_empty() {
+    let selected = |item: &PreviewAnnotation| ids.contains(&item.id);
+    if !stored.annotations.iter().any(selected) {
         return Ok((false, Vec::new()));
     }
     if let Some(expected) = expected_revision {
@@ -304,9 +289,7 @@ pub fn apply_remove(
         }
     }
     note_write(stored, now_ms)?;
-    stored
-        .annotations
-        .retain(|item| !present.iter().any(|id| id == &item.id));
+    stored.annotations.retain(|item| !selected(item));
     stored.revision = stored.revision.saturating_add(1);
     let mut released = Vec::new();
     stored.snapshots.retain(|key, file_name| {
@@ -326,25 +309,14 @@ pub fn read_draft(dir: &Path) -> Result<PreviewReviewDraft> {
     Ok(load(dir)?.draft())
 }
 
-fn same_body(existing: &PreviewAnnotation, incoming: &PreviewAnnotation) -> bool {
-    existing.source == incoming.source
-        && existing.target == incoming.target
-        && existing.comment == incoming.comment
-}
-
 fn note_write(stored: &mut StoredReview, now_ms: i64) -> Result<()> {
-    let recent = stored
-        .write_times
-        .iter()
-        .filter(|stamp| now_ms.saturating_sub(**stamp) < 1000)
-        .count();
-    if recent >= MAX_WRITES_PER_SECOND {
-        bail!("同一会话每秒最多写入 4 次预览批注");
-    }
-    stored.write_times.push(now_ms);
     stored
         .write_times
         .retain(|stamp| now_ms.saturating_sub(*stamp) < 1000);
+    if stored.write_times.len() >= MAX_WRITES_PER_SECOND {
+        bail!("同一会话每秒最多写入 4 次预览批注");
+    }
+    stored.write_times.push(now_ms);
     Ok(())
 }
 
@@ -432,14 +404,22 @@ mod tests {
     fn same_id_is_idempotent_and_markers_are_not_reused() {
         let mut stored = StoredReview::default();
         let first = image("ann-1", "design/a.png", "对比度");
-        assert!(apply_upsert(&mut stored, first.clone(), 0, 1_000, Some("snap".into())).unwrap());
+        assert!(
+            apply_upsert(&mut stored, first.clone(), 0, 1_000, |_, _| Ok(Some(
+                "snap".into()
+            )))
+            .unwrap()
+        );
         assert_eq!(stored.annotations[0].marker_no, Some(1));
         assert_eq!(stored.annotations[0].evidence_path.as_deref(), Some("snap"));
-        assert!(!apply_upsert(&mut stored, first, 0, 1_050, None).unwrap());
+        assert!(!apply_upsert(&mut stored, first, 0, 1_050, |_, _| Ok(None)).unwrap());
         assert_eq!(stored.revision, 1);
 
         let second = image("ann-2", "design/a.png", "留白");
-        assert!(apply_upsert(&mut stored, second, 1, 1_100, Some("snap".into())).unwrap());
+        assert!(apply_upsert(&mut stored, second, 1, 1_100, |_, _| Ok(Some(
+            "snap".into()
+        )))
+        .unwrap());
         assert_eq!(stored.annotations[1].marker_no, Some(2));
         let (changed, released) =
             apply_remove(&mut stored, &["ann-1".into()], Some(2), 1_200).unwrap();
@@ -449,7 +429,9 @@ mod tests {
             "the other region still uses the snapshot"
         );
         let third = image("ann-3", "design/a.png", "标题");
-        assert!(apply_upsert(&mut stored, third, 3, 1_300, Some("snap".into())).unwrap());
+        assert!(
+            apply_upsert(&mut stored, third, 3, 1_300, |_, _| Ok(Some("snap".into()))).unwrap()
+        );
         assert_eq!(stored.annotations.last().unwrap().marker_no, Some(3));
     }
 
@@ -457,11 +439,11 @@ mod tests {
     fn stale_revision_conflicts_and_comment_edits_keep_the_anchor() {
         let mut stored = StoredReview::default();
         let note = markdown("ann-1", "原文");
-        apply_upsert(&mut stored, note.clone(), 0, 1_000, None).unwrap();
+        apply_upsert(&mut stored, note.clone(), 0, 1_000, |_, _| Ok(None)).unwrap();
         let mut edited = note.clone();
         edited.comment = "改过".into();
-        assert!(apply_upsert(&mut stored, edited.clone(), 0, 2_000, None).is_err());
-        assert!(apply_upsert(&mut stored, edited, 1, 2_000, None).unwrap());
+        assert!(apply_upsert(&mut stored, edited.clone(), 0, 2_000, |_, _| Ok(None)).is_err());
+        assert!(apply_upsert(&mut stored, edited, 1, 2_000, |_, _| Ok(None)).unwrap());
         assert_eq!(stored.annotations[0].comment, "改过");
         assert_eq!(stored.annotations[0].target, note.target);
 
@@ -473,14 +455,20 @@ mod tests {
             excerpt: "别的".into(),
         };
         let revision = stored.revision;
-        assert!(apply_upsert(&mut stored, moved, revision, 3_000, None).is_err());
+        assert!(apply_upsert(&mut stored, moved, revision, 3_000, |_, _| Ok(None)).is_err());
     }
 
     #[test]
     fn consume_without_revision_keeps_notes_added_during_send() {
         let mut stored = StoredReview::default();
-        apply_upsert(&mut stored, markdown("ann-1", "一"), 0, 1_000, None).unwrap();
-        apply_upsert(&mut stored, markdown("ann-2", "二"), 1, 2_000, None).unwrap();
+        apply_upsert(&mut stored, markdown("ann-1", "一"), 0, 1_000, |_, _| {
+            Ok(None)
+        })
+        .unwrap();
+        apply_upsert(&mut stored, markdown("ann-2", "二"), 1, 2_000, |_, _| {
+            Ok(None)
+        })
+        .unwrap();
         let (changed, _) = apply_remove(&mut stored, &["ann-1".into()], None, 3_000).unwrap();
         assert!(changed);
         assert_eq!(stored.annotations.len(), 1);
@@ -496,7 +484,7 @@ mod tests {
                 markdown(&format!("ann-{index}"), "批注"),
                 index as u64,
                 10_000 + index as i64 * 1_000,
-                None,
+                |_, _| Ok(None),
             )
             .unwrap();
         }
@@ -505,7 +493,7 @@ mod tests {
             markdown("ann-extra", "太多"),
             MAX_ANNOTATIONS as u64,
             20_000,
-            None
+            |_, _| Ok(None)
         )
         .is_err());
     }
