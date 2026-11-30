@@ -710,6 +710,7 @@ def ownership_report(read_source):
     observe_timeline = ts_entry(WORKBENCH_CLIENT, "followTimeline")
     follow_directory = ts_entry(WORKBENCH_DIRECTORY, "follow")
     directory = ts_entry(WORKBENCH_DIRECTORY, "observe")
+    stop_directory = ts_entry(WORKBENCH_DIRECTORY, "private stop")
     directory_refresh = ts_entry(WORKBENCH_DIRECTORY, "async refresh")
     directory_page = ts_entry(WORKBENCH_DIRECTORY, "loadMore")
     directory_repair = ts_entry(WORKBENCH_DIRECTORY, "repairVisible")
@@ -736,6 +737,8 @@ def ownership_report(read_source):
              "finite reads must admit results through the same owner, source instance and query generation fence"),
             ('client.watchScope("directory"' in directory and "readSessionPage(" in directory_page
              and "readScopeQuery(cache," in read_pages and "invalidateScopeReads(" not in directory
+             and "if (owned) catalogSources.delete(watch.client)" in stop_directory
+             and "invalidateScopeReads(" not in stop_directory
              and "const live = beginScopeRead(" in directory_repair
              and "() => this.canPublish(row) && row.watch === watch" in directory_repair
              and "return scopeReadFence(cache, key, authenticatedInstance, owner)" in

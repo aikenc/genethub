@@ -5,7 +5,7 @@ import { MachineConnections, accessDenied, followAbort, sameMachine, withDeadlin
 import { catalogSources, readSessionPage, readSessionPages, sessionObject, type CatalogSource } from "../protocol/scopes";
 import { batchScopePublication, confirmedScopeReadKeys, linkScopeCache, notifyScopeCache, readPages, retainScopeObservation, seedScopeObjects, sourceScopeCache, subscribeScopeCache } from "../protocol/scope-cache";
 export { sessionObject } from "../protocol/scopes";
-import { beginScopeRead, clearScopeQueryState, confirmScopeObject, forgetScope, invalidateScopeReads, memoScopeProjection, onScopeCachesCleared, restoreScope, scheduleScopePersistence, scopeCacheEpoch, scopeCacheKey, scopeQueryCursor, type ScopeCache } from "../protocol/scope-cache";
+import { beginScopeRead, clearScopeQueryState, confirmScopeObject, forgetScope, memoScopeProjection, onScopeCachesCleared, restoreScope, scheduleScopePersistence, scopeCacheEpoch, scopeCacheKey, scopeQueryCursor, type ScopeCache } from "../protocol/scope-cache";
 
 export type SummarySource = MachineSource;
 export type SummaryState = "deferred" | "waiting" | "loading" | "ready" | "offline" | "denied" | "timeout" | "unavailable" | "notChecked" | "partial" | "rateLimited";
@@ -317,7 +317,6 @@ export class MachineSummaryDirectory {
     return !this.disposed && !this.directoryDenied && row.state !== "denied" && this.rows.includes(row);
   }
   private stop(row: SourceRow): Client | undefined {
-    if (row.cache) invalidateScopeReads(row.cache, directoryPageQuery);
     const watch = row.watch;
     row.watch = undefined;
     if (!watch) return;

@@ -5,7 +5,7 @@ import { catalogSession, catalogSourceSnapshot, confirmSessionObservation, Machi
 import type { Client } from "./client";
 import type { Target } from "./target";
 import { catalogSources, readSessionPage } from "./scopes";
-import { clearDirectoryCaches, confirmScopeView, notifyScopeCache, scopeQueryCursor, scopeView, sourceScopeCache, subscribeScopeCache, type ScopeCache } from "./scope-cache";
+import { advanceScopeQuery, clearDirectoryCaches, confirmScopeView, notifyScopeCache, scopeQueryCursor, scopeView, sourceScopeCache, subscribeScopeCache, type ScopeCache } from "./scope-cache";
 
 describe("machine source identity", () => {
   it("admits removals only from the current directory refresh", async () => {
@@ -433,10 +433,15 @@ describe("machine source identity", () => {
 
   it("binds a replayed directory before accepting it and leaves a newer binding installed", async () => {
     const target: Target = { id: "machine", label: "Machine", kind: "remote" };
+    const lastPage = [{ workspaceId: null, catalogRevision: 7, rows: [], nextCursor: null }];
+    let finishPage!: (value: typeof lastPage) => void;
+    const pendingPage = new Promise<typeof lastPage>(resolve => { finishPage = resolve; });
+    const readScope = vi.fn().mockReturnValueOnce(pendingPage).mockResolvedValue(lastPage);
     const client = {
       connectionState: "ready",
       identity: { daemonInstanceId: "daemon", daemonVersion: "1", machineId: "machine" },
       onStateChange: () => () => {}, setDataChannelEnabled() {}, setRtcEnabled() {}, close() {},
+      readScope,
       watchScope: (_scope: string, { cache }: { cache: ScopeCache }) => ({
         ready: async () => {}, refresh: async () => {}, confirmed: () => cache.version === "7",
         subscribe(listener: (objects: ScopeCache["objects"], initial: boolean) => void) {
@@ -458,10 +463,18 @@ describe("machine source identity", () => {
       const current = catalogSourceSnapshot(client);
       await old.refresh();
       expect(catalogSourceSnapshot(client)).toBe(current);
+      advanceScopeQuery(sourceScopeCache(client), "directory.page", "next");
+      const loading = replacement.loadMore(target);
+      await vi.waitFor(() => expect(readScope).toHaveBeenCalledTimes(1));
       old.close();
       expect(catalogSourceSnapshot(client)).toBe(current);
       expect(catalogSources.get(client)?.pages?.active()).toBe(true);
+      finishPage(lastPage);
+      await loading;
+      expect(readScope).toHaveBeenCalledTimes(1);
+      expect(replacement.snapshot().sources[0]?.nextCursor).toBeNull();
     } finally {
+      finishPage(lastPage);
       old.close();
       replacement.close();
       pool.close();

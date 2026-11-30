@@ -712,6 +712,9 @@ async fn handle() {
              b"observeViews(this)"),
             (gate.WORKBENCH_DIRECTORY, b"retainScopeObservation(() => row.watch === followed, observed.subscribe)",
              b"observed.subscribe()"),
+            (gate.WORKBENCH_DIRECTORY, b"private stop(row: SourceRow): Client | undefined {",
+             b"private stop(row: SourceRow): Client | undefined {\n"
+             b"    if (row.cache) invalidateScopeReads(row.cache, directoryPageQuery);"),
             (gate.WORKBENCH_CLIENT, b"() => subscription.owned() ? this.epoch ?? false : false",
              b"() => subscription.owned() ? this.connectionEpoch : false"),
             (gate.WORKBENCH_CLIENT, b"if (!current() || entry.view.version !== version)",
