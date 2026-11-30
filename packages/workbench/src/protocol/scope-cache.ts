@@ -418,23 +418,31 @@ export function scopeCellValue<T>(cache: ScopeCache, key: string): T | undefined
   return cell instanceof ScopeCell ? cell.value as T : undefined;
 }
 
-/** Admit the latest temporary result for a source, including errors. */
-export async function refreshScopeCell<T>(
-  cache: ScopeCache, key: string, instance: string | undefined,
-  load: () => Promise<T>, wanted: () => boolean, onError?: (error: unknown) => void,
-  select: (value: T) => unknown = value => value,
+/** Publish a finite result or failure only to the source that requested it. */
+export async function settleScopeRead<T>(
+  admitted: () => boolean, load: () => Promise<T>, confirm?: (value: T) => void,
+  onError?: (error: unknown) => void,
 ): Promise<T | undefined> {
-  const admitted = beginScopeRead(cache, key, instance, wanted);
   try {
     const value = await load();
     if (!admitted()) return;
-    updateScopeCell(cache, key, select(value));
+    confirm?.(value);
     return admitted() ? value : undefined;
   } catch (error) {
     if (!admitted()) return;
     if (!onError) throw error;
     onError(error);
   }
+}
+
+/** Admit the latest temporary result for a source, including errors. */
+export function refreshScopeCell<T>(
+  cache: ScopeCache, key: string, instance: string | undefined,
+  load: () => Promise<T>, wanted: () => boolean, onError?: (error: unknown) => void,
+  select: (value: T) => unknown = value => value,
+): Promise<T | undefined> {
+  return settleScopeRead(beginScopeRead(cache, key, instance, wanted), load,
+    value => updateScopeCell(cache, key, select(value)), onError);
 }
 
 /** Replace a live projection without copying unrelated source objects on each delta. */

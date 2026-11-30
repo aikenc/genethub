@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useSyncExte
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
 import { confirmNarrative, confirmedRoundEntry, historyKey, readCachedRoundLayer, roundLayerKey, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
 export { clearHistory, confirmHistorySnapshot, confirmNarrative, historyFor, readEarlierHistory, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
-import { batchScopePublication, confirmScopeReadBatch, historyPrefix, matchesScopeInstance, readPages, readScopePointObjects, readScopeQuery, reusableScopeRead, sourceScopeCache, scopeQueryKey, scopeReadFence, subscribeScopeCache, updateScopeObjects } from "./scope-cache";
+import { batchScopePublication, confirmScopeReadBatch, historyPrefix, matchesScopeInstance, readPages, readScopePointObjects, readScopeQuery, reusableScopeRead, settleScopeRead, sourceScopeCache, scopeQueryKey, scopeReadFence, subscribeScopeCache, updateScopeObjects } from "./scope-cache";
 export { readPages } from "./scope-cache";
 
 type Scope = keyof RegisteredViews | RegisteredRawScope;
@@ -43,11 +43,7 @@ export function useScopeHandle<Name extends Scope>(
   const refresh = useCallback(async () => {
     const current = lifetime.current();
     if (!current()) return;
-    await subscription.refresh().catch(error => {
-      if (!current()) return;
-      if (!onError) throw error;
-      onError(String(error));
-    });
+    await settleScopeRead(current, () => subscription.refresh(), undefined, onError && (error => onError(String(error))));
   }, [subscription, lifetime, onError]);
   return { value, refresh, reads: lifetime };
 }

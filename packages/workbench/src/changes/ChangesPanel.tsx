@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 
 import { collectBody, finishRequest } from "../dataplane/exchange";
 import { MAX_RPC_BODY_BYTES, ProtocolError_ } from "../protocol/client";
+import { settleScopeRead } from "../protocol/scope-cache";
 import { usePendingAction, useScopeSelection } from "../protocol/scopes";
 import { gitStatusFromSync } from "../protocol/sync";
 import { currentWorkspace, useWorkbench } from "../session/store";
@@ -31,35 +32,26 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
   const loadDiff = async (path?: string) => {
     if (!client || !target) return;
-    const current = reads.begin();
-    try {
+    await settleScopeRead(reads.begin(), async () => {
       const stream = client.stream({ method: "git.diff", metadata: { workspaceId: target, path: path ?? null },
         bodyLength: 0, timeoutMs: 60_000 }, "bulk");
       try {
         const head = await finishRequest(stream);
         if (head.error) throw new ProtocolError_(head.error);
         if (head.status !== 200) throw new Error("读取文件差异失败");
-        const data = await collectBody(stream.body(), MAX_RPC_BODY_BYTES);
-        if (current()) setDiff(new TextDecoder().decode(data));
+        return new TextDecoder().decode(await collectBody(stream.body(), MAX_RPC_BODY_BYTES));
       } finally { stream.reset(); }
-    } catch (cause) {
-      if (current()) setError(String(cause));
-    }
+    }, setDiff, cause => setError(String(cause)));
   };
 
   const commit = async (message: string) => {
     if (!client || !target) return;
-    const current = reads.current();
-    try {
-      await client.act("git.commit", { workspaceId: target, message, paths: [] });
-      if (!current()) return;
+    await settleScopeRead(reads.current(), () => client.act("git.commit", { workspaceId: target, message, paths: [] }), () => {
       reads.retire();
       setDiff(null);
       setMessage("");
       setSelected(null);
-    } catch (cause) {
-      if (current()) setError(String(cause));
-    }
+    }, cause => setError(String(cause)));
   };
 
   return (
