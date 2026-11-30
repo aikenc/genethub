@@ -564,6 +564,27 @@ class Ownership(unittest.TestCase):
                 unsafe = production.replace(before, after)
                 self.assertFalse(self.audit(**{gate.OBJECT_STORE: unsafe})["session-metadata"]["ok"])
 
+        centralized = production.replace(
+            b"if changed {\n            for source", b"if changed {\n            let quiet = quiet.map(Self::identity);\n            for source",
+        ).replace(b"source.advance();", b"source.advance(quiet != Some(source.identity()));") + b"""
+    fn advance() {
+        self.0.changes.send_if_modified(|version| {
+            *version += 1;
+            notify
+        });
+    }
+"""
+        self.assertTrue(self.audit(**{gate.OBJECT_STORE: centralized})["session-metadata"]["ok"])
+        for before, after in (
+            (b"*version += 1;", b"*version += 2;"),
+            (b"notify\n", b"true\n"),
+            (b"source.advance(quiet != Some(source.identity()));", b"source.advance(true);"),
+        ):
+            with self.subTest(before=before):
+                self.assertIn(before, centralized)
+                unsafe = centralized.replace(before, after)
+                self.assertFalse(self.audit(**{gate.OBJECT_STORE: unsafe})["session-metadata"]["ok"])
+
     def test_draft_registration_can_call_the_confirmed_writer_directly(self):
         registry = b'"session.drafts.edit" => (SessionDraftsEdit, SessionDraftsArgs, (sessions edit_drafts, session_id.as_str, change), "", false => ());'
         router = "apps/daemon/src/router.rs"

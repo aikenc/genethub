@@ -376,8 +376,11 @@ impl Projection {
     }
 
     /// Internal publication after installation in a commit or row table.
-    pub(super) fn advance(&self) {
-        self.0.changes.send_modify(|version| *version += 1);
+    pub(super) fn advance(&self, notify: bool) {
+        self.0.changes.send_if_modified(|version| {
+            *version += 1;
+            notify
+        });
     }
 
     fn identity(&self) -> usize {
@@ -515,15 +518,9 @@ impl Projection {
         let _guards: Vec<_> = multiple.clone().map(Self::lock_commit).collect();
         let (installed, changed) = commit()?;
         if changed {
+            let quiet = quiet.map(Self::identity);
             for source in single.into_iter().chain(multiple) {
-                if quiet.is_some_and(|quiet| quiet.identity() == source.identity()) {
-                    source.0.changes.send_if_modified(|revision| {
-                        *revision += 1;
-                        false
-                    });
-                } else {
-                    source.advance();
-                }
+                source.advance(quiet != Some(source.identity()));
             }
         }
         Ok(installed)

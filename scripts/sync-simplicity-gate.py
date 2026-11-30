@@ -514,7 +514,7 @@ def rust_body(source, name):
     )
 
 
-def ordered_source_commit(commit, delegated):
+def ordered_source_commit(commit, delegated, advance):
     dependent_keys = (
         r"\.flat_map\(\|source\| \{\s*std::iter::successors\(Some\(\*source\), "
         r"\|source\| source\.0\.dependent\.as_ref\(\)\)\s*\}\)\s*"
@@ -557,6 +557,15 @@ def ordered_source_commit(commit, delegated):
         r"\} else \{\s*source\.advance\(\);\s*\})"
     )
     shared_publish = r"for source in single\.into_iter\(\)\.chain\(multiple\) \{\s*" + quiet_or_publish + r"\s*\}"
+    shared_advance = (
+        r"let quiet = quiet\.map\(Self::identity\);\s*"
+        r"for source in single\.into_iter\(\)\.chain\(multiple\) \{\s*"
+        r"source\.advance\(quiet != Some\(source\.identity\(\)\)\);\s*\}"
+    )
+    advances_once = re.fullmatch(
+        r"\s*self\.0\.changes\.send_if_modified\(\|version\| \{\s*\*version \+= 1;\s*notify\s*\}\);\s*",
+        advance,
+    )
     install = r"let \(installed, changed\) = commit\(\)\?;\s*if changed \{\s*"
     end = r"\s*\}\s*Ok\(installed\)\s*"
     return bool(
@@ -565,7 +574,8 @@ def ordered_source_commit(commit, delegated):
             commit,
         )
         and (re.fullmatch(single_source + lock_sources + install + publish + end, delegated)
-             or re.fullmatch(shared_locks + install + shared_publish + end, delegated))
+             or re.fullmatch(shared_locks + install + shared_publish + end, delegated)
+             or (advances_once and re.fullmatch(shared_locks + install + shared_advance + end, delegated)))
     )
 
 
@@ -885,7 +895,7 @@ def ownership_report(read_source):
              "metadata file writer must exit the independent directory commit and publish path"),
             (live_delegates and "save_live_meta_confirmed(" in locked_edit,
              "live metadata and directory metadata must enter one multi-projection confirmation"),
-            (ordered_source_commit(commit_many, body(OBJECT_STORE, "commit_sources"))
+            (ordered_source_commit(commit_many, body(OBJECT_STORE, "commit_sources"), body(OBJECT_STORE, "advance"))
              and re.search(r"self\.0\s*\.commit\s*\.lock\(\)", body(OBJECT_STORE, "lock_commit")) is not None,
              "multi-projection commit must lock sources in stable order, persist, install all values, then publish"),
             ("install_confirmed(" in reconcile,

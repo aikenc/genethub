@@ -174,7 +174,7 @@ impl<K: Clone + Eq + Hash, S: Clone + Ord, V: Clone> ObjectRows<K, S, V> {
     fn publish(&self, key: &K, sources: &[&Projection]) {
         if let Some(state) = self.watchers.get(key).and_then(Weak::upgrade) {
             if !sources.iter().any(|source| Arc::ptr_eq(&source.0, &state)) {
-                Projection(state).advance();
+                Projection(state).advance(true);
             }
         }
     }
