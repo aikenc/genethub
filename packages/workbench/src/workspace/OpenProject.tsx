@@ -7,6 +7,7 @@ import type { Endpoint, Host } from "../host";
 import { FolderNameEditor } from "../files/FolderNameEditor";
 import { LOCATION_MOVED } from "../location/history";
 import { patchWorkbenchLocation, readWorkbenchDialog } from "../location/sync";
+import { cycleDialogTab, laidOutTabStop, useDialogFocus } from "../presentation/dialog-focus";
 import { usePendingAction, useScopeReadLifetime } from "../protocol/scopes";
 import { warnOp } from "../session/op-log";
 import { useWorkbench, useWorkspaces } from "../session/store";
@@ -55,13 +56,7 @@ export const OpenProject = forwardRef<
   const [error, setError] = useState<string | null>(null);
   const [picker, setPicker] = useState<DirectoryListing | null>(null);
   const pickerDialog = useRef<HTMLDivElement>(null);
-  const pickerOpen = Boolean(picker);
-  useEffect(() => {
-    if (!pickerOpen) return;
-    const previous = document.activeElement;
-    pickerDialog.current?.querySelector<HTMLButtonElement>("button")?.focus();
-    return () => { if (previous instanceof HTMLElement && previous.isConnected) previous.focus(); };
-  }, [pickerOpen]);
+  useDialogFocus(pickerDialog, Boolean(picker));
   const { busy: pickerBusy, run: runPicker } = usePendingAction();
   const [folderName, setFolderName] = useState<string | null>(null);
   const [nativeChoice, setNativeChoice] = useState(false);
@@ -290,12 +285,9 @@ export const OpenProject = forwardRef<
               }
               className={`fixed inset-0 ${directoryAction ? "z-[90]" : "z-[70]"} flex items-center justify-center bg-black/60 p-3 md:p-4`}
               onKeyDown={(event) => {
-                if (event.key === "Tab") {
-                  const controls = [...(pickerDialog.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex="0"]') ?? [])].filter(e => e.getClientRects().length > 0);
-                  const first = controls[0], last = controls[controls.length - 1];
-                  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-                  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
-                }
+                cycleDialogTab(event,
+                  'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex="0"]',
+                  laidOutTabStop);
                 if (event.key === "Escape") {
                   event.preventDefault(); event.stopPropagation();
                   if (folderName !== null) setFolderName(null);

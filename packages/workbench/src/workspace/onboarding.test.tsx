@@ -4,12 +4,13 @@ import { fixtureTimeline } from "../fixtures/timeline";
 import { fixtureAgentInventory } from "../fixtures/agent-inventory";
 import { fixtureSessionPage } from "../protocol/fake-socket";
 import type { AgentInfo, NativeAction, WorkspaceInfo } from "@genehub/proto";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../App";
 import { OpenProject } from "./OpenProject";
+import { WorkspaceDetailsDialog } from "./WorkspaceDetailsDialog";
 import { FolderNameEditor } from "../files/FolderNameEditor";
 import type { Host } from "../host";
 import { Client } from "../protocol/client";
@@ -604,6 +605,37 @@ describe("the first run", () => {
     expect(await screen.findByRole("button", { name: /fresh/ })).toBeInTheDocument();
     const create = calls.findIndex(call => call.type === "directory.mkdir");
     expect(calls.slice(create + 1)).toContainEqual({ type: "directory.list", payload: { path: "/srv" } });
+  });
+
+  it("wraps project dialog focus through visible controls and returns it on dismissal", () => {
+    const close = vi.fn();
+    const dialogView = (open: boolean) => <><button>项目入口</button>{open && (
+      <WorkspaceDetailsDialog onClose={close}>
+        <a href="#docs">说明</a><button hidden>隐藏</button>
+      </WorkspaceDetailsDialog>
+    )}</>;
+    const { rerender } = render(dialogView(false));
+    screen.getByRole("button", { name: "项目入口" }).focus();
+    const rects = vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
+      return { length: this.hidden ? 0 : 1 } as DOMRectList;
+    });
+    try {
+      rerender(dialogView(true));
+      const dialog = screen.getByRole("dialog", { name: "项目详情" });
+      const first = within(dialog).getByRole("button", { name: "关闭项目详情" });
+      const last = within(dialog).getByRole("link", { name: "说明" });
+      expect(first).toHaveFocus();
+      fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+      expect(last).toHaveFocus();
+      fireEvent.keyDown(last, { key: "Tab" });
+      expect(first).toHaveFocus();
+      fireEvent.keyDown(first, { key: "Escape" });
+      expect(close).toHaveBeenCalledOnce();
+      rerender(dialogView(false));
+      expect(screen.getByRole("button", { name: "项目入口" })).toHaveFocus();
+    } finally {
+      rects.mockRestore();
+    }
   });
 
   it("blocks a second folder submission while the current one is pending", async () => {
