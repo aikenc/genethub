@@ -32,17 +32,17 @@ fn operation_lock(state: &Shared, path: &Path) -> Result<std::sync::Arc<tokio::s
         .provider_operations
         .lock()
         .map_err(|_| anyhow!("provider operation lock unavailable"))?;
-    locks.retain(|_, lock| lock.strong_count() > 0);
-    if let Some(lock) = locks.get(path).and_then(std::sync::Weak::upgrade) {
-        return Ok(lock);
+    if locks.len() >= 1024 {
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        ensure!(
+            locks.len() < 1024 || locks.contains_key(path),
+            "too many simultaneous provider operations"
+        );
     }
-    ensure!(
-        locks.len() < 1024,
-        "too many simultaneous provider operations"
-    );
-    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-    locks.insert(path.to_path_buf(), std::sync::Arc::downgrade(&lock));
-    Ok(lock)
+    Ok(crate::blocking::shared_entry(
+        &mut locks,
+        path.to_path_buf(),
+    ))
 }
 fn file_lock(path: &Path) -> Result<crate::locked_file::LockedFile> {
     let path = path.with_extension("lock");
@@ -54,11 +54,13 @@ fn file_lock(path: &Path) -> Result<crate::locked_file::LockedFile> {
         .truncate(false)
         .open(&path)?;
     crate::config::restrict_to_owner(&path)?;
-    crate::locked_file::LockedFile::take(file, path, crate::fs_lock::try_lock_exclusive).map_err(|_| {
-        anyhow!(
+    crate::locked_file::LockedFile::take(file, path, crate::fs_lock::try_lock_exclusive).map_err(
+        |_| {
+            anyhow!(
             "provider operation is active on another daemon; inspect its receipt before retrying"
         )
-    })
+        },
+    )
 }
 
 fn now() -> i64 {
@@ -71,7 +73,7 @@ fn digest(value: &Option<ProviderConfig>) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 fn save(path: &Path, record: &Record) -> Result<()> {
-    crate::config::save_private(path, &serde_json::to_vec(record)?)
+    crate::config::save_private_confirmed(path, &serde_json::to_vec(record)?)
 }
 fn load(path: &Path) -> Result<Option<Record>> {
     match std::fs::read(path) {
@@ -233,12 +235,26 @@ fn check_owner(state: &Shared, record: &Record, session_id: &str, id: &str) -> R
     validate(&record.receipt.draft)
 }
 async fn configured_provider(state: &Shared, provider: &str) -> Option<ProviderConfig> {
-    state.config.read().await.agents.providers.get(provider).cloned()
+    state
+        .config
+        .read()
+        .await
+        .agents
+        .providers
+        .get(provider)
+        .cloned()
 }
 
 async fn has_pending_request(state: &Shared, session: &str, request: &str) -> Result<bool> {
-    Ok(state.sessions.pending_questions(session).await?.iter().any(|candidate|
-        candidate.id == request && candidate.kind == PermissionRequestKind::ProviderConfiguration))
+    Ok(state
+        .sessions
+        .pending_questions(session)
+        .await?
+        .iter()
+        .any(|candidate| {
+            candidate.id == request
+                && candidate.kind == PermissionRequestKind::ProviderConfiguration
+        }))
 }
 
 async fn reconcile(state: &Shared, path: &Path, record: &mut Record) -> Result<()> {
@@ -326,7 +342,7 @@ pub(crate) async fn execute(
         valid_id(&id),
         "actionId must be a stable identifier of at most 96 characters"
     );
-    let summary = state.sessions.metadata_summary(session_id).await?;
+    let summary = state.sessions.metadata_summary(session_id, None).await?;
     ensure!(
         summary.history_only != Some(true),
         "retired execution history cannot configure providers; fork to continue"
@@ -401,7 +417,8 @@ pub(crate) async fn execute(
             }
             let record = record.as_mut().expect("created");
             if record.receipt.state == "pending" {
-                let pending = has_pending_request(state, session_id, &format!("provider-{id}")).await?;
+                let pending =
+                    has_pending_request(state, session_id, &format!("provider-{id}")).await?;
                 if record.presented && !pending {
                     record.receipt.state = "rejected".into();
                     record.decision = Some(false);

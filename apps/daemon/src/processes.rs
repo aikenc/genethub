@@ -40,8 +40,9 @@ use tokio::sync::RwLock;
 const CENSUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The agent whose descendants are being watched, for one session.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Agent {
+    workspace_id: String,
     /// The Agent starts as a session leader, so this is also its group ID.
     pid: u32,
     /// When this pid was learned, so that it can be told apart from a later
@@ -70,12 +71,19 @@ struct CleanupIdentity {
 
 impl CleanupIdentity {
     fn from_row(row: &Row) -> Self {
-        Self { pid: row.pid, group: row.group, running_for_seconds: row.running_for_seconds }
+        Self {
+            pid: row.pid,
+            group: row.group,
+            running_for_seconds: row.running_for_seconds,
+        }
     }
 
     fn present_in(&self, rows: &[Row], elapsed: u64) -> bool {
-        rows.iter().any(|row| self.pid == row.pid && self.group == row.group &&
-            old_enough(row, self.running_for_seconds.saturating_add(elapsed)))
+        rows.iter().any(|row| {
+            self.pid == row.pid
+                && self.group == row.group
+                && old_enough(row, self.running_for_seconds.saturating_add(elapsed))
+        })
     }
 }
 
@@ -93,33 +101,31 @@ fn old_enough(row: &Row, seconds: u64) -> bool {
 #[derive(Default)]
 pub struct Processes {
     agents: RwLock<HashMap<String, Agent>>,
-    inventory_reads: crate::blocking::InFlightReads<(), Arc<Vec<Row>>>,
-    /// Concurrent observers share one inventory, without retaining it after
-    /// they leave.
-    pub(crate) snapshot_reads: crate::blocking::InFlightReads<Option<String>, Vec<BackgroundProcess>>,
     pub(crate) projection: crate::dataplane::sync::Projection,
     pub(crate) observation: crate::process_observation::ObservedProcesses,
 }
 
 impl Processes {
     pub fn new() -> Arc<Self> {
-        Arc::new(Processes::default())
+        Arc::new(Self::default())
     }
 
     /// Bind or detach a session's running Agent and refresh the observed process census.
     /// Each Agent is a process-group leader. Detaching never signals its group.
-    pub(crate) async fn set_owner(&self, session_id: &str, pid: Option<u32>) {
+    pub(crate) async fn set_owner(&self, session_id: &str, owner: Option<(&str, u32)>) {
         let mut agents = self.agents.write().await;
-        let changed = if let Some(pid) = pid {
-            tracing::debug!(session = %session_id, pid, "watching an agent for what it leaves running");
-            agents.insert(session_id.to_owned(), Agent { pid, watched_at: std::time::Instant::now() });
-            true
-        } else {
-            agents.remove(session_id).is_some()
-        };
-        if changed {
-            self.projection.invalidate();
-        }
+        self.projection.confirm_observation(|| match owner {
+            Some((workspace_id, pid)) => {
+                tracing::debug!(session = %session_id, pid, "watching an agent for what it leaves running");
+                agents.insert(session_id.to_owned(), Agent {
+                    workspace_id: workspace_id.to_owned(),
+                    pid,
+                    watched_at: std::time::Instant::now(),
+                });
+                true
+            }
+            None => agents.remove(session_id).is_some(),
+        });
     }
 
     pub(crate) async fn prepare_cleanup(&self, session_id: &str) -> CleanupReceipt {
@@ -129,7 +135,7 @@ impl Processes {
             error: None,
             completed: false,
         };
-        let Some(agent) = self.agents.read().await.get(session_id).copied() else {
+        let Some(agent) = self.agents.read().await.get(session_id).cloned() else {
             return receipt;
         };
         let Some(rows) = census().await else {
@@ -137,8 +143,8 @@ impl Processes {
             return receipt;
         };
         let watched_for = agent.watched_at.elapsed().as_secs();
-        let mut owned = claimed_by(&rows, agent, watched_for);
-        owned.extend(owner(&rows, agent, watched_for));
+        let mut owned = claimed_by(&rows, &agent, watched_for);
+        owned.extend(owner(&rows, &agent, watched_for));
         if owned.len() > 4096 {
             receipt.error =
                 Some("process cleanup exceeds the 4096-process observation bound".into());
@@ -182,23 +188,28 @@ impl Processes {
     pub(crate) async fn inventory(
         &self,
         roots: &HashSet<u32>,
+        workspace: Option<&str>,
     ) -> (Vec<BackgroundProcess>, HashMap<u32, Vec<BackgroundProcess>>) {
-        let agents = self.agents.read().await.clone();
+        let mut agents = self.agents.read().await.clone();
+        if let Some(workspace) = workspace {
+            agents.retain(|_, agent| agent.workspace_id == workspace);
+        }
         if agents.is_empty() && roots.is_empty() {
             return Default::default();
         }
-        let read = || async { anyhow::Ok(Arc::new(census().await.unwrap_or_default())) };
-        let census = match crate::blocking::coalesce(&self.inventory_reads, (), read).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(%error, "could not share a process inventory read");
-                Arc::new(census().await.unwrap_or_default())
-            }
-        };
+        let census = self
+            .projection
+            .query(Some("process-census.v1"), |_| async {
+                anyhow::Ok(Arc::new(census().await.unwrap_or_default()))
+            })
+            .await
+            .expect("process census query is infallible");
         let mut found = Vec::new();
         for (session_id, agent) in agents {
-            for row in claimed_by(&census, agent, agent.watched_at.elapsed().as_secs()) {
-                found.push(row.observed(session_id.clone(), row.parent));
+            for row in claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs()) {
+                let mut process = row.observed(session_id.clone(), row.parent);
+                process.workspace_id = Some(agent.workspace_id.clone());
+                found.push(process);
             }
         }
         // Oldest first: the one that has been running longest is the one most
@@ -221,14 +232,14 @@ impl Processes {
     /// process exited and the number was reused. Only a pid this session's
     /// agent is currently answerable for may be ended through here.
     pub async fn stop(&self, session_id: &str, pid: u32) -> Stopped {
-        let Some(agent) = self.agents.read().await.get(session_id).copied() else {
+        let Some(agent) = self.agents.read().await.get(session_id).cloned() else {
             return Stopped::NotThisSession;
         };
         let Some(census) = census().await else {
             tracing::warn!(session = %session_id, pid, "cannot end a process: the operating system did not answer");
             return Stopped::Unknown;
         };
-        let claimed = claimed_by(&census, agent, agent.watched_at.elapsed().as_secs());
+        let claimed = claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs());
         let Some(row) = claimed.iter().find(|row| row.pid == pid) else {
             tracing::warn!(session = %session_id, pid, "refused to end a process this session does not own");
             return Stopped::NotThisSession;
@@ -253,13 +264,13 @@ impl Processes {
     }
 
     async fn stop_session(&self, session_id: &str, verify: bool) -> anyhow::Result<usize> {
-        let Some(agent) = self.agents.read().await.get(session_id).copied() else {
+        let Some(agent) = self.agents.read().await.get(session_id).cloned() else {
             return Ok(0);
         };
         let before = census()
             .await
             .ok_or_else(|| anyhow::anyhow!("process census unavailable; cleanup is unconfirmed"))?;
-        let claimed = claimed_by(&before, agent, agent.watched_at.elapsed().as_secs());
+        let claimed = claimed_by(&before, &agent, agent.watched_at.elapsed().as_secs());
         // Signal each verified pid, never its whole group: a row still in the
         // Agent's group must not take the Agent down before its own abort
         // protocol runs.
@@ -270,7 +281,7 @@ impl Processes {
         let after = census()
             .await
             .ok_or_else(|| anyhow::anyhow!("process cleanup could not be verified"))?;
-        let remaining = claimed_by(&after, agent, agent.watched_at.elapsed().as_secs());
+        let remaining = claimed_by(&after, &agent, agent.watched_at.elapsed().as_secs());
         let known_remaining = claimed
             .iter()
             .filter(|old| CleanupIdentity::from_row(old).present_in(&after, 0))
@@ -300,12 +311,12 @@ impl Processes {
         let mut owned = Vec::new();
         for agent in agents {
             owned.extend(
-                claimed_by(&census, agent, agent.watched_at.elapsed().as_secs())
+                claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs())
                     .into_iter()
                     .filter(|row| row.group != agent.pid),
             );
         }
-        let _ = terminate_snapshot(&owned).await;
+        self.terminate(&owned).await;
         owned.len()
     }
 
@@ -334,6 +345,9 @@ impl Processes {
                 }
             }
         }
+        if stopped > 0 {
+            self.projection.invalidate();
+        }
         stopped
     }
 
@@ -349,7 +363,7 @@ impl Processes {
         let watched = self.agents.read().await;
         session_ids
             .iter()
-            .filter_map(|id| watched.get(id).copied())
+            .filter_map(|id| watched.get(id).cloned())
             .collect()
     }
 
@@ -370,7 +384,7 @@ pub enum Stopped {
 }
 
 /// One line of the operating system's answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 struct Row {
     pid: u32,
     parent: u32,
@@ -393,8 +407,10 @@ impl Row {
     }
 }
 
-fn owner(census: &[Row], agent: Agent, watched_for: u64) -> Option<&Row> {
-    census.iter().find(|row| row.pid == agent.pid && old_enough(row, watched_for))
+fn owner<'a>(census: &'a [Row], agent: &Agent, watched_for: u64) -> Option<&'a Row> {
+    census
+        .iter()
+        .find(|row| row.pid == agent.pid && old_enough(row, watched_for))
 }
 
 /// The processes of a session's agent, excluding the agent.
@@ -410,7 +426,7 @@ fn owner(census: &[Row], agent: Agent, watched_for: u64) -> Option<&Row> {
 /// them. The cost of the rule is that an agent which crashed takes the
 /// visibility of its leftovers with it; the alternative cost is ending
 /// processes that were never ours, which is not a trade.
-fn claimed_by(census: &[Row], agent: Agent, watched_for: u64) -> Vec<&Row> {
+fn claimed_by<'a>(census: &'a [Row], agent: &Agent, watched_for: u64) -> Vec<&'a Row> {
     if owner(census, agent, watched_for).is_none() {
         return Vec::new();
     }
@@ -531,12 +547,21 @@ fn parse_elapsed(field: &str) -> Option<u64> {
     let mut fields = clock.rsplit(':');
     let seconds = fields.next()?.parse::<u64>().ok()?;
     let minutes = fields.next()?.parse::<u64>().ok()?;
-    let hours = fields.next().map(str::parse::<u64>).transpose().ok()?.unwrap_or(0);
+    let hours = fields
+        .next()
+        .map(str::parse::<u64>)
+        .transpose()
+        .ok()?
+        .unwrap_or(0);
     if fields.next().is_some() {
         return None;
     }
-    days.checked_mul(24)?.checked_add(hours)?.checked_mul(60)?
-        .checked_add(minutes)?.checked_mul(60)?.checked_add(seconds)
+    days.checked_mul(24)?
+        .checked_add(hours)?
+        .checked_mul(60)?
+        .checked_add(minutes)?
+        .checked_mul(60)?
+        .checked_add(seconds)
 }
 
 #[cfg(test)]
@@ -557,26 +582,7 @@ async fn windows_census() -> Option<Vec<Row>> {
     if !output.status.success() {
         return None;
     }
-    #[derive(serde::Deserialize)]
-    struct WindowsRow {
-        pid: u32,
-        parent: u32,
-        group: u32,
-        running_for_seconds: u64,
-        command: String,
-    }
-    let rows: Vec<WindowsRow> = serde_json::from_slice(&output.stdout).ok()?;
-    Some(
-        rows.into_iter()
-            .map(|r| Row {
-                pid: r.pid,
-                parent: r.parent,
-                group: r.group,
-                running_for_seconds: r.running_for_seconds,
-                command: r.command,
-            })
-            .collect(),
-    )
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 /// Only terminate members observed in an owned subtree; never kill the agent's whole group.
@@ -647,10 +653,7 @@ async fn terminate_snapshot(owned: &[&Row]) -> bool {
 
 /// Diagnostic ancestry for explicitly authenticated application roots. These rows
 /// confer no PID termination rights; application control remains authenticated.
-fn registered_trees(
-    current: &[Row],
-    roots: &HashSet<u32>,
-) -> HashMap<u32, Vec<BackgroundProcess>> {
+fn registered_trees(current: &[Row], roots: &HashSet<u32>) -> HashMap<u32, Vec<BackgroundProcess>> {
     roots
         .iter()
         .map(|&root| {
@@ -674,6 +677,21 @@ mod projection_tests {
     use super::*;
 
     #[test]
+    fn windows_census_rows_feed_the_same_process_projection() {
+        let rows: Vec<Row> = serde_json::from_str(
+            r#"[{"pid":42,"parent":7,"group":0,"running_for_seconds":12,"command":"agent.exe"}]"#,
+        )
+        .unwrap();
+        let process = rows[0].observed("session".into(), rows[0].parent);
+        assert_eq!(
+            (process.pid, process.parent_pid, process.running_for_seconds),
+            (42, 7, 12)
+        );
+        assert_eq!(process.command, "agent.exe");
+        assert_eq!(rows[0].group, 0);
+    }
+
+    #[test]
     fn elapsed_fields_overflow_as_an_unreadable_row() {
         assert!(parse_elapsed("18446744073709551615-01:02:03").is_none());
         assert!(parse_elapsed("18446744073709551615:02:03").is_none());
@@ -682,12 +700,30 @@ mod projection_tests {
 
     #[test]
     fn cleanup_receipts_distinguish_reused_pids_and_keep_elapsed_time() {
-        let row = Row { pid: 42, parent: 1, group: 9, running_for_seconds: 60, command: "agent".into() };
+        let row = Row {
+            pid: 42,
+            parent: 1,
+            group: 9,
+            running_for_seconds: 60,
+            command: "agent".into(),
+        };
         let receipt = CleanupIdentity::from_row(&row);
         assert!(receipt.present_in(std::slice::from_ref(&row), CLOCK_SLACK));
         assert!(!receipt.present_in(std::slice::from_ref(&row), CLOCK_SLACK + 1));
-        assert!(!receipt.present_in(&[Row { group: 42, ..row.clone() }], 0));
-        assert!(!receipt.present_in(&[Row { running_for_seconds: 1, ..row }], 0));
+        assert!(!receipt.present_in(
+            &[Row {
+                group: 42,
+                ..row.clone()
+            }],
+            0
+        ));
+        assert!(!receipt.present_in(
+            &[Row {
+                running_for_seconds: 1,
+                ..row
+            }],
+            0
+        ));
     }
 
     #[tokio::test]
@@ -695,7 +731,9 @@ mod projection_tests {
         let processes = Processes::new();
         let mut changes = processes.projection.subscribe();
 
-        processes.set_owner("s_test", Some(std::process::id())).await;
+        processes
+            .set_owner("s_test", Some(("w_test", std::process::id())))
+            .await;
         assert!(changes.has_changed().unwrap());
         changes.borrow_and_update();
 

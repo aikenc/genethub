@@ -14,7 +14,7 @@ defineSpecialty({
   llm: { default: "none" }, runner: "playwright", expectedDurationMs: 25_000, timeoutMs: 120_000,
   resources: { environments: 1, cpu: 1, memoryMb: 1536, io: 1, browser: 1, pool: "browser" },
   surfaces: ["daemon", "script-agent", "real-cli", "browser", "filesystem", "os-process"],
-  productInterfaces: ["genet session ask", "genet schema", "session.get", "session.respondPermission", "@genehub/workbench"],
+  productInterfaces: ["genet session ask", "genet session respond", "genet schema", "session.get", "session.respondPermission", "@genehub/workbench"],
 }, async t => {
   const nonce = "browser-answer-" + randomBytes(8).toString("hex");
   const session = await t.flows.branches.openControlledAgentSession({ openRoot: t.openRoot, lease: t.env,
@@ -54,8 +54,26 @@ defineSpecialty({
     await browser.page.reload();
     await browser.page.getByRole("radio").first().waitFor();
     t.assertions.assert((await snapshot()).pendingPermissions[0]?.id === request.id, "question changed on restart");
+    const question = request.questions![0]!;
+    const retried = await runGenetAsync(session.daemon.genet, ["session", "ask", session.sessionId,
+      "--request-id", request.id, "--title", request.title, "--question", question.prompt,
+      ...question.options.flatMap(option => ["--choice", option.label])], session.daemon.env);
+    const receipt = parseJson(retried.stdout) as { type?: string; data?: Record<string, unknown> };
+    t.assertions.assert(retried.code === 0 && receipt.type === "session.ask" &&
+      receipt.data?.sessionId === session.sessionId && receipt.data.requestId === request.id &&
+      receipt.data.accepted === true, "question retry changed the CLI receipt");
     const changed = await runGenetAsync(session.daemon.genet, ["session", "ask", session.sessionId, "--request-id", request.id, "--question", "changed"], session.daemon.env);
     t.assertions.assert(changed.code === 4, "same request id changed payload");
+    const respond = ["session", "respond", session.sessionId, "--request", request.id];
+    const wrongQuestion = await runGenetAsync(session.daemon.genet,
+      [...respond, "--text", nonce, "--question", "missing-question"], session.daemon.env);
+    t.assertions.assert(wrongQuestion.code === 2 && wrongQuestion.stderr.includes("not one of this request's questions"),
+      "CLI text did not validate the visible question ids");
+    const wrongChoice = await runGenetAsync(session.daemon.genet,
+      [...respond, "--choose", "missing-option"], session.daemon.env);
+    t.assertions.assert(wrongChoice.code === 4 && wrongChoice.stderr.includes("not a unique option for this question"),
+      "CLI choice did not reach the daemon's interaction validation");
+    t.assertions.assert((await snapshot()).pendingPermissions[0]?.id === request.id, "refused CLI answers consumed the question");
     await browser.page.getByRole("radio").first().check();
     await browser.page.getByPlaceholder("其他答案或补充说明").fill(nonce);
     await browser.page.getByRole("button", { name: "提交答案", exact: true }).click();

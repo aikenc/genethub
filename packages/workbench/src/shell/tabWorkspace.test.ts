@@ -1,8 +1,12 @@
-import { describe, expect, it } from "vitest";
-
+import { cleanup, renderHook } from "@testing-library/react";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { tabDisplayTitle, workspaceForTab } from "./tabWorkspace";
+import { fixtureAgentInventory, publishCatalogFixture, setWorkbenchFixture } from "../fixtures/agent-inventory";
+import { fixtureTimeline } from "../fixtures/timeline";
+import { useWorkbenchDocumentTitle } from "../location/title";
+import type { Client } from "../protocol/client";
+import { useWorkbench } from "../session/store";
 
 const workspace = (id: string, name: string): WorkspaceInfo => ({
   id,
@@ -23,53 +27,67 @@ const session = (id: string, workspaceId: string): SessionSummary => ({
   status: "idle",
 });
 
-describe("tabDisplayTitle", () => {
-  it("keeps workspace surface names short", () => {
-    expect(tabDisplayTitle({ kind: "files", title: "工作区文件" })).toBe("文件");
-    expect(tabDisplayTitle({ kind: "terminal", title: "终端" })).toBe("终端");
-    expect(tabDisplayTitle({ kind: "processes", title: "工作区后台进程" })).toBe("后台进程");
-    expect(tabDisplayTitle({ kind: "chat", title: "改进UI体验" })).toBe("改进UI体验");
-    expect(tabDisplayTitle({ kind: "settings", title: "设置" })).toBe("设置");
-  });
-});
-
-describe("workspaceForTab", () => {
+describe("workspace and machine navigation", () => {
   const workspaces = [workspace("w1", "dev-ui"), workspace("w2", "paseo")];
   const sessions = [session("s1", "w1"), session("s2", "w2")];
 
-  it("follows the session for a chat tab", () => {
-    expect(
-      workspaceForTab(
-        { kind: "chat", sessionId: "s2" },
-        { sessions, workspaces, activeWorkspaceId: "w1" },
-      )?.name,
-    ).toBe("paseo");
+  beforeEach(() => {
+    const client = {
+      stream: fixtureTimeline(async id => ({
+        snapshot: { seq: 0, items: [], summary: sessions.find(row => row.id === id) },
+      })),
+    } as unknown as Client;
+    fixtureAgentInventory(client);
+    publishCatalogFixture(client, { sessions, workspaces });
+    setWorkbenchFixture({
+      client, activeWorkspaceId: "w1", activeSessionId: null, addressScope: "machine",
+      draft: null, tabs: [], activeTabId: null, connection: "ready",
+    });
+  });
+  afterEach(cleanup);
+
+  it("uses the current tool titles and retains a conversation title", () => {
+    const { openTab } = useWorkbench.getState();
+    openTab("files");
+    openTab("terminal");
+    openTab("processes");
+    openTab("chat", "改进UI体验");
+    openTab("settings");
+    expect(useWorkbench.getState().tabs.map(tab => tab.title)).toEqual([
+      "文件", "终端", "此电脑的后台进程", "改进UI体验", "系统设置",
+    ]);
   });
 
-  it("uses the draft workspace for an unstarted chat", () => {
-    expect(
-      workspaceForTab(
-        { kind: "chat" },
-        { sessions, workspaces, activeWorkspaceId: "w1", draftWorkspaceId: "w2" },
-      )?.name,
-    ).toBe("paseo");
+  it("follows the selected chat to its project before opening files", async () => {
+    await useWorkbench.getState().selectSession("s2");
+    useWorkbench.getState().openTab("files");
+    expect(useWorkbench.getState().activeWorkspaceId).toBe("w2");
+    expect(useWorkbench.getState().activeTabId).toBe("files");
   });
 
-  it("uses the active workspace for files, terminal and processes", () => {
-    expect(
-      workspaceForTab(
-        { kind: "files" },
-        { sessions, workspaces, activeWorkspaceId: "w2" },
-      )?.name,
-    ).toBe("paseo");
+  it("uses the new conversation's project even though there is no session", () => {
+    useWorkbench.getState().newSession("w2", null, { addressScope: "workspace" });
+    renderHook(() => useWorkbenchDocumentTitle("本机"));
+    expect(useWorkbench.getState().activeSessionId).toBeNull();
+    expect(document.title).toBe("paseo · 本机");
   });
 
-  it("leaves settings and devices unmarked", () => {
-    expect(
-      workspaceForTab(
-        { kind: "settings" },
-        { sessions, workspaces, activeWorkspaceId: "w1" },
-      ),
-    ).toBeUndefined();
+  it("keeps the selected project when opening files, terminal and processes", () => {
+    useWorkbench.setState({ activeWorkspaceId: "w2" });
+    for (const kind of ["files", "terminal", "processes"] as const) {
+      useWorkbench.getState().openTab(kind);
+      expect(useWorkbench.getState().activeTabId).toBe(kind);
+      expect(useWorkbench.getState().activeWorkspaceId).toBe("w2");
+    }
+  });
+
+  it("leaves machine-level settings and devices without a project title", () => {
+    for (const kind of ["settings", "devices"] as const) {
+      useWorkbench.getState().openTab(kind);
+      const page = renderHook(() => useWorkbenchDocumentTitle("本机"));
+      expect(useWorkbench.getState().activeTabId).toBe(kind);
+      expect(document.title).toBe("本机");
+      page.unmount();
+    }
   });
 });

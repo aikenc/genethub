@@ -25,6 +25,7 @@ chrono.workspace = true
 futures-util.workspace = true
 hmac.workspace = true
 ignore.workspace = true
+indexmap = "2"
 json5.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -52,9 +52,8 @@
   writer                           持锁者的名字，只用于提示
   meta.json                        会话元数据，含数据格式版本号
   chat.jsonl                       会话层：叙事行 + 每个 round 一行折叠态
-  rounds/r-000/index.jsonl         round 层索引：一行一个 trunk 摘要
-  rounds/r-000/t-0000.jsonl        trunk 明细：batch 行与 blob overview 行
-  rounds/r-000/t-0001.jsonl
+  rounds/r-000/index.jsonl         旧格式摘要索引；新 trunk 从文件头读取摘要
+  rounds/r-000/t-0000.jsonl        trunk 的摘要头、batch 行与 blob overview 行
   rounds/r-001/…
   blobs/b-9f.jsonl                 blob 正文，按内容 id 前两位合批
   state/                           adapter 私有 scratch
@@ -102,13 +101,13 @@
 
 `NNN` 是 round 在会话内的序号，与 `chat.jsonl` 里的 `ord` 一致。协议里用的是 `roundId`，映射关系在 chat.jsonl 里，而它在打开会话时已经读过了。
 
-`index.jsonl` 一行一个 trunk 摘要，就是线上的 `RoundTrunkSummary`：
+新格式的 `t-NNNN.jsonl` 用同一个 JSONL 文件保存确认摘要和明细。第一行是提交头，后续是 batch 与 blob 行：
 
 ```jsonc
-{"index":0,"firstItemId":"…","blobCount":100,"title":"先把 store 的读写面摸清楚","batches":[…]}
+{"t":"header","summary":{"index":0,"firstItemId":"…","blobCount":100,"title":"先把 store 的读写面摸清楚","batches":[…]}}
 ```
 
-`t-NNNN.jsonl` 是这个 trunk 的明细，顺序读一遍就能直接拼出线上的 `RoundTrunk`：
+写入先在同目录写临时文件、同步文件内容，再原子替换稳定 trunk 路径；这一次替换同时提交摘要与正文。崩溃前读者看到完整旧文件，崩溃后看到完整新文件。目录摘要从 trunk 文件头读取，`index.jsonl` 只为旧格式提供回退。旧的无摘要正文和带 `bodySha256` 的代际正文仍可读取，并会在下次保存时转成新格式。
 
 ```jsonc
 {"t":"batch","index":0,"firstItemId":"…","blobCount":24,"text":"先读 store.rs","monologue":"我先把…"}
@@ -118,7 +117,7 @@
 
 一个 trunk 在工具调用超过 100 次后，会在下一个 batch 边界切换（`TRUNK_TOOL_CALL_THRESHOLD`）；100 是软阈值，不会为了凑数拆开 batch。batch 优先按语义分组：新独白总是开启新 batch；累计至少 16 次工具调用后出现的 thinking 也开启新 batch；若 Agent 一直不叙述，64 次工具调用会强制关闭当前 batch。另有 128 个 blob 的内部安全上限，避免异常的 thinking 流无限增长。`trunk.get` 仍然直接读取单个 trunk 文件，**不需要 offset 运算，也不存在偏移漂移**。
 
-trunk 索引与 trunk 明细分开，是因为 `trunk.list` 只要标题和计数；把明细混在同一个文件里会让翻索引付明细的钱。
+`trunk.list` 通过顺序读取每个 trunk 的首行取得摘要，不必解析批次和 blob 行；确认状态只在一处提交，避免摘要索引与正文各自确认。
 
 ### 3.3 blobs/
 
@@ -164,12 +163,14 @@ Chat 只发送 `manifest.json` 的工作区相对路径、文件数和总字节�
 
 **身份由位置决定，不由文件内容决定。** `workspaceId` 是每次安装各自随机生成的 uuid，beta 写下的那个对正式版毫无意义。所以它**不再存进 `meta.json`**，而是在读取时由会话所在的目录反推——目录本身就是那个不会变的事实。这也是「路径即索引」在身份上的同一条规则。
 
-**版本号是会话级的一个整数。** `meta.json` 里的 `format` 说明这份会话是什么形状写下的（当前为 `4`）。读的时候先只解析 `{format, title, createdAtMs, updatedAtMs}` 这个**永不改形状的头部**，再决定要不要解析其余部分：一个必须先完整解析成功才能发现的版本号，等于没有版本号——它要应付的恰恰是「文件其余部分已经变了」的情况。
+**版本号是会话级的一个整数。** `meta.json` 里的 `format` 说明这份会话是什么形状写下的（当前为 `11`）。读的时候先只解析 `{format, title, createdAtMs, updatedAtMs}` 这个**永不改形状的头部**，再决定要不要解析其余部分：一个必须先完整解析成功才能发现的版本号，等于没有版本号——它要应付的恰恰是「文件其余部分已经变了」的情况。
 
 - `format` 高于本机支持：会话**仍然列出**（它就在用户自己的工作区里，无声消失比一行灰掉的记录糟糕得多），但打不开。列表行带 `unsupported: {written, supported}`，前端灰掉并说明「升级后才能打开」；daemon 侧任何 `live()` 一律拒绝。
 - `format` 缺失：按 `4` 处理，那是唯一进过工作目录的布局。
 - **只读不升级。** 只有写操作会把 `format` 盖成本机版本，而且是在 `save_meta` 里统一盖的，不靠每个调用点记得。旧版本读一遍新会话不会改变任何东西。
 - **什么时候该 +1：** 只有当旧版本读了会**读错**的时候。加字段不算——serde 会忽略不认识的字段，旧版本照常工作，为此升版号纯属把人白白挡在外面。每次 +1 对新版本写过的每个会话都是单向门，这个分量正合适。
+- **11：** trunk 正文使用内容寻址不可变文件，`index.jsonl` 增加 `bodySha256`。新版本可继续读取这一布局。
+- **12：** 每个稳定 trunk 文件的首行带已确认摘要，正文行跟在同一文件内；文件原子替换是唯一提交点。旧 `index.jsonl` 和 v11 digest 正文只作读取回退。写入前升级 `meta.json`，旧版本会提示“升级后才能打开”。
 
 **写入互斥用 `<session>/writer.lock`。** 两个 daemon 同时往同一个 `chat.jsonl` 里追加 round，谁也说不清结果。所以第一次写入某个会话时抢一把内核文件锁（`fs2::try_lock_exclusive`），拿到才写。锁不放在 workspace：不同 channel 可以同时在同一项目里写不同会话，从已完成 turn Fork 出来的新会话也不会被源会话的 writer 阻塞。
 
@@ -254,7 +255,8 @@ writes is overlaid after cold reads so active Agents cannot starve catalog reuse
 Deletion and workspace-registry revisions invalidate old snapshots. These structures
 contain metadata only: bodies stay on disk and execution/coordination facts are
 projected from their existing sources for the selected page. Legacy reads remain
-fresh full reads. No session format, database or Team ledger migration is needed.
+fresh full reads. This page API adds no database or Team ledger; session format 12
+only changes the on-disk commit unit for trunks, and older trunk rows remain readable.
 
 The workbench defaults to ten recent rows per root Space, loads a child on explicit
 expansion and offers older pages in that Space. Search, attention and unread views

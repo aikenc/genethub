@@ -4,7 +4,7 @@ import path from "node:path";
 import { configureRelay, defineSpecialty, parseJson, runGenetAsync, startRelay, type CaseContext } from "../../framework/public.ts";
 
 type Opened=Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>;
-type Reply={type:string;data:any;error?:{code:string;message:string;retryable:boolean;details?:{stage?:string}}};
+type Reply={type:string;data:any;error?:{code:string;message:string;retryable:boolean;details?:{stage?:string;paired?:string[]}}};
 const records=(s:string):Reply[]=>s.split("\n").filter(line=>line.trim().startsWith("{")).map(line=>JSON.parse(line));
 async function fixture(t:CaseContext,run:(f:{opened:Opened;caller:Opened;machine:string;device:string;cli:(args:string[],stdin?:string)=>ReturnType<typeof runGenetAsync>;json:(args:string[])=>Promise<Reply>;settled:(session:string)=>Promise<number>})=>Promise<void>){
   const opened=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
@@ -48,9 +48,19 @@ check("identity-and-offline","A paired relay target answers as itself; offline i
 });
 check("exact-bytes","Local and paired CLI return identical workspace/session/Agent bytes",async({opened,machine,cli})=>{
   let prior="";for(let i=0;i<50;i++){const r=await runGenetAsync(opened.daemon.genet,["agent","list"],opened.daemon.env);if(r.stdout===prior)break;prior=r.stdout;await new Promise(resolve=>setTimeout(resolve,200));}
-  for(const args of [["workspace","list"],["session","list","--active"],["agent","list"]]){
+  for(const args of [["workspace","list"],["session","list","--active"],["agent","list"],["agent","show","genet"]]){
     const local=await runGenetAsync(opened.daemon.genet,args,opened.daemon.env);const remote=await cli([...args,"--machine",machine]);
     if(local.code!==remote.code||local.stdout!==remote.stdout)throw new Error(`different local/remote bytes for ${args.join(" ")}`);
+    if (args[1] === "show" && (local.code !== 0 || (parseJson(local.stdout).data as { agent?: { id?: string } }).agent?.id !== "genet")) {
+      throw new Error("the selected Agent was not projected from the inventory");
+    }
+  }
+  const missing = ["agent", "show", "nonexistent-sync-contract-agent"];
+  const local = await runGenetAsync(opened.daemon.genet, missing, opened.daemon.env);
+  const remote = await cli([...missing, "--machine", machine]);
+  if (local.code === 0 || local.code !== remote.code || local.stdout !== remote.stdout || local.stderr !== remote.stderr ||
+      (parseJson(local.stdout).error as { code?: string })?.code !== "targetNotFound") {
+    throw new Error("missing Agent no longer has the same explicit local and paired failure");
   }
 });
 check("system-permissions", "Local and paired permission requests preserve the CLI receipt", async ({ opened, machine, cli }) => {
@@ -84,6 +94,12 @@ check("shell-io","Remote shell preserves file bytes, stdin, stderr, child exit a
   if(crossProject.code!==0||records(crossProject.stdout).filter(r=>r.type==="shell.output"&&r.data.stream==="stdout").map(r=>r.data.data).join("")!=="target OS user can read this")throw new Error("authenticated full connection was restricted to the project");
   const piped=await shell(["--","cat"],"piped from caller");
   if(piped.code!==0||records(piped.stdout).filter(r=>r.type==="shell.output"&&r.data.stream==="stdout").map(r=>r.data.data).join("")!=="piped from caller")throw new Error("stdin lost");
+  const oversized = await shell(["--", "cat"], "x".repeat(1024 * 1024 + 1));
+  const refusal = records(oversized.stdout).at(-1);
+  if (oversized.code !== 4 || refusal?.type !== "error" || refusal.error?.code !== "invalid_args" ||
+      !refusal.error.message.includes("at most 1048576 bytes")) {
+    throw new Error("oversize stdin changed the published refusal");
+  }
   const failed=await shell(["--","sh","-c","echo failed 1>&2; exit 7"]);const failedRows=records(failed.stdout);
   if(failed.code!==0||failedRows.at(-1)?.data.exitCode!==7||!failedRows.some(r=>r.type==="shell.output"&&r.data.stream==="stderr"&&r.data.data.includes("failed")))throw new Error("child failure became transport failure");
   const timeout=await shell(["--timeout","1","--","sleep","60"]);
@@ -113,6 +129,17 @@ check("revoked","A revoked device remains denied without inferring more than the
   if(result.code!==4||reply.error?.code!=="credentialRejected"||reply.error.retryable||reply.error.details?.stage!=="remoteAdmission")throw new Error(`revoked device result: exit=${result.code} error=${JSON.stringify(reply.error)}`);
 });
 check("stale-identity","A changed paired identity is refused; forget removes local credential",async({caller,machine,cli})=>{
+  const record = await cli(["machine", "show", machine, "--paired"]);
+  const saved = parseJson(record.stdout) as unknown as Reply;
+  if (record.code !== 0 || saved.data.machineId !== machine || "secret" in saved.data) {
+    throw new Error("exact paired lookup did not return a public credential record");
+  }
+  const missing = await cli(["machine", "show", machine.slice(0, -1), "--paired"]);
+  const missingError = (parseJson(missing.stdout) as unknown as Reply).error;
+  if (missing.code === 0 || missingError?.code !== "machineNotPaired" ||
+      !missingError.details?.paired?.includes(machine)) {
+    throw new Error("paired lookup must refuse prefixes and list the known exact IDs");
+  }
   const file=path.join(caller.daemon.env.GENEHUB_LOCAL_DATA_DIR!,"machines.json");const store=JSON.parse(readFileSync(file,"utf8"));store.machines[0].fingerprint="AA-BB-CC-DD";writeFileSync(file,JSON.stringify(store));
   const result=await cli(["session","list","--active","--machine",machine]);const reply=parseJson(result.stdout) as unknown as Reply;
   if(result.code!==3||reply.error?.code!=="protocolIncompatible"||reply.error.retryable)throw new Error(`stale identity not refused: ${reply.error?.code}`);
@@ -149,6 +176,13 @@ check("background-replay","Remote Agent works after CLI exits and settled rounds
   if(zero.code!==0||zeroRows[0]?.type!=="session.attached"||zeroRows[1]?.data.reset!==true||
      zero.stdout.includes("second unwatched answer")||!zero.stdout.includes("fourth reset answer")||
      opened.mock.requests.length!==4)throw new Error("explicit reset or model request count differs");
+  opened.mock.script({text:"bare name response"});
+  const shorthand=await cli(["genet","--model","deepseek/deepseek-v4-flash","--workspace",opened.workspaceId,"--machine",machine,"Start from the bare Agent name"]);
+  const shorthandRows=records(shorthand.stdout);
+  if(shorthand.code!==0||shorthandRows[0]?.type!=="session.created"||
+     !shorthand.stdout.includes("bare name response")||shorthandRows.at(-1)?.data.status!=="completed"){
+    throw new Error("the bare Agent name did not reach its own conversation entry");
+  }
 },true);
 
 check("generic-protocol", "Generic CLI exchanges preserve source, guarded receipts and stream frames", async ({ opened, caller, machine, cli }) => {
@@ -216,7 +250,7 @@ check("generic-protocol", "Generic CLI exchanges preserve source, guarded receip
   }
 });
 
-check("workspace-aliases", "Workspace aliases preserve positional arguments, output kinds and durable Space guards", async ({ opened, cli, machine }) => {
+check("workspace-aliases", "Workspace aliases preserve positional arguments, output kinds and durable Space guards", async ({ opened, cli, machine, device }) => {
   const local = (argv: string[]) => runGenetAsync(opened.daemon.genet, argv, opened.daemon.env);
   const checked = async (argv: string[], type: string, remote = false) => {
     const result = await (remote ? cli([...argv, "--machine", machine]) : local(argv));
@@ -241,6 +275,26 @@ check("workspace-aliases", "Workspace aliases preserve positional arguments, out
     throw new Error("workspace show no longer exposes the same confirmed fact through both CLI paths");
   }
 
+  const uncovered = path.join(path.dirname(root), "auto-open-project");
+  mkdirSync(uncovered);
+  const prepare = [
+    "agent", "run", "--agent", "genet", "--model", "deepseek/deepseek-v4-flash",
+    "--cwd", uncovered, "--creation-id", "auto-open-project", "--prepare-only", "--no-wait",
+    "Prepare a session without starting a turn.",
+  ];
+  const withoutOpen = await cli([...prepare, "--machine", machine]);
+  if (withoutOpen.code !== 4 || records(withoutOpen.stdout)[0]?.error?.code !== "targetNotFound") {
+    throw new Error("the CLI did not require opt-in before opening an uncovered path");
+  }
+  const prepared = await checked([...prepare, "--open-workspace"], "session.created", true);
+  const { summary } = await checked(["session", "get", prepared.sessionId], "session.get", true);
+  const { workspaces } = await checked(["workspace", "list"], "workspace.list", true);
+  if (!prepared.prepared || summary.workspaceId === id ||
+      !workspaces.some((workspace: { id: string; root: string }) =>
+        workspace.id === summary.workspaceId && workspace.root === uncovered)) {
+    throw new Error("auto-open did not register and select the requested project on the target");
+  }
+
   const extra = path.join(root, "extra-root");
   const primary = path.join(root, "primary");
   mkdirSync(extra);
@@ -258,6 +312,16 @@ check("workspace-aliases", "Workspace aliases preserve positional arguments, out
     throw new Error("add-root alias lost the supplied folder");
   }
 
+  const space = await checked(["space", "open", saved], "space.open");
+  const inspected = await checked(["space", "inspect", "--workspace", id], "space.inspect");
+  if (space.workspace.id !== id || inspected.workspaceId !== id || inspected.name !== space.workspace.name) {
+    throw new Error("registered Space inspect and open disagree on the selected workspace");
+  }
+  const remoteSpace = await cli(["space", "inspect", "--workspace", id, "--machine", machine]);
+  if (remoteSpace.code !== 2 || records(remoteSpace.stdout)[0]?.error?.code !== "commandNotRoutable") {
+    throw new Error("registered Space commands unexpectedly accepted remote routing");
+  }
+
   const settings = ["space", "lifecycle", "set", "--workspace", id, "--revision", "0", "--lifecycle", "persistent"];
   const plan = await checked([...settings, "--plan"], "space.change-plan");
   const mismatched = await local([...settings, "--plan-digest", plan.planDigest + "-changed", "--action-id", "wrong-plan"]);
@@ -270,6 +334,11 @@ check("workspace-aliases", "Workspace aliases preserve positional arguments, out
   if (committed.agentSpace?.revision !== 1 || JSON.stringify(committed) !== JSON.stringify(replayed)) {
     throw new Error("space aliases did not keep the same guarded receipt");
   }
+  await checked(["space", "component", "set", "--workspace", id, "--component", "executor"], "space.configured");
+  const children = await checked(["space", "children", "--workspace", id], "space.children");
+  if (children.workspaceId !== id || !Array.isArray(children.children)) {
+    throw new Error("registered Space children did not identify the configured executor");
+  }
 
   const terminated = await checked(["workspace", "terminate", id], "workspace.terminate");
   const resumed = await checked(["workspace", "resume", id], "workspace.resume");
@@ -278,6 +347,10 @@ check("workspace-aliases", "Workspace aliases preserve positional arguments, out
       resumed.workspaceId !== id || resumed.terminated !== false ||
       removed.workspaceId !== id || removed.removed !== true) {
     throw new Error("workspace action aliases changed stable result fields");
+  }
+  const revoked = await checked(["device", "revoke", device], "device.revoke");
+  if (revoked.deviceId !== device || revoked.revoked !== true) {
+    throw new Error("device revoke changed stable result fields");
   }
 });
 

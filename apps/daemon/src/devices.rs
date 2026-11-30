@@ -10,7 +10,7 @@
 //! rendezvous slot in front of a client buys nothing: the impostor cannot
 //! answer, and the client refuses to go on.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -49,6 +49,8 @@ struct Device {
     secret: String,
     paired_at: DateTime<Utc>,
     last_seen_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    connections: usize,
 }
 
 /// Invites are not persisted. An invite means "right now I am waiting for a new
@@ -70,7 +72,6 @@ struct State {
     devices: Vec<Device>,
     invites: Vec<Invite>,
     seen_nonces: VecDeque<String>,
-    connected: HashMap<String, usize>,
 }
 
 pub struct Devices {
@@ -130,7 +131,6 @@ impl Devices {
                 devices,
                 invites: Vec::new(),
                 seen_nonces: VecDeque::new(),
-                connected: HashMap::new(),
             }),
             writable,
             projection: Default::default(),
@@ -147,7 +147,7 @@ impl Devices {
                 name: device.name.clone(),
                 paired_at: device.paired_at.to_rfc3339(),
                 last_seen_at: device.last_seen_at.map(|at| at.to_rfc3339()),
-                connected: state.connected.contains_key(&device.id),
+                connected: device.connections != 0,
             })
             .collect()
     }
@@ -204,18 +204,16 @@ impl Devices {
             .iter()
             .find(|invite| invite.id == auth.invite_id)
             .ok_or_else(|| anyhow!("this pairing link is no longer valid"))?;
-        let secret = invite.secret.clone();
         let context = format!("invite:{}", auth.invite_id);
-        channel_auth::verify_proof(
-            &channel_auth::client_proof(&secret, &context, &auth.nonce),
+        let (answer, key) = channel_auth::accept_proof(
+            &invite.secret,
+            &context,
+            &auth.nonce,
+            server_nonce,
             &auth.proof,
         )?;
         self.remember_nonce(&mut state, &auth.nonce)?;
-        Ok((
-            auth.invite_id.clone(),
-            channel_auth::server_proof(&secret, &context, &auth.nonce, server_nonce),
-            channel_auth::derive_key(&secret, &context, &auth.nonce, server_nonce),
-        ))
+        Ok((auth.invite_id.clone(), answer, key))
     }
 
     /// Atomically consumes a previously authenticated invite on the encrypted
@@ -245,6 +243,7 @@ impl Devices {
             secret: random_token(),
             paired_at: now,
             last_seen_at: None,
+            connections: 0,
         };
         let credential = DeviceCredential {
             device_id: device.id.clone(),
@@ -277,54 +276,51 @@ impl Devices {
             .iter()
             .position(|device| device.id == auth.device_id)
             .ok_or_else(|| anyhow!("this device is not authorized on this machine"))?;
-        let device_id = state.devices[position].id.clone();
-        let secret = state.devices[position].secret.clone();
+        let device_id = auth.device_id.clone();
         let context = channel_auth::device_context(&device_id);
-        channel_auth::verify_proof(
-            &channel_auth::client_proof(&secret, &context, &auth.nonce),
+        let (answer, key) = channel_auth::accept_proof(
+            &state.devices[position].secret,
+            &context,
+            &auth.nonce,
+            server_nonce,
             &auth.proof,
         )?;
         self.remember_nonce(&mut state, &auth.nonce)?;
-        let answer = channel_auth::server_proof(&secret, &context, &auth.nonce, server_nonce);
-        let key = channel_auth::derive_key(&secret, &context, &auth.nonce, server_nonce);
-        self.commit_devices(&mut state, |devices| devices[position].last_seen_at = Some(Utc::now()))?;
+        self.commit_devices(&mut state, |devices| {
+            devices[position].last_seen_at = Some(Utc::now())
+        })?;
         Ok((device_id, answer, key))
     }
 
     /// Removes the durable authorization and publishes its committed version.
     pub fn revoke(&self, device_id: &str) -> Result<bool> {
         let mut state = self.state.lock().unwrap();
-        let Some(index) = state
-            .devices
-            .iter()
-            .position(|device| device.id == device_id)
-        else {
+        if !state.devices.iter().any(|device| device.id == device_id) {
             return Ok(false);
-        };
+        }
         self.commit_devices(&mut state, |devices| {
-            devices.remove(index);
+            devices.retain(|device| device.id != device_id)
         })?;
         Ok(true)
     }
 
-    pub fn mark_connected(&self, device_id: &str) {
+    /// Track carrier lifetime and publish transitions across zero connections.
+    pub(crate) fn connection_changed(&self, device_id: &str, opened: bool) {
         let mut state = self.state.lock().unwrap();
-        let count = state.connected.entry(device_id.to_string()).or_insert(0);
-        *count += 1;
-        if *count == 1 {
-            self.projection.invalidate();
-        }
-    }
-
-    pub fn mark_disconnected(&self, device_id: &str) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(count) = state.connected.get_mut(device_id) {
-            *count -= 1;
-            if *count == 0 {
-                state.connected.remove(device_id);
-                self.projection.invalidate();
+        self.projection.confirm_observation(|| {
+            let mut changed = false;
+            let devices = state.devices.iter_mut();
+            for device in devices.filter(|device| device.id == device_id) {
+                let before = device.connections;
+                device.connections = if opened {
+                    before + 1
+                } else {
+                    before.saturating_sub(1)
+                };
+                changed |= (before == 0) != (device.connections == 0);
             }
-        }
+            changed
+        });
     }
 
     /// Rejects a nonce that has been used before.
@@ -342,7 +338,11 @@ impl Devices {
         Ok(())
     }
 
-    fn commit_devices(&self, state: &mut State, change: impl FnOnce(&mut Vec<Device>)) -> Result<()> {
+    fn commit_devices(
+        &self,
+        state: &mut State,
+        change: impl FnOnce(&mut Vec<Device>),
+    ) -> Result<()> {
         if !self.writable {
             anyhow::bail!("devices.json could not be read at startup; refusing to overwrite it");
         }
@@ -356,8 +356,11 @@ impl Devices {
 }
 
 fn save_devices(path: &std::path::Path, devices: &[Device]) -> Result<()> {
-    let body = serde_json::to_vec_pretty(&Persisted { authority_version: 1, devices })?;
-    crate::config::save_private(path, &body)
+    let body = serde_json::to_vec_pretty(&Persisted {
+        authority_version: 1,
+        devices,
+    })?;
+    crate::config::save_private_confirmed(path, &body)
 }
 
 /// Only the old on-disk reader knows grant names. Restricted or unknown old
@@ -374,7 +377,8 @@ fn migrate_devices(
             .ok_or_else(|| anyhow!("invalid device authority version"))?,
     };
     anyhow::ensure!(version <= 1, "unsupported device authority format");
-    let Some(serde_json::Value::Array(rows)) = file.get_mut("devices").map(serde_json::Value::take) else {
+    let Some(serde_json::Value::Array(rows)) = file.get_mut("devices").map(serde_json::Value::take)
+    else {
         anyhow::bail!("invalid devices list");
     };
     let needs_migration = version == 0
@@ -711,13 +715,30 @@ mod tests {
     fn revoking_removes_the_device_and_announces_it() {
         let (devices, _dir) = devices();
         let (device_id, secret) = claim(&devices, "phone");
-        let changes = devices.projection.subscribe();
+        let offline = devices.projection.revision();
+        devices.connection_changed(&device_id, true);
+        devices.connection_changed(&device_id, true);
+        devices.connection_changed(&device_id, false);
+        assert_eq!(devices.projection.revision(), offline + 1);
+        assert!(devices.list()[0].connected);
+        devices.connection_changed(&device_id, false);
+        assert_eq!(devices.projection.revision(), offline + 2);
+        assert!(!devices.list()[0].connected);
+        devices.connection_changed(&device_id, true);
+        devices.connection_changed(&device_id, true);
+        let mut changes = devices.projection.subscribe();
         let revision = *changes.borrow();
 
         assert!(devices.revoke(&device_id).unwrap());
         assert!(changes.has_changed().unwrap());
         assert_eq!(*changes.borrow(), revision + 1);
         assert!(!devices.authorized(&device_id));
+        assert!(devices.list().is_empty());
+        changes.borrow_and_update();
+        devices.connection_changed(&device_id, false);
+        devices.connection_changed(&device_id, false);
+        devices.connection_changed(&device_id, true);
+        assert!(!changes.has_changed().unwrap());
         assert!(devices.list().is_empty());
 
         let client_nonce = nonce();
@@ -738,6 +759,7 @@ mod tests {
     fn failed_device_write_keeps_the_last_committed_roster() {
         let (devices, _dir) = devices();
         let (device_id, secret) = claim(&devices, "phone");
+        devices.connection_changed(&device_id, true);
         let before = devices.projection.revision();
         let changes = devices.projection.subscribe();
         crate::config::fail_next_private_save(&devices.path);
@@ -755,9 +777,36 @@ mod tests {
         crate::config::fail_next_private_save(&devices.path);
         assert!(devices.authenticate_session(&auth, &nonce()).is_err());
         assert!(devices.authorized(&device_id));
+        assert!(devices.list()[0].connected);
         assert_eq!(devices.list()[0].last_seen_at, None);
         assert!(!changes.has_changed().unwrap());
         assert_eq!(devices.projection.revision(), before);
+    }
+
+    #[test]
+    fn device_revoke_confirms_a_replacement_reported_as_failed() {
+        for step in [
+            crate::config::tests::file_replace_test_hooks::Step::Replaced,
+            crate::config::tests::file_replace_test_hooks::Step::DirectorySynced,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("devices.json");
+            let devices = Devices::load(&path);
+            let (device_id, _) = claim(&devices, "phone");
+            let revision = devices.projection.revision();
+            let changes = devices.projection.subscribe();
+            crate::config::tests::file_replace_test_hooks::fail_next_file_replace_at(&path, step);
+
+            assert!(devices.revoke(&device_id).unwrap());
+
+            assert!(!devices.authorized(&device_id));
+            assert!(devices.list().is_empty());
+            assert_eq!(*changes.borrow(), revision + 1);
+            assert!(changes.has_changed().unwrap());
+            let reopened = Devices::load(&path);
+            assert!(!reopened.authorized(&device_id));
+            assert!(reopened.list().is_empty());
+        }
     }
 
     #[test]
@@ -767,16 +816,66 @@ mod tests {
     }
 
     #[test]
+    fn revocation_removes_all_persisted_rows_for_the_same_device() {
+        let (devices, _dir) = devices();
+        let (revoked, _) = claim(&devices, "phone");
+        let (retained, _) = claim(&devices, "tablet");
+        {
+            let mut state = devices.state.lock().unwrap();
+            let duplicate = state
+                .devices
+                .iter()
+                .find(|device| device.id == revoked)
+                .unwrap()
+                .clone();
+            state.devices.push(duplicate);
+            save_devices(&devices.path, &state.devices).unwrap();
+        }
+        let devices = Devices::load(&devices.path);
+        let revision = devices.projection.revision();
+        assert_eq!(devices.list().len(), 3);
+
+        assert!(devices.revoke(&revoked).unwrap());
+        assert!(!devices.authorized(&revoked));
+        assert!(devices.authorized(&retained));
+        assert_eq!(devices.projection.revision(), revision + 1);
+
+        let reopened = Devices::load(&devices.path);
+        assert!(!reopened.authorized(&revoked));
+        assert!(reopened.authorized(&retained));
+        assert_eq!(reopened.list().len(), 1);
+    }
+
+    #[test]
     fn the_list_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("devices.json");
         let (device_id, secret) = {
             let devices = Devices::load(&path);
-            claim(&devices, "phone")
+            let paired = claim(&devices, "phone");
+            devices.connection_changed(&paired.0, true);
+            assert!(devices.list()[0].connected);
+            let challenge = nonce();
+            let proof = channel_auth::client_proof(
+                &paired.1,
+                &channel_auth::device_context(&paired.0),
+                &challenge,
+            );
+            let auth = DeviceAuth {
+                device_id: paired.0.clone(),
+                nonce: challenge,
+                proof,
+            };
+            devices.authenticate_session(&auth, &nonce()).unwrap();
+            paired
         };
 
         let devices = Devices::load(&path);
         assert_eq!(devices.list().len(), 1);
+        assert!(!devices.list()[0].connected);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved["devices"][0].get("connections").is_none());
         let client_nonce = nonce();
         let context = channel_auth::device_context(&device_id);
         assert!(devices

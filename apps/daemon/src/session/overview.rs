@@ -43,15 +43,7 @@ pub fn shorten(text: &str, max: usize) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or_default();
-    if max == 0 {
-        return String::new();
-    }
-    if line.chars().count() <= max {
-        return line.to_string();
-    }
-    let mut taken: String = line.chars().take(max - 1).collect();
-    taken.push('…');
-    taken
+    clip(line, max)
 }
 
 fn one_line(text: &str, max: usize) -> String {
@@ -159,85 +151,53 @@ fn is_generic_tool_name(name: &str) -> bool {
 /// Events that are already small pass through unchanged rather than paying
 /// for a clone of everything: turn boundaries, permissions, titles and text
 /// deltas (which belong to the reply itself, not to thinking or tools).
-pub fn condense_event(event: &SessionEvent) -> SessionEvent {
-    match event {
-        SessionEvent::Item { turn_id, item } => SessionEvent::Item {
-            turn_id: turn_id.clone(),
-            item: condense_item(item),
-        },
+pub fn condense_event(mut event: SessionEvent) -> SessionEvent {
+    match &mut event {
+        SessionEvent::Item { item, .. } => condense_item(item),
         SessionEvent::ItemDelta {
-            turn_id,
-            item_id,
             delta:
                 ItemDelta::ToolStatus {
-                    status,
-                    detail,
-                    images,
+                    detail: Some(detail),
+                    ..
                 },
-        } => SessionEvent::ItemDelta {
-            turn_id: turn_id.clone(),
-            item_id: item_id.clone(),
-            delta: ItemDelta::ToolStatus {
-                status: *status,
-                detail: detail.as_ref().map(|detail| condense_detail(detail, None)),
-                images: images.clone(),
-            },
-        },
-        other => other.clone(),
+            ..
+        } => {
+            *detail = condense_detail(detail, None);
+        }
+        _ => {}
     }
+    event
 }
 
 /// The overview of one timeline item.
-pub fn condense_item(item: &TimelineItem) -> TimelineItem {
+fn condense_item(item: &mut TimelineItem) {
     match item {
-        TimelineItem::Reasoning { id, text, .. } => TimelineItem::Reasoning {
-            id: id.clone(),
-            text: shorten(text, REASONING_CHARS),
-            received_at_ms: item.received_at_ms(),
-        },
-        TimelineItem::ToolCall {
-            id,
-            name,
-            status,
-            detail,
-            images,
-            started_at_ms,
-            finished_at_ms,
-        } => TimelineItem::ToolCall {
-            id: id.clone(),
-            name: shorten(name, OVERVIEW_CHARS),
-            status: *status,
-            detail: condense_detail(detail, Some(name)),
-            images: images.clone(),
-            started_at_ms: *started_at_ms,
-            finished_at_ms: *finished_at_ms,
-        },
-        other => other.clone(),
+        TimelineItem::Reasoning { text, .. } => *text = shorten(text, REASONING_CHARS),
+        TimelineItem::ToolCall { name, detail, .. } => {
+            *detail = condense_detail(detail, Some(name));
+            *name = shorten(name, OVERVIEW_CHARS);
+        }
+        _ => {}
     }
 }
 
 /// The persisted input and output used by both overviews and trunk search.
 pub(super) fn tool_text(detail: &ToolCallDetail) -> (ToolKind, String, String) {
     match detail {
-        ToolCallDetail::Overview { tool_kind, input, output, .. } => (*tool_kind, input.clone(), output.clone()),
+        ToolCallDetail::Overview {
+            tool_kind,
+            input,
+            output,
+            ..
+        } => (*tool_kind, input.clone(), output.clone()),
         ToolCallDetail::Shell {
             command, output, ..
-        } => (
-            ToolKind::Shell,
-            command.clone(),
-            output.clone(),
-        ),
+        } => (ToolKind::Shell, command.clone(), output.clone()),
         ToolCallDetail::Read { path, content, .. } => {
             (ToolKind::Read, path.clone(), content.clone())
         }
-        ToolCallDetail::Write { path, content } => (
-            ToolKind::Write,
-            path.clone(),
-            content.clone(),
-        ),
-        ToolCallDetail::Edit { path, diff } => {
-            (ToolKind::Edit, path.clone(), diff.clone())
-        }
+        ToolCallDetail::Write { path, content } => (ToolKind::Write, path.clone(), content.clone()),
+        ToolCallDetail::Edit { path, diff } => (ToolKind::Edit, path.clone(), diff.clone()),
         ToolCallDetail::Search { query, matches } => {
             let output = matches
                 .iter()
@@ -252,18 +212,18 @@ pub(super) fn tool_text(detail: &ToolCallDetail) -> (ToolKind, String, String) {
                 .join("\n");
             (ToolKind::Search, query.clone(), output)
         }
-        ToolCallDetail::Fetch { url, summary } => {
-            (ToolKind::Fetch, url.clone(), summary.clone())
+        ToolCallDetail::Fetch { url, summary } => (ToolKind::Fetch, url.clone(), summary.clone()),
+        ToolCallDetail::Plan { markdown } => (ToolKind::Plan, markdown.clone(), String::new()),
+        ToolCallDetail::SubAgent { prompt, .. } => {
+            (ToolKind::SubAgent, prompt.clone(), String::new())
         }
-        ToolCallDetail::Plan { markdown } => (
-            ToolKind::Plan,
-            markdown.clone(),
-            String::new(),
-        ),
-        ToolCallDetail::SubAgent { prompt, .. } => (ToolKind::SubAgent, prompt.clone(), String::new()),
         ToolCallDetail::Unknown { raw } => (
             ToolKind::Other,
-            if raw.is_null() { String::new() } else { raw.to_string() },
+            if raw.is_null() {
+                String::new()
+            } else {
+                raw.to_string()
+            },
             String::new(),
         ),
     }
@@ -438,12 +398,13 @@ mod tests {
 
     #[test]
     fn thinking_is_cut_to_its_first_sentence() {
-        let item = TimelineItem::Reasoning {
+        let mut item = TimelineItem::Reasoning {
             id: "r".into(),
             text: "Let me think about this problem carefully and consider every option".into(),
             received_at_ms: None,
         };
-        match condense_item(&item) {
+        condense_item(&mut item);
+        match item {
             TimelineItem::Reasoning { text, .. } => {
                 assert_eq!(text, "Let me think about this…");
                 assert!(text.chars().count() <= REASONING_CHARS);
@@ -454,7 +415,7 @@ mod tests {
 
     #[test]
     fn a_shell_call_keeps_one_input_line_and_four_output_lines() {
-        let item = TimelineItem::ToolCall {
+        let mut item = TimelineItem::ToolCall {
             id: "c".into(),
             name: "Shell".into(),
             status: ToolStatus::Ok,
@@ -467,7 +428,8 @@ mod tests {
             started_at_ms: None,
             finished_at_ms: None,
         };
-        match condense_item(&item) {
+        condense_item(&mut item);
+        match item {
             TimelineItem::ToolCall { detail, .. } => {
                 let ToolCallDetail::Overview {
                     overview,
@@ -597,7 +559,7 @@ mod tests {
                 images: vec![],
             },
         };
-        match condense_event(&delta) {
+        match condense_event(delta) {
             SessionEvent::ItemDelta {
                 delta: ItemDelta::ToolStatus { detail, .. },
                 ..
@@ -626,7 +588,7 @@ mod tests {
                 delta: "a long piece of the actual answer, which stays whole".into(),
             },
         };
-        assert_eq!(condense_event(&text), text);
+        assert_eq!(condense_event(text.clone()), text);
     }
 
     #[test]

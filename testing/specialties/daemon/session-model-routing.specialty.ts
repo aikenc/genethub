@@ -224,6 +224,7 @@ modelCase(
     "a pinned model that the next send silently routes away from",
     "a tier move that leaves the Session reporting its old model",
     "a model the Agent does not offer accepted and recorded",
+    "a rejected effort rolls back an already accepted model change",
     "an option combination with two answers accepted",
   ],
   async (t, { cli, workspaceId, snapshot, mock }) => {
@@ -251,6 +252,13 @@ modelCase(
     const bad = cli(["session", "model", plain, "--model", "no-such-model"]);
     t.assertions.assert(bad.code !== 0 && bad.envelope?.type === "error", `an unoffered model was accepted: ${brief(bad)}`);
     t.assertions.assert((await snapshot(plain)).summary.modelId === PRO, "a refused change altered the model");
+    const effort = succeeded(t, cli(["session", "model", plain, "--effort", "high"]), "session.model");
+    t.assertions.assert(effort.modelId === PRO && effort.effortId === "high", "effort receipt lost the confirmed model or effort");
+    t.assertions.assert((await snapshot(plain)).summary.effortId === "high", "effort receipt disagrees with the session state");
+    const partial = cli(["session", "model", plain, "--model", FLASH, "--effort", "no-such-effort"]);
+    refused(t, partial, 4, "invalidInput", "an effort rejected after saving the model");
+    const afterPartial = (await snapshot(plain)).summary;
+    t.assertions.assert(afterPartial.modelId === FLASH && afterPartial.effortId === "high", "partial failure changed the already confirmed model or effort");
 
     const routed = String(
       succeeded(

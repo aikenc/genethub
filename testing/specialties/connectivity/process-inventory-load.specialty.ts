@@ -19,9 +19,25 @@ defineSpecialty({
   const projects = [{ id: o.workspaceId, root: t.env.workspace }];
   const owners: Array<{ id: string; workspace: string; pid: number; events: Array<{ type?: string; raw: unknown }> }> = [];
   let watched: BackgroundProcess[] | undefined;
-  const unwatch = o.client.watchScope("processes").subscribe(rows => { watched = rows; });
+  let watchError: string | undefined;
+  const watchFrames: Array<{ version: string; reset: boolean; complete: boolean; first: boolean; initial: boolean; bytes: number }> = [];
+  const processWatch = o.client.watchScope("processes", {
+    onError: error => { watchError = error; },
+    onPublication: ({ batch, bytes, first }, initial) => {
+      watchFrames.push({ version: batch.version, reset: batch.reset, complete: batch.complete, first, initial, bytes });
+    },
+  });
+  const unwatch = processWatch.subscribe(rows => { watched = rows; });
+  void processWatch.ready().catch(error => {
+    watchError ??= error instanceof Error ? error.message : String(error);
+  });
   try {
-    await t.tools.waitUntil(() => watched !== undefined, 10000);
+    try {
+      await t.tools.waitUntil(() => watched !== undefined, 10000);
+    } catch (error) {
+      throw new Error("initial process watch snapshot was not confirmed" +
+        (watchError ? ": " + watchError : "") + "; frames=" + JSON.stringify(watchFrames), { cause: error });
+    }
     t.assertions.assert(watched!.length === 0, "initial process snapshot was not empty");
     await t.flows.main.configureMockProvider(o.client, o.mock);
     for (let i = 1; i < 100; i++) {

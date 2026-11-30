@@ -1,31 +1,30 @@
 import { useEffect, useState } from "react";
-import { useAction, useScope } from "../protocol/scopes";
+import { useAction, usePendingAction, useScopeHandle } from "../protocol/scopes";
 import type { Client } from "../protocol/client";
 
 /** Machine policy is visible independently of whichever project is selected. */
 export function FileAccessSettings({client}: {client: Client}) {
   const [problem, setProblem] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
   const [edit, setEdit] = useState<{ text: string; revision: string } | null>(null);
-  const info = useScope(client, "file-access", undefined, setProblem);
+  const { value: info, refresh } = useScopeHandle(client, "file-access", undefined, setProblem);
   const configure = useAction(client, "fileAccess.configure");
   const text = edit?.text ?? info?.additionalDirectories.join("\n") ?? "";
   useEffect(() => { setEdit(null); setProblem(""); }, [client]);
 
   const save = async () => {
     if (!info) return;
-    setBusy(true); setProblem("");
-    try {
+    setProblem("");
+    await run(async () => {
       await configure({ expectedRevision: edit?.revision ?? info.revision,
         additionalDirectories: text.split("\n").map(path => path.trim()).filter(Boolean) });
       setEdit(current => current === edit ? null : current);
-    } catch (error) { setProblem(error instanceof Error ? error.message : String(error)); }
-    finally { setBusy(false); }
+    }).catch(error => setProblem(error instanceof Error ? error.message : String(error)));
   };
   const reload = () => {
     setEdit(null);
     setProblem("");
-    void client.watchScope("file-access").refresh().catch(error => setProblem(String(error)));
+    void refresh().catch(error => setProblem(String(error)));
   };
   return <section aria-label="可访问目录">
     <h2 className="mb-2 text-sm font-medium">可访问目录</h2>

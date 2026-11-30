@@ -216,7 +216,11 @@ cliCase(
       }
       t.assertions.assert(shown.source === "user" && shown.label === "Fixture Agent", `show ${JSON.stringify(shown).slice(0, 300)}`);
 
-      const lines = (args: string[]) => succeeded(t, cli(["agent", "logs", agent.agentId, ...args]), "agent.logs").lines as string[];
+      const lines = (args: string[]) => {
+        const data = succeeded(t, cli(["agent", "logs", agent.agentId, ...args]), "agent.logs");
+        t.assertions.assert(data.agentId === agent.agentId, "log reply omitted the selected Agent ID");
+        return data.lines as string[];
+      };
       const all = lines(["--lines", "500"]);
       t.assertions.assert(all.length >= 2 && all.length <= 500, `--lines 500 gave ${all.length} lines`);
       t.assertions.assert(all.some((line) => line.includes("fixture-login: step 2 of 2")), `the job's lines are not in the log: ${all.slice(-6).join(" | ")}`);

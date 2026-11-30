@@ -1,6 +1,28 @@
 import { publishCatalogFixture } from "./agent-inventory";
 import { catalogSourceSnapshot } from "../workspace/directory";
-import type { Client, TimelineSnapshot, TimelineStreamRequest } from "../protocol/client";
+import type { Client, TimelineEvent, TimelineSnapshot, TimelineStreamRequest } from "../protocol/client";
+import { sourceScopeCache, updateScopeCell } from "../protocol/scope-cache";
+import { applyExecutionEvent, applyNarrativeEvent, confirmLiveHistory, confirmLiveUpdate, historyKey, type TimelineExecution } from "../protocol/history-cache";
+import { timelineControlChanges, type TimelineRuntime, type TimelineState } from "../session/timeline";
+
+export function applyTimelineFixture({ items, historyExcerptIds, ...runtime }: TimelineState, event: TimelineEvent): TimelineState {
+  const { execution, controls } = splitTimelineFixture(runtime);
+  return {
+    ...controls, ...timelineControlChanges(controls, event, execution),
+    ...applyExecutionEvent(execution, event, () => runtime.modelId),
+    ...applyNarrativeEvent({ items, historyExcerptIds }, event),
+  };
+}
+
+export function splitTimelineFixture({
+  status, activeTurn, activeTurnStartedAtMs, activeTurnModelId, pendingPermission, lastError, usage, ...controls
+}: TimelineRuntime) {
+  return { execution: { status, activeTurn, activeTurnStartedAtMs, activeTurnModelId, pendingPermission, lastError, usage }, controls };
+}
+
+export function seedTimelineExecution(client: Client, id: string, execution: TimelineExecution): void {
+  updateScopeCell(sourceScopeCache(client), historyKey(id, "execution", ""), execution);
+}
 
 export function fixtureTimeline(
   read: (sessionId: string, handlers: TimelineStreamRequest) => Promise<{ snapshot?: unknown }>,
@@ -12,10 +34,27 @@ export function fixtureTimeline(
     const { timeline: { sessionId }, signal } = request;
     signal?.throwIfAborted();
     if (closed) signal?.addEventListener("abort", () => closed(sessionId), { once: true });
-    return read(sessionId, request).then(({ snapshot }) => {
-      if (!snapshot) return snapshot;
+    const admit = (snapshot: TimelineSnapshot) => {
+      if (!signal?.aborted && snapshot.summary?.id === sessionId &&
+          (snapshot.source === undefined || snapshot.source === this.identity?.daemonInstanceId)) {
+        confirmLiveHistory(sourceScopeCache(this), sessionId, snapshot);
+      }
       if (!catalogSourceSnapshot(this)) publishCatalogFixture(this, {});
-      return { ...(snapshot as TimelineSnapshot), source: this.identity?.daemonInstanceId, observation: confirmationFixture(1) };
+      return { ...snapshot, source: snapshot.source ?? this.identity?.daemonInstanceId, observation: snapshot.observation ?? confirmationFixture(1) };
+    };
+    return read(sessionId, {
+      ...request,
+      onEvent: update => {
+        if (signal?.aborted) return;
+        confirmLiveUpdate(sourceScopeCache(this), sessionId, update.event,
+          request.executionModel ?? (() => null), before => request.onEvent(update, before));
+      },
+      onSnapshot: (snapshot, initial) => request.onSnapshot?.(admit(snapshot), initial),
+    }).then(({ snapshot }) => {
+      if (!snapshot) return snapshot;
+      const confirmed = admit(snapshot as TimelineSnapshot);
+      if (!signal?.aborted) request.onSnapshot?.(confirmed, true);
+      return confirmed;
     });
   };
 }

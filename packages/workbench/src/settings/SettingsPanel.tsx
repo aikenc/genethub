@@ -3,7 +3,7 @@ import type {
   SpeechSettings,
   UpdateStatus,
 } from "@genehub/proto";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 import { AccessSettings } from "./AccessSettings";
 import { FileAccessSettings } from "./FileAccessSettings";
@@ -12,9 +12,9 @@ import { BUILD, PRODUCT_VERSION } from "../build";
 import { CHANNEL, type BuildIdentity } from "../channel";
 import type { Endpoint, Host } from "../host";
 import { Pairing } from "../hub/Pairing";
-import type { RtcFailure, RtcState } from "../protocol/client";
+import type { ActionArgs, RtcFailure, RtcState } from "../protocol/client";
 import { useAction, useScope } from "../protocol/scopes";
-import { useWorkbench, type SpeechInput } from "../session/store";
+import { requestHubClaim, useHubClaim, useUpdateCheck, useWorkbench, useWorkbenchAction } from "../session/store";
 import { UI_SCALE_OPTIONS, useUiScale } from "../theme/scale";
 import { THEME_OPTIONS, useTheme } from "../theme/store";
 import { readRtcEnabled, writeRtcEnabled } from "./rtc";
@@ -24,6 +24,8 @@ const QWEN3_ASR_DOCS = "https://github.com/QwenLM/Qwen3-ASR";
 const SPEECH_ADAPTER_DOCS =
   "https://github.com/aikenc/genethub/blob/main/docs/speech-runtime-adapter.md";
 
+type SpeechInput = ActionArgs<"speech.settings.setQwen3"> & { stubEnabled: boolean };
+
 /**
  * Machine, appearance, speech, remote access and version. Agents — logins,
  * built-in Agent configuration and model providers — live in the one 模型与 Agent
@@ -31,17 +33,17 @@ const SPEECH_ADAPTER_DOCS =
  */
 export function SettingsPanel({ host, endpoint }: { host: Host; endpoint?: Endpoint | null }) {
   const {
-    setSpeechQwen3,
     probeSpeechRuntime,
-    claim,
     claimLink,
     client,
     activeWorkspaceId,
   } = useWorkbench();
   const settings = useScope(client, "settings");
+  const setSpeechQwen3 = useWorkbenchAction("speech.settings.setQwen3");
   const hub = useScope(client, "hub-status") ?? null;
   const pair = useAction(client, "hub.pair");
   const trial = useAction(client, "hub.trial");
+  const claim = useHubClaim(client);
   const unpair = useAction(client, "hub.unpair");
 
   return (
@@ -82,10 +84,7 @@ export function SettingsPanel({ host, endpoint }: { host: Host; endpoint?: Endpo
           // is a single click instead of an address to look up.
           defaultHubUrl={import.meta.env.VITE_GENEHUB_HUB_URL ?? ""}
           onPair={async hubUrl => { await pair({ hubUrl, displayName: null }); }}
-          onTrial={async hubUrl => {
-            const { claim } = await trial({ hubUrl, displayName: null });
-            if (useWorkbench.getState().client === client) useWorkbench.setState({ claim });
-          }}
+          onTrial={hubUrl => requestHubClaim(client, () => trial({ hubUrl, displayName: null }))}
           onClaimLink={claimLink}
           onUnpair={async () => { await unpair(null); }}
         />
@@ -317,18 +316,17 @@ function lines(value: string): string[] {
 function RtcConnection() {
   const client = useWorkbench((state) => state.client);
   const [enabled, setEnabled] = useState(readRtcEnabled);
-  const [state, setState] = useState<RtcState>(() => client?.rtcState ?? "standby");
-
-  useEffect(() => {
-    setState(client?.rtcState ?? (enabled ? "standby" : "disabled"));
-    return client?.onRtcStateChange?.(setState);
-  }, [client, enabled]);
+  const subscribe = useCallback(
+    (listener: () => void) => client?.onRtcStateChange?.(listener) ?? (() => {}),
+    [client],
+  );
+  const readState = () => client?.rtcState ?? (enabled ? "standby" : "disabled");
+  const state = useSyncExternalStore(subscribe, readState, readState);
 
   const change = (next: boolean) => {
     setEnabled(next);
     writeRtcEnabled(next);
     client?.setRtcEnabled?.(next);
-    if (!client) setState(next ? "standby" : "disabled");
   };
 
   return (
@@ -514,7 +512,8 @@ function Version({
   endpoint?: Endpoint | null;
   daemonVersion?: string;
 }) {
-  const { update, appUpdate, updating, appUpdating, checkUpdates, client } = useWorkbench();
+  const { checkUpdates, client } = useWorkbench();
+  const check = useUpdateCheck(client);
   const [app, setApp] = useState<string | null>(null);
   const localBundle = endpoint?.via === "loopback";
 
@@ -547,10 +546,10 @@ function Version({
             // The machine is what does the looking, so with no connection there
             // is nothing to ask — and a button that can only answer "还没连上"
             // should not be pressable in the first place.
-            disabled={updating || appUpdating || !client}
+            disabled={check?.pending || !client}
             onClick={() => void checkUpdates()}
           >
-            {updating || appUpdating ? "检查中…" : "检查更新"}
+            {check?.pending ? "检查中…" : "检查更新"}
           </button>
         </div>
         {/* The page is a third artefact, served from wherever it was last
@@ -588,10 +587,10 @@ function Version({
             客户端 App 和远程 daemon 分别更新，版本可以不同。
           </p>
         ) : null}
-        {appUpdate && (!localBundle || appUpdate.newer) ? (
-          <Answer status={appUpdate} component="app" localBundle={localBundle} />
+        {check?.app && (!localBundle || check.app.newer) ? (
+          <Answer status={check.app} component="app" localBundle={localBundle} />
         ) : null}
-        <Answer status={update} component="daemon" localBundle={localBundle} />
+        <Answer status={check?.daemon ?? null} component="daemon" localBundle={localBundle} />
       </div>
     </section>
   );
@@ -644,7 +643,7 @@ function GuestUpdatePrompt({
   latest?: string;
   subject: "整机" | "daemon";
 }) {
-  const apply = useWorkbench((state) => state.downloadUpdate);
+  const apply = useWorkbenchAction("update.download");
   return (
     <div className="space-y-2">
       <p className="text-muted">
@@ -656,7 +655,7 @@ function GuestUpdatePrompt({
         className="rounded border border-line px-2 py-1 text-sm"
         onClick={() => {
           if (window.confirm("将断开会话并结束后台进程，确认更新？")) {
-            void apply();
+            void apply(null);
           }
         }}
       >

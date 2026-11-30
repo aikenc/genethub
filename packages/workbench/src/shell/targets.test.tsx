@@ -2,6 +2,8 @@ import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { fixtureTimeline } from "../fixtures/timeline";
 import { fixtureSessionPage } from "../protocol/fake-socket";
 import { Client } from "../protocol/client";
+import { seedScopeObjects, type ScopeCache } from "../protocol/scope-cache";
+import { sessionObject } from "../protocol/scopes";
 import type {
   AgentInfo,
   AgentSelectionPreferences,
@@ -21,13 +23,29 @@ import { useWorkbench } from "../session/store";
 
 vi.mock("../workspace/directory", async (original) => {
   const actual = await original<typeof import("../workspace/directory")>();
-  const { fixtureCatalogSource, fixtureCatalogSnapshots } = await import("../protocol/fake-socket");
+  const { fixtureCatalogSource } = await import("../protocol/fake-socket");
   return {
     ...actual,
-    catalogSourceSnapshot: (client: Client | null) => client && (fixtureCatalogSnapshots.get(client) ?? actual.catalogSourceSnapshot(client)),
     readCatalogSource: (client: Client) => client instanceof Client ? actual.readCatalogSource(client) : fixtureCatalogSource(client),
   };
 });
+
+function directorySubscription(cache: ScopeCache, summary: SessionSummary, workspace: WorkspaceInfo) {
+  return {
+    confirmed: () => true,
+    ready: async () => {},
+    refresh: async () => {},
+    subscribe(listener: (objects: ScopeCache["objects"], initial: boolean) => void) {
+      seedScopeObjects(cache, [
+        [sessionObject(summary.workspaceId, summary.id), { summary, active: false, version: "fixture" }],
+        [JSON.stringify(["workspace", workspace.id]), { workspace, version: "fixture" }],
+      ]);
+      cache.version = "1";
+      listener(cache.objects, true);
+      return () => {};
+    },
+  };
+}
 
 /**
  * The target switcher: which machine the workbench is pointed at.
@@ -247,7 +265,8 @@ describe("switching from the sidebar", () => {
         onStateChange: () => () => {},
         onNotice: () => () => {},
         observeView: () => () => {},
-        watchScope: (scope: string) => ({
+        watchScope: (scope: string, { cache }: { cache?: ScopeCache } = {}) => scope === "directory" && cache
+          ? directorySubscription(cache, summary, remote ? remoteWorkspace : sourceWorkspace) : ({
           snapshot: () => scope === "agents" ? inventory : undefined,
           subscribe: (listener: (agents: AgentInfo[]) => void) => {
             if (scope === "agents") listener(inventory);
@@ -436,7 +455,8 @@ describe("switching from the sidebar", () => {
       onStateChange: () => () => {},
       onNotice: () => () => {},
       observeView: () => () => {},
-      watchScope: (scope: string) => ({
+      watchScope: (scope: string, { cache }: { cache?: ScopeCache } = {}) => scope === "directory" && cache
+        ? directorySubscription(cache, sourceSession, workspace) : ({
         snapshot: () => scope === "agents" ? inventory : undefined,
         subscribe: (listener: (agents: AgentInfo[]) => void) => {
           if (scope === "agents") listener(inventory);

@@ -4,82 +4,71 @@
 pub enum ViewMode {
     FileTree,
     Git,
-    Directory,
     NativeRead,
     NativeWatch,
     SessionWatch,
     Processes,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewSemantics {
+    PersistentView,
+    OneShot,
+}
+
 pub struct ViewRegistration {
     pub scope: &'static str,
     pub mode: ViewMode,
     pub object: Option<(&'static str, bool)>,
+    pub indexed: bool,
     pub human_only: bool,
-}
-
-macro_rules! view {
-    ($scope:literal, $mode:expr) => {
-        ViewRegistration {
-            scope: $scope,
-            mode: $mode,
-            object: None,
-            human_only: false,
-        }
-    };
+    pub debounce_ms: u64,
 }
 
 use ViewMode::*;
-const VIEWS: &[ViewRegistration] = &[
-    view!("file-tree", FileTree),
-    view!("git-status", Git),
-    view!("directory", Directory),
-];
 
 /// One registration supplies the query type, data source and wire object key.
 #[macro_export]
 macro_rules! native_sync_views {
     ($register:ident) => {
         $register! {
-            "agents" => ((), agents => Vec<$crate::AgentInfo>, "agents", false, NativeWatch: registry.projection.view; &[("", &["/id"])]);
+            "file-tree" => ((), (workspace_view) => (), "", false, FileTree: workspace_view);
+            "git-status" => ((), (workspace_view) => (), "", false, Git: workspace_view);
+            "directory" => (Option<bool>, (indexed read_directory) => (), "", false, NativeWatch: session_catalog);
+            "agents" => ((), (await super::agent_infos) => Vec<$crate::AgentInfo>, "agents", false, NativeWatch: registry.projection.view; &[("", &["/id"])], debounce: 150);
             "agent-requests" => ((), (registry.requests) => Vec<$crate::AgentUserRequest>, "requests", false, NativeWatch: registry.projection.view @ true; &[("", &["/agentId", "/id"])]);
             "devices" => ((), devices => DeviceInventory, "inventory", false, NativeWatch: devices.projection; &[("devices", &["/id"])]);
             "processes" => (Option<WorkspaceQuery>, processes => Vec<BackgroundProcess>, "processes", false, Processes: processes.projection; PROCESS_ROWS);
-            "access" => ((), access, "access", false);
+            "access" => ((), (await crate::access::report), "access", false);
             "file-access" => ((), (config file_access::info) => FileAccessInfo, "fileAccess", false, NativeWatch: workspaces.projection);
-            "hub-status" => ((), hub_status_view => HubStatus, "status", false, NativeWatch: hub_sync);
+            "hub-status" => ((), (await super::hub_status) => HubStatus, "status", false, NativeWatch: hub_sync);
             "settings" => ((), (await settings) => $crate::Settings, "settings", false, NativeWatch: settings_sync);
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), (await configured_providers), "providers", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
-            "workspace-list" => ((), (await workspaces.list), "workspaces", false; &[("", &["/id"])]);
-            "session.summary" => (SessionQuery, (observed (sessions metadata_summary, session_id)) => SessionSummary, "summary", false, SessionWatch: session);
-            "session.history" => (SnapshotQuery, (observed session_snapshot, summary), "snapshot", true; &[("items", &["/id"]), ("rounds", &["/roundId"])]);
-            "session.components" => (HistoryQuery, history_components, "components", true);
-            "session.inspect" => (HistoryQuery, history_inspect, "inspection", true);
-            "session.narrative" => (HistoryQuery, history_narrative, "page", true; &[("items", &["/id"])]);
-            "session.rounds" => (HistoryQuery, history_rounds, "page", true; &[("rounds", &["/roundId"])]);
-            "session.context" => (HistoryQuery, history_context, "context", true);
-            "round.trunk.read" => (TrunksQuery, round_trunks, "trunks", true; &[("", &["/summary/index"])]);
+            "workspace-list" => ((), (read workspaces.confirmed_list), "workspaces", false; &[("", &["/id"])]);
+            "session.summary" => (SessionQuery, (observed (session metadata_summary)) => SessionSummary, "summary", false, SessionWatch: session);
+            "session.history" => (SessionHistoryQuery, (with_observation session_read), "snapshot", true; &[("items", &["/id"]), ("rounds", &["/roundId"])]);
+            "session.components" => (SessionQuery, (query super::session_components, session_id.as_str), "components", true);
+            "round.trunk.read" => (TrunksQuery, (sessions round_trunks, session_id.as_str, refs.as_slice), "trunks", true; &[("", &["/summary/index"])]);
             "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
-            "workspace.sessionCounts" => (WorkspaceQuery, (sessions session_counts, workspace_id) => $crate::SessionCounts, "counts", false, NativeWatch: session_catalog);
-            "session.drafts" => (SessionQuery, (sessions drafts, session_id) => Vec<$crate::SessionDraftRow>, "drafts", true, SessionWatch: session; &[("", &["/id"])]);
-            "session.previewAnnotations.get" => (SessionQuery, (sessions preview_annotations, session_id) => PreviewReviewDraft, "review", true, SessionWatch: session; &[("annotations", &["/id"])]);
-            "round.trunk.list" => (RoundLayerQuery, round_layer, "layer", true; &[("trunks", &["/index"])]);
-            "round.latest" => (SessionQuery, (sessions observed_latest_round, session_id) => Option<$crate::RoundLayer>, "layer", true, SessionWatch: session; &[("trunks", &["/index"])]);
+            "workspace.sessionCounts" => (WorkspaceQuery, (sessions session_counts, workspace_id.as_str) => $crate::SessionCounts, "counts", false, NativeWatch: session_catalog);
+            "session.drafts" => (SessionQuery, (session drafts) => Vec<$crate::SessionDraftRow>, "drafts", true, SessionWatch: session; &[("", &["/id"])]);
+            "session.previewAnnotations.get" => (SessionQuery, (session preview_annotations) => PreviewReviewDraft, "review", true, SessionWatch: session; &[("annotations", &["/id"])]);
+            "round.trunk.list" => ($crate::RoundLayerQuery, (session read_round_layer, round_id.as_deref, cursor.as_deref, limit) => Option<$crate::RoundLayer>, "layer", true, SessionWatch: session; &[("trunks", &["/index"])], debounce: 125);
             "session.page" => (SessionPagesQuery, session_pages, "pages", false);
             "session.changes" => (SessionChangesQuery, session_changes, "changes", false);
             "space-children" => (WorkspaceQuery, space_children, "children", false);
             "agentSpace.changePlan" => (AgentSpacePlanQuery, agent_space_change_plan, "plan", false);
             "agentSpace.receipt" => (AgentSpaceReceiptQuery, agent_space_receipt => Option<WorkspaceInfo>, "receipt", false);
-            "speech.runtime.probe" => ((), speech_runtime_probe, "status", false);
+            "speech.runtime.probe" => ((), (await probe_speech_runtime), "status", false);
             "speech-capabilities" => ((), (await speech_capabilities), "capabilities", false);
             "agent-logs" => (AgentLogQuery, agent_logs, "lines", true);
-            "caller.authority" => ((), caller_authority, "authority", false);
+            "caller.authority" => ((), (caller authority), "authority", false);
             "diagnostics.snapshot" => ((), diagnostics => SupportDiagnostics, "diagnostics", false);
             "log.tail" => (LogQuery, log_tail, "log", false);
             "directory.list" => (DirectoryQuery, directory_list, "directory", false);
-            "speech.context.preview" => (SpeechContextQuery, speech_context, "context", false);
+            "speech.context.preview" => (SpeechContextQuery, (query crate::speech::compile_context_for_state, workspace_id.as_str, session_id.as_deref, draft.as_deref), "context", false);
         }
     };
 }
@@ -88,31 +77,42 @@ macro_rules! native_mode {
     () => {
         NativeRead
     };
-    (SessionWatch: session) => {
-        SessionWatch
-    };
     ($mode:ident: $($source:ident).+) => {
         $mode
     };
 }
 
+macro_rules! indexed_view {
+    ((indexed $reader:ident)) => {
+        true
+    };
+    ($handler:tt) => {
+        false
+    };
+}
+
 macro_rules! registrations {
-    ($($scope:literal => ($query:ty, $handler:tt $(=> $output:ty)?, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)?);)+) => {
-        const NATIVE_READS: &[ViewRegistration] = &[$(ViewRegistration {
-            scope: $scope, mode: native_mode!($($mode: $($source).+)?), object: Some(($key, $bulk)), human_only: false $(|| $human)?,
+    ($($scope:literal => ($query:ty, $handler:tt $(=> $output:ty)?, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)? $(, debounce: $debounce:literal)?);)+) => {
+        const VIEWS: &[ViewRegistration] = &[$(ViewRegistration {
+            scope: $scope, mode: native_mode!($($mode: $($source).+)?), object: if $key.is_empty() { None } else { Some(($key, $bulk)) }, human_only: false $(|| $human)?,
+            indexed: indexed_view!($handler), debounce_ms: 0 $(+ $debounce)?,
         },)+];
     };
 }
 native_sync_views!(registrations);
 
 pub fn view_registration(scope: &str) -> Option<&'static ViewRegistration> {
-    VIEWS
-        .iter()
-        .chain(NATIVE_READS)
-        .find(|view| view.scope == scope)
+    VIEWS.iter().find(|view| view.scope == scope)
 }
 
 impl ViewRegistration {
+    pub const fn semantics(&self) -> ViewSemantics {
+        match self.mode {
+            ViewMode::NativeRead => ViewSemantics::OneShot,
+            _ => ViewSemantics::PersistentView,
+        }
+    }
+
     pub fn bulk_read(&self) -> bool {
         self.object.is_some_and(|(_, bulk)| bulk)
     }
@@ -134,39 +134,39 @@ macro_rules! native_sync_actions {
             "device.remote" => (DeviceRemote, DeviceRemoteChange, device_remote, "", false => ());
             "provider.operation" => (ProviderOperation, ProviderOperationArgs, provider_operation, "actionId", false => ProviderOperationReceipt);
             "settings.provider" => (SettingsProvider, ProviderSettingsChange, settings_provider, "", false => ());
-            "settings.setAgentPreferences" => (SettingsSetAgentPreferences, AgentSelectionPreferences, set_agent_preferences, "", false => ());
+            "settings.setAgentPreferences" => (SettingsSetAgentPreferences, AgentSelectionPreferences, (write set_agent_preferences), "", false => ());
             "update.check" => (UpdateCheck, UpdateComponent, check_update, "", false => UpdateStatus);
             "update.download" => (UpdateDownload, (), apply_update, "", false => ());
-            "hub.pair" => (HubPair, HubEnrollment, pair_hub, "", false => HubStatus);
-            "hub.trial" => (HubTrial, HubEnrollment, trial_hub, "", false => HubClaimResult);
-            "hub.claimLink" => (HubClaimLink, (), hub_claim_link, "", false => HubClaimResult);
-            "hub.connect" => (HubConnect, HubConnectionTarget, connect_hub, "", false => HubTicket);
+            "hub.pair" => (HubPair, HubEnrollment, (ready super::ready_hub => pair, super::enrollment_error, hub_url.as_str, display_name), "", false => HubStatus);
+            "hub.trial" => (HubTrial, HubEnrollment, (ready super::ready_hub => trial, super::enrollment_error, hub_url.as_str, display_name), "", false => HubClaimResult);
+            "hub.claimLink" => (HubClaimLink, (), (ready super::ready_hub => claim_link, protocol_failure), "", false => HubClaimResult);
+            "hub.connect" => (HubConnect, HubConnectionTarget, (ready super::ready_hub => connect, protocol_failure, machine_id.as_str), "", false => HubTicket);
             "hub.unpair" => (HubUnpair, (), unpair_hub, "", false => HubStatus);
-            "process.serviceStop" => (ProcessServiceStop, ProcessServiceStopArgs, stop_service, "", false => ());
+            "process.serviceStop" => (ProcessServiceStop, ProcessServiceStopArgs, (delegate crate::dataplane::service_preview::stop_registered => protocol_failure, workspace_id.as_str, entry_path.as_str, run_id.as_str), "", false => ());
             "process.stop" => (ProcessStop, ProcessStopArgs, stop_process, "", false => ());
-            "session.interrupt" => (SessionInterrupt, SessionQuery, (session interrupt), "", false => ());
-            "session.fork" => (SessionFork, Box<ForkArgs>, fork_from_source, "", false => SessionSummary);
+            "session.interrupt" => (SessionInterrupt, SessionQuery, (sessions interrupt, session_id.as_str), "", false => ());
+            "session.fork" => (SessionFork, Box<ForkArgs>, (delegate super::fork_session => protocol_failure, source, destination), "", false => SessionSummary);
             "session.import" => (SessionImport, SessionImportArgs, import_session, "", false => SessionSummary);
-            "session.close" => (SessionClose, SessionQuery, (session close), "", false => ());
-            "session.delete" => (SessionDelete, SessionQuery, (session delete), "", false => ());
-            "session.drafts.edit" => (SessionDraftsEdit, SessionDraftsArgs, edit_session_drafts, "", false => ());
+            "session.close" => (SessionClose, SessionQuery, (sessions close, session_id.as_str), "", false => ());
+            "session.delete" => (SessionDelete, SessionQuery, (sessions delete, session_id.as_str), "", false => ());
+            "session.drafts.edit" => (SessionDraftsEdit, SessionDraftsArgs, (sessions edit_drafts, session_id.as_str, change), "", false => ());
             "preview.feedback" => (PreviewFeedback, Box<PreviewFeedbackRequest>, preview_feedback, "", false [preview] => PreviewFeedbackResponse);
             "session.previewAnnotations.edit" => (SessionPreviewAnnotationsEdit, SessionPreviewEditArgs, edit_preview_annotations, "", true => ());
-            "session.artifact.begin" => (SessionArtifactBegin, SessionArtifactBegin, (session begin_artifact, take files, take metadata), "", false => SessionArtifactUpload);
-            "session.artifact.finish" => (SessionArtifactFinish, SessionArtifactKey, (session finish_artifact, borrow upload_id), "", false => SessionArtifactBundle);
-            "session.artifact.abort" => (SessionArtifactAbort, SessionArtifactKey, (session abort_artifact, borrow upload_id), "", false => ());
+            "session.artifact.begin" => (SessionArtifactBegin, SessionArtifactBegin, (artifact begin_artifact, files, metadata), "", false => SessionArtifactUpload);
+            "session.artifact.finish" => (SessionArtifactFinish, SessionArtifactKey, (artifact finish_artifact, upload_id.as_str), "", false => SessionArtifactBundle);
+            "session.artifact.abort" => (SessionArtifactAbort, SessionArtifactKey, (artifact abort_artifact, upload_id.as_str), "", false => ());
             "session.configure" => (SessionConfigure, SessionRuntimeArgs, configure_session_runtime, "", false => Option<SessionSummary>);
             "session.route" => (SessionRoute, SessionRouteArgs, route_session, "", false => SessionSummary);
-            "session.switchAgent" => (SessionSwitchAgent, SessionSwitchAgentArgs, switch_session_agent, "", false => SessionSummary);
-            "session.updateMeta" => (SessionUpdateMeta, SessionMetaUpdateArgs, (session update_meta, take change), "", false => SessionSummary);
-            "workspace.open" => (WorkspaceOpen, WorkspaceOpenArgs, open_workspace, "", false => WorkspaceInfo);
-            "workspace.addRoot" => (WorkspaceAddRoot, WorkspaceAddRootArgs, add_workspace_root, "", false => WorkspaceInfo);
-            "workspace.rename" => (WorkspaceRename, WorkspaceRenameArgs, rename_workspace, "", false => WorkspaceInfo);
+            "session.switchAgent" => (SessionSwitchAgent, SessionSwitchAgentArgs, (delegate super::switch_agent => std::convert::identity, session_id.as_str, target), "", false => SessionSummary);
+            "session.updateMeta" => (SessionUpdateMeta, SessionMetaUpdateArgs, (sessions update_meta, session_id.as_str, change), "", false => SessionSummary);
+            "workspace.open" => (WorkspaceOpen, WorkspaceOpenArgs, (workspaces open_with_children, root.as_ref), "", false => WorkspaceInfo);
+            "workspace.addRoot" => (WorkspaceAddRoot, WorkspaceAddRootArgs, (workspaces add_root, workspace_id.as_str, root.as_ref), "", false => WorkspaceInfo);
+            "workspace.rename" => (WorkspaceRename, WorkspaceRenameArgs, (workspaces rename @ bad_request, workspace_id.as_str, name.as_str), "", false => WorkspaceInfo);
             "workspace.lifecycle" => (WorkspaceLifecycle, WorkspaceLifecycleArgs, workspace_lifecycle, "", false => Vec<String>);
             "agent.refresh" => (AgentRefresh, (), refresh_agents, "", false => ());
-            "agent.action" => (AgentAction, AgentActionArgs, run_agent_action, "", false => ());
+            "agent.action" => (AgentAction, AgentActionArgs, (agent run_action, action_id.as_str), "", false => ());
             "agent.restart" => (AgentRestart, AgentRestartArgs, restart_agent, "", false => ());
-            "agent.test" => (AgentTest, AgentTestArgs, run_agent_test, "", false => AgentTestResult);
+            "agent.test" => (AgentTest, AgentTestArgs, (agent test, live), "", false => AgentTestResult);
             "agent.requestAnswer" => (AgentRequestAnswer, AgentRequestAnswerArgs, answer_agent_request, "", false => ());
             "session.ask" => (SessionAsk, SessionQuestionArgs, ask_session_question, "", false => ());
             "session.respondPermission" => (SessionRespondPermission, PermissionAnswerArgs, answer_session_permission, "", false => ());
@@ -174,8 +174,8 @@ macro_rules! native_sync_actions {
             "file.edit" => (FileEdit, FileMutationArgs, edit_workspace_files, "", false => ());
             "git.commit" => (GitCommit, GitCommitArgs, commit_workspace, "", false => String);
             "directory.mkdir" => (DirectoryMkdir, DirectoryMkdirArgs, create_directory, "", false => ());
-            "speech.settings.setQwen3" => (SpeechPreferences, SpeechPreferences, configure_speech_preferences, "", false => ());
-            "speech.runtime.configure" => (SpeechRuntimeConfigure, SpeechRuntimeChange, configure_speech_runtime, "", false, Loopback "语音 runtime 只能由这台电脑上的本地用户注册或移除" => SpeechCapabilities);
+            "speech.settings.setQwen3" => (SpeechPreferences, SpeechPreferences, (write set_qwen3_speech), "", false => ());
+            "speech.runtime.configure" => (SpeechRuntimeConfigure, SpeechRuntimeChange, (write configure_speech_runtime), "", false, Loopback "语音 runtime 只能由这台电脑上的本地用户注册或移除" => SpeechCapabilities);
             "speech.feedback.record" => (SpeechFeedbackRecord, Box<SpeechSelection>, record_speech_feedback, "", false => SpeechFeedbackReceipt);
         }
     };
@@ -200,11 +200,16 @@ macro_rules! register_actions {
     }
 }
 use crate::{
-    AccessRequestArgs, AgentActionArgs, AgentRequestAnswerArgs, AgentRestartArgs, AgentSelectionPreferences, AgentSpaceConfigureArgs, AgentTestArgs, ClientDebugRequest, DeviceClaimArgs, DeviceRemoteChange,
-    DeviceRevokeArgs, DirectoryMkdirArgs, FileAccessConfigureArgs, FileMutationArgs, ForkArgs, GitCommitArgs, HubConnectionTarget, HubEnrollment,
-    PermissionAnswerArgs, PreviewFeedbackRequest, ProcessServiceStopArgs, ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange,
-    SessionArtifactBegin, SessionArtifactKey, SessionCreateArgs, SessionDraftsArgs, SessionImportArgs, SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuestionArgs, SessionQuery, SessionRouteArgs, SessionRuntimeArgs, SessionSendArgs,
-    SessionSwitchAgentArgs, SpeechPreferences, SpeechRuntimeChange, SpeechSelection, UpdateComponent, WorkspaceAddRootArgs,
+    AccessRequestArgs, AgentActionArgs, AgentRequestAnswerArgs, AgentRestartArgs,
+    AgentSelectionPreferences, AgentSpaceConfigureArgs, AgentTestArgs, ClientDebugRequest,
+    DeviceClaimArgs, DeviceRemoteChange, DeviceRevokeArgs, DirectoryMkdirArgs,
+    FileAccessConfigureArgs, FileMutationArgs, ForkArgs, GitCommitArgs, HubConnectionTarget,
+    HubEnrollment, PermissionAnswerArgs, PreviewFeedbackRequest, ProcessServiceStopArgs,
+    ProcessStopArgs, ProviderOperationArgs, ProviderSettingsChange, SessionArtifactBegin,
+    SessionArtifactKey, SessionCreateArgs, SessionDraftsArgs, SessionImportArgs,
+    SessionMetaUpdateArgs, SessionPreviewEditArgs, SessionQuery, SessionQuestionArgs,
+    SessionRouteArgs, SessionRuntimeArgs, SessionSendArgs, SessionSwitchAgentArgs,
+    SpeechPreferences, SpeechRuntimeChange, SpeechSelection, UpdateComponent, WorkspaceAddRootArgs,
     WorkspaceLifecycleArgs, WorkspaceOpenArgs, WorkspaceRenameArgs,
 };
 native_sync_actions!(register_actions);
@@ -237,7 +242,46 @@ mod tests {
     }
 
     #[test]
-    fn export_registered_types() {
+    fn export_bindings_stream_wire() {
+        use crate::*;
+        use std::fmt::Write;
+
+        let mut content = String::from("// Generated by genehub-proto. Do not edit.\n");
+        for (name, value) in [
+            ("DATA_PLANE_VERSION", DATA_PLANE_VERSION as usize),
+            ("DATA_FRAME_HEADER_BYTES", DATA_FRAME_HEADER_BYTES),
+            ("SECURE_RECORD_HEADER_BYTES", SECURE_RECORD_HEADER_BYTES),
+            ("SECURE_RECORD_TAG_BYTES", SECURE_RECORD_TAG_BYTES),
+            ("MAX_DATA_FRAME_BYTES", MAX_DATA_FRAME_BYTES),
+            ("MAX_DATA_PAYLOAD_BYTES", MAX_DATA_PAYLOAD_BYTES),
+            (
+                "MAX_FINITE_EXCHANGE_BODY_BYTES",
+                MAX_FINITE_EXCHANGE_BODY_BYTES,
+            ),
+            ("SPEECH_FRAME_VERSION", SPEECH_FRAME_VERSION as usize),
+            ("SPEECH_FRAME_HEADER_BYTES", SPEECH_FRAME_HEADER_BYTES),
+            (
+                "MAX_SPEECH_FRAME_PAYLOAD_BYTES",
+                MAX_SPEECH_FRAME_PAYLOAD_BYTES,
+            ),
+        ] {
+            writeln!(content, "export const {name} = {value};").unwrap();
+        }
+        for (name, codes) in [
+            ("DataKind", DataFrameKind::OPCODES),
+            ("SpeechFrameKind", SpeechFrameKind::OPCODES),
+        ] {
+            writeln!(content, "export const {name} = {{").unwrap();
+            for (kind, code) in codes {
+                writeln!(content, "  {kind}: {code},").unwrap();
+            }
+            writeln!(content, "}} as const;").unwrap();
+        }
+        std::fs::write(binding_dir().join("stream-wire.ts"), content).unwrap();
+    }
+
+    #[test]
+    fn export_bindings_registered_types() {
         use crate::*;
         use ts_rs::{TypeVisitor, TS};
 
@@ -256,11 +300,15 @@ mod tests {
         macro_rules! views {
             ($($scope:literal => ($query:ty, $handler:tt $(=> $value:ty)?, $key:literal, $bulk:literal $($rest:tt)*);)+) => {
                 vec![$($({
+                    if $key.is_empty() {
+                        None
+                    } else {
                     types.visit::<$query>();
                     types.visit::<$value>();
-                    format!("  {scope:?}: {{ query: {query}; value: {value} }};", scope = $scope,
-                        query = <$query as TS>::name(), value = <$value as TS>::name())
-                },)?)+]
+                    Some(format!("  {scope:?}: {{ query: {query}; value: {value} }};", scope = $scope,
+                        query = <$query as TS>::name(), value = <$value as TS>::name()))
+                    }
+                },)?)+].into_iter().flatten().collect::<Vec<_>>()
             };
         }
         macro_rules! actions {
@@ -273,8 +321,12 @@ mod tests {
         }
         let views = native_sync_views!(views).join("\n");
         let results = native_sync_actions!(actions).join("\n");
-        let raw_scopes = VIEWS.iter().filter(|view| view.object.is_none())
-            .map(|view| format!("{:?}", view.scope)).collect::<Vec<_>>().join(" | ");
+        let raw_scopes = VIEWS
+            .iter()
+            .filter(|view| view.object.is_none())
+            .map(|view| format!("{:?}", view.scope))
+            .collect::<Vec<_>>()
+            .join(" | ");
         let names = types.0.into_iter().collect::<Vec<_>>().join(", ");
         let content = format!(
             "// Generated by genehub-proto's registry test.\nimport type {{ {names} }} from './index.js';\n\nexport interface RegisteredViews {{\n{views}\n}}\n\nexport type RegisteredRawScope = {raw_scopes};\n\nexport interface RegisteredActionResults {{\n{results}\n}}\n"
@@ -287,14 +339,42 @@ mod tests {
         let mut bulk_reads = Vec::new();
         let mut native_keys = BTreeMap::new();
         let mut scopes = std::collections::BTreeSet::new();
-        for view in VIEWS.iter().chain(NATIVE_READS) {
+        for view in VIEWS {
             assert!(scopes.insert(view.scope), "duplicate scope {}", view.scope);
+            assert!(!view.indexed || (view.object.is_none() && view.mode == ViewMode::NativeWatch));
             if let Some((key, _)) = view.object {
                 native_keys.insert(view.scope, key);
             }
             if view.bulk_read() {
                 bulk_reads.push(view.scope);
             }
+        }
+        assert_eq!(view_registration("agents").unwrap().debounce_ms, 150);
+        assert_eq!(
+            view_registration("round.trunk.list").unwrap().debounce_ms,
+            125
+        );
+        assert!(view_registration("directory").unwrap().indexed);
+        for scope in ["agents", "settings", "session.drafts", "round.trunk.list"] {
+            assert_eq!(
+                view_registration(scope).unwrap().semantics(),
+                ViewSemantics::PersistentView,
+                "{scope} must remain a persistent view"
+            );
+        }
+        for scope in [
+            "session.page",
+            "session.changes",
+            "speech.runtime.probe",
+            "diagnostics.snapshot",
+            "log.tail",
+            "directory.list",
+        ] {
+            assert_eq!(
+                view_registration(scope).unwrap().semantics(),
+                ViewSemantics::OneShot,
+                "{scope} must not be treated as a persistent view"
+            );
         }
         let routes = serde_json::json!({
             "webProtocol": crate::WEB_PROTOCOL_VERSION,

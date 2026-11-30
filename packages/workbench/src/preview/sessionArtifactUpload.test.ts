@@ -1,8 +1,10 @@
+import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
-import type { SessionArtifactChunk, SessionArtifactBundle } from "@genehub/proto";
+import type { PreviewFeedbackOperation, SessionArtifactChunk, SessionArtifactBundle } from "@genehub/proto";
 
 import { ConnectionOutcomeUnknownError, type Client } from "../protocol/client";
+import { useFileFeedback } from "./fileFeedback";
 import type { RuntimeArtifactSubmission } from "./PreviewRuntimeControls";
 import { runtimeArtifactDraftLine, uploadSessionArtifact } from "./sessionArtifactUpload";
 
@@ -124,6 +126,52 @@ describe("session artifact upload", () => {
 
     await expect(uploadSessionArtifact(client, "s_demo", artifact())).resolves.toEqual(bundle);
     expect(finishCalls).toBe(2);
+  });
+
+  it("retries the same scoped feedback chunk and advances progress only once", async () => {
+    const calls: PreviewFeedbackOperation[] = [];
+    let loseAcknowledgement = true;
+    const input = { ...artifact(), files: [
+      { name: "trace.bin", mime: "application/octet-stream", blob: new Blob([new Uint8Array([1, 2, 3])]) },
+    ] };
+    const client = {
+      async act(name: string, { operation }: { operation: PreviewFeedbackOperation }) {
+        expect(name).toBe("preview.feedback");
+        calls.push(operation);
+        switch (operation.kind) {
+          case "open":
+            return { kind: "draft", data: { id: "draft-one", bundles: [] } };
+          case "beginArtifact":
+            return { kind: "upload", data: { uploadId: "upload-one", maxChunkBytes: 2 } };
+          case "chunk":
+            if (loseAcknowledgement) {
+              loseAcknowledgement = false;
+              throw new ConnectionOutcomeUnknownError();
+            }
+            return { kind: "ack" };
+          case "finishArtifact":
+            return { kind: "artifact", data: bundle };
+          case "draft":
+            return { kind: "draft", data: { id: "draft-one", bundles: [bundle] } };
+          default:
+            throw new Error(`unexpected feedback operation ${operation.kind}`);
+        }
+      },
+    } as unknown as Client;
+    const { result } = renderHook(() => useFileFeedback(client, "workspace-one", "trace.html", "v1"));
+    const progress: number[] = [];
+
+    await act(async () => {
+      await expect(result.current.upload(input, ({ uploadedBytes }) => progress.push(uploadedBytes)))
+        .resolves.toEqual(bundle);
+    });
+
+    const first = { kind: "chunk", id: "draft-one", uploadId: "upload-one", fileIndex: 0, offset: 0, dataBase64: "AQI=" };
+    expect(calls.filter(call => call.kind === "chunk")).toEqual([
+      first, first, { ...first, offset: 2, dataBase64: "Aw==" },
+    ]);
+    expect(progress).toEqual([2, 3]);
+    expect(result.current.draft?.bundles).toEqual([bundle]);
   });
 
   it("builds exactly one concise composer draft line", () => {

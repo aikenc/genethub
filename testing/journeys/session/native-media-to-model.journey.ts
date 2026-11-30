@@ -100,7 +100,8 @@ defineJourney(
       );
 
       const switched = await act(opened.client, "session.configure", { sessionId, modelId: "deepseek/deepseek-text" });
-      t.assertions.assert(switched === null, "same-Agent model switch did not acknowledge the change");
+      t.assertions.assert(switched?.id === sessionId && switched.modelId === "deepseek/deepseek-text",
+        "same-Agent model switch did not confirm the requested model");
       await t.flows.main.sendPrompt(opened.client, sessionId, "Continue without the video");
       await t.tools.waitUntil(() => events.filter((item) => item.type === "turnCompleted").length >= 3, 45_000);
       const third = opened.mock.requests[2] as { messages?: Array<{ role?: string; content?: unknown }> };

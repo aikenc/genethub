@@ -104,13 +104,13 @@ defineSpecialty(
   meta(
     "specialty.wasm.speech.capabilities-do-not-hang",
     "speech.capabilities on the wasm guest returns a structured reply instead of parking the fiber",
-    "the sync scope returns the typed runtime and protocol version in under 5s",
-    ["speech host call blocks the instance", "speech panics on wasm"],
+    "the sync scope returns typed capabilities in under 5s; a cold prompt keeps the latest eight messages in order and refuses another workspace",
+    ["speech host call blocks the instance", "speech panics on wasm", "speech context loses message order or workspace ownership"],
     15_000,
   ),
   async (t) => {
     requireWasm(t.openRoot);
-    const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+    let opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
       const began = Date.now();
       const reply = await opened.client.readScope<SpeechCapabilities>("speech-capabilities");
@@ -128,10 +128,31 @@ defineSpecialty(
       "the settings view exposed obsolete machine-wide consent");
       const stub = await opened.client.readScope<SpeechCapabilities>("speech-capabilities");
       t.assertions.assert(stub.runtime.implementation === "stub", "live preference change did not select the Stub");
+      const sessionId = await t.flows.main.createBuiltinSession(opened.client, opened.workspaceId);
+      const otherRoot = path.join(t.env.root, "other-speech-project");
+      mkdirSync(otherRoot);
+      const other = await act(opened.client, "workspace.open", { root: otherRoot });
+      if (!other) throw new Error("the second workspace did not open");
+      opened.client.close(); opened.daemon.stop(); await opened.mock.stop();
+      const messages = Array.from({ length: 10 }, (_, index) => `voice-cue-${index}:`);
+      const records = [...messages, "   "].map((text, index) => JSON.stringify({
+        t: "item", item: { type: "userMessage", id: `voice-${index}`, text, attachments: [] },
+      }));
+      writeFileSync(path.join(t.env.workspace, ".genethub", "sessions", sessionId, "chat.jsonl"), records.join("\n") + "\n");
+      opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
       const context = await opened.client.readScope<SpeechContextPack>("speech.context.preview", {
-        workspaceId: opened.workspaceId, draft: "请检查现有项目",
+        workspaceId: opened.workspaceId, sessionId, draft: "请检查现有项目",
       });
       t.assertions.assert(Array.isArray(context.terms), "speech context source did not return a context pack");
+      const positions = messages.slice(2).map(message => context.prompt.indexOf(message));
+      t.assertions.assert(context.omitted.messages === 2 && !messages.slice(0, 2).some(message => context.prompt.includes(message)) &&
+        positions.every((position, index) => position >= 0 && (index === 0 || position > positions[index - 1]!)),
+      "speech context dropped, reordered or miscounted stored messages");
+      let failure = "";
+      try {
+        await opened.client.readScope<SpeechContextPack>("speech.context.preview", { workspaceId: other.id, sessionId });
+      } catch (error) { failure = String(error); }
+      t.assertions.assert(failure.includes("session is not a member of this workspace"), "speech context read a session through a different workspace");
     } finally {
       opened.client.close();
       opened.daemon.stop();

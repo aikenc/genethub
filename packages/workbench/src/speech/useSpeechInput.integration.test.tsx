@@ -3,6 +3,7 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Client } from "../protocol/client";
+import { deferred } from "../dataplane/deferred";
 import { MicrophoneCapture } from "./capture";
 import { SpeechTranscription } from "./client";
 import { useSpeechInput } from "./useSpeechInput";
@@ -161,6 +162,36 @@ const completed: SpeechCompleted = {
 
 describe("Qwen3 speech review flow", () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it("ignores a runtime response that arrives after its microphone operation was cancelled", async () => {
+    const capture = { dispose: vi.fn(async () => {}) };
+    vi.mocked(MicrophoneCapture.prepare).mockResolvedValue(capture as never);
+    const unavailable = {
+      runtimeStatus: { state: "unavailable", message: "old runtime is offline" },
+      runtime: { id: "qwen3-asr", model: "qwen3", implementation: "community" },
+    };
+    const pending = deferred<typeof unavailable>();
+    const readScope = vi.fn(() => pending.promise);
+    const target = {
+      client: { readScope } as unknown as Client, workspaceId: "old-project", onOpenSettings: vi.fn(),
+    };
+    const { result } = renderHook(() => useSpeechInput({
+      target, getDraft: () => ({ text: "", selectionStart: 0, selectionEnd: 0 }), commit: vi.fn(),
+    }));
+
+    let start!: Promise<void>;
+    act(() => { start = result.current.start(); });
+    expect(readScope).toHaveBeenCalledExactlyOnceWith("speech-capabilities");
+    await act(async () => result.current.cancel("targetChanged"));
+    expect(capture.dispose).toHaveBeenCalledOnce();
+
+    pending.resolve(unavailable);
+    await act(async () => start);
+    expect(result.current.phase).toBe("idle");
+    expect(result.current.problem).toBeNull();
+    expect(target.onOpenSettings).not.toHaveBeenCalled();
+    expect(SpeechTranscription.open).not.toHaveBeenCalled();
+  });
 
   it("requests the microphone in the click turn and never forwards PCM to the built-in mock", async () => {
     const order: string[] = [];

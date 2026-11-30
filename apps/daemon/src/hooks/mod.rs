@@ -35,7 +35,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::state::Shared;
+use crate::{fs_observe::FileObservation, state::Shared};
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,15 +91,16 @@ const MIN_GAP: Duration = Duration::from_secs(1);
 /// inherited them must not hold the record open.
 const SETTLE: Duration = Duration::from_secs(2);
 const STDERR_TAIL: usize = 2048;
-/// How often the set of projects is re-read.
-const ROSTER_EVERY: Duration = Duration::from_secs(5);
+/// Finished hooks can be pruned after their project retires.
+const PRUNE_EVERY: Duration = Duration::from_secs(5);
 /// Periodic reconciliation covers an event lost by the underlying filesystem.
 const HOOK_RECONCILIATION: Duration = Duration::from_secs(120);
 
 struct Registered {
-    observer: Option<crate::fs_observe::FileObservation>,
+    observer: FileObservation,
     reconcile_at: std::time::Instant,
     entries: Arc<[file::Entry]>,
+    prune_pending: bool,
 }
 
 #[derive(Default)]
@@ -122,8 +123,12 @@ impl Run {
     }
 
     fn published(&self, durable: Option<&RunStatus>) -> Option<RunStatus> {
-        durable.is_none_or(|other| self.status.last_started_at_ms >= other.last_started_at_ms)
-            .then(|| RunStatus { running: self.stop.is_some(), ..self.status.clone() })
+        durable
+            .is_none_or(|other| self.status.last_started_at_ms >= other.last_started_at_ms)
+            .then(|| RunStatus {
+                running: self.stop.is_some(),
+                ..self.status.clone()
+            })
     }
 }
 
@@ -131,15 +136,19 @@ impl Run {
 /// after completion; start-based timing is an explicit, short-command opt-in.
 fn due(now: Instant, run: &Run, spec: &file::Spec) -> bool {
     let elapsed = |at| now.saturating_duration_since(at);
-    run.stop.is_none() && ready(spec, run.last_started.map(elapsed), run.last_finished.map(elapsed))
+    run.stop.is_none()
+        && ready(
+            spec,
+            run.last_started.map(elapsed),
+            run.last_finished.map(elapsed),
+        )
 }
 
 fn ready(spec: &file::Spec, started: Option<Duration>, finished: Option<Duration>) -> bool {
     match spec.schedule {
         file::Schedule::FixedDelay => finished.is_none_or(|elapsed| elapsed >= spec.every),
-        file::Schedule::Interval => started.is_none_or(|started| {
-            started >= spec.every && finished.unwrap_or(started) >= MIN_GAP
-        }),
+        file::Schedule::Interval => started
+            .is_none_or(|started| started >= spec.every && finished.unwrap_or(started) >= MIN_GAP),
     }
 }
 
@@ -168,7 +177,11 @@ impl Hooks {
     /// termination is recorded, which stops any later run from starting.
     pub fn stop(&self, workspace_ids: &[String]) {
         for ((workspace, _), run) in self.runs.lock().expect("never poisoned").iter() {
-            if let Some(stop) = run.stop.as_ref().filter(|_| workspace_ids.contains(workspace)) {
+            if let Some(stop) = run
+                .stop
+                .as_ref()
+                .filter(|_| workspace_ids.contains(workspace))
+            {
                 stop.send_replace(true);
             }
         }
@@ -177,14 +190,16 @@ impl Hooks {
     /// The hooks in one project as the files say now, with how each last ran.
     pub fn list(&self, workspace_id: &str, project_root: &Path) -> HookList {
         let directory = hooks_dir(project_root);
+        let entries = self.registered_hooks(workspace_id, project_root, None);
         let runs = self.runs.lock().expect("never poisoned");
         let persisted = read_status_file(&directory);
-        let hooks = file::snapshot(&directory)
-            .into_iter()
+        let hooks = entries
+            .iter()
             .map(|entry| {
                 let id = entry.id().to_owned();
                 let shared = persisted.get(&id);
-                let status = runs.get(&(workspace_id.to_owned(), id.clone()))
+                let status = runs
+                    .get(&(workspace_id.to_owned(), id.clone()))
                     .and_then(|run| run.published(shared))
                     .or_else(|| shared.cloned())
                     .unwrap_or_default();
@@ -198,11 +213,11 @@ impl Hooks {
                         info.valid = true;
                         info.event = Some(file::EVENT_TIMER.into());
                         info.every_seconds = Some(spec.every.as_secs());
-                        info.exec = spec.exec;
+                        info.exec = spec.exec.clone();
                         info.enabled = spec.enabled;
-                        info.owner = spec.owner;
+                        info.owner = spec.owner.clone();
                     }
-                    file::Entry::Invalid { problem, .. } => info.problem = Some(problem),
+                    file::Entry::Invalid { problem, .. } => info.problem = Some(problem.clone()),
                 }
                 info
             })
@@ -224,7 +239,7 @@ impl Hooks {
         state: Weak<crate::state::AppState>,
         notifications: bool,
     ) {
-        let entries = self.registered_hooks(workspace_id, project_root, notifications);
+        let entries = self.registered_hooks(workspace_id, project_root, Some(notifications));
         let now = Instant::now();
         for entry in entries.iter() {
             let file::Entry::Valid { id, spec } = entry else {
@@ -278,55 +293,42 @@ impl Hooks {
         }
     }
 
-    /// The hooks a project declares, held until its source changes.
+    /// A listing observes the files immediately. Scheduler ticks also prune
+    /// finished runs for removed declarations, including changes found by a read.
     fn registered_hooks(
         &self,
         workspace_id: &str,
         project_root: &Path,
-        notifications: bool,
+        scheduler: Option<bool>,
     ) -> Arc<[file::Entry]> {
         let now = std::time::Instant::now();
         let key = (workspace_id.to_string(), project_root.to_path_buf());
         let directory = hooks_dir(project_root);
         let mut registered = self.registered.lock().expect("never poisoned");
-        let mut changed = false;
-        let known = registered.entry(key).or_insert_with(|| {
-            changed = true;
-            Registered {
-                observer: None,
-                reconcile_at: now,
-                entries: Arc::from([]),
-            }
+        let known = registered.entry(key).or_insert_with(|| Registered {
+            observer: FileObservation::unbound(&directory, false),
+            reconcile_at: now,
+            entries: Arc::from([]),
+            prune_pending: false,
         });
-        if let Some(observer) = known.observer.as_mut().filter(|_| notifications) {
-            match observer.take() {
-                Ok(dirty) => changed |= dirty,
-                Err(error) => {
-                    tracing::warn!(%error, "renewing hook registration observation failed");
-                    known.observer = None;
-                    changed = true;
-                }
+        if scheduler.is_none_or(|notifications| {
+            known
+                .observer
+                .poll(notifications, known.reconcile_at <= now)
+        }) {
+            known.entries = file::snapshot(&directory).into();
+            known.prune_pending = true;
+            if scheduler.is_some() {
+                known.reconcile_at = now + HOOK_RECONCILIATION;
             }
         }
-        if changed || known.reconcile_at <= now {
-            if known.observer.is_none() {
-                known.observer = match crate::fs_observe::FileObservation::open(&directory, false) {
-                    Ok(observer) => Some(observer),
-                    Err(error) => {
-                        tracing::warn!(%error, "observing hook registration failed");
-                        None
-                    }
-                };
-            }
-            known.entries = file::snapshot(&directory).into();
-            known.reconcile_at = now + HOOK_RECONCILIATION;
-            let entries = known.entries.clone();
+        let entries = known.entries.clone();
+        if scheduler.is_some() && std::mem::take(&mut known.prune_pending) {
             drop(registered);
             let present = entries.iter().map(|entry| entry.id().to_owned()).collect();
             self.forget_project(workspace_id, project_root, &present);
-            return entries;
         }
-        known.entries.clone()
+        entries
     }
 
     fn retain_registrations(&self, roster: &[(String, PathBuf)]) {
@@ -355,9 +357,16 @@ impl Hooks {
 
     fn forget_projects_except(&self, workspace_ids: &HashSet<String>) {
         let mut runs = self.runs.lock().expect("never poisoned");
-        runs.retain(|(workspace, _), run| {
-            workspace_ids.contains(workspace) || run.running()
-        });
+        runs.retain(|(workspace, _), run| workspace_ids.contains(workspace) || run.running());
+    }
+
+    fn release_queued(&self, key: &Key, error: Option<String>) {
+        if let Some(run) = self.runs.lock().expect("never poisoned").get_mut(key) {
+            run.release();
+            if error.is_some() {
+                run.status.last_error = error;
+            }
+        }
     }
 
     async fn run(
@@ -371,9 +380,7 @@ impl Hooks {
         // and the current file before acquiring project execution ownership.
         let id = &key.1;
         let Some(spec) = file::enabled(&hooks_dir(&project_root), id) else {
-            if let Some(run) = self.runs.lock().expect("never poisoned").get_mut(&key) {
-                run.release();
-            }
+            self.release_queued(&key, None);
             return;
         };
         if !self.runs.lock().expect("never poisoned").contains_key(&key) {
@@ -382,10 +389,10 @@ impl Hooks {
         let directory = match project_root.canonicalize() {
             Ok(root) => hooks_dir(&root),
             Err(error) => {
-                if let Some(run) = self.runs.lock().expect("never poisoned").get_mut(&key) {
-                    run.release();
-                    run.status.last_error = Some(format!("project directory is unavailable: {error}"));
-                }
+                self.release_queued(
+                    &key,
+                    Some(format!("project directory is unavailable: {error}")),
+                );
                 return;
             }
         };
@@ -396,9 +403,7 @@ impl Hooks {
             .expect("never poisoned")
             .insert(path.clone())
         {
-            if let Some(run) = self.runs.lock().expect("never poisoned").get_mut(&key) {
-                run.release();
-            }
+            self.release_queued(&key, None);
             return;
         }
         let mut recovered_completion = false;
@@ -426,60 +431,59 @@ impl Hooks {
             write_timestamps(&mut guard.file, 0, &[now, 0])?;
             Ok(Some(guard))
         });
-        let mut ownership = match ownership {
-            Ok(Some(guard)) => guard,
-            outcome => {
-                self.active_paths
-                    .lock()
-                    .expect("never poisoned")
-                    .remove(&path);
-                let mut runs = self.runs.lock().expect("never poisoned");
-                let record_outcome = recovered_completion || outcome.is_err();
-                if let Some(run) = runs.get_mut(&key) {
-                    run.release();
-                    if recovered_completion {
-                        if let Some(shared) = read_status_file(&directory).get(id) {
-                            run.status.runs = run.status.runs.max(shared.runs);
-                            run.status.last_started_at_ms = shared.last_started_at_ms;
-                            run.status.consecutive_failures = shared.consecutive_failures;
-                        }
-                        run.last_finished = Some(Instant::now());
-                        run.status.last_exit_code = None;
-                        run.status.last_timed_out = false;
-                        run.status.consecutive_failures = run.status.consecutive_failures.saturating_add(1);
-                        run.status.last_error = Some(
-                            "previous owner stopped without completion; waiting for the next run"
-                                .to_string(),
-                        );
-                    }
-                    if let Err(error) = outcome {
-                        run.status.last_error = Some(format!("hook execution ownership failed: {error}"));
-                        run.status.consecutive_failures = run.status.consecutive_failures.saturating_add(1);
-                    }
-                }
-                if record_outcome {
-                    write_status_file(&key.0, &project_root, &runs);
-                }
-                return;
-            }
-        };
-        ownership.local = Some(self.active_paths.clone());
-        let _ownership = ownership;
-        let started = Instant::now();
-        let started_at_ms = now_ms();
+        let started = matches!(ownership, Ok(Some(_))).then(|| (Instant::now(), now_ms()));
+        if started.is_none() {
+            self.active_paths
+                .lock()
+                .expect("never poisoned")
+                .remove(&path);
+        }
         {
             let mut runs = self.runs.lock().expect("never poisoned");
             if let Some(run) = runs.get_mut(&key) {
-                if let Some(shared) = read_status_file(&directory).get(id) {
-                    run.status.runs = run.status.runs.max(shared.runs);
-                    run.status.consecutive_failures = shared.consecutive_failures;
+                if started.is_some() || recovered_completion {
+                    if let Some(shared) = read_status_file(&directory).get(id) {
+                        run.status.runs = run.status.runs.max(shared.runs);
+                        run.status.last_started_at_ms = shared.last_started_at_ms;
+                        run.status.consecutive_failures = shared.consecutive_failures;
+                    }
                 }
-                run.queued = false;
-                run.last_started = Some(started);
-                run.status.last_started_at_ms = Some(started_at_ms);
+                if let Some((instant, wall_time)) = started {
+                    run.queued = false;
+                    run.last_started = Some(instant);
+                    run.status.last_started_at_ms = Some(wall_time);
+                } else {
+                    run.release();
+                    let failure = if recovered_completion {
+                        run.last_finished = Some(Instant::now());
+                        run.status.last_exit_code = None;
+                        run.status.last_timed_out = false;
+                        Some(
+                            "previous owner stopped without completion; waiting for the next run"
+                                .into(),
+                        )
+                    } else {
+                        ownership
+                            .as_ref()
+                            .err()
+                            .map(|error| format!("hook execution ownership failed: {error}"))
+                    };
+                    if let Some(failure) = failure {
+                        run.status.consecutive_failures =
+                            run.status.consecutive_failures.saturating_add(1);
+                        run.status.last_error = Some(failure);
+                    }
+                }
             }
-            write_status_file(&key.0, &project_root, &runs);
+            if started.is_some() || recovered_completion || ownership.is_err() {
+                write_status_file(&key.0, &project_root, &runs);
+            }
         }
+        let Ok(Some(mut ownership)) = ownership else {
+            return;
+        };
+        ownership.local = Some(self.active_paths.clone());
+        let _ownership = ownership;
         // A stop remains recorded even if it arrives before the task is polled.
         // Dropping execution also drops its process group.
         let outcome = tokio::select! {
@@ -506,7 +510,8 @@ impl Hooks {
                 run.status.consecutive_failures = run.status.consecutive_failures.saturating_add(1);
                 // The first failure and then every twelfth: enough to notice in
                 // the log without a hook that fails every five seconds filling it.
-                if run.status.consecutive_failures == 1 || run.status.consecutive_failures % 12 == 0 {
+                if run.status.consecutive_failures == 1 || run.status.consecutive_failures % 12 == 0
+                {
                     tracing::warn!(
                         hook = %key.1,
                         failures = run.status.consecutive_failures,
@@ -718,7 +723,6 @@ fn hooks_dir(project_root: &Path) -> PathBuf {
     project_root.join(".genethub").join("hooks")
 }
 
-
 fn read_status_file(directory: &Path) -> HashMap<String, RunStatus> {
     let path = directory.join(".status.json");
     std::fs::read(&path)
@@ -750,7 +754,7 @@ fn write_status_file(workspace_id: &str, project_root: &Path, runs: &HashMap<Key
             }
         }
         let bytes = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
-        crate::config::save_private(&directory.join(".status.json"), &bytes)
+        crate::config::save_private_confirmed(&directory.join(".status.json"), &bytes)
             .map_err(std::io::Error::other)
     })();
     if let Err(error) = result {
@@ -762,7 +766,9 @@ fn read_timestamps(file: impl Read) -> std::io::Result<(i64, i64)> {
     let mut bytes = Vec::with_capacity(17);
     file.take(17).read_to_end(&mut bytes)?;
     if !matches!(bytes.len(), 0 | 8 | 16) {
-        return Err(std::io::Error::other("invalid hook execution timestamps; inspect the lock file"));
+        return Err(std::io::Error::other(
+            "invalid hook execution timestamps; inspect the lock file",
+        ));
     }
     // Missing timestamps are zero, including legacy files with only a start.
     bytes.resize(16, 0);
@@ -834,16 +840,22 @@ pub async fn run_timer(state: Shared) {
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut roster: Vec<(String, PathBuf)> = Vec::new();
-    let mut refreshed: Option<Instant> = None;
+    let mut workspace_ids = HashSet::new();
+    let mut workspaces = state.workspaces.projection.subscribe();
+    workspaces.mark_changed();
+    let mut pruned: Option<Instant> = None;
     let mut generation = crate::fs_observe::shallow_generation();
     loop {
         ticks.tick().await;
-        if refreshed.is_none_or(|at| at.elapsed() >= ROSTER_EVERY) {
-            roster = state.workspaces.hook_roster().await;
-            refreshed = Some(Instant::now());
-            let ids: HashSet<String> = roster.iter().map(|(id, _)| id.clone()).collect();
-            state.hooks.forget_projects_except(&ids);
-            state.hooks.retain_registrations(&roster);
+        if pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
+            if workspaces.has_changed().unwrap_or(true) {
+                workspaces.mark_unchanged();
+                roster = state.workspaces.hook_roster().await;
+                workspace_ids = roster.iter().map(|(id, _)| id.clone()).collect();
+                state.hooks.retain_registrations(&roster);
+            }
+            state.hooks.forget_projects_except(&workspace_ids);
+            pruned = Some(Instant::now());
         }
         let current = crate::fs_observe::shallow_generation();
         let notifications = current != generation;
@@ -875,7 +887,10 @@ mod tests {
         let started = 1000_i64.to_le_bytes();
         assert_eq!(read_timestamps(started.as_slice()).unwrap(), (1000, 0));
         let finished = 3000_i64.to_le_bytes();
-        assert_eq!(read_timestamps([started, finished].concat().as_slice()).unwrap(), (1000, 3000));
+        assert_eq!(
+            read_timestamps([started, finished].concat().as_slice()).unwrap(),
+            (1000, 3000)
+        );
         assert!(read_timestamps(&started[..7]).is_err());
 
         let bytes = [0_u8; 2048];
@@ -932,16 +947,23 @@ mod tests {
             "running": false, "runs": 3, "lastStartedAtMs": 10,
             "lastExitCode": 0, "lastTimedOut": false, "consecutiveFailures": 0
         });
-        std::fs::write(directory.join(".status.json"), serde_json::json!({"team": disk_status}).to_string()).unwrap();
+        std::fs::write(
+            directory.join(".status.json"),
+            serde_json::json!({"team": disk_status}).to_string(),
+        )
+        .unwrap();
         let hooks = Hooks::new(None);
         let key = ("w".into(), "team".into());
-        hooks.runs.lock().unwrap().insert(key, Run {
-            status: RunStatus {
-                last_started_at_ms: Some(9),
-                ..RunStatus::default()
+        hooks.runs.lock().unwrap().insert(
+            key,
+            Run {
+                status: RunStatus {
+                    last_started_at_ms: Some(9),
+                    ..RunStatus::default()
+                },
+                ..Run::default()
             },
-            ..Run::default()
-        });
+        );
         let list = serde_json::to_value(hooks.list("w", root.path())).unwrap();
         let row = &list["hooks"][0];
         for (key, value) in disk_status.as_object().unwrap() {
@@ -977,7 +999,11 @@ mod tests {
             assert!(file::enabled(&directory, "team").is_none());
             std::fs::remove_file(duplicate).unwrap();
         }
-        std::fs::write(&hook, HOOK.replace("\"exec\"", "\"enabled\":false,\"exec\"")).unwrap();
+        std::fs::write(
+            &hook,
+            HOOK.replace("\"exec\"", "\"enabled\":false,\"exec\""),
+        )
+        .unwrap();
         assert!(file::enabled(&directory, "team").is_none());
         std::fs::remove_file(&hook).unwrap();
         assert!(file::enabled(&directory, "team").is_none());
@@ -987,25 +1013,68 @@ mod tests {
     fn the_hook_registry_reconciles_when_due() {
         let root = tempfile::tempdir().unwrap();
         let hooks = Hooks::new(None);
-        assert!(hooks.registered_hooks("w", root.path(), true).is_empty());
+        assert!(hooks
+            .registered_hooks("w", root.path(), Some(true))
+            .is_empty());
 
         let directory = hooks_dir(root.path());
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("team.genet.json"), HOOK).unwrap();
         come_due(&hooks);
-        let entries = hooks.registered_hooks("w", root.path(), true);
+        let entries = hooks.registered_hooks("w", root.path(), Some(true));
         assert_eq!(enabled(&entries), vec![true]);
-        let unchanged = hooks.registered_hooks("w", root.path(), false);
+        let unchanged = hooks.registered_hooks("w", root.path(), Some(false));
         assert!(Arc::ptr_eq(&entries, &unchanged));
 
         let disabled = HOOK.replace("\"exec\"", "\"enabled\":false,\"exec\"");
         std::fs::write(directory.join("team.genet.json"), disabled).unwrap();
         come_due(&hooks);
-        let entries = hooks.registered_hooks("w", root.path(), true);
+        let entries = hooks.registered_hooks("w", root.path(), Some(true));
         assert_eq!(enabled(&entries), vec![false], "an in-place edit is seen");
 
         std::fs::remove_file(directory.join("team.genet.json")).unwrap();
         come_due(&hooks);
-        assert!(hooks.registered_hooks("w", root.path(), true).is_empty());
+        assert!(hooks
+            .registered_hooks("w", root.path(), Some(true))
+            .is_empty());
+    }
+
+    #[test]
+    fn list_observes_changes_for_the_scheduler_without_pruning_a_run() {
+        let root = tempfile::tempdir().unwrap();
+        let hooks = Hooks::new(None);
+        let directory = hooks_dir(root.path());
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("team.genet.json");
+        std::fs::write(&path, HOOK).unwrap();
+        assert_eq!(
+            enabled(&hooks.registered_hooks("w", root.path(), Some(false))),
+            vec![true]
+        );
+
+        std::fs::write(
+            &path,
+            HOOK.replace("\"exec\"", "\"enabled\":false,\"exec\""),
+        )
+        .unwrap();
+        assert!(!hooks.list("w", root.path()).hooks[0].enabled);
+        assert_eq!(
+            enabled(&hooks.registered_hooks("w", root.path(), Some(false))),
+            vec![false]
+        );
+
+        let key = ("w".into(), "team".into());
+        hooks
+            .runs
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Run::default());
+        std::fs::remove_file(path).unwrap();
+        assert!(hooks.list("w", root.path()).hooks.is_empty());
+        assert!(hooks.runs.lock().unwrap().contains_key(&key));
+        assert!(hooks
+            .registered_hooks("w", root.path(), Some(false))
+            .is_empty());
+        assert!(!hooks.runs.lock().unwrap().contains_key(&key));
     }
 }

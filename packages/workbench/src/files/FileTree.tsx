@@ -1,7 +1,7 @@
 import type { FileNode } from "@genehub/proto";
 import { useEffect, useMemo, useState } from "react";
 import type { Client } from "../protocol/client";
-import { useScope } from "../protocol/scopes";
+import { useScopeHandle } from "../protocol/scopes";
 import { fileTreeFromSync } from "../protocol/sync";
 
 export const fileTreeQuery = (workspaceId: string, path: string | null) => ({ workspaceId, path, depth: 1 });
@@ -9,7 +9,8 @@ export const fileTreeQuery = (workspaceId: string, path: string | null) => ({ wo
 type FileTreeSource = { client: Client | null; workspaceId: string; report(problem: string | null): void };
 
 export function useFileTree({ client, workspaceId, report }: FileTreeSource, path: string | null) {
-  const objects = useScope(workspaceId ? client : null, "file-tree", fileTreeQuery(workspaceId, path), report);
+  const { value: objects, refresh } = useScopeHandle(workspaceId ? client : null,
+    "file-tree", fileTreeQuery(workspaceId, path), report);
   const decoded = useMemo(() => {
     if (!objects) return { tree: null, problem: null };
     try {
@@ -23,7 +24,7 @@ export function useFileTree({ client, workspaceId, report }: FileTreeSource, pat
   useEffect(() => {
     if (objects) report(decoded.problem);
   }, [objects, decoded, report]);
-  return decoded.tree;
+  return { tree: decoded.tree, refresh };
 }
 
 type TreeControls = {
@@ -138,7 +139,7 @@ function Node({ node, depth, source, ...controls }: TreeNodeProps) {
 }
 
 function FolderChildren({ node, depth, source, ...controls }: TreeNodeProps) {
-  const branch = useFileTree(source, node.path);
+  const { tree: branch } = useFileTree(source, node.path);
   const children = branch?.children ?? node.children;
   return children ? (
     <ul role="group">

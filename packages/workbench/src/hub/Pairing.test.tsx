@@ -1,20 +1,18 @@
-import type { HubStatus } from "@genehub/proto";
+import type { HubClaim } from "@genehub/proto";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Host } from "../host";
 import type { Client } from "../protocol/client";
+import { clearSourceScopeCache } from "../protocol/scope-cache";
 import { useWorkbench } from "../session/store";
+import { openAccount } from "./account";
 import { Pairing } from "./Pairing";
 
 afterEach(() => {
   useWorkbench.setState({ client: null, notice: null });
 });
-
-function statusClient(status: HubStatus) {
-  return { readScope: async () => status } as unknown as Client;
-}
 
 function host(overrides: Partial<Host> = {}): Host {
   return {
@@ -363,13 +361,15 @@ describe("connecting a machine to a Hub", () => {
     // directly would arrive signed out, and anything done there — signing in,
     // binding — would attach to an identity that owns none of these machines.
     const openExternal = vi.fn();
-    const claimLink = vi.fn(async () => ({
-      claimUrl: "https://hub.example.com/link/abc",
-      expiresAt: "2030-01-01T00:00:00Z",
+    const readScope = vi.fn();
+    const act = vi.fn(async () => ({
+      claim: {
+        claimUrl: "https://hub.example.com/link/abc",
+        expiresAt: "2030-01-01T00:00:00Z",
+      },
     }));
     useWorkbench.setState({
-      client: statusClient({ state: "paired", hubUrl: "https://hub.example.com", machineId: "m_1", online: true }),
-      claimLink,
+      client: { act, readScope } as unknown as Client,
     });
 
     render(
@@ -392,13 +392,17 @@ describe("connecting a machine to a Hub", () => {
         "https://hub.example.com/link/abc?next=%2Faccount",
       ),
     );
+    expect(act).toHaveBeenCalledExactlyOnceWith("hub.claimLink", null);
+    expect(readScope).not.toHaveBeenCalled();
     // The system browser, not a window of this app: it is somebody's account on
     // the open web, and the session should stay where they can see it.
     expect(host().openWindow).toBeUndefined();
   });
 
   it("says so rather than opening nothing when there is no Hub", async () => {
-    useWorkbench.setState({ client: statusClient({ state: "unpaired" }) });
+    const openExternal = vi.fn();
+    const act = vi.fn().mockRejectedValue(new Error("这台机器还没有连到 Hub，没有可分享的身份；先在设置里连一个"));
+    useWorkbench.setState({ client: { act } as unknown as Client });
     render(
       <Pairing
         status={{
@@ -407,7 +411,7 @@ describe("connecting a machine to a Hub", () => {
           machineId: "m_1",
           online: true,
         }}
-        host={host()}
+        host={host({ openExternal })}
         onPair={async () => {}}
         onUnpair={async () => {}}
       />,
@@ -415,6 +419,40 @@ describe("connecting a machine to a Hub", () => {
 
     await userEvent.click(screen.getByText("打开我的账户"));
     await waitFor(() => expect(useWorkbench.getState().notice).toMatch(/还没有连到 Hub/));
+    expect(act).toHaveBeenCalledExactlyOnceWith("hub.claimLink", null);
+    expect(openExternal).not.toHaveBeenCalled();
+  });
+
+  it("ignores an account receipt from a machine that was switched away", async () => {
+    const openExternal = vi.fn();
+    let resolve!: (value: { claim: HubClaim }) => void;
+    const receipt = new Promise<{ claim: HubClaim }>(done => { resolve = done; });
+    const act = vi.fn(() => receipt);
+    useWorkbench.setState({ client: { act } as unknown as Client });
+
+    const opened = openAccount(host({ openExternal }));
+    expect(act).toHaveBeenCalledExactlyOnceWith("hub.claimLink", null);
+    useWorkbench.setState({ client: {} as Client });
+    resolve({ claim: { claimUrl: "https://hub.example.com/link/old", expiresAt: "2030-01-01T00:00:00Z" } });
+    await opened;
+
+    expect(openExternal).not.toHaveBeenCalled();
+    expect(useWorkbench.getState().notice).toBeNull();
+  });
+
+  it("discards a pending claim when its authenticated source is reset", async () => {
+    const openExternal = vi.fn();
+    let resolve!: (reply: { claim: HubClaim }) => void;
+    const reply = new Promise<{ claim: HubClaim }>(done => { resolve = done; });
+    const client = { act: () => reply } as unknown as Client;
+    useWorkbench.setState({ client });
+
+    const opened = openAccount(host({ openExternal }));
+    clearSourceScopeCache(client);
+    resolve({ claim: { claimUrl: "https://hub.example.com/link/old", expiresAt: "2030-01-01T00:00:00Z" } });
+    await opened;
+    expect(openExternal).not.toHaveBeenCalled();
+    expect(useWorkbench.getState().notice).toBeNull();
   });
 
   it("lets the owner disconnect", async () => {

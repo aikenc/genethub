@@ -86,33 +86,19 @@ async fn run(args: Vec<String>) {
     }
 
     let code = match args.first().map(String::as_str) {
-        Some("daemon") => {
+        Some(verb @ ("daemon" | "status" | "agent-serve" | "update")) => {
             let rest = match native_rest(&args) {
                 Ok(rest) => rest,
                 Err(code) => std::process::exit(code),
             };
-            control::daemon(&rest[1..]).await
-        }
-        Some("status") => {
-            let rest = match native_rest(&args) {
-                Ok(rest) => rest,
-                Err(code) => std::process::exit(code),
-            };
-            control::status(&rest[1..]).await
-        }
-        Some("agent-serve") => {
-            let rest = match native_rest(&args) {
-                Ok(rest) => rest,
-                Err(code) => std::process::exit(code),
-            };
-            crate::wasm::become_agent(&rest[1..])
-        }
-        Some("update") => {
-            let rest = match native_rest(&args) {
-                Ok(rest) => rest,
-                Err(code) => std::process::exit(code),
-            };
-            update::run(&rest[1..]).await
+            let tail = &rest[1..];
+            match verb {
+                "daemon" => control::daemon(tail).await,
+                "status" => control::status(tail).await,
+                "agent-serve" => crate::wasm::become_agent(tail),
+                "update" => update::run(tail).await,
+                _ => unreachable!(),
+            }
         }
         Some(head) if should_forward(head, &args) => invoke::forward(args).await,
         _ => usage(),

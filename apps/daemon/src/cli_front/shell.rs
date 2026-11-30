@@ -26,8 +26,6 @@ use std::collections::{BTreeMap, VecDeque};
 use genehub_proto::{ShellFrame, ShellRunRequest};
 use serde_json::json;
 
-use crate::dataplane::exec::MAX_STDIN_BYTES;
-
 use super::output::{self, CliFailure};
 use super::query;
 use super::rpc::Rpc;
@@ -112,23 +110,6 @@ fn parse(args: &[String]) -> Result<Ask, CliFailure> {
     })
 }
 
-/// Whatever was piped in, to be handed to the command as its standard input.
-///
-/// A terminal is not read from: `genet shell -- ls` typed at a prompt must run
-/// `ls`, not sit waiting for the person to type the input they did not mean to
-/// give it. Everything else — a pipe, a redirected file, an agent's captured
-/// handle — is input that was meant.
-fn piped_stdin() -> Result<Vec<u8>, CliFailure> {
-    let buffer = super::caller_stdin();
-    if buffer.len() > MAX_STDIN_BYTES {
-        return Err(CliFailure::invalid_args(format!(
-            "too much standard input: at most {MAX_STDIN_BYTES} bytes can be sent with a command, \
-             so write it to a file in the workspace and have the command read that"
-        )));
-    }
-    Ok(buffer)
-}
-
 async fn run(rpc: &Rpc, ask: Ask, selection: &Selection) -> Result<i32, CliFailure> {
     let here = selection.machine.is_none();
     let located =
@@ -151,16 +132,20 @@ async fn run(rpc: &Rpc, ask: Ask, selection: &Selection) -> Result<i32, CliFailu
         }
     };
 
-    let stdin = piped_stdin()?;
+    let stdin = super::caller_stdin();
+    if let Some(message) = genet_frontdoor::stdin_limit_error(stdin.len()) {
+        return Err(CliFailure::invalid_args(message));
+    }
     let request = ShellRunRequest {
         workspace_id,
-        argv: ask.argv.clone(),
+        argv: ask.argv,
         cwd,
-        env: ask.env.clone(),
+        env: ask.env,
         timeout_ms: ask.timeout_seconds.map(|seconds| seconds * 1_000),
     };
-    let (_, stream) = rpc.open_exchange("shell.run", json!(&request), stdin)
-        .await.map_err(query::rpc_error)?;
+    let (_, stream) = rpc
+        .open_exchange("shell.run", json!(&request), stdin)
+        .await?;
     let mut running = super::rpc::JsonFrames::new(stream);
 
     output::succeed(

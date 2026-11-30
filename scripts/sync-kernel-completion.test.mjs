@@ -121,6 +121,11 @@ test("local engineering requires its own exact cases while delivery remains pend
   assert.deepEqual(evaluate(runs, { ...overrides, localCases: ["extra"] }).local.missing, ["extra"]);
   assert.equal(evaluate(runs, { ...overrides, localCases: ["extra"] }).local.ok, false);
   assert.equal(evaluate([runs[0], run("two", "another", "4".repeat(64))], overrides).local.ok, false);
+  const staged = evaluate(runs, { ...overrides, candidate: { ...candidate, clean: false,
+    index: { open: "c".repeat(40), cloud: "d".repeat(40) } } });
+  assert.deepEqual(staged.local.missing, ["subcase", "another"]);
+  assert.equal(staged.rejectedRuns.length, runs.length);
+  assert.equal(staged.local.ok, false);
 });
 
 test("simplicity items pass only on a complete-mode report that met every bound metric", () => {
@@ -195,7 +200,7 @@ test("every ownership chain needs source wiring and the exact candidate's receip
   assert.throws(() => checksFromPolicy({ ...policy, requirements: incomplete }), /exact ownership/);
 
   const cases = ownership.cases.map((caseId, index) => run(`owner-${index}`, caseId));
-  const sourceReport = Object.fromEntries(["session-metadata", "round-timeline", "workbench-cache", "draft-keyed-commit"].map(
+  const sourceReport = Object.fromEntries(["session-metadata", "round-timeline", "workbench-cache", "draft-keyed-commit", "daemon-catalog-query", "workbench-source-lifecycle"].map(
     chain => [chain, { ok: true, findings: [] }],
   ));
   const assess = (runs, ownership = sourceReport) => evaluate(runs, {
@@ -210,10 +215,22 @@ test("every ownership chain needs source wiring and the exact candidate's receip
   const old = assess(cases, { ...sourceReport, "session-metadata": { ok: false, findings: ["independent publisher"] } });
   assert.equal(old.local.ok, false);
   assert.deepEqual(old.results[0].chains[0].findings, ["independent publisher"]);
+  const catalogCase = "specialty.session-catalog.thousand-session-parallel-reads";
+  const missingCatalog = assess(cases.filter(caseRun => caseRun.manifest.selected[0] !== catalogCase));
+  assert.equal(missingCatalog.local.ok, false);
+  assert.deepEqual(missingCatalog.results[0].chains.find(row => row.chain === "daemon-catalog-query").missing, [catalogCase]);
+  const previewPinCase = "specialty.filesystem.saved-workspace-add-root";
+  const missingPreviewPin = assess(cases.filter(caseRun => caseRun.manifest.selected[0] !== previewPinCase));
+  assert.equal(missingPreviewPin.local.ok, false);
+  assert.deepEqual(missingPreviewPin.results[0].chains.find(row => row.chain === "daemon-catalog-query").missing, [previewPinCase]);
+  const retiredSourceCase = "specialty.team-summary.confirmed-denial";
+  const missingRetirement = assess(cases.filter(caseRun => caseRun.manifest.selected[0] !== retiredSourceCase));
+  assert.equal(missingRetirement.local.ok, false);
+  assert.deepEqual(missingRetirement.results[0].chains.find(row => row.chain === "workbench-source-lifecycle").missing, [retiredSourceCase]);
 });
 
 
-test("the final phase requires measured module limits and retired production paths", () => {
+test("the final phase retains structural exits while retired LOC quotas remain diagnostic", () => {
   const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
   const item = checksFromPolicy(policy).find(row => row.id === "S-simplicity");
   const names = ["lines.product", "lines.all", "lines.generated", "lines.cli-front", "lines.protocol",
@@ -224,4 +241,5 @@ test("the final phase requires measured module limits and retired production pat
   assert.equal(assess(undefined), false);
   assert.equal(assess({ ok: false }), false);
   assert.equal(assess({ ok: true }), true);
+  assert.equal(assess({ ok: true, moduleTargetsEnforced: false, modules: [{ ok: false }] }), true);
 });

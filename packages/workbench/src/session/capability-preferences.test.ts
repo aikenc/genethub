@@ -9,6 +9,7 @@ import {
   inferredModelProfile,
   normalizeAgentPreferences,
   normalizeGroupedTags,
+  resolveAgentRuntime,
   resolveTagRoute,
   tagMediaInputSupport,
   toggleGroupedTag,
@@ -18,6 +19,7 @@ import {
   withSelectedTags,
   withTagGroups,
 } from "./capability-preferences";
+import { resolveRuntimeSelection } from "./runtime-selection";
 
 function agent(overrides: Partial<AgentInfo> = {}): AgentInfo {
   return {
@@ -77,6 +79,30 @@ function agent(overrides: Partial<AgentInfo> = {}): AgentInfo {
 }
 
 describe("machine-global Agent tag routing", () => {
+  it("starts and displays sessions with the same confirmed runtime axis defaults", () => {
+    const values = [{ id: "small", label: "Small" }, { id: "large", label: "Large" }];
+    const current = agent({
+      catalog: {
+        ...agent().catalog,
+        runtimeAxes: [
+          { id: "existing", label: "Existing", defaultValue: "small", values },
+          { id: "obsolete", label: "Obsolete", defaultValue: "large", values },
+          { id: "fallback", label: "Fallback", defaultValue: "removed", values },
+          { id: "empty", label: "Empty", values: [] },
+        ],
+      },
+    });
+    const runtimeValues = { existing: "large", obsolete: "removed", unavailable: "large" };
+    const preferences = withRuntimePreference(
+      normalizeAgentPreferences(undefined, [current]), current.id, { runtimeValues },
+    );
+    const displayed = resolveRuntimeSelection({
+      agents: [current], agentId: current.id, modelId: null, modeId: null, effortId: null, runtimeValues,
+    });
+    expect(displayed.runtimeValues).toEqual({ existing: "large", obsolete: "large", fallback: "small" });
+    expect(resolveAgentRuntime(preferences, current)?.runtimeValues).toEqual(displayed.runtimeValues);
+  });
+
   it("materializes the first three exact Agent + model rows and infers deterministic defaults", () => {
     const preferences = normalizeAgentPreferences(undefined, [agent()]);
     expect(preferences.selectedTags).toEqual(["Flash"]);
@@ -306,6 +332,24 @@ describe("machine-global Agent tag routing", () => {
     expect(resolveTagRoute(preferences, ["Flash", IMAGE_TAG], [agent()])?.modelId).toBe(
       "vision-pro",
     );
+  });
+
+  it("takes media affordances from the confirmed catalog regardless of model name", () => {
+    const defaultAgent = agent();
+    const model = defaultAgent.catalog.models[0]!;
+    const routed = agent({
+      catalog: {
+        ...defaultAgent.catalog,
+        models: [
+          { ...model, id: "qwen/qwen3-vl-plus", label: "Known vision family", inputModalities: undefined },
+          { ...model, id: "private/in-house-1", label: "In house", inputModalities: ["image"] },
+        ],
+      },
+    });
+    const preferences = normalizeAgentPreferences(undefined, [routed]);
+    expect(configuredMediaInputSupport(preferences, routed.id, "qwen/qwen3-vl-plus")).toEqual({ image: false, video: false });
+    expect(configuredMediaInputSupport(preferences, routed.id, "private/in-house-1")).toEqual({ image: true, video: false });
+    expect(resolveTagRoute(preferences, ["Flash", IMAGE_TAG], [routed])?.modelId).toBe("private/in-house-1");
   });
 
   it("treats unknown third-party modalities as unsupported until the user tags them", () => {

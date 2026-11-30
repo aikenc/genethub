@@ -19,13 +19,9 @@ import modernScreenshotSource from "modern-screenshot/dist/index.js?raw";
 
 import { emitClientDiagnostic, registerDiagnosticClient } from "../diagnostics";
 import { MachineConnectionsContext } from "../protocol/machine-connection-context";
-import type { MachineLease } from "../protocol/machine-connections";
+import { dialOf, type MachineLease } from "../protocol/machine-connections";
 import { detectHost, type Endpoint, type Host } from "../host";
-import {
-  Client,
-  waitForReady,
-  type ProtocolDial,
-} from "../protocol/client";
+import { Client, waitForReady } from "../protocol/client";
 import { HighlightedCode, languageForPath, Markdown } from "../session/Markdown";
 import { loadSessionImage } from "../session/imagePreviewRequests";
 import { HtmlAnnotationOverlay, ImageAnnotationLayer, PreviewReviewChrome } from "./PreviewAnnotation";
@@ -42,12 +38,13 @@ import {
   type PreviewStorageScope,
 } from "./storage";
 import {
+  isPreviewDiagnosticKind,
   PreviewRuntimeControls,
+  createPreviewRuntimeLog,
   type PreviewDomSnapshot,
-  type PreviewRuntimeEvent,
   type RuntimeArtifactSubmit,
 } from "./PreviewRuntimeControls";
-import type { PixelSnapshot } from "./runtimeCapture";
+import { FrameCaptureRequests, PREVIEW_RUNTIME_SOURCE, type PixelSnapshot } from "./runtimeCapture";
 import { assetPreviewUrl, isAbsoluteFilePath, type AssetPreviewLocation } from "./url";
 import { uploadSessionArtifact } from "./sessionArtifactUpload";
 import { PreviewNavigation, PreviewShareAction, PreviewShell, PreviewToolbarContext, PreviewToolbarPortal } from "./PreviewToolbar";
@@ -200,7 +197,7 @@ export function AssetPreviewPage({
           }
           active = sharedClient;
         } else if (connections && !shareAccess) {
-          const targets = await connections.targets();
+          const targets = await connections.targets(abort.signal);
           const target = targets.find(target => target.deviceHandle === source.deviceHandle || target.id === source.deviceHandle);
           if (!target) throw new Error("资源所在机器未授权或已移除");
           borrowed = await connections.acquire(target, { signal: abort.signal, foreground: true });
@@ -916,35 +913,15 @@ export function HtmlDocument({
   const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [frameReady, setFrameReady] = useState(false);
   const [collectorReady, setCollectorReady] = useState(false);
-  const [eventCount, setEventCount] = useState(0);
   const frameRef = useRef<HTMLIFrameElement>(null);
   const onScrollRef = useRef(onScroll); onScrollRef.current = onScroll;
   const onOpenHtmlRef = useRef(onOpenHtml);
   onOpenHtmlRef.current = onOpenHtml;
   useServiceBridge(frameRef, service, srcDoc, servicePolicy);
   const htmlMedia = service ? htmlServiceMedia(service.descriptor) : null;
-  const eventsRef = useRef<PreviewRuntimeEvent[]>([]);
+  const [runtimeLog] = useState(createPreviewRuntimeLog);
   const collectorReadyRef = useRef(false);
-  const domRequestsRef = useRef(
-    new Map<
-      string,
-      {
-        resolve: (snapshot: PreviewDomSnapshot) => void;
-        reject: (error: Error) => void;
-        timer: number;
-      }
-    >(),
-  );
-  const renderRequestsRef = useRef(
-    new Map<
-      string,
-      {
-        resolve: (snapshot: PixelSnapshot) => void;
-        reject: (error: Error) => void;
-        timer: number;
-      }
-    >(),
-  );
+  const [frameCaptures] = useState(() => new FrameCaptureRequests());
 
   const storageNamespace = storageScope
     ? previewStorageNamespace(storageScope, siteEntryPath)
@@ -992,47 +969,22 @@ export function HtmlDocument({
     transfer,
   ]);
 
-  const requestDomSnapshot = useCallback(() => {
-    const frame = frameRef.current;
-    if (!frame?.contentWindow) return Promise.reject(new Error("Preview DOM 尚未就绪"));
-    const requestId = previewRequestId();
-    return new Promise<PreviewDomSnapshot>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        domRequestsRef.current.delete(requestId);
-        reject(new Error("读取 Preview DOM 超时"));
-      }, 3_000);
-      domRequestsRef.current.set(requestId, { resolve, reject, timer });
-      frame.contentWindow?.postMessage(
-        {
-          source: PREVIEW_RUNTIME_COMMAND_SOURCE,
-          command: "snapshot-dom",
-          requestId,
-        },
-        "*",
-      );
-    });
-  }, []);
+  const requestDomSnapshot = useCallback(() =>
+    frameCaptures.request(frameRef.current?.contentWindow, "*", "snapshot-dom", {
+      unavailable: "Preview DOM 尚未就绪",
+      timedOut: "读取 Preview DOM 超时",
+      decode: value => isPreviewDomSnapshot(value) ? value : undefined,
+    }), [frameCaptures]);
 
-  const requestRenderedSnapshot = useCallback(() => {
-    const frame = frameRef.current;
-    if (!frame?.contentWindow) return Promise.reject(new Error("Preview 画面尚未就绪"));
-    const requestId = previewRequestId();
-    return new Promise<PixelSnapshot>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        renderRequestsRef.current.delete(requestId);
-        reject(new Error("生成 Preview 画面超时"));
-      }, 15_000);
-      renderRequestsRef.current.set(requestId, { resolve, reject, timer });
-      frame.contentWindow?.postMessage(
-        {
-          source: PREVIEW_RUNTIME_COMMAND_SOURCE,
-          command: "snapshot-render",
-          requestId,
-        },
-        "*",
-      );
-    });
-  }, []);
+  const requestRenderedSnapshot = useCallback(() =>
+    frameCaptures.request(frameRef.current?.contentWindow, "*", "snapshot-render", {
+      unavailable: "Preview 画面尚未就绪",
+      timedOut: "生成 Preview 画面超时",
+      decode: value => {
+        if (!isPreviewRenderedSnapshot(value)) throw new Error(previewRenderError(value));
+        return value;
+      },
+    }), [frameCaptures]);
 
   useEffect(() => {
     const assetRequests = new Map<string, AbortController>();
@@ -1053,24 +1005,8 @@ export function HtmlDocument({
         if (next) onOpenHtmlRef.current?.(next.path, url.startsWith("#") ? docQuery : next.query, next.fragment, detail?.newWindow === true);
         return;
       }
-      if (data.source === PREVIEW_RUNTIME_SOURCE && data.kind === "dom-snapshot") {
-        const pending = data.requestId ? domRequestsRef.current.get(data.requestId) : null;
-        if (!pending || !isPreviewDomSnapshot(data.detail)) return;
-        clearTimeout(pending.timer);
-        domRequestsRef.current.delete(data.requestId!);
-        pending.resolve(data.detail);
-        return;
-      }
-      if (data.source === PREVIEW_RUNTIME_SOURCE && data.kind === "render-snapshot") {
-        const pending = data.requestId ? renderRequestsRef.current.get(data.requestId) : null;
-        if (!pending) return;
-        clearTimeout(pending.timer);
-        renderRequestsRef.current.delete(data.requestId!);
-        if (isPreviewRenderedSnapshot(data.detail)) {
-          pending.resolve(data.detail);
-        } else {
-          pending.reject(new Error(previewRenderError(data.detail)));
-        }
+      if (data.source === PREVIEW_RUNTIME_SOURCE) {
+        frameCaptures.receive(data.kind, data.requestId, data.detail);
         return;
       }
       if (data.source === PREVIEW_ASSET_SOURCE && typeof data.requestId === "string") {
@@ -1142,11 +1078,7 @@ export function HtmlDocument({
           collectorReadyRef.current = true;
           setCollectorReady(true);
         }
-        const next = [...eventsRef.current, { at: Date.now(), kind: data.kind, detail }].slice(
-          -1_000,
-        );
-        eventsRef.current = next;
-        setEventCount(count => count + 1);
+        runtimeLog.record({ at: Date.now(), kind: data.kind, detail });
         emitPreviewDiagnostic(data.kind, {
           surface: "html-preview-iframe",
           ...detail,
@@ -1158,26 +1090,16 @@ export function HtmlDocument({
       for (const abort of assetRequests.values()) abort.abort();
       assetRequests.clear();
       window.removeEventListener("message", receive);
-      for (const pending of domRequestsRef.current.values()) {
-        clearTimeout(pending.timer);
-        pending.reject(new Error("Preview 已关闭"));
-      }
-      domRequestsRef.current.clear();
-      for (const pending of renderRequestsRef.current.values()) {
-        clearTimeout(pending.timer);
-        pending.reject(new Error("Preview 已关闭"));
-      }
-      renderRequestsRef.current.clear();
+      frameCaptures.cancel("Preview 已关闭");
     };
-  }, [entryPath, siteEntryPath, docQuery, fetchAsset, storageNamespace]);
+  }, [entryPath, siteEntryPath, docQuery, fetchAsset, storageNamespace, frameCaptures, runtimeLog]);
 
   useEffect(() => {
-    eventsRef.current = [];
-    setEventCount(0);
+    runtimeLog.reset();
     setFrameReady(false);
     collectorReadyRef.current = false;
     setCollectorReady(false);
-  }, [entryPath, metadata.version]);
+  }, [entryPath, metadata.version, runtimeLog]);
 
   useEffect(() => {
     if (frameReady && collectorReady) onRuntimeReady?.();
@@ -1276,8 +1198,7 @@ export function HtmlDocument({
             ready={frameReady && collectorReady}
             entryPath={entryPath}
             sourceVersion={metadata.version}
-            eventsRef={eventsRef}
-            eventCount={eventCount}
+            runtimeLog={runtimeLog}
             requestDomSnapshot={requestDomSnapshot}
             requestRenderedSnapshot={requestRenderedSnapshot}
             onSubmit={onRuntimeArtifact}
@@ -1526,13 +1447,7 @@ export function isolatedHtml(
 }
 
 const PREVIEW_DIAG_SOURCE = "genehub-preview-diag";
-const PREVIEW_RUNTIME_SOURCE = "genehub-preview-runtime";
-const PREVIEW_RUNTIME_COMMAND_SOURCE = "genehub-preview-runtime-command";
 const PREVIEW_ASSET_SOURCE = "genehub-preview-asset";
-
-function isPreviewDiagnosticKind(kind: string | undefined): kind is string {
-  return kind === "console" || kind === "error" || kind === "resource" || kind === "csp" || kind === "log";
-}
 
 function isPreviewDomSnapshot(value: unknown): value is PreviewDomSnapshot {
   if (!value || typeof value !== "object") return false;
@@ -1579,14 +1494,6 @@ function isPreviewDiagnosticDetail(
       typeof item === "number" ||
       typeof item === "boolean",
   );
-}
-
-function previewRequestId(): string {
-  try {
-    return `runtime_${crypto.randomUUID()}`;
-  } catch {
-    return `runtime_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
-  }
 }
 
 const PREVIEW_DIAG_BRIDGE = `(function(){
@@ -1892,7 +1799,7 @@ export async function endpointForDevice(host: Host, machineId: string): Promise<
 
 export function connectPreview(endpoint: Endpoint, host: Host, deviceHandle: string): Client {
   const client = new Client({
-    ...dial(endpoint),
+    ...dialOf(endpoint),
     credential: endpoint.credential,
     rtcEnabled: readRtcEnabled(),
     onDiagnostic: emitClientDiagnostic,
@@ -1901,22 +1808,11 @@ export function connectPreview(endpoint: Endpoint, host: Host, deviceHandle: str
         (await endpointForDevice(host, deviceHandle)) ??
         (await host.endpoint());
       if (!fresh) throw new Error("资源所在设备已离线");
-      return dial(fresh);
+      return dialOf(fresh);
     },
   });
   client.connect();
   return client;
-}
-
-function dial(endpoint: Endpoint): ProtocolDial {
-  return {
-    bulk: endpoint.bulk,
-    url: endpoint.url,
-    fabricRouteTicket: endpoint.fabricRouteTicket,
-    fabricAuthorizationExpiresAt: endpoint.fabricAuthorizationExpiresAt,
-    channelCredential: endpoint.channelCredential,
-    localServerProof: endpoint.localServerProof,
-  };
 }
 
 function decodeText(bytes: Uint8Array): string {

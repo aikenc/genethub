@@ -1,4 +1,4 @@
-import type { SessionArtifactBundle, SessionArtifactChunk } from "@genehub/proto";
+import type { SessionArtifactBundle, SessionArtifactChunk, SessionArtifactFile, SessionArtifactUpload } from "@genehub/proto";
 
 import { ConnectionOutcomeUnknownError, type Client } from "../protocol/client";
 import type { RuntimeArtifactSubmission } from "./PreviewRuntimeControls";
@@ -9,47 +9,66 @@ export type ArtifactUploadProgress = {
   fileName: string;
 };
 
-/**
- * Streams browser-owned Blobs to the daemon without ever materializing the
- * whole recording as base64. The daemon chooses the path and publishes it only
- * after `finish`; errors best-effort abort the hidden staging directory.
- */
-export async function uploadSessionArtifact(
-  client: Client,
-  sessionId: string,
+type UploadChunk = Omit<SessionArtifactChunk, "sessionId">;
+type ArtifactDestination<Bytes> = {
+  begin(files: SessionArtifactFile[], metadata: RuntimeArtifactSubmission["metadata"]): Promise<SessionArtifactUpload>;
+  encode(chunk: Blob): Promise<Bytes>;
+  append(chunk: UploadChunk, bytes: Bytes): Promise<unknown>;
+  finish(uploadId: string): Promise<SessionArtifactBundle>;
+  abort(uploadId: string): Promise<unknown>;
+};
+
+/** The shared upload lifecycle, with transport-specific chunk encoding. */
+export async function uploadArtifact<Bytes>(
   artifact: RuntimeArtifactSubmission,
+  destination: ArtifactDestination<Bytes>,
   onProgress?: (progress: ArtifactUploadProgress) => void,
 ): Promise<SessionArtifactBundle> {
-  const declared = artifact.files.map((file) => ({
-    name: file.name,
-    mime: file.mime,
-    bytes: file.blob.size,
-  }));
+  const declared = artifact.files.map(({ name, mime, blob }) => ({ name, mime, bytes: blob.size }));
   const totalBytes = declared.reduce((total, file) => total + file.bytes, 0);
-  const upload = await client.act("session.artifact.begin", { sessionId, files: declared, metadata: artifact.metadata });
-  if (!upload?.uploadId) throw new Error("daemon 未返回运行产物上传凭据");
-  const key = { sessionId, uploadId: upload.uploadId };
-  const chunkBytes = Math.max(1, Math.min(upload.maxChunkBytes, 512 * 1024));
+  const { uploadId, maxChunkBytes } = await destination.begin(declared, artifact.metadata);
+  const chunkBytes = Math.min(maxChunkBytes, 512 * 1024);
   let uploadedBytes = 0;
   try {
-    for (let fileIndex = 0; fileIndex < artifact.files.length; fileIndex += 1) {
-      const file = artifact.files[fileIndex]!;
-      for (let offset = 0; offset < file.blob.size; offset += chunkBytes) {
-        const chunk = file.blob.slice(offset, Math.min(file.blob.size, offset + chunkBytes));
-        const bytes = await readChunk(chunk);
-        const metadata: SessionArtifactChunk = { ...key, fileIndex, offset };
-        await retryUnknownOutcome(() => client.stream({ method: "session.artifact.chunk", metadata, body: bytes }));
+    if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0) throw new Error("设备返回无效分块大小");
+    for (const [fileIndex, { name, blob }] of artifact.files.entries()) {
+      for (let offset = 0; offset < blob.size; offset += chunkBytes) {
+        const chunk = blob.slice(offset, offset + chunkBytes);
+        const bytes = await destination.encode(chunk);
+        await retryUnknownOutcome(() => destination.append({ uploadId, fileIndex, offset }, bytes));
         uploadedBytes += chunk.size;
-        onProgress?.({ uploadedBytes, totalBytes, fileName: file.name });
+        onProgress?.({ uploadedBytes, totalBytes, fileName: name });
       }
     }
-    const saved = await retryUnknownOutcome(() => client.act("session.artifact.finish", key));
-    if (!saved?.workspacePath) throw new Error("daemon 未确认运行产物已落盘");
-    return saved;
+    return await retryUnknownOutcome(() => destination.finish(uploadId));
   } catch (error) {
-    await client.act("session.artifact.abort", key).catch(() => {});
+    await destination.abort(uploadId).catch(() => {});
     throw error;
   }
+}
+
+/** Stream binary chunks directly to the session's daemon. */
+export function uploadSessionArtifact(
+  client: Client, sessionId: string, artifact: RuntimeArtifactSubmission,
+  onProgress?: (progress: ArtifactUploadProgress) => void,
+): Promise<SessionArtifactBundle> {
+  return uploadArtifact(artifact, {
+    async begin(files, metadata) {
+      const upload = await client.act("session.artifact.begin", { sessionId, files, metadata });
+      if (!upload?.uploadId) throw new Error("daemon 未返回运行产物上传凭据");
+      return { ...upload, maxChunkBytes: Math.max(1, upload.maxChunkBytes) };
+    },
+    encode: readChunk,
+    append: (chunk, body) => client.stream({
+      method: "session.artifact.chunk", metadata: { sessionId, ...chunk }, body,
+    }),
+    async finish(uploadId) {
+      const saved = await client.act("session.artifact.finish", { sessionId, uploadId });
+      if (!saved?.workspacePath) throw new Error("daemon 未确认运行产物已落盘");
+      return saved;
+    },
+    abort: uploadId => client.act("session.artifact.abort", { sessionId, uploadId }),
+  }, onProgress);
 }
 
 async function retryUnknownOutcome<T>(operation: () => Promise<T>): Promise<T> {

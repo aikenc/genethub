@@ -7,8 +7,8 @@
 
 use std::sync::{Arc, Weak};
 
-use anyhow::Result;
-use genehub_proto::{HubMachine, HubStatus, HubTicket};
+use anyhow::{Context, Result};
+use genehub_proto::{HubClaimResult, HubMachine, HubStatus, HubTicket};
 use tokio::sync::Mutex;
 
 use crate::config::Enrollment;
@@ -37,6 +37,34 @@ enum Stage {
     },
 }
 
+impl Stage {
+    fn status(&self) -> HubStatus {
+        match self {
+            Stage::Unpaired => HubStatus::Unpaired,
+            Stage::Pairing { hub_url, code, .. } => pairing_status(hub_url, code),
+            Stage::Paired {
+                enrollment, uplink, ..
+            } => HubStatus::Paired {
+                hub_url: enrollment.hub_url.clone(),
+                machine_id: enrollment.machine_id.clone(),
+                online: uplink.is_online(),
+            },
+            Stage::Failed { hub_url, message } => HubStatus::Failed {
+                hub_url: hub_url.clone(),
+                message: message.clone(),
+            },
+        }
+    }
+
+    fn paired(state: &Arc<AppState>, enrollment: Enrollment) -> Self {
+        Self::Paired {
+            uplink: FabricUplink::start(state.clone(), enrollment.clone()),
+            publisher: publish_workspaces(state, &enrollment),
+            enrollment,
+        }
+    }
+}
+
 pub struct Link {
     stage: Mutex<Stage>,
     /// Weak, because the state owns this link: an `Arc` both ways would keep
@@ -63,31 +91,12 @@ impl Link {
         link.state = Arc::downgrade(state);
 
         if let Some(enrollment) = state.machine.enrollment.clone() {
-            let uplink = dial(state, &enrollment);
-            *link.stage.lock().await = Stage::Paired {
-                publisher: publish_workspaces(state, &enrollment),
-                enrollment,
-                uplink,
-            };
+            *link.stage.lock().await = Stage::paired(state, enrollment);
         }
     }
 
     pub async fn status(&self) -> HubStatus {
-        match &*self.stage.lock().await {
-            Stage::Unpaired => HubStatus::Unpaired,
-            Stage::Pairing { hub_url, code, .. } => pairing_status(hub_url, code),
-            Stage::Paired {
-                enrollment, uplink, ..
-            } => HubStatus::Paired {
-                hub_url: enrollment.hub_url.clone(),
-                machine_id: enrollment.machine_id.clone(),
-                online: uplink.is_online(),
-            },
-            Stage::Failed { hub_url, message } => HubStatus::Failed {
-                hub_url: hub_url.clone(),
-                message: message.clone(),
-            },
-        }
+        self.stage.lock().await.status()
     }
 
     /// Asks the Hub for a code and returns as soon as there is one to show.
@@ -114,25 +123,25 @@ impl Link {
         self: &Arc<Self>,
         hub_url: &str,
         display_name: Option<String>,
-    ) -> Result<(HubStatus, hub::Trial)> {
-        let (status, trial) = self.start(hub_url, display_name, true).await?;
-        let trial = trial.ok_or_else(|| anyhow::anyhow!("the Hub started no trial"))?;
-        Ok((status, trial))
+    ) -> Result<HubClaimResult> {
+        let (status, claim) = self.start(hub_url, display_name, true).await?;
+        let claim = claim.ok_or_else(|| anyhow::anyhow!("the Hub started no trial"))?;
+        Ok(HubClaimResult { status, claim })
     }
 
     /// A fresh link into this machine's owner, for showing as a QR code.
-    pub async fn claim_link(&self) -> Result<hub::Trial> {
-        match &*self.stage.lock().await {
-            Stage::Paired { enrollment, .. } => {
-                hub::Client::new(&enrollment.hub_url)
-                    .claim_link(enrollment)
-                    .await
-            }
-            // Worth spelling out: this is what the tray's "mint another link"
-            // hits on a machine that was never connected to a Hub, and the
-            // message is the only thing the user will see.
-            _ => anyhow::bail!("这台机器还没有连到 Hub，没有可分享的身份；先在设置里连一个"),
-        }
+    pub async fn claim_link(&self) -> Result<HubClaimResult> {
+        let stage = self.stage.lock().await;
+        let Stage::Paired { enrollment, .. } = &*stage else {
+            anyhow::bail!("这台机器还没有连到 Hub，没有可分享的身份；先在设置里连一个");
+        };
+        let claim = hub::Client::new(&enrollment.hub_url)
+            .claim_link(enrollment)
+            .await?;
+        Ok(HubClaimResult {
+            status: stage.status(),
+            claim,
+        })
     }
 
     /// The owner's other machines, so a client can offer to switch to one.
@@ -257,64 +266,56 @@ impl Link {
         Ok((pairing_status(hub_url, &code), claimed))
     }
 
-    /// Waits for approval, enrolls, and persists the result.
+    /// Wait for approval and get the enrollment from the Hub.
     async fn complete(&self, client: &hub::Client, code: &hub::PairingCode) -> Result<Enrollment> {
         let token = client.await_approval(code).await?;
         let state = self.state()?;
-        let enrollment = client
+        client
             .enroll(
                 &token,
                 &state.machine.machine_id,
                 &state.machine.fingerprint(),
             )
-            .await?;
-
-        state
-            .mutate_machine_state(|machine| {
-                machine.enrollment = Some(enrollment.clone());
-                Ok(())
-            })
-            .await?;
-        Ok(enrollment)
+            .await
     }
 
     async fn settle(&self, hub_url: &str, outcome: Result<Enrollment>) {
         let mut stage = self.stage.lock().await;
-        match outcome {
-            Ok(enrollment) => match self.state() {
-                Ok(state) => {
-                    tracing::info!("paired with {}", enrollment.hub_url);
-                    state
-                        .diagnostics
-                        .record("hub", "pairing.complete", "ok", None);
-                    *stage = Stage::Paired {
-                        uplink: dial(&state, &enrollment),
-                        publisher: publish_workspaces(&state, &enrollment),
-                        enrollment,
-                    };
-                    state.static_preview.enrollment_changed();
-                }
-                Err(error) => {
-                    *stage = Stage::Failed {
-                        hub_url: hub_url.to_string(),
-                        message: format!("{error:#}"),
-                    }
-                }
-            },
-            Err(error) => {
-                tracing::warn!("pairing failed: {error:#}");
-                if let Ok(state) = self.state() {
-                    state
-                        .diagnostics
-                        .record("hub", "pairing.complete", "error", Some("control"));
-                }
-                *stage = Stage::Failed {
-                    hub_url: hub_url.to_string(),
-                    message: format!("{error:#}"),
-                };
-            }
+        let installed = async {
+            let enrollment = outcome?;
+            let state = self.state()?;
+            state
+                .commit_machine_state(
+                    &[&state.hub_sync],
+                    |machine| {
+                        machine.enrollment = Some(enrollment.clone());
+                        Ok(enrollment)
+                    },
+                    |enrollment| {
+                        tracing::info!("paired with {}", enrollment.hub_url);
+                        state
+                            .diagnostics
+                            .record("hub", "pairing.complete", "ok", None);
+                        *stage = Stage::paired(&state, enrollment);
+                        state.static_preview.enrollment_changed();
+                    },
+                )
+                .await
         }
-        self.invalidate_status();
+        .await;
+        if let Err(error) = installed {
+            tracing::warn!("pairing failed: {error:#}");
+            if let Ok(state) = self.state() {
+                state
+                    .diagnostics
+                    .record("hub", "pairing.complete", "error", Some("control"));
+            }
+            *stage = Stage::Failed {
+                hub_url: hub_url.to_string(),
+                message: format!("{error:#}"),
+            };
+            self.invalidate_status();
+        }
     }
 
     fn invalidate_status(&self) {
@@ -329,29 +330,45 @@ impl Link {
     /// still be able to stop talking to it, so a failed call there does not
     /// keep the enrollment on disk.
     pub async fn unpair(&self) -> Result<()> {
-        let previous = std::mem::replace(&mut *self.stage.lock().await, Stage::Unpaired);
-        self.invalidate_status();
+        let mut stage = self.stage.lock().await;
+        let previous = if matches!(*stage, Stage::Paired { .. }) {
+            let state = self.state()?;
+            state
+                .commit_machine_state(
+                    &[&state.hub_sync],
+                    |machine| {
+                        machine.enrollment = None;
+                        Ok(())
+                    },
+                    |()| std::mem::replace(&mut *stage, Stage::Unpaired),
+                )
+                .await?
+        } else {
+            let previous = std::mem::replace(&mut *stage, Stage::Unpaired);
+            if let Stage::Pairing { task, .. } = &previous {
+                task.abort();
+            }
+            self.invalidate_status();
+            previous
+        };
+        drop(stage);
         if let Ok(state) = self.state() {
             state.static_preview.enrollment_changed();
         }
-        match previous {
-            Stage::Paired {
-                enrollment,
-                uplink,
-                publisher,
-            } => {
-                uplink.stop();
-                publisher.abort();
-                if let Err(error) = hub::Client::new(&enrollment.hub_url)
-                    .unenroll(&enrollment)
-                    .await
-                {
-                    tracing::warn!("the Hub was not told about the unpair: {error:#}");
-                }
-                self.forget().await?;
+        if let Stage::Paired {
+            enrollment,
+            uplink,
+            publisher,
+        } = previous
+        {
+            drop(uplink);
+            publisher.abort();
+            if let Err(error) = hub::Client::new(&enrollment.hub_url)
+                .unenroll(&enrollment)
+                .await
+            {
+                tracing::warn!("the Hub was not told about the unpair: {error:#}");
             }
-            Stage::Pairing { task, .. } => task.abort(),
-            _ => {}
         }
         Ok(())
     }
@@ -368,15 +385,6 @@ impl Link {
             Stage::Pairing { task, .. } => task.abort(),
             _ => {}
         }
-    }
-
-    async fn forget(&self) -> Result<()> {
-        self.state()?
-            .mutate_machine_state(|machine| {
-                machine.enrollment = None;
-                Ok(())
-            })
-            .await
     }
 
     fn state(&self) -> Result<Arc<AppState>> {
@@ -398,27 +406,42 @@ fn publish_workspaces(
     let enrollment = enrollment.clone();
     tokio::spawn(async move {
         let client = hub::Client::new(&enrollment.hub_url);
-        let mut published = None;
-        let mut acknowledged_generation = enrollment.workspace_catalog_generation.clone();
+        let mut published: Option<crate::workspace::CatalogVersion> = None;
         let mut retry_seconds = 5u64;
         loop {
             changes.borrow_and_update();
             let Some(state) = weak_state.upgrade() else {
                 return;
             };
-            let catalog = state.workspaces.catalog_after(acknowledged_generation.as_deref().zip(published)).await;
-            drop(state);
-            if let Some(catalog) = catalog {
-                if let Err(error) = sync_catalog_version(
-                    &client,
-                    &weak_state,
-                    &enrollment,
-                    &catalog,
-                    &mut acknowledged_generation,
-                    &mut published,
-                )
+            let known = published
+                .as_ref()
+                .map(|(generation, revision)| (generation.as_str(), *revision));
+            let generation = known
+                .map(|(generation, _)| generation)
+                .or(enrollment.workspace_catalog_generation.as_deref());
+            let catalog = state
+                .workspaces
+                .catalog_after(known)
                 .await
-                {
+                .context("workspace catalogue projection failed");
+            drop(state);
+            let uploaded = match catalog {
+                Ok(Some(catalog)) => {
+                    sync_catalog_version(&client, &weak_state, &enrollment, &catalog, generation)
+                        .await
+                        .context("workspace catalogue was not published and durably acknowledged")
+                        .map(Some)
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            match uploaded {
+                Ok(Some(version)) => {
+                    published = Some(version);
+                    retry_seconds = 5;
+                }
+                Ok(None) => {}
+                Err(error) => {
                     let Some(state) = weak_state.upgrade() else {
                         return;
                     };
@@ -426,12 +449,11 @@ fn publish_workspaces(
                         .diagnostics
                         .record("hub", "catalog.sync", "error", Some("control"));
                     drop(state);
-                    tracing::warn!(%error, "workspace catalogue was not published and durably acknowledged");
+                    tracing::warn!(error = %format_args!("{error:#}"), "workspace catalogue update failed");
                     tokio::time::sleep(std::time::Duration::from_secs(retry_seconds)).await;
                     retry_seconds = (retry_seconds * 2).min(300);
                     continue;
                 }
-                retry_seconds = 5;
             }
             if changes.changed().await.is_err() {
                 return;
@@ -440,38 +462,35 @@ fn publish_workspaces(
     })
 }
 
-/// Uploads one catalogue version and advances both local cursors only after
-/// the Hub acknowledgement is durable.
-///
-/// A successful PUT followed by a failed `state.json` save is deliberately an
-/// error. Keeping both cursors unchanged makes the outer loop replay the same
-/// generation. Hub catalogue PUTs are idempotent for that case, so the replay
-/// also recovers after a process restart whose durable cursor is still old.
+/// Returns the acknowledged generation and revision together after a
+/// successful publish and any required durable generation update.
+/// Hub catalogue PUTs are idempotent if the saved cursor is still old.
 async fn sync_catalog_version(
     client: &hub::Client,
     weak_state: &Weak<AppState>,
     enrollment: &Enrollment,
     catalog: &crate::workspace::WorkspaceCatalog,
-    acknowledged_generation: &mut Option<String>,
-    published: &mut Option<u64>,
-) -> Result<()> {
-    let replaces_generation = acknowledged_generation
-        .as_deref()
-        .filter(|generation| *generation != catalog.generation);
+    generation: Option<&str>,
+) -> Result<crate::workspace::CatalogVersion> {
+    let replaces_generation = generation.filter(|generation| *generation != catalog.generation);
     client
         .sync_workspace_catalog(enrollment, catalog, replaces_generation)
         .await?;
 
-    if acknowledged_generation.as_deref() != Some(&catalog.generation) {
+    if generation != Some(&catalog.generation) {
         let state = weak_state
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("the daemon is shutting down"))?;
-        state.mutate_machine_state(|machine| set_catalog_generation(machine, enrollment, &catalog.generation)).await?;
+        state
+            .commit_machine_state(
+                &[],
+                |machine| set_catalog_generation(machine, enrollment, &catalog.generation),
+                |()| {},
+            )
+            .await?;
     }
 
-    *acknowledged_generation = Some(catalog.generation.clone());
-    *published = Some(catalog.revision);
-    Ok(())
+    Ok((catalog.generation.clone(), catalog.revision))
 }
 
 /// Persists the catalogue CAS cursor without letting a stale background task
@@ -505,10 +524,6 @@ fn pairing_status(hub_url: &str, code: &hub::PairingCode) -> HubStatus {
         expires_at: code.expires_at.clone(),
         pair_proof: code.pair_proof.clone(),
     }
-}
-
-fn dial(state: &Arc<AppState>, enrollment: &Enrollment) -> FabricUplink {
-    FabricUplink::start(state.clone(), enrollment.clone())
 }
 
 /// What the owner will see this machine called in their list.
@@ -565,6 +580,45 @@ mod tests {
     #[tokio::test]
     async fn unpairing_a_machine_that_was_never_paired_is_not_an_error() {
         link().unpair().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hub_route_changes_publish_only_after_confirmed_local_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::new(dir.path());
+        let path = paths.state_file();
+        let enrollment = Enrollment {
+            hub_url: "http://127.0.0.1:1".into(),
+            ..enrollment(None)
+        };
+        let state = AppState::build(paths).await.unwrap();
+        let mut link = Link::new();
+        link.attach(&state).await;
+        let mut changes = state.hub_sync.subscribe();
+        let url = enrollment.hub_url.clone();
+        use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
+
+        crate::config::fail_next_private_save(&path);
+        link.settle(&url, Ok(enrollment.clone())).await;
+        assert!(matches!(link.status().await, HubStatus::Failed { .. }));
+        assert!(MachineState::load(&path).unwrap().enrollment.is_none());
+
+        fail_next_file_replace_at(&path, Step::DirectorySynced);
+        link.settle(&url, Ok(enrollment)).await;
+        assert_eq!(*changes.borrow_and_update(), 2);
+        assert!(matches!(link.status().await, HubStatus::Paired { .. }));
+
+        crate::config::fail_next_private_save(&path);
+        assert!(link.unpair().await.is_err());
+        assert!(!changes.has_changed().unwrap());
+        assert!(matches!(link.status().await, HubStatus::Paired { .. }));
+        assert!(MachineState::load(&path).unwrap().enrollment.is_some());
+
+        fail_next_file_replace_at(&path, Step::DirectorySynced);
+        link.unpair().await.unwrap();
+        assert_eq!(*changes.borrow(), 3);
+        assert!(matches!(link.status().await, HubStatus::Unpaired));
+        assert!(MachineState::load(&path).unwrap().enrollment.is_none());
     }
 
     #[test]
@@ -632,24 +686,14 @@ mod tests {
         let state = AppState::build(paths.clone()).await.unwrap();
         let weak_state = Arc::downgrade(&state);
         let client = hub::Client::new(&hub_url);
-        let catalog = state.workspaces.catalog().await;
-        let mut acknowledged_generation = Some("wcg_previous".to_string());
-        let mut published = None;
+        let catalog = state.workspaces.catalog_after(None).await.unwrap().unwrap();
+        let generation = expected.workspace_catalog_generation.as_deref();
 
         crate::config::fail_next_private_save(&state_path);
-        sync_catalog_version(
-            &client,
-            &weak_state,
-            &expected,
-            &catalog,
-            &mut acknowledged_generation,
-            &mut published,
-        )
-        .await
-        .expect_err("the successful PUT must not hide a failed cursor save");
+        sync_catalog_version(&client, &weak_state, &expected, &catalog, generation)
+            .await
+            .expect_err("the successful PUT must not hide a failed cursor save");
 
-        assert_eq!(acknowledged_generation.as_deref(), Some("wcg_previous"));
-        assert_eq!(published, None);
         assert_eq!(
             MachineState::load(&state_path)
                 .unwrap()
@@ -663,25 +707,18 @@ mod tests {
         assert_eq!(first["generation"], catalog.generation);
         assert_eq!(first["replacesGeneration"], "wcg_previous");
 
-        // The outer sync loop sees `published == None` and retries. The fake
+        // The outer sync loop has no acknowledged publication and retries. The fake
         // Hub has already advanced to the incoming generation, just like the
         // real idempotent endpoint, and accepts this replay instead of wedging
         // the daemon behind a permanent generation-conflict response.
-        sync_catalog_version(
-            &client,
-            &weak_state,
-            &expected,
-            &catalog,
-            &mut acknowledged_generation,
-            &mut published,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            acknowledged_generation.as_deref(),
-            Some(&*catalog.generation)
-        );
-        assert_eq!(published, Some(catalog.revision));
+        // If the completed replacement reports an error, the durable
+        // acknowledgement can be confirmed without publishing it again.
+        use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
+        fail_next_file_replace_at(&state_path, Step::DirectorySynced);
+        let published = sync_catalog_version(&client, &weak_state, &expected, &catalog, generation)
+            .await
+            .unwrap();
+        assert_eq!(published, (catalog.generation.clone(), catalog.revision));
         assert_eq!(
             MachineState::load(&state_path)
                 .unwrap()
@@ -699,15 +736,12 @@ mod tests {
         // harmlessly republish the current snapshot, but no longer claims to
         // replace the old generation.
         let restarted = MachineState::load(&state_path).unwrap().enrollment.unwrap();
-        let mut restarted_acknowledgement = restarted.workspace_catalog_generation.clone();
-        let mut restarted_published = None;
         sync_catalog_version(
             &client,
             &weak_state,
             &restarted,
             &catalog,
-            &mut restarted_acknowledgement,
-            &mut restarted_published,
+            restarted.workspace_catalog_generation.as_deref(),
         )
         .await
         .unwrap();
@@ -770,7 +804,10 @@ mod tests {
     #[tokio::test]
     async fn a_trial_comes_back_with_the_only_ways_into_the_identity() {
         let hub = fake_hub().await;
-        let (status, trial) = link()
+        let HubClaimResult {
+            status,
+            claim: trial,
+        } = link()
             .trial(&hub, Some("测试机".into()))
             .await
             .expect("the trial should start");

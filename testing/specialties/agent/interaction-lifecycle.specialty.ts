@@ -16,7 +16,7 @@ for (const scenario of ["waiting", "restart-waiting", "answer-round", "cancel", 
     llm: { default: "none" }, expectedDurationMs: 12_000, timeoutMs: 90_000,
     resources: { environments: 1, cpu: 1, memoryMb: 512, io: 1, browser: 0, pool: "standard" },
     surfaces: ["daemon", "script-agent", "real-cli", "filesystem", "os-process"],
-    productInterfaces: ["session.send", "session.get", "session.respondPermission", "session.narrative", "genet daemon start"],
+    productInterfaces: ["session.send", "session.get", "session.respondPermission", "session.history", "genet daemon start"],
   }, async t => {
     const nonce = "human-answer-" + randomBytes(8).toString("hex");
     const session = await t.flows.branches.openControlledAgentSession({ openRoot: t.openRoot, lease: t.env,
@@ -44,7 +44,7 @@ for (const scenario of ["waiting", "restart-waiting", "answer-round", "cancel", 
       await t.tools.waitUntil(async () => (await snapshot()).pendingPermissions?.length === 1, 20_000);
       const paused = await snapshot(), request = paused.pendingPermissions![0]!;
       const rounds = async () => {
-        const reply = await client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId: session.sessionId, throughRoundId: null, cursor: null, limit: 100 });
+        const reply = await client.readScope<import("@genehub/proto").SessionRoundPage>("session.history", { layer: "rounds", sessionId: session.sessionId, throughRoundId: null, cursor: null, limit: 100 });
         if (!Array.isArray(reply?.rounds)) throw new Error("no round history");
         return reply.rounds;
       };

@@ -12,6 +12,7 @@ fn row(pid: u32, parent: u32, group: u32, command: &str) -> Row {
 
 fn agent(pid: u32) -> Agent {
     Agent {
+        workspace_id: "w_test".into(),
         pid,
         watched_at: std::time::Instant::now(),
     }
@@ -26,7 +27,7 @@ fn the_agent_itself_is_not_reported_as_something_it_left_behind() {
     // It is running because the conversation is open. Listing it would put a
     // permanent count next to every session and teach people to ignore it.
     let census = vec![row(100, 1, 100, "codex")];
-    let claimed = claimed_by(&census, agent(100), JUST_NOW);
+    let claimed = claimed_by(&census, &agent(100), JUST_NOW);
     assert!(claimed.is_empty());
 }
 
@@ -39,7 +40,7 @@ fn a_process_still_in_the_group_is_claimed_even_after_its_parent_died() {
         row(100, 1, 100, "codex"),
         row(140, 1, 100, "node server.js"),
     ];
-    let claimed = claimed_by(&census, agent(100), JUST_NOW);
+    let claimed = claimed_by(&census, &agent(100), JUST_NOW);
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].pid, 140);
 }
@@ -54,7 +55,7 @@ fn a_process_that_left_the_group_is_claimed_while_it_is_still_descended() {
         row(150, 100, 150, "bash -lc npm run dev"),
         row(151, 150, 150, "node"),
     ];
-    let claimed = claimed_by(&census, agent(100), JUST_NOW);
+    let claimed = claimed_by(&census, &agent(100), JUST_NOW);
     let pids: Vec<u32> = claimed.iter().map(|row| row.pid).collect();
     assert_eq!(pids, vec![150, 151]);
 }
@@ -67,7 +68,7 @@ fn another_sessions_work_is_not_claimed() {
         row(200, 1, 200, "claude"),
         row(240, 200, 200, "node theirs.js"),
     ];
-    let claimed = claimed_by(&census, agent(100), JUST_NOW);
+    let claimed = claimed_by(&census, &agent(100), JUST_NOW);
     let pids: Vec<u32> = claimed.iter().map(|row| row.pid).collect();
     assert_eq!(pids, vec![140]);
 }
@@ -90,7 +91,7 @@ fn a_stranger_wearing_the_dead_agents_pid_is_not_mistaken_for_it() {
         },
     ];
     let watched_for = 3600;
-    assert!(claimed_by(&census, agent(100), watched_for).is_empty());
+    assert!(claimed_by(&census, &agent(100), watched_for).is_empty());
 }
 
 #[test]
@@ -108,7 +109,7 @@ fn an_agent_that_has_been_running_all_along_is_still_believed() {
             ..row(140, 100, 100, "node server.js")
         },
     ];
-    let claimed = claimed_by(&census, agent(100), 3600);
+    let claimed = claimed_by(&census, &agent(100), 3600);
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].pid, 140);
 }
@@ -117,7 +118,7 @@ fn an_agent_that_has_been_running_all_along_is_still_believed() {
 fn nothing_is_claimed_for_an_agent_that_is_no_longer_running() {
     // Its group number is now just a number, free to be given to anything.
     let census = vec![row(140, 1, 100, "node server.js")];
-    assert!(claimed_by(&census, agent(100), JUST_NOW).is_empty());
+    assert!(claimed_by(&census, &agent(100), JUST_NOW).is_empty());
 }
 
 #[test]
@@ -178,7 +179,7 @@ async fn nothing_can_be_ended_through_a_session_that_owns_nothing() {
     let processes = Processes::new();
     assert_eq!(processes.stop("s_absent", 1).await, Stopped::NotThisSession);
     assert_eq!(processes.stop_all("s_absent").await, 0);
-    let (listed, services) = processes.inventory(&HashSet::new()).await;
+    let (listed, services) = processes.inventory(&HashSet::new(), None).await;
     assert!(listed.is_empty() && services.is_empty());
 }
 
@@ -205,10 +206,14 @@ async fn what_an_agent_leaves_running_can_be_found_and_ended() {
     let agent_pid = agent.pid().expect("the agent has a pid");
 
     let processes = Processes::new();
-    processes.set_owner("s_test", Some(agent_pid)).await;
+    processes
+        .set_owner("s_test", Some(("w_test", agent_pid)))
+        .await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
 
-    let (listed, services) = processes.inventory(&HashSet::from([agent_pid])).await;
+    let (listed, services) = processes
+        .inventory(&HashSet::from([agent_pid]), Some("w_test"))
+        .await;
     assert!(
         listed.iter().all(|process| process.pid != agent_pid),
         "the agent reported itself: {listed:?}"
@@ -218,9 +223,17 @@ async fn what_an_agent_leaves_running_can_be_found_and_ended() {
         .find(|process| process.command.contains(&marker.display().to_string()))
         .expect("the process the agent left running was not found");
     assert_eq!(loop_process.session_id, "s_test");
-    assert!(services[&agent_pid].iter().any(|process|
-        process.pid == agent_pid && process.parent_pid == 0 && process.session_id.is_empty()));
-    assert!(services[&agent_pid].iter().any(|process| process.pid == loop_process.pid));
+    assert_eq!(loop_process.workspace_id.as_deref(), Some("w_test"));
+    let (unrelated, _) = processes.inventory(&HashSet::new(), Some("other")).await;
+    assert!(unrelated.is_empty());
+    assert!(services[&agent_pid]
+        .iter()
+        .any(|process| process.pid == agent_pid
+            && process.parent_pid == 0
+            && process.session_id.is_empty()));
+    assert!(services[&agent_pid]
+        .iter()
+        .any(|process| process.pid == loop_process.pid));
 
     assert_eq!(
         processes.stop("s_test", loop_process.pid).await,
@@ -244,6 +257,8 @@ async fn what_an_agent_leaves_running_can_be_found_and_ended() {
 async fn a_session_cannot_end_a_process_that_is_not_its_own() {
     let processes = Processes::new();
     // This process exists and is emphatically not the session's to end.
-    processes.set_owner("s_test", Some(std::process::id())).await;
+    processes
+        .set_owner("s_test", Some(("w_test", std::process::id())))
+        .await;
     assert_eq!(processes.stop("s_test", 1).await, Stopped::NotThisSession);
 }

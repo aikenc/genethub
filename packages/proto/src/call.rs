@@ -1,33 +1,30 @@
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use ts_rs::TS;
 
 use crate::registry::{native_action, NativeAction};
 
 pub const CALL_METHOD: &str = "call";
 
-/// A call names the subject on the selected source and carries its arguments.
-/// Conditional guards and durable operation ids are interpreted by the
-/// existing authoritative handler for the named operation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export, export_to = "index.ts")]
-pub struct Call {
-    pub key: String,
-    pub name: String,
-    #[serde(
-        default,
-        deserialize_with = "crate::deserialize_present_json",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[ts(type = "unknown", optional)]
-    pub args: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(type = "unknown", optional)]
-    pub if_token: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub op_id: Option<String>,
+wire_types! {
+    /// A call names the subject on the selected source and carries its arguments.
+    /// Conditional guards and durable operation ids are interpreted by the
+    /// existing authoritative handler for the named operation.
+    #[serde(deny_unknown_fields)]
+    pub struct Call {
+        pub key: String,
+        pub name: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[ts(type = "unknown", optional)]
+        pub args: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "unknown", optional)]
+        pub if_token: Option<Value>,
+        #[wire_optional]
+        pub op_id: Option<String>,
+    }
 }
 
 impl Call {
@@ -46,21 +43,16 @@ impl Call {
         }
     }
 
-    pub fn from_arguments(name: &str, args: Value) -> serde_json::Result<Self> {
-        Self::from_payload(name, Some(args))
-    }
-
-    fn from_payload(name: &str, mut args: Option<Value>) -> serde_json::Result<Self> {
+    pub fn from_arguments(name: &str, mut args: Value) -> serde_json::Result<Self> {
         let (guard, id) = envelope_fields(name);
         let mut extract = |field: Option<&str>| {
-            args.as_mut()?
-                .as_object_mut()?
+            args.as_object_mut()?
                 .remove(field?)
                 .filter(|value| !value.is_null())
         };
         let if_token = extract(guard);
         let op_id = extract(id).map(serde_json::from_value).transpose()?;
-        Ok(Self::new(name.into(), args, if_token, op_id))
+        Ok(Self::new(name.into(), Some(args), if_token, op_id))
     }
 
     pub fn decode(self) -> serde_json::Result<NativeAction> {
@@ -93,7 +85,10 @@ fn subject(args: Option<&Value>) -> String {
 
 fn envelope_fields(operation: &str) -> (Option<&'static str>, Option<&'static str>) {
     let (id, guard) = native_action(operation).unwrap_or_default();
-    (guard.then_some("expectedRevision"), (!id.is_empty()).then_some(id))
+    (
+        guard.then_some("expectedRevision"),
+        (!id.is_empty()).then_some(id),
+    )
 }
 
 fn restore(
@@ -159,11 +154,16 @@ mod tests {
             ),
         ] {
             let name = typed["type"].as_str().unwrap();
-            let call = Call::from_payload(name, typed.get("payload").cloned()).unwrap();
-            let expected = serde_json::to_value(serde_json::from_value::<NativeAction>(typed).unwrap()).unwrap();
+            let call = Call::from_arguments(name, typed["payload"].clone()).unwrap();
+            let expected =
+                serde_json::to_value(serde_json::from_value::<NativeAction>(typed).unwrap())
+                    .unwrap();
             assert_eq!(call.key, key);
             let encoded = serde_json::to_vec(&call).unwrap();
-            let decoded = serde_json::from_slice::<Call>(&encoded).unwrap().decode().unwrap();
+            let decoded = serde_json::from_slice::<Call>(&encoded)
+                .unwrap()
+                .decode()
+                .unwrap();
             assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
         }
     }

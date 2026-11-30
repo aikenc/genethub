@@ -177,10 +177,10 @@ export class FakeSocket implements WebSocketLike {
     this.background(this.respond(id, { status: 200, metadata: null }, bytes));
   }
 
-  replyScope(id: string, objects: ReadonlyMap<string, unknown>, version = "test"): void {
+  replyScope(id: string, objects: ReadonlyMap<string, unknown>, version = "test", options?: { keepOpen: true }): void {
     const ops = Array.from(objects, ([key, value]) => ({ op: "put", key, value }));
     const packet = lengthFrame({ reset: true, complete: true, version, ops });
-    this.background(this.respond(id, { status: 200, metadata: { codec: "json-u32be" } }, packet));
+    this.background(this.respond(id, { status: 200, metadata: { codec: "json-u32be" } }, packet, options?.keepOpen));
   }
 
   /** Returns a protocol error on one captured logical stream. */
@@ -310,8 +310,8 @@ export class FakeSocket implements WebSocketLike {
     if (method === "sync") {
       const request = JSON.parse(new TextDecoder().decode(body)) as SyncRead;
       if (request.scope === "session.history" && !request.watch) {
-        const sessionId = (request.query as { sessionId?: string } | undefined)?.sessionId;
-        const live = sessionId ? this.live.get(sessionId) : undefined;
+        const query = request.query as { sessionId?: string; layer?: string } | undefined;
+        const live = query?.sessionId && !query.layer ? this.live.get(query.sessionId) : undefined;
         if (live?.history) {
           const history = live.history;
           live.history = undefined;
@@ -359,6 +359,7 @@ export class FakeSocket implements WebSocketLike {
       error?: ProtocolError;
     },
     bytes: Uint8Array,
+    keepOpen = false,
   ): Promise<void> {
     const stream = this.streams.get(id);
     if (!stream) throw new Error(`no logical stream ${id} is waiting for a reply`);
@@ -366,11 +367,11 @@ export class FakeSocket implements WebSocketLike {
     await stream.respond({
       status: head.status,
       metadata: head.metadata as never,
-      bodyLength: head.bodyLength ?? bytes.byteLength,
+      bodyLength: keepOpen ? undefined : head.bodyLength ?? bytes.byteLength,
       error: head.error,
     });
     if (bytes.byteLength > 0) await stream.write(bytes);
-    await stream.finish();
+    if (!keepOpen) await stream.finish();
   }
 
   /**

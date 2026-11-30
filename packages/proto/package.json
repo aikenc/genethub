@@ -9,6 +9,7 @@
     ".": "./bindings/index.ts",
     "./sync-registry": "./bindings/sync-registry.json",
     "./sync-types": "./bindings/sync-types.ts",
+    "./stream-wire": "./bindings/stream-wire.ts",
     "./service-preview": "./bindings/service-preview.ts",
     "./remote-desktop": "./bindings/remote-desktop.ts"
   },

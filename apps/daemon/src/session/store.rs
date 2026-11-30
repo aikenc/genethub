@@ -9,8 +9,8 @@
 //! <workspace>/.genethub/sessions/<session>/meta.json
 //! <workspace>/.genethub/sessions/<session>/seed.json                 pending reconstructed context
 //! <workspace>/.genethub/sessions/<session>/chat.jsonl                 narrative + one row per round
-//! <workspace>/.genethub/sessions/<session>/rounds/r-000/index.jsonl   one row per trunk
-//! <workspace>/.genethub/sessions/<session>/rounds/r-000/t-0000.jsonl  one trunk's batches and blob rows
+//! <workspace>/.genethub/sessions/<session>/rounds/r-000/index.jsonl   legacy summary index
+//! <workspace>/.genethub/sessions/<session>/rounds/r-000/t-0000.jsonl  confirmed summary + trunk rows
 //! <workspace>/.genethub/sessions/<session>/blobs/b-9f.jsonl           blob payloads, bucketed by content id
 //! <workspace>/.genethub/sessions/<session>/state/                     adapter scratch
 //! <workspace>/.genethub/sessions/<session>/artifacts/<time>-<hash>/   browser runtime evidence
@@ -25,51 +25,59 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
     BlobOverview, BlobPayload, BlobRef, CatalogScopeError, CatalogSessionRef, HistoryCoverage,
     ImportContinuation, PermissionRequest, RoundBatch, RoundBatchSummary, RoundTrunk,
-    RoundTrunkSummary, SessionImportOrigin, SessionLineage, SessionStatus, SessionSummary,
-    TimelineItem, UnsupportedFormat,
+    RoundTrunkSummary, SessionAgentTarget, SessionImportOrigin, SessionLineage, SessionStatus,
+    SessionSummary, TimelineItem, UnsupportedFormat,
 };
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::rounds::{self, RoundRecord};
 use crate::adapter::PersistHandle;
-use crate::dataplane::object_versions::{continuation, ChangePage, ObjectRows, ObjectWindow};
+use crate::dataplane::object_versions::{
+    continuation, ChangePage, ObjectRows, ObjectView, ObjectWindow,
+};
+use crate::dataplane::sync::{Projection, SessionPageAnchor, SessionPageScope};
 use crate::locked_file::LockedFile;
 
-#[derive(Debug)]
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ChatAppendPoint {
+    Started,
+    BeforeSync,
+    BeforeCommit,
+    MarkerMoved,
+    AfterSync,
+}
+
+#[cfg(test)]
+enum ChatAppendFault {
+    Error,
+    Park(PathBuf),
+    Wait(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>),
+}
+
+#[cfg(test)]
+static CHAT_APPEND_FAILURES: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(PathBuf, ChatAppendPoint), ChatAppendFault>>,
+> = std::sync::OnceLock::new();
+
+#[derive(Debug, thiserror::Error)]
+#[error("{holder} is writing this session; you can still read it or Fork from a completed turn")]
 pub struct SessionWriteContended {
     holder: String,
 }
 
-impl std::fmt::Display for SessionWriteContended {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} is writing this session; you can still read it or Fork from a completed turn",
-            self.holder
-        )
-    }
-}
-
-impl std::error::Error for SessionWriteContended {}
-
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("this session was deleted")]
 pub struct SessionDeleted;
-
-impl std::fmt::Display for SessionDeleted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("this session was deleted")
-    }
-}
-
-impl std::error::Error for SessionDeleted {}
 
 /// Content ids are the first 24 hex characters of a SHA-256. 96 bits keeps
 /// collisions negligible at any session size, and every trunk row carries one.
@@ -104,7 +112,10 @@ const MAX_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 /// 9 — durable input, execution fences and cleanup receipts. Older writers
 ///     would discard acknowledged messages or unfinished cancellation.
 // 10 — explicit history-only continuation; older writers must not resume it.
-pub const SESSION_FORMAT: u32 = 10;
+// 11 — legacy digest-addressed trunk bodies selected by index.jsonl.
+// 12 — each stable trunk file contains its confirmed summary and body; one
+//      atomic replacement commits both, while the old index is read fallback.
+pub const SESSION_FORMAT: u32 = 12;
 
 /// What a `meta.json` from before versioning is: the layout numbered 4, which
 /// is the only one that has ever been written into a workspace.
@@ -294,6 +305,9 @@ pub struct SessionMeta {
     #[serde(default)]
     pub archived: bool,
     pub persist: Option<PersistHandle>,
+    /// Chooses the published seed. Old sessions use the unversioned seed.json.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) context_seed_generation: Option<u64>,
     /// Last observed agent process. Used after a daemon restart to refuse
     /// continuing a Worker whose previous process is still writing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,14 +360,21 @@ pub enum ContextSeedState {
 pub struct ContextSeed {
     pub state: ContextSeedState,
     pub text: String,
-    /// Present for an in-place Agent migration. A staged seed only becomes
-    /// active after metadata names this exact destination; this makes a crash
-    /// between the two atomic file writes fail closed instead of replaying
-    /// history into the old Agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) generation: Option<u64>,
+    /// Route affinity is also checked for seeds written before generations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_model_id: Option<String>,
+}
+
+fn seed_file(generation: Option<u64>) -> &'static str {
+    match generation {
+        None => "seed.json",
+        Some(generation) if generation % 2 == 0 => "seed-0.json",
+        Some(_) => "seed-1.json",
+    }
 }
 
 pub(super) fn interaction_summary<'a>(
@@ -375,7 +396,11 @@ pub(super) fn interaction_summary<'a>(
 
 impl SessionMeta {
     pub(super) fn has_pending_interaction(&self) -> bool {
-        self.pending_permission.is_some() || self.human_continuation.as_ref().is_some_and(|c| !c.completed)
+        self.pending_permission.is_some()
+            || self
+                .human_continuation
+                .as_ref()
+                .is_some_and(|c| !c.completed)
     }
 
     pub(super) fn restored_status(&self) -> SessionStatus {
@@ -406,10 +431,23 @@ impl SessionMeta {
         }
     }
 
+    pub(super) fn directory_key(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&["session", &self.workspace_id, &self.id])
+    }
+
+    fn catalog_position(&self) -> (i64, &str, &str) {
+        (self.updated_at_ms, &self.id, &self.workspace_id)
+    }
+
+    pub(super) fn catalog_order(&self) -> (i64, String, String) {
+        let (at, id, owner) = self.catalog_position();
+        (at, id.to_owned(), owner.to_owned())
+    }
+
     pub(super) fn initial(
         id: String,
         workspace_id: String,
-        agent_id: String,
+        target: SessionAgentTarget,
         cwd: PathBuf,
         now: i64,
     ) -> Self {
@@ -425,7 +463,7 @@ impl SessionMeta {
             id,
             workspace_id,
             format: SESSION_FORMAT,
-            agent_id,
+            agent_id: target.agent_id,
             tag_routing: false,
             routing_tags: Vec::new(),
             media_tags: Vec::new(),
@@ -434,21 +472,54 @@ impl SessionMeta {
             labels: Vec::new(),
             description: None,
             cwd,
-            model_id: None,
-            mode_id: None,
-            effort_id: None,
-            fast: None,
-            runtime_values: Default::default(),
+            model_id: target.model_id,
+            mode_id: target.mode_id,
+            effort_id: target.effort_id,
+            fast: target.fast,
+            runtime_values: target.runtime_values,
             created_at_ms: now,
             updated_at_ms: now,
             archived: false,
             persist: None,
+            context_seed_generation: None,
             agent_pid: None,
             pending_permission: None,
             human_continuation: None,
             lineage: None,
             history_only: false,
             imported: None,
+        }
+    }
+
+    pub(super) fn agent_target(&self) -> SessionAgentTarget {
+        SessionAgentTarget {
+            agent_id: self.agent_id.clone(),
+            model_id: self.model_id.clone(),
+            mode_id: self.mode_id.clone(),
+            effort_id: self.effort_id.clone(),
+            fast: self.fast,
+            runtime_values: self.runtime_values.clone(),
+        }
+    }
+
+    pub(super) fn set_agent_target(&mut self, target: SessionAgentTarget) {
+        self.agent_id = target.agent_id;
+        self.model_id = target.model_id;
+        self.mode_id = target.mode_id;
+        self.effort_id = target.effort_id;
+        self.fast = target.fast;
+        self.runtime_values = target.runtime_values;
+    }
+
+    /// Old or imported metadata may identify an Agent without a runtime selection.
+    pub(super) fn unconfigured_agent(agent_id: String) -> SessionAgentTarget {
+        SessionAgentTarget {
+            agent_id,
+            model_id: None,
+            mode_id: None,
+            effort_id: None,
+            fast: None,
+            runtime_values: Default::default(),
         }
     }
 
@@ -462,7 +533,13 @@ impl SessionMeta {
             format: header.format,
             title: header.title,
             updated_at_ms: header.updated_at_ms,
-            ..Self::initial(id, workspace_id, String::new(), cwd, header.created_at_ms)
+            ..Self::initial(
+                id,
+                workspace_id,
+                Self::unconfigured_agent(String::new()),
+                cwd,
+                header.created_at_ms,
+            )
         }
     }
 
@@ -566,18 +643,27 @@ pub struct ChatLog {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
 #[allow(clippy::large_enum_variant)]
-enum ChatRow<I = TimelineItem, R = RoundRecord> {
+pub(super) enum ChatRow<I = TimelineItem, R = RoundRecord> {
     Item { item: I },
     Round { round: R },
 }
 
-fn narrative_rows(items: &[TimelineItem]) -> impl Iterator<Item = ChatRow<&TimelineItem, &RoundRecord>> {
-    items.iter().filter(|item| !is_work_item(item)).map(|item| ChatRow::Item { item })
+fn narrative_rows(
+    items: &[TimelineItem],
+) -> impl Iterator<Item = ChatRow<&TimelineItem, &RoundRecord>> + Clone {
+    items
+        .iter()
+        .filter(|item| !is_work_item(item))
+        .map(|item| ChatRow::Item { item })
 }
 
-fn write_history_rows(mut out: impl Write, rows: impl IntoIterator<Item = impl Serialize>) -> Result<()> {
+fn write_history_rows(
+    mut out: impl Write,
+    rows: impl IntoIterator<Item = impl Serialize>,
+) -> Result<()> {
     for row in rows {
-        writeln!(out, "{}", serde_json::to_string(&row)?)?;
+        serde_json::to_writer(&mut out, &row)?;
+        out.write_all(b"\n")?;
     }
     Ok(())
 }
@@ -585,52 +671,167 @@ fn write_history_rows(mut out: impl Write, rows: impl IntoIterator<Item = impl S
 fn save_history_rows(path: &Path, rows: impl IntoIterator<Item = impl Serialize>) -> Result<()> {
     let mut body = Vec::new();
     write_history_rows(&mut body, rows)?;
-    crate::config::save_private(path, &body)
-}
-
-fn replace_history_row<T>(positions: &mut HashMap<String, usize>, rows: &mut Vec<T>, row: T, id: impl Fn(&T) -> &str) {
-    if let Some(&position) = positions.get(id(&row)) {
-        rows[position] = row;
-    } else {
-        positions.insert(id(&row).to_owned(), rows.len());
-        rows.push(row);
-    }
+    crate::config::save_private_confirmed(path, &body)
 }
 
 fn open_history_file(path: &Path) -> Result<Option<File>> {
-    match File::open(path) {
-        Ok(file) => Ok(Some(file)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("opening {}", path.display())),
+    crate::config::ignore_not_found(File::open(path))
+        .with_context(|| format!("opening {}", path.display()))
+}
+
+#[derive(Clone, Copy)]
+enum HistoryRead {
+    Legacy,
+    Recovery,
+    Trunk(usize),
+}
+
+/// Settled history can skip damaged rows. Keep the source line for readers
+/// that must compare the exact index record after another file read.
+fn read_history_rows<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    mode: HistoryRead,
+) -> Result<Option<impl Iterator<Item = Result<(String, T)>> + '_>> {
+    Ok(open_history_file(path)?.map(|file| history_rows(BufReader::new(file), path, mode)))
+}
+
+fn history_rows<T: serde::de::DeserializeOwned>(
+    reader: impl BufRead + 'static,
+    path: &Path,
+    mode: HistoryRead,
+) -> impl Iterator<Item = Result<(String, T)>> + '_ {
+    reader.lines().enumerate().filter_map(move |(index, line)| {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => return Some(Err(error.into())),
+        };
+        let blank = match mode {
+            HistoryRead::Trunk(_) => line.trim_ascii().is_empty(),
+            _ => line.trim().is_empty(),
+        };
+        if blank {
+            return None;
+        }
+        match serde_json::from_str(&line) {
+            Ok(row) => Some(Ok((line, row))),
+            Err(error) => match mode {
+                HistoryRead::Recovery => Some(Err(error.into())),
+                HistoryRead::Trunk(header_lines) => Some(Err(error).with_context(|| {
+                    format!(
+                        "reading line {} of {}",
+                        header_lines + index + 1,
+                        path.display()
+                    )
+                })),
+                HistoryRead::Legacy => {
+                    tracing::warn!(
+                        "skipping unreadable line {} of {}: {error}",
+                        index + 1,
+                        path.display()
+                    );
+                    None
+                }
+            },
+        }
+    })
+}
+
+fn read_append_intent(marker: &Path) -> Result<Option<(u64, File)>> {
+    match open_history_file(marker)? {
+        Some(mut file) => {
+            let mut body = [0; 8];
+            file.read_exact(&mut body)
+                .context("invalid chat append marker")?;
+            Ok(Some((u64::from_le_bytes(body), file)))
+        }
+        None => Ok(None),
     }
 }
 
-/// Settled history can skip damaged rows; the interrupted answer must be complete.
-fn read_history_rows<T: serde::de::DeserializeOwned>(
-    path: &Path, strict: bool,
-) -> Result<Option<impl Iterator<Item = Result<T>> + '_>> {
-    Ok(open_history_file(path)?.map(|file| {
-        BufReader::new(file).lines().enumerate().filter_map(move |(index, line)| {
-            let line = match line {
-                Ok(line) if !line.trim().is_empty() => line,
-                Ok(_) => return None,
-                Err(error) => return Some(Err(error.into())),
-            };
-            match serde_json::from_str(&line) {
-                Ok(row) => Some(Ok(row)),
-                Err(error) if strict => Some(Err(error.into())),
-                Err(error) => {
-                    tracing::warn!("skipping unreadable line {} of {}: {error}", index + 1, path.display());
-                    None
-                }
-            }
-        })
-    }))
+fn chat_prefix(file: &File, marker: &Path) -> Result<u64> {
+    // The marker remains present throughout an append or rollback. When it
+    // is absent, verify that a whole transaction did not race our length read.
+    loop {
+        let before = file.metadata()?.len();
+        let pending = read_append_intent(marker)?;
+        let after = file.metadata()?.len();
+        if let Some((prefix, _)) = pending {
+            anyhow::ensure!(
+                prefix <= after,
+                "chat file is shorter than its committed prefix"
+            );
+            return Ok(prefix);
+        }
+        if before == after {
+            return Ok(after);
+        }
+    }
+}
+
+/// Recognize only the exact append that reached the marker rename. A failed
+/// directory flush leaves the marker available to confirm without reappending.
+fn confirm_append_receipt(file: &mut File, receipt: &Path, body: &[u8]) -> Result<bool> {
+    let Some((prefix, intent)) = read_append_intent(receipt)? else {
+        return Ok(false);
+    };
+    let length = body.len() as u64;
+    if intent.metadata()?.len() != 8 + length
+        || prefix.checked_add(length) != Some(file.metadata()?.len())
+    {
+        return Ok(false);
+    }
+    let mut expected = Vec::with_capacity(body.len());
+    intent.take(length + 1).read_to_end(&mut expected)?;
+    if expected != body {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(prefix))?;
+    file.read_exact(&mut expected)?;
+    anyhow::ensure!(
+        expected == body,
+        "chat append receipt does not match the confirmed log"
+    );
+    crate::config::sync_parent(receipt)?;
+    Ok(true)
+}
+
+fn recover_append_prefix(file: &mut File, prefix: u64, mut intent: File) -> Result<()> {
+    let mut remaining = file
+        .metadata()?
+        .len()
+        .checked_sub(prefix)
+        .context("chat file is shorter than its committed prefix")?;
+    if remaining == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(prefix))?;
+    let mut actual = [0; 8192];
+    let mut expected = [0; 8192];
+    while remaining > 0 {
+        let width = remaining.min(actual.len() as u64) as usize;
+        file.read_exact(&mut actual[..width])?;
+        intent
+            .read_exact(&mut expected[..width])
+            .context("chat append has unexpected bytes after its committed prefix")?;
+        anyhow::ensure!(
+            actual[..width] == expected[..width],
+            "chat append has unexpected bytes after its committed prefix"
+        );
+        remaining -= width as u64;
+    }
+    file.set_len(prefix)?;
+    file.seek(SeekFrom::End(0))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
 enum TrunkRow<B = RoundBatchSummary, O = BlobOverview, T = String> {
+    Header {
+        summary: RoundTrunkSummary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        round_id: Option<T>,
+    },
     #[serde(rename_all = "camelCase")]
     Batch {
         #[serde(flatten)]
@@ -650,7 +851,138 @@ enum TrunkRow<B = RoundBatchSummary, O = BlobOverview, T = String> {
     },
 }
 
-type TrunkWriteRow<'a> = TrunkRow<&'a RoundBatchSummary, std::borrow::Cow<'a, BlobOverview>, &'a str>;
+type TrunkWriteRow<'a> =
+    TrunkRow<&'a RoundBatchSummary, std::borrow::Cow<'a, BlobOverview>, &'a str>;
+
+#[derive(Debug)]
+struct TrunkIndexEntry {
+    summary: RoundTrunkSummary,
+    /// Validated when decoding the legacy index row.
+    body_sha256: Option<String>,
+    line: String,
+}
+
+#[derive(Deserialize)]
+struct LegacyTrunkSummary {
+    #[serde(flatten)]
+    summary: RoundTrunkSummary,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+}
+
+const TRUNK_INDEX_FILE: &str = "index.jsonl";
+
+fn trunk_file_name(index: u32) -> String {
+    format!("t-{index:04}.jsonl")
+}
+
+/// Keep the reader on the inode that supplied the committed summary.
+fn open_confirmed_trunk(
+    path: &Path,
+    index: u32,
+) -> Result<Option<(RoundTrunkSummary, BufReader<File>)>> {
+    let Some(file) = open_history_file(path)? else {
+        return Ok(None);
+    };
+    let mut reader = BufReader::new(file);
+    let mut header = String::new();
+    reader.read_line(&mut header)?;
+    let Ok(TrunkRow::Header { summary, .. }) = serde_json::from_str::<TrunkRow>(&header) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        summary.index == index,
+        "trunk header index mismatch in {}",
+        path.display()
+    );
+    Ok(Some((summary, reader)))
+}
+
+fn trunk_body_bytes(
+    trunk: &RoundTrunk,
+    round_id: Option<&str>,
+    blob_search_hints: &HashMap<String, super::rounds::BlobSearchHint>,
+) -> Result<Vec<u8>> {
+    let header = TrunkWriteRow::Header {
+        summary: trunk.summary.clone(),
+        round_id,
+    };
+    let rows = trunk.batches.iter().flat_map(|batch| {
+        let header = TrunkWriteRow::Batch {
+            summary: &batch.summary,
+            round_id,
+            monologue: batch.monologue.as_deref(),
+        };
+        let blobs = batch.blobs.iter().map(|blob| {
+            let hint = blob_search_hints.get(&blob.item_id);
+            let mut overview = std::borrow::Cow::Borrowed(blob);
+            if let Some(text) = hint.and_then(|hint| hint.overview.as_ref()) {
+                overview.to_mut().overview.clone_from(text);
+            }
+            TrunkWriteRow::Blob {
+                overview,
+                input: hint.and_then(|hint| hint.input.as_deref()),
+                output: hint.and_then(|hint| hint.output.as_deref()),
+            }
+        });
+        std::iter::once(header).chain(blobs)
+    });
+    let mut body = Vec::new();
+    write_history_rows(&mut body, std::iter::once(header).chain(rows))?;
+    Ok(body)
+}
+
+fn assemble_trunk(
+    mut summary: RoundTrunkSummary,
+    rows: impl IntoIterator<Item = Result<(String, TrunkRow)>>,
+) -> Result<RoundTrunk> {
+    let mut batches: Vec<RoundBatch> = Vec::new();
+    for row in rows {
+        match row?.1 {
+            TrunkRow::Header {
+                summary: committed, ..
+            } => {
+                anyhow::ensure!(
+                    committed.index == summary.index,
+                    "trunk header index mismatch for trunk {}",
+                    summary.index
+                );
+                summary = committed;
+            }
+            TrunkRow::Batch {
+                summary, monologue, ..
+            } => batches.push(RoundBatch {
+                summary,
+                monologue,
+                blobs: Vec::new(),
+            }),
+            TrunkRow::Blob { overview, .. } => {
+                if batches.is_empty() {
+                    batches.push(RoundBatch {
+                        summary: RoundBatchSummary {
+                            index: 0,
+                            first_item_id: overview.item_id.clone(),
+                            blob_count: 0,
+                            text: String::new(),
+                            marker: None,
+                            timing: Default::default(),
+                        },
+                        monologue: None,
+                        blobs: Vec::new(),
+                    });
+                }
+                batches
+                    .last_mut()
+                    .expect("just ensured non-empty")
+                    .blobs
+                    .push(overview);
+            }
+        }
+    }
+    let batches = rounds::split_produced_image_batches(batches);
+    summary.batches = batches.iter().map(|batch| batch.summary.clone()).collect();
+    Ok(RoundTrunk { summary, batches })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -668,6 +1000,20 @@ pub fn sessions_dir(workspace_root: &Path) -> PathBuf {
 const HOME_DIR_NAME: &str = ".genethub";
 const TOMBSTONES_DIR: &str = "tombstones";
 const OPEN_TURN_FILE: &str = "open-turn.jsonl";
+const CHAT_APPEND_FILE: &str = "chat.append.pending";
+const CHAT_APPEND_RECEIPT: &str = "chat.append.confirmed";
+
+fn session_file_name(id: &str) -> Result<&str> {
+    anyhow::ensure!(
+        !id.contains(['/', '\\'])
+            && matches!(
+                Path::new(id).components().next(),
+                Some(std::path::Component::Normal(_))
+            ),
+        "invalid session id"
+    );
+    Ok(id)
+}
 
 /// Compatibility gate for builds that still take one exclusive workspace
 /// lock. Current builds hold it shared, so they can coexist with each other
@@ -737,15 +1083,15 @@ struct Homes {
 }
 
 #[derive(PartialEq, Eq)]
-struct WorkspaceHome {
-    root: PathBuf,
+pub(crate) struct WorkspaceHome {
+    pub(crate) root: PathBuf,
     /// Stable within this physical session home and independent of the local
     /// workspace id, so another GeneHub installation can adopt the history.
-    project_key: String,
+    pub(crate) project_key: String,
     /// Older keys that still name this project. A `.code-workspace` file used
     /// to hash the file path; the directory is the identity now, but those
     /// conversations stay visible.
-    aliases: Vec<String>,
+    pub(crate) aliases: Vec<String>,
 }
 
 impl WorkspaceHome {
@@ -766,7 +1112,10 @@ impl WorkspaceHome {
 pub struct WorkspaceHomes {
     homes: Arc<RwLock<Homes>>,
     revision: Arc<std::sync::atomic::AtomicU64>,
+    chat_appends: Arc<ChatWriterTable>,
 }
+
+type ChatWriterTable = Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>;
 
 impl WorkspaceHomes {
     pub fn attach(&self, workspace_id: &str, root: &Path) {
@@ -784,59 +1133,112 @@ impl WorkspaceHomes {
         aliases: &[String],
         root: &Path,
     ) {
-        let Ok(mut homes) = self.homes.write() else {
+        self.update_registration(
+            [(
+                workspace_id,
+                WorkspaceHome {
+                    root: root.to_path_buf(),
+                    project_key: project_key.to_string(),
+                    aliases: aliases.to_vec(),
+                },
+            )],
+            [],
+        );
+    }
+
+    /// Apply all roots from a confirmed registration before advancing its epoch.
+    pub(crate) fn update_registration<'a>(
+        &self,
+        attached: impl IntoIterator<Item = (&'a str, WorkspaceHome)>,
+        detached: impl IntoIterator<Item = &'a str>,
+    ) {
+        let Ok(mut homes) = self.registration_mut() else {
             return;
         };
-        if homes.workspaces.get(workspace_id).is_some_and(|known| {
-            known.root == root && known.project_key == project_key && known.aliases == aliases
-        }) {
-            return;
+        let mut changed = false;
+        for (id, home) in attached {
+            if homes
+                .workspaces
+                .get(id)
+                .is_some_and(|known| **known == home)
+            {
+                continue;
+            }
+            homes.roots.entry(home.root.clone()).or_default();
+            if let Some(previous) = homes.workspaces.insert(id.to_owned(), Arc::new(home)) {
+                prune_home(&mut homes, &previous.root);
+            }
+            changed = true;
         }
-        if let Some(previous) = homes.workspaces.insert(
-            workspace_id.to_string(),
-            Arc::new(WorkspaceHome {
-                root: root.to_path_buf(),
-                project_key: project_key.to_string(),
-                aliases: aliases.to_vec(),
-            }),
-        ) {
-            prune_home(&mut homes, &previous.root);
+        for id in detached {
+            if let Some(home) = homes.workspaces.remove(id) {
+                prune_home(&mut homes, &home.root);
+                changed = true;
+            }
         }
-        homes.roots.entry(root.to_path_buf()).or_default();
-        self.revision
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        if changed {
+            self.revision
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Stops exposing one workspace's history without deleting any of it.
     /// Reattaching the same id and root makes every session visible again.
     pub fn detach(&self, workspace_id: &str) {
-        if let Ok(mut homes) = self.homes.write() {
-            if let Some(home) = homes.workspaces.remove(workspace_id) {
-                prune_home(&mut homes, &home.root);
-                self.revision
-                    .fetch_add(1, std::sync::atomic::Ordering::Release);
-            }
-        }
+        self.update_registration([], [workspace_id]);
     }
 
-    fn read_workspace<T>(&self, id: &str, read: impl FnOnce(&WorkspaceHome) -> T) -> Result<T> {
-        let homes = self.homes.read().map_err(|_| anyhow!("the workspace registry is poisoned"))?;
-        homes.workspaces.get(id).map(|home| read(home))
+    fn registration(&self) -> Result<std::sync::RwLockReadGuard<'_, Homes>> {
+        self.homes
+            .read()
+            .map_err(|_| anyhow!("the workspace registry is poisoned"))
+    }
+
+    fn registration_mut(&self) -> Result<std::sync::RwLockWriteGuard<'_, Homes>> {
+        self.homes
+            .write()
+            .map_err(|_| anyhow!("the workspace registry is poisoned"))
+    }
+
+    fn confirm_workspace(
+        &self,
+        id: &str,
+        workspace: &Arc<WorkspaceHome>,
+    ) -> Result<std::sync::RwLockReadGuard<'_, Homes>> {
+        let registered = self.registration()?;
+        anyhow::ensure!(
+            registered
+                .workspaces
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(current, workspace)),
+            "workspace registration changed; retry"
+        );
+        Ok(registered)
+    }
+
+    fn workspace(&self, id: &str) -> Result<Arc<WorkspaceHome>> {
+        self.registration()?
+            .workspaces
+            .get(id)
+            .cloned()
             .ok_or_else(|| anyhow!("no such workspace: {id}"))
     }
 
     /// Where a workspace lives on disk.
     pub fn root(&self, workspace_id: &str) -> Result<PathBuf> {
-        self.read_workspace(workspace_id, |home| home.root.clone())
+        Ok(self.workspace(workspace_id)?.root.clone())
     }
 
     fn project_key(&self, workspace_id: &str) -> Result<String> {
-        self.read_workspace(workspace_id, |home| home.project_key.clone())
+        Ok(self.workspace(workspace_id)?.project_key.clone())
     }
 
     fn claims_project_key(&self, workspace_id: &str, project_key: &str) -> Result<bool> {
-        let homes = self.homes.read().map_err(|_| anyhow!("the workspace registry is poisoned"))?;
-        Ok(homes.workspaces.get(workspace_id).is_some_and(|home| home.claims(project_key)))
+        Ok(self
+            .registration()?
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|home| home.claims(project_key)))
     }
 
     fn home_dir(&self, workspace_id: &str) -> Result<PathBuf> {
@@ -848,26 +1250,25 @@ impl WorkspaceHomes {
     }
 
     /// Every selected physical session directory and its active project owners.
-    fn session_dirs_for(
-        &self,
-        workspace: Option<&str>,
-    ) -> Vec<(ProjectOwners, PathBuf)> {
-        let Ok(homes) = self.homes.read() else {
+    fn session_dirs_for(&self, workspace: Option<&str>) -> Vec<(ProjectOwners, PathBuf)> {
+        self.session_dirs_for_scopes(workspace.as_ref().map(std::slice::from_ref))
+    }
+
+    fn session_dirs_for_scopes(&self, scopes: Option<&[&str]>) -> Vec<(ProjectOwners, PathBuf)> {
+        let Ok(homes) = self.registration() else {
             return Vec::new();
         };
-        let scoped_root = match workspace {
-            Some(id) => match homes.workspaces.get(id) {
-                Some(home) => Some(home.root.as_path()),
-                None => return Vec::new(),
-            },
-            None => None,
-        };
+        let roots = scopes.map(|ids| {
+            ids.iter()
+                .filter_map(|id| homes.workspaces.get(*id).map(|home| home.root.as_path()))
+                .collect::<HashSet<_>>()
+        });
         // Group projects in one pass. Reconciliation costs one registry walk
         // even when every project has a separate physical home.
         let mut projects_by_root: BTreeMap<&Path, Vec<_>> = BTreeMap::new();
         for (id, home) in &homes.workspaces {
             let root = home.root.as_path();
-            if scoped_root.is_none_or(|scope| root == scope) {
+            if roots.as_ref().is_none_or(|roots| roots.contains(&root)) {
                 projects_by_root
                     .entry(root)
                     .or_default()
@@ -894,19 +1295,26 @@ impl WorkspaceHomes {
     fn with_home(
         &self,
         workspace_id: &str,
+        home_dir: &Path,
         edit: impl FnOnce(&mut Home) -> Result<()>,
     ) -> Result<()> {
-        let mut homes = self.homes.write().map_err(|_| anyhow!("the workspace registry is poisoned"))?;
+        let mut homes = self.registration_mut()?;
         let Homes { workspaces, roots } = &mut *homes;
-        let workspace = workspaces.get(workspace_id)
+        let workspace = workspaces
+            .get(workspace_id)
             .ok_or_else(|| anyhow!("no such workspace: {workspace_id}"))?;
-        let home = roots.get_mut(&workspace.root)
+        anyhow::ensure!(
+            workspace.root.join(HOME_DIR_NAME) == home_dir,
+            "workspace registration changed; retry"
+        );
+        let home = roots
+            .get_mut(&workspace.root)
             .ok_or_else(|| anyhow!("workspace {workspace_id} has no session home"))?;
         edit(home)
     }
 
     fn claim_compatibility(&self, workspace_id: &str, home_dir: &Path) -> Result<()> {
-        self.with_home(workspace_id, |home| {
+        self.with_home(workspace_id, home_dir, |home| {
             if home.compatibility.is_some() {
                 return Ok(());
             }
@@ -941,7 +1349,11 @@ impl WorkspaceHomes {
     /// starts working the moment the other build quits — no restart, no
     /// stale-lock cleanup, since the kernel drops it even on a crash.
     fn claim(&self, workspace_id: &str, session_id: &str, session_dir: &Path) -> Result<()> {
-        self.with_home(workspace_id, |home| {
+        let home_dir = session_dir
+            .parent()
+            .and_then(Path::parent)
+            .context("session directory has no home")?;
+        self.with_home(workspace_id, home_dir, |home| {
             if home.writers.contains_key(session_id) {
                 return Ok(());
             }
@@ -972,10 +1384,14 @@ impl WorkspaceHomes {
     }
 
     fn release(&self, workspace_id: &str, session_id: &str) -> Result<()> {
-        self.with_home(workspace_id, |home| {
+        self.release_in(&self.workspace(workspace_id)?.root, session_id)
+    }
+
+    fn release_in(&self, root: &Path, session_id: &str) -> Result<()> {
+        if let Some(home) = self.registration_mut()?.roots.get_mut(root) {
             home.writers.remove(session_id);
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }
 
@@ -991,24 +1407,51 @@ fn prune_home(homes: &mut Homes, root: &Path) {
 
 type SummaryOrder = (i64, String, String);
 type CatalogObservation = (HomeLooked, u64, Option<u64>);
-type MetadataReads = crate::blocking::InFlightReads<(u64, Option<String>), Arc<Vec<HomeLooked>>>;
-
+type CatalogRows = ObjectRows<CatalogSessionRef, SummaryOrder, Arc<SessionMeta>>;
+type CatalogError = (Vec<String>, String);
 // One rebuildable metadata table. Scope/order indexes contain references only;
 // execution recovery still uses a fresh durable read, independently of this view.
-#[derive(Default)]
 struct PageCatalog {
     generation: u64,
     observation_revision: u64,
     reconciled: Option<(u64, std::time::Instant)>,
     files: BTreeMap<PathBuf, ObservedFile>,
     pending: HashSet<CatalogSessionRef>,
-    errors: HashMap<PathBuf, (Vec<String>, String)>,
+    errors: ObjectView<PathBuf, PathBuf, CatalogError>,
     /// One per physical `sessions/` directory, keyed by that directory.
     homes: HashMap<PathBuf, HomeSweep>,
-    /// Serialize observations of one physical directory, including aliases.
-    /// Weak entries retain no idle project locks.
-    home_sweeps: HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>,
-    objects: ObjectRows<CatalogSessionRef, SummaryOrder, Arc<SessionMeta>>,
+    /// Coalesce whole-catalog sweeps and observations of the same physical home.
+    sweep_locks: HashMap<Option<PathBuf>, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    objects: ObjectView<CatalogSessionRef, SummaryOrder, Arc<SessionMeta>>,
+}
+
+fn metadata_page(
+    rows: &CatalogRows,
+    scope: &SessionPageScope,
+    before: Option<SummaryOrder>,
+    limit: usize,
+) -> (Vec<Arc<SessionMeta>>, Option<String>) {
+    let visible = rows
+        .window(before)
+        .filter(|meta| scope.includes(&meta.workspace_id, meta.archived))
+        .cloned();
+    scope.page(visible, limit, None, |meta| meta.catalog_position())
+}
+
+impl PageCatalog {
+    fn new(source: &crate::dataplane::sync::Projection) -> Self {
+        Self {
+            generation: 0,
+            observation_revision: 0,
+            reconciled: None,
+            files: BTreeMap::new(),
+            pending: HashSet::new(),
+            errors: source.object_rows("session-catalog-errors"),
+            homes: HashMap::new(),
+            sweep_locks: HashMap::new(),
+            objects: source.object_rows("session-catalog"),
+        }
+    }
 }
 
 /// Directory catalogs are swept, not walked: each pass looks only at paths
@@ -1034,6 +1477,10 @@ const SCOPE_REUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
 type ProjectOwners = Vec<(String, Arc<WorkspaceHome>)>;
 
+fn observation_current(stamp: Option<(u64, std::time::Instant)>, revision: u64) -> bool {
+    stamp.is_some_and(|(observed, due)| observed == revision && std::time::Instant::now() < due)
+}
+
 /// What the last look at one `sessions/` directory and its `tombstones/`
 /// sibling found.
 #[derive(Clone, Default)]
@@ -1046,7 +1493,10 @@ struct HomeSeen {
 
 impl HomeSeen {
     fn error(&self) -> Option<&str> {
-        self.tombstones.error.as_deref().or(self.listing.error.as_deref())
+        self.tombstones
+            .error
+            .as_deref()
+            .or(self.listing.error.as_deref())
     }
 }
 
@@ -1075,7 +1525,14 @@ struct HomePlan {
 
 impl HomePlan {
     fn fresh(sessions: PathBuf, projects: ProjectOwners) -> Self {
-        Self { sessions, projects, prior: None, list: true, tombstones: true, entries: BTreeMap::new() }
+        Self {
+            sessions,
+            projects,
+            prior: None,
+            list: true,
+            tombstones: true,
+            entries: BTreeMap::new(),
+        }
     }
 }
 
@@ -1105,15 +1562,20 @@ struct HomeLooked {
 }
 
 impl HomeLooked {
-    fn metadata(&self) -> impl Iterator<Item = &SessionMeta> {
-        self.looked.iter().filter_map(|(_, look)| match look {
-            Look::Changed(file) => file.meta.as_deref(),
-            _ => None,
+    /// Rows produced by one durable scan, in physical observation order.
+    fn metadata(scans: &[Self]) -> impl Iterator<Item = &SessionMeta> {
+        scans.iter().flat_map(|home| {
+            home.looked.iter().filter_map(|(_, look)| match look {
+                Look::Changed(file) => file.meta.as_deref(),
+                _ => None,
+            })
         })
     }
 
     fn failures(&self) -> impl Iterator<Item = &str> {
-        self.seen.error().into_iter()
+        self.seen
+            .error()
+            .into_iter()
             .chain(self.looked.iter().filter_map(|(_, look)| match look {
                 Look::Unavailable(_, reason) => Some(reason.as_str()),
                 _ => None,
@@ -1161,7 +1623,10 @@ impl SweepCounts {
             lock_wait_ms = lock_wait.as_millis() as u64,
             yield_wait_ms = self.yield_wait.as_millis() as u64,
             max_yield_ms = self.max_yield.as_millis() as u64,
-            inline_ms = elapsed.saturating_sub(self.yield_wait).saturating_sub(lock_wait).as_millis() as u64,
+            inline_ms = elapsed
+                .saturating_sub(self.yield_wait)
+                .saturating_sub(lock_wait)
+                .as_millis() as u64,
             "session metadata observation exceeded one second"
         );
         workload.report(elapsed, self.yield_wait);
@@ -1176,8 +1641,12 @@ struct DirectorySeen {
 
 impl DirectorySeen {
     async fn observe(
-        &mut self, dir: &Path, fresh: bool, session_list: bool,
-        budget: &mut crate::blocking::WorkBudget, counts: &mut SweepCounts,
+        &mut self,
+        dir: &Path,
+        fresh: bool,
+        session_list: bool,
+        budget: &mut crate::blocking::WorkBudget,
+        counts: &mut SweepCounts,
     ) -> Option<(std::collections::BTreeSet<OsString>, bool)> {
         counts.stats += 1;
         let stamp = MetadataStamp::read(dir);
@@ -1187,36 +1656,47 @@ impl DirectorySeen {
         }
         counts.listings += 1;
         let directory = {
-            let _work = session_list.then(|| crate::diagnostics::work::FileScope::new(
-                crate::diagnostics::work::FileWork::CatalogDirectory,
-            ));
+            let _work = session_list.then(|| {
+                crate::diagnostics::work::FileScope::new(
+                    crate::diagnostics::work::FileWork::CatalogDirectory,
+                )
+            });
             fs::read_dir(dir)
         };
         let mut names = std::collections::BTreeSet::new();
         let mut error = None;
         match directory {
-            Ok(directory) => for entry in directory {
-                counts.checkpoint(budget).await;
-                match entry {
-                    Ok(entry) => {
-                        counts.entries += usize::from(session_list);
-                        names.insert(entry.file_name());
+            Ok(directory) => {
+                for entry in directory {
+                    counts.checkpoint(budget).await;
+                    match entry {
+                        Ok(entry) => {
+                            counts.entries += usize::from(session_list);
+                            names.insert(entry.file_name());
+                        }
+                        Err(problem) => error = Some(format!("reading directory entry: {problem}")),
                     }
-                    Err(problem) => error = Some(format!("reading directory entry: {problem}")),
                 }
-            },
+            }
             Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => {}
             Err(problem) => error = Some(format!("reading directory: {problem}")),
         }
         if error.is_none() {
             self.stamp = stamp;
         }
-        self.error = error.map(|problem| if session_list { problem } else { format!("session tombstones: {problem}") });
+        self.error = error.map(|problem| {
+            if session_list {
+                problem
+            } else {
+                format!("session tombstones: {problem}")
+            }
+        });
         Some((names, changed))
     }
 }
 
 type MetadataStamp = crate::fs_stamp::Stamp;
+pub(super) type ChatVersion = (PathBuf, Option<MetadataStamp>, Option<MetadataStamp>);
 #[derive(Clone)]
 struct CatalogFile {
     stamp: Option<MetadataStamp>,
@@ -1238,8 +1718,12 @@ impl PageCatalog {
         }
     }
 
-    fn home_files<'a>(&'a self, sessions: &'a Path) -> impl Iterator<Item = (&'a PathBuf, &'a OsStr, &'a ObservedFile)> + 'a {
-        self.files.range(sessions.to_owned()..)
+    fn home_files<'a>(
+        &'a self,
+        sessions: &'a Path,
+    ) -> impl Iterator<Item = (&'a PathBuf, &'a OsStr, &'a ObservedFile)> + 'a {
+        self.files
+            .range(sessions.to_owned()..)
             .take_while(move |(path, _)| path.starts_with(sessions))
             .filter_map(move |(path, file)| {
                 let dir = path.parent().filter(|dir| dir.parent() == Some(sessions))?;
@@ -1250,14 +1734,18 @@ impl PageCatalog {
     /// This daemon just wrote `meta.json` at `path`: the index already holds
     /// it, so a sweep need not discover it, but it stays hot for a while.
     fn wrote(&mut self, path: &Path) {
+        use crate::fs_stamp::Watch;
         let now = std::time::Instant::now();
-        let watch = self.files.entry(path.to_path_buf()).or_default().watch
-            .get_or_insert_with(|| crate::fs_stamp::Watch::now(now));
-        watch.wrote(now, CATALOG_CADENCE);
+        let watch = Watch::written(now, CATALOG_CADENCE);
         let due = watch.next_due();
-        if let Some(home) = path.parent().and_then(Path::parent).and_then(|sessions| self.homes.get_mut(sessions)) {
+        self.files.entry(path.to_path_buf()).or_default().watch = Some(watch);
+        if let Some(home) = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|sessions| self.homes.get_mut(sessions))
+        {
             home.metadata_due = Some(home.metadata_due.map_or(due, |known| known.min(due)));
-            home.listing.wrote(now, HOME_CADENCE);
+            home.listing = Watch::written(now, HOME_CADENCE);
         }
     }
 
@@ -1282,10 +1770,8 @@ impl PageCatalog {
             tombstones_looked,
             looked,
         } = home;
-        let fresh = self
-            .homes
-            .get(&sessions)
-            .is_none_or(|known| known.seen.owners != seen.owners);
+        let prior = self.homes.get(&sessions);
+        let fresh = prior.is_none_or(|known| known.seen.owners != seen.owners);
         let listing_error = seen.error().map(str::to_owned);
         let scopes: Vec<_> = seen.owners.iter().map(|(id, _)| id.clone()).collect();
         if fresh && listing_error.is_some() {
@@ -1293,17 +1779,21 @@ impl PageCatalog {
             // view. Keep the next sweep eligible for fresh reconciliation.
             seen.owners.clear();
         }
-        let known = self.homes.contains_key(&sessions);
+        let known = prior.is_some();
         let cold = self.reconciled.is_none() && !known && listing_error.is_none();
         let entry = self.homes.entry(sessions.clone()).or_insert_with(|| {
             let tombstones = sessions.with_file_name(TOMBSTONES_DIR);
             let watch = |path: &Path, stamp| {
-                if cold { Watch::first(path, stamp, now, HOME_CADENCE) } else { Watch::now(now) }
+                if cold {
+                    Watch::first(path, stamp, now, HOME_CADENCE, false)
+                } else {
+                    Watch::now(now)
+                }
             };
             HomeSweep {
                 observation_revision,
-                listing: watch(&sessions, seen.listing.stamp.as_ref()),
-                tombstones: watch(&tombstones, seen.tombstones.stamp.as_ref()),
+                listing: watch(&sessions, seen.listing.stamp),
+                tombstones: watch(&tombstones, seen.tombstones.stamp),
                 metadata_due: None,
                 seen: HomeSeen::default(),
                 validated: None,
@@ -1318,9 +1808,12 @@ impl PageCatalog {
             || entry.seen.tombstones.stamp != seen.tombstones.stamp
             || entry.seen.deleted != seen.deleted;
         if listed && !cold {
-            entry
-                .listing
-                .looked(seen.listing.stamp.as_ref(), listing_changed, now, HOME_CADENCE);
+            entry.listing.looked(
+                seen.listing.stamp.as_ref(),
+                listing_changed,
+                now,
+                HOME_CADENCE,
+            );
         }
         if tombstones_looked && !cold {
             entry.tombstones.looked(
@@ -1333,20 +1826,17 @@ impl PageCatalog {
         entry.seen = seen;
         entry.observation_revision = observation_revision;
         if let Some(revision) = scoped_revision {
-            entry.validated = Some((revision, now));
+            entry.validated = Some((revision, now + SCOPE_REUSE));
         }
-        match listing_error {
-            Some(error) => {
-                self.errors.insert(sessions.clone(), (scopes.clone(), error));
-            }
-            None => {
-                self.errors.remove(&sessions);
-            }
-        }
+        self.set_error(
+            &sessions,
+            listing_error.map(|error| (scopes.clone(), error)),
+        );
         for (path, look) in looked {
             if self
                 .files
-                .get(&path).and_then(|observed| observed.file.as_ref())
+                .get(&path)
+                .and_then(|observed| observed.file.as_ref())
                 .is_some_and(|file| file.changed > write_revision)
             {
                 continue;
@@ -1355,11 +1845,11 @@ impl PageCatalog {
                 Look::Same(stamp) => (Some(stamp), false),
                 Look::Changed(file) => {
                     let stamp = file.stamp;
-                    self.install_confirmed(path.clone(), file);
+                    self.install_confirmed(path.clone(), file, &[]);
                     (stamp, true)
                 }
                 Look::Unavailable(stamp, error) => {
-                    self.errors.insert(path.clone(), (scopes.clone(), error));
+                    self.set_error(&path, Some((scopes.clone(), error)));
                     (stamp, true)
                 }
                 Look::Missing => (None, self.unindex(&path, None)),
@@ -1372,42 +1862,57 @@ impl PageCatalog {
             let observed = self.files.entry(path.clone()).or_default();
             match &mut observed.watch {
                 Some(watch) => watch.looked(stamp.as_ref(), changed, now, CATALOG_CADENCE),
-                new => *new = Some(Watch::first(&path, stamp.as_ref(), now, CATALOG_CADENCE)),
+                new => *new = Some(Watch::first(&path, stamp, now, CATALOG_CADENCE, false)),
             }
         }
         let deleted = &self.homes[&sessions].seen.deleted;
-        let due = self.home_files(&sessions)
+        let due = self
+            .home_files(&sessions)
             .filter(|(_, name, _)| !deleted.contains(name.to_string_lossy().as_ref()))
             .map(|(_, _, file)| file.watch.as_ref().map_or(now, Watch::next_due))
             .min();
-        self.homes.get_mut(&sessions).expect("observed home").metadata_due = due;
+        self.homes
+            .get_mut(&sessions)
+            .expect("observed home")
+            .metadata_due = due;
     }
 
     /// A `sessions/` directory no project uses any more.
     fn forget_home(&mut self, sessions: &Path) {
         self.homes.remove(sessions);
-        let paths: Vec<_> = self.home_files(sessions).map(|(path, _, _)| path.clone()).collect();
+        let paths: Vec<_> = self
+            .home_files(sessions)
+            .map(|(path, _, _)| path.clone())
+            .collect();
         for path in paths {
             self.drop_path(&path);
         }
-        self.errors.retain(|path, _| !path.starts_with(sessions));
+        self.set_error(sessions, None);
     }
 
     /// Removes the old indexes before replacing or forgetting a file.
     fn unindex(&mut self, path: &Path, replacement: Option<&SessionMeta>) -> bool {
-        self.errors.remove(path);
-        let Some(file) = self.files.get_mut(path).and_then(|observed| observed.file.take()) else {
+        self.set_error(path, None);
+        let Some(file) = self
+            .files
+            .get_mut(path)
+            .and_then(|observed| observed.file.take())
+        else {
             return false;
         };
         let Some(old) = file.meta else {
             return true;
         };
         let key = old.catalog_ref();
-        if self.objects.get(&key).is_some_and(|current| Arc::ptr_eq(&old, current)) {
+        if self
+            .objects
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(&old, &current))
+            && replacement
+                .is_none_or(|next| next.id != old.id || next.workspace_id != old.workspace_id)
+        {
             self.pending.remove(&key);
-            if replacement.is_none_or(|next| next.id != old.id || next.workspace_id != old.workspace_id) {
-                self.objects.remove(key);
-            }
+            self.objects.remove(key);
         }
         true
     }
@@ -1417,87 +1922,115 @@ impl PageCatalog {
         self.files.remove(path);
     }
 
-    fn install_confirmed(&mut self, path: PathBuf, mut file: CatalogFile) {
-        if let Some(old) = self.files.get_mut(&path).and_then(|file| file.file.as_mut()) {
-            if file.meta == old.meta {
-                self.errors.remove(&path);
-                file.meta = old.meta.clone();
-                *old = file;
-                return;
+    fn install_confirmed(
+        &mut self,
+        path: PathBuf,
+        mut file: CatalogFile,
+        sources: &[&crate::dataplane::sync::Projection],
+    ) -> Option<&Arc<SessionMeta>> {
+        let previous = self.files.get(&path).and_then(|file| file.file.as_ref());
+        if let Some(previous) = previous.filter(|previous| previous.meta == file.meta) {
+            file.meta = previous.meta.clone();
+            self.set_error(&path, None);
+        } else {
+            self.unindex(&path, file.meta.as_deref());
+            if let Some(meta) = &file.meta {
+                let key = meta.catalog_ref();
+                self.pending.remove(&key);
+                if meta.has_pending_interaction() {
+                    self.pending.insert(key.clone());
+                }
+                self.objects
+                    .put_in_commit(key, meta.catalog_order(), meta.clone(), sources);
             }
         }
-        self.unindex(&path, file.meta.as_deref());
-        if let Some(meta) = &file.meta {
-            let order = (meta.updated_at_ms, meta.id.clone(), meta.workspace_id.clone());
-            let key = meta.catalog_ref();
-            self.pending.remove(&key);
-            if meta.has_pending_interaction() {
-                self.pending.insert(key.clone());
-            }
-            self.objects.put(key, order, meta.clone());
-        }
-        self.files.entry(path).or_default().file = Some(file);
+        self.files
+            .entry(path)
+            .or_default()
+            .file
+            .insert(file)
+            .meta
+            .as_ref()
     }
-    fn metadata_rows<'a>(
-        &'a self,
-        workspace: Option<&'a str>,
-        include_archived: bool,
-        before: Option<SummaryOrder>,
-    ) -> impl Iterator<Item = &'a Arc<SessionMeta>> {
-        self.objects.window(before).filter(move |meta| {
-            workspace.is_none_or(|id| id == meta.workspace_id) && (include_archived || !meta.archived)
-        })
+    fn has_error(&self, path: &Path) -> bool {
+        self.errors.read(|rows| rows.get(path).is_some())
+    }
+
+    fn set_error(&self, path: &Path, next: Option<CatalogError>) {
+        if self.errors.read(|rows| rows.get(path) == next.as_ref()) {
+            return;
+        }
+        if let Some(error) = next {
+            self.errors
+                .put_in_commit(path.to_owned(), path.to_owned(), error, &[]);
+        } else {
+            self.errors.remove(path.to_owned());
+        }
     }
 
     fn scope_errors(&self) -> Vec<CatalogScopeError> {
-        let mut errors: Vec<_> = self.errors.values().flat_map(|(scopes, reason)| {
-            let message: String = reason.chars().take(1000).collect();
-            scopes.iter().cloned().map(Some).chain(scopes.is_empty().then_some(None))
-                .map(move |workspace_id| CatalogScopeError { workspace_id, message: message.clone() })
-        }).collect();
+        let mut errors: Vec<_> = self.errors.read(|rows| {
+            rows.ordered()
+                .flat_map(|(scopes, reason)| {
+                    let message: String = reason.chars().take(1000).collect();
+                    scopes
+                        .iter()
+                        .cloned()
+                        .map(Some)
+                        .chain(scopes.is_empty().then_some(None))
+                        .map(move |workspace_id| CatalogScopeError {
+                            workspace_id,
+                            message: message.clone(),
+                        })
+                })
+                .collect()
+        });
         errors.sort_by(|a, b| (&a.workspace_id, &a.message).cmp(&(&b.workspace_id, &b.message)));
         errors.dedup();
         errors
     }
 
     fn check_scope(&self, workspace: Option<&str>) -> Result<()> {
-        if let Some((_, reason)) = self.errors.values()
-            .find(|(scopes, _)| workspace.is_none_or(|id| scopes.iter().any(|s| s == id)))
-        {
-            anyhow::bail!("{reason}");
-        }
-        Ok(())
+        self.errors.read(|rows| {
+            if let Some((_, reason)) = rows
+                .ordered()
+                .find(|(scopes, _)| workspace.is_none_or(|id| scopes.iter().any(|s| s == id)))
+            {
+                anyhow::bail!("{reason}");
+            }
+            Ok(())
+        })
     }
 }
 
-pub(super) type DirectoryCut = (ObjectWindow<Arc<SessionMeta>>, Vec<Arc<SessionMeta>>, Vec<CatalogScopeError>);
+pub(super) type DirectoryCut = (
+    ObjectWindow<Arc<SessionMeta>>,
+    HashSet<String>,
+    Option<String>,
+    Vec<CatalogScopeError>,
+);
 
 #[derive(Clone)]
 pub struct Store {
     homes: WorkspaceHomes,
-    coordination: super::coordination::Cache,
-    catalog_reads: Arc<MetadataReads>,
-    /// Coalesce global sweeps and the initial catalog load. Scoped reads
-    /// synchronize only with scans of the same physical sessions directory.
-    sweep: Arc<tokio::sync::Mutex<()>>,
     page_catalog: Arc<std::sync::Mutex<PageCatalog>>,
     pub(super) summary_source: crate::dataplane::sync::Projection,
 }
 
 impl Store {
     pub fn new(homes: WorkspaceHomes) -> Self {
+        let summary_source = crate::dataplane::sync::Projection::default();
         Store {
             homes,
-            coordination: Default::default(),
-            catalog_reads: Default::default(),
-            sweep: Default::default(),
-            page_catalog: Default::default(),
-            summary_source: Default::default(),
+            page_catalog: Arc::new(std::sync::Mutex::new(PageCatalog::new(&summary_source))),
+            summary_source,
         }
     }
 
     fn catalog(&self) -> Result<std::sync::MutexGuard<'_, PageCatalog>> {
-        self.page_catalog.lock().map_err(|_| anyhow!("page catalog poisoned"))
+        self.page_catalog
+            .lock()
+            .map_err(|_| anyhow!("page catalog poisoned"))
     }
 
     pub(super) fn published_summary(
@@ -1508,20 +2041,15 @@ impl Store {
         pending: Option<&[PermissionRequest]>,
     ) -> SessionSummary {
         let mut summary = meta.summary_with_activity(status, activity);
-        summary.coordination = self.coordination(&meta.workspace_id, &meta.id);
+        summary.coordination = self
+            .homes
+            .home_dir(&meta.workspace_id)
+            .ok()
+            .and_then(|home| super::coordination::read(&self.summary_source, &home, &meta.id));
         if let Some(pending) = pending {
             summary.interaction_summary = Some(interaction_summary(pending));
         }
         summary
-    }
-
-    pub(super) fn coordination(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-    ) -> Option<genehub_proto::SessionCoordinationSummary> {
-        self.coordination
-            .read(&self.homes.home_dir(workspace_id).ok()?, session_id)
     }
 
     pub fn session_dir(&self, workspace_id: &str, session_id: &str) -> Result<PathBuf> {
@@ -1555,10 +2083,8 @@ impl Store {
     }
 
     fn check_creation_intent(path: &Path, expected: &Value) -> Result<bool> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
+        let Some(bytes) = crate::config::ignore_not_found(fs::read(path))? else {
+            return Ok(false);
         };
         let found: Value = serde_json::from_slice(&bytes)?;
         anyhow::ensure!(
@@ -1616,7 +2142,7 @@ impl Store {
         }
         self.prepare_write(workspace_id, &sid, &dir)?;
         if !Self::check_creation_intent(&intent, &expected)? {
-            crate::config::save_private(&intent, &serde_json::to_vec(&expected)?)?;
+            crate::config::save_private_confirmed(&intent, &serde_json::to_vec(&expected)?)?;
         }
         let meta = self.read_committed_creation(workspace_id, &sid, &dir)?;
         Ok((sid, meta))
@@ -1635,19 +2161,25 @@ impl Store {
     }
 
     fn raw_session_dir(&self, workspace_id: &str, session_id: &str) -> Result<PathBuf> {
-        Ok(self.homes.sessions_dir(workspace_id)?.join(session_id))
+        Ok(self
+            .homes
+            .sessions_dir(workspace_id)?
+            .join(session_file_name(session_id)?))
     }
 
     fn tombstone_path(&self, workspace_id: &str, session_id: &str) -> Result<PathBuf> {
+        let id = session_file_name(session_id)?;
         Ok(self
             .homes
             .home_dir(workspace_id)?
             .join(TOMBSTONES_DIR)
-            .join(format!("{session_id}.json")))
+            .join(format!("{id}.json")))
     }
 
     fn is_deleted(&self, workspace_id: &str, session_id: &str) -> Result<bool> {
-        self.tombstone_path(workspace_id, session_id)?.try_exists().map_err(Into::into)
+        self.tombstone_path(workspace_id, session_id)?
+            .try_exists()
+            .map_err(Into::into)
     }
 
     fn ensure_not_deleted(&self, workspace_id: &str, session_id: &str) -> Result<()> {
@@ -1702,22 +2234,54 @@ impl Store {
             .join(format!("r-{ord:03}")))
     }
 
-    fn trunk_index_path(&self, workspace_id: &str, session_id: &str, ord: u32) -> Result<PathBuf> {
-        Ok(self
-            .round_dir(workspace_id, session_id, ord)?
-            .join("index.jsonl"))
+    /// Missing legacy log rows can still leave committed trunk files behind.
+    pub(super) fn unused_round_ordinal(
+        &self,
+        owner: &CatalogSessionRef,
+        mut ord: u32,
+    ) -> Result<u32> {
+        while self
+            .round_dir(&owner.workspace_id, &owner.id, ord)?
+            .try_exists()?
+        {
+            ord = ord.checked_add(1).context("session round limit reached")?;
+        }
+        Ok(ord)
     }
 
-    fn trunk_path(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        ord: u32,
-        trunk: u32,
-    ) -> Result<PathBuf> {
-        Ok(self
-            .round_dir(workspace_id, session_id, ord)?
-            .join(format!("t-{trunk:04}.jsonl")))
+    fn trunk_index_entry(path: &Path, trunk: u32) -> Result<Option<TrunkIndexEntry>> {
+        let mut entry = None;
+        for row in read_history_rows::<LegacyTrunkSummary>(path, HistoryRead::Legacy)?
+            .into_iter()
+            .flatten()
+        {
+            let (
+                line,
+                LegacyTrunkSummary {
+                    summary,
+                    mut fields,
+                },
+            ) = row?;
+            if summary.index != trunk {
+                continue;
+            }
+            let body_sha256 = match fields.remove("bodySha256") {
+                None => None,
+                Some(Value::String(digest))
+                    if digest.len() == 64
+                        && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                {
+                    Some(digest)
+                }
+                Some(_) => anyhow::bail!("invalid bodySha256 in {}", path.display()),
+            };
+            entry = Some(TrunkIndexEntry {
+                summary,
+                body_sha256,
+                line,
+            });
+        }
+        Ok(entry)
     }
 
     fn blob_dir(&self, workspace_id: &str, session_id: &str) -> Result<PathBuf> {
@@ -1817,61 +2381,112 @@ impl Store {
     /// says what wrote it" cannot be forgotten at one of the dozen places a
     /// session is touched.
     pub fn save_meta(&self, meta: &SessionMeta) -> Result<()> {
-        self.save_meta_checked(meta, || Ok(()))
+        self.commit_metadata(meta.clone(), None, None, |_| {})
     }
 
-    fn save_meta_checked(&self, meta: &SessionMeta, validate: impl FnOnce() -> Result<()>) -> Result<()> {
+    /// Commit metadata to the catalog and its live-session projection together.
+    pub(super) fn save_live_meta_confirmed(
+        &self,
+        meta: SessionMeta,
+        source: &Projection,
+        install_live: impl FnOnce(Arc<SessionMeta>),
+    ) -> Result<()> {
+        self.commit_metadata(meta, None, Some(source), install_live)
+    }
+
+    fn commit_metadata(
+        &self,
+        mut candidate: SessionMeta,
+        expected: Option<&SessionMeta>,
+        additional_source: Option<&Projection>,
+        install_additional: impl FnOnce(Arc<SessionMeta>),
+    ) -> Result<()> {
+        candidate.format = SESSION_FORMAT;
+        let meta = &candidate;
+        let workspace = self.homes.workspace(&meta.workspace_id)?;
         let path = self.writable_session_file(&meta.workspace_id, &meta.id, "meta.json")?;
-        let mut stamped = meta.clone();
-        stamped.format = SESSION_FORMAT;
-        let key = self.homes.project_key(&meta.workspace_id)?;
-        let mut value = serde_json::to_value(&stamped)?;
-        value["projectKey"] = Value::String(key.clone());
+        let mut value = serde_json::to_value(meta)?;
+        value["projectKey"] = Value::String(workspace.project_key.clone());
         let body = serde_json::to_vec_pretty(&value)?;
-        let owner = self.homes.session_dirs_for(Some(&meta.workspace_id)).into_iter()
-            .find(|(_, dir)| path.parent().and_then(Path::parent) == Some(dir.as_path()))
-            .and_then(|(projects, _)| Self::metadata_owner(&projects, &key).map(str::to_owned));
         let mut cache = self.catalog()?;
         self.ensure_not_deleted(&meta.workspace_id, &meta.id)?;
-        self.summary_source.commit_confirmed(
+        // Hold registration through publication of the installed record.
+        let mut registration = None;
+        let summary = &self.summary_source;
+        let sources = [summary, additional_source.unwrap_or(summary)];
+        let sources = &sources[..1 + usize::from(additional_source.is_some())];
+        Projection::commit_confirmed_many(
+            sources,
             || {
-                validate()?;
-                if meta.history_only {
+                if let Some(expected) = expected {
+                    anyhow::ensure!(
+                        self.load_meta(&candidate.workspace_id, &candidate.id)? == *expected,
+                        "session metadata changed during title repair"
+                    );
+                }
+                let registered = registration.insert(
+                    self.homes
+                        .confirm_workspace(&candidate.workspace_id, &workspace)?,
+                );
+                let owner = Self::metadata_owner(
+                    registered
+                        .workspaces
+                        .iter()
+                        .filter(|(_, home)| home.root == workspace.root),
+                    &workspace.project_key,
+                )
+                .expect("current workspace claims its project key")
+                .to_owned();
+                if candidate.history_only {
                     self.preserve_legacy_meta(&path)?;
                 }
-                crate::config::save_private(&path, &body)
+                crate::config::save_private_confirmed(&path, &body)?;
+                Ok((Arc::new(candidate), owner))
             },
-            |_| {
-                if let Some(owner) = owner {
-                    stamped.workspace_id = owner;
-                    stamped.clear_retired_execution();
-                    cache.install_confirmed(path.clone(), CatalogFile {
-                        stamp: MetadataStamp::read(&path), meta: Some(Arc::new(stamped)),
-                        changed: self.summary_source.revision() + 1,
-                    });
-                    cache.wrote(&path);
-                } else {
-                    cache.invalidate_reconciliation();
+            |confirmed| {
+                let (confirmed, owner) = confirmed;
+                let shared = owner == confirmed.workspace_id && !confirmed.history_only;
+                let mut projected = confirmed.clone();
+                if !shared {
+                    // Catalog aliases and read-only history have their own presentation fields.
+                    let metadata = Arc::make_mut(&mut projected);
+                    metadata.workspace_id = owner;
+                    metadata.clear_retired_execution();
                 }
+                let indexed = cache.install_confirmed(
+                    path.clone(),
+                    CatalogFile {
+                        stamp: MetadataStamp::read(&path),
+                        meta: Some(projected),
+                        changed: self.summary_source.revision() + 1,
+                    },
+                    sources,
+                );
+                let confirmed = indexed.filter(|_| shared).cloned().unwrap_or(confirmed);
+                cache.wrote(&path);
+                install_additional(confirmed);
             },
         )
     }
 
     fn preserve_legacy_meta(&self, path: &Path) -> Result<()> {
-        let raw = match fs::read(path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+        let Some(raw) = crate::config::ignore_not_found(fs::read(path))? else {
+            return Ok(());
         };
         if serde_json::from_slice::<MetaHeader>(&raw)?.legacy_execution() {
-            let name = format!("meta.legacy-workflow-{}.json", uuid::Uuid::new_v4().simple());
+            let name = format!(
+                "meta.legacy-workflow-{}.json",
+                uuid::Uuid::new_v4().simple()
+            );
             crate::config::save_private(&path.with_file_name(name), &raw)?;
         }
         Ok(())
     }
 
     pub fn load_meta(&self, workspace_id: &str, session_id: &str) -> Result<SessionMeta> {
-        let path = self.session_dir(workspace_id, session_id)?.join("meta.json");
+        let path = self
+            .session_dir(workspace_id, session_id)?
+            .join("meta.json");
         self.read_metadata(&path, session_id, |_| Some(workspace_id))?
             .ok_or_else(|| anyhow!("no metadata owner for session {session_id}"))
     }
@@ -1884,7 +2499,8 @@ impl Store {
         session_id: &str,
         owner: impl FnOnce(&str) -> Option<&'a str>,
     ) -> Result<Option<SessionMeta>> {
-        let raw = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let raw =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let header: MetaHeader = serde_json::from_str(&raw)
             .with_context(|| format!("reading the header of {}", path.display()))?;
         owner(&header.project_key)
@@ -1900,7 +2516,9 @@ impl Store {
         header: MetaHeader,
     ) -> Result<SessionMeta> {
         if !header.project_key.is_empty()
-            && !self.homes.claims_project_key(workspace_id, &header.project_key)?
+            && !self
+                .homes
+                .claims_project_key(workspace_id, &header.project_key)?
         {
             anyhow::bail!("session {session_id} belongs to another workspace");
         }
@@ -1932,30 +2550,63 @@ impl Store {
         Ok(meta)
     }
 
-    /// Saves a reconstructed fork's one-shot prompt separately from metadata.
-    pub fn save_seed(
+    /// Stage into the unused slot. Only the following metadata commit
+    /// selects the new bytes; a stopped or rejected commit cannot change the seed.
+    pub(super) fn stage_context_seed(
+        &self,
+        next: &mut SessionMeta,
+        mut seed: ContextSeed,
+    ) -> Result<()> {
+        seed.generation = Some(
+            next.context_seed_generation
+                .unwrap_or(0)
+                .checked_add(1)
+                .context("context seed generation exhausted")?,
+        );
+        let path =
+            self.writable_session_file(&next.workspace_id, &next.id, seed_file(seed.generation))?;
+        let saved = self.load_meta(&next.workspace_id, &next.id)?;
+        anyhow::ensure!(
+            saved.context_seed_generation == next.context_seed_generation,
+            "confirmed context seed changed; reload the Session"
+        );
+        Self::write_seed(&path, &seed)?;
+        next.context_seed_generation = seed.generation;
+        Ok(())
+    }
+
+    pub(super) fn save_seed(&self, owner: &CatalogSessionRef, seed: &ContextSeed) -> Result<()> {
+        let path =
+            self.writable_session_file(&owner.workspace_id, &owner.id, seed_file(seed.generation))?;
+        Self::write_seed(&path, seed)
+    }
+
+    fn write_seed(path: &Path, seed: &ContextSeed) -> Result<()> {
+        crate::config::save_private_confirmed(path, &serde_json::to_vec_pretty(seed)?)
+    }
+
+    pub(super) fn context_seed(&self, meta: &SessionMeta) -> Result<Option<ContextSeed>> {
+        let generation = meta.context_seed_generation;
+        let path = self
+            .session_dir(&meta.workspace_id, &meta.id)?
+            .join(seed_file(generation));
+        let seed: Option<ContextSeed> = crate::config::read_optional_json(&path)?;
+        // A reader that captured an older binding cannot use bytes from a slot
+        // already reused by a later binding. Missing stamped seeds fail closed too.
+        anyhow::ensure!(
+            seed.as_ref().and_then(|seed| seed.generation) == generation,
+            "confirmed context seed changed or is missing; reload the Session"
+        );
+        Ok(seed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_seed(
         &self,
         workspace_id: &str,
         session_id: &str,
-        seed: &ContextSeed,
-    ) -> Result<()> {
-        let path = self.writable_session_file(workspace_id, session_id, "seed.json")?;
-        crate::config::save_private(&path, serde_json::to_vec_pretty(seed)?.as_slice())
-    }
-
-    /// Loads the reconstructed context when this session still needs to hand
-    /// it to its target Agent. Ordinary and native-forked sessions have no
-    /// seed file.
-    pub fn load_seed(&self, workspace_id: &str, session_id: &str) -> Result<Option<ContextSeed>> {
-        let path = self.session_dir(workspace_id, session_id)?.join("seed.json");
-        let raw = match fs::read(&path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-        };
-        Ok(Some(
-            serde_json::from_slice(&raw).with_context(|| format!("parsing {}", path.display()))?,
-        ))
+    ) -> Result<Option<ContextSeed>> {
+        self.context_seed(&self.load_meta(workspace_id, session_id)?)
     }
 
     /// Every session of every registered workspace, newest first.
@@ -1967,127 +2618,147 @@ impl Store {
     /// are the user's conversations sitting in the user's own folder, so the
     /// answer to "where did my chats go" has to be visible rather than an empty
     /// list, even though this build cannot show what is inside them.
-    pub async fn list_meta_for(&self, workspace: Option<&str>) -> Result<Vec<SessionMeta>> {
-        // Execution recovery, import de-duplication and deletion checks require
-        // a fresh durable observation, independently of presentation caches.
-        let scan = self.fresh_metadata_scan(workspace).await?;
-        let mut rows: Vec<_> = scan
-            .iter()
-            .flat_map(HomeLooked::metadata)
-            .filter(|meta| workspace.is_none_or(|id| id == meta.workspace_id))
-            .cloned()
-            .collect();
+    pub async fn list_meta_for_recovery(&self) -> Result<Vec<SessionMeta>> {
+        let scan = self.fresh_metadata_scan(None).await?;
+        let mut rows: Vec<_> = HomeLooked::metadata(&scan).cloned().collect();
         rows.sort_by_key(|m| std::cmp::Reverse(m.updated_at_ms));
         Ok(rows)
+    }
+
+    pub(super) async fn imported_source_keys(&self, workspace: &str) -> Result<HashSet<String>> {
+        let scan = self.fresh_metadata_scan(Some(&[workspace])).await?;
+        Ok(HomeLooked::metadata(&scan)
+            .filter(|meta| meta.workspace_id == workspace)
+            .filter_map(|meta| Some(meta.imported.as_ref()?.source_key.clone()))
+            .collect())
     }
 
     pub(crate) async fn session_counts(
         &self,
         workspace: &str,
     ) -> Result<genehub_proto::SessionCounts> {
-        self.check_catalog_scope(Some(workspace)).await?;
-        let catalog = self.catalog()?;
-        let mut counts = genehub_proto::SessionCounts::default();
-        for meta in catalog.metadata_rows(Some(workspace), true, None) {
-            counts.archived += u32::from(meta.archived);
-            counts.unarchived += u32::from(!meta.archived);
-        }
-        Ok(counts)
+        let catalog = self.confirmed_catalog(Some(workspace)).await?;
+        Ok(catalog.objects.read(|rows| {
+            let mut counts = genehub_proto::SessionCounts::default();
+            for meta in rows.ordered().filter(|meta| meta.workspace_id == workspace) {
+                counts.archived += u32::from(meta.archived);
+                counts.unarchived += u32::from(!meta.archived);
+            }
+            counts
+        }))
     }
 
-    fn commit_deleted(&self, directory: &Path, durably_delete: impl FnOnce() -> Result<()>) -> Result<()> {
+    fn commit_deleted(
+        &self,
+        workspace_id: &str,
+        workspace: &Arc<WorkspaceHome>,
+        directory: &Path,
+        durably_delete: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let path = directory.join("meta.json");
         let mut catalog = self.catalog()?;
-        self.summary_source.commit_confirmed(durably_delete, |_| {
+        self.summary_source.confirm_change(|| {
+            let _registered = self.homes.confirm_workspace(workspace_id, workspace)?;
+            durably_delete()?;
             catalog.invalidate_reconciliation();
             // Fence observations made before the durable deletion until the next sweep.
-            catalog.install_confirmed(path.clone(), CatalogFile {
-                stamp: None, meta: None, changed: self.summary_source.revision() + 1,
-            });
+            catalog.install_confirmed(
+                path.clone(),
+                CatalogFile {
+                    stamp: None,
+                    meta: None,
+                    changed: self.summary_source.revision() + 1,
+                },
+                &[],
+            );
             let now = std::time::Instant::now();
-            if let Some(watch) = catalog.files.get_mut(&path).and_then(|file| file.watch.as_mut()) {
+            if let Some(watch) = catalog
+                .files
+                .get_mut(&path)
+                .and_then(|file| file.watch.as_mut())
+            {
                 watch.hurry(now);
             }
-            if let Some(home) = directory.parent().and_then(|sessions| catalog.homes.get_mut(sessions)) {
+            if let Some(home) = directory
+                .parent()
+                .and_then(|sessions| catalog.homes.get_mut(sessions))
+            {
                 home.tombstones.hurry(now);
                 home.metadata_due = Some(now);
             }
+            Ok(((), true))
         })
     }
 
-    async fn check_catalog_scope(&self, workspace: Option<&str>) -> Result<()> {
-        match workspace {
-            Some(id) => self.reconcile_observation(Some(id)).await,
-            None => self.ensure_catalog().await,
-        }
-    }
-
-    pub(super) async fn metadata_window(
+    pub(super) async fn metadata_page(
         &self,
-        workspace: Option<&str>,
-        include_archived: bool,
-        before: Option<SummaryOrder>,
+        scope: &SessionPageScope,
+        before: Option<&SessionPageAnchor>,
         limit: usize,
-    ) -> Result<Vec<Arc<SessionMeta>>> {
-        self.check_catalog_scope(workspace).await?;
-        let cache = self.catalog()?;
+    ) -> Result<(Vec<Arc<SessionMeta>>, Option<String>)> {
+        let workspace = scope.workspace();
+        let cache = self.confirmed_catalog(workspace).await?;
         cache.check_scope(workspace)?;
-        Ok(cache.metadata_rows(workspace, include_archived, before)
-            .take(limit).cloned().collect())
+        Ok(cache
+            .objects
+            .read(|rows| metadata_page(rows, scope, before.map(SessionPageAnchor::order), limit)))
     }
 
     async fn with_activity<T>(
         &self,
-        workspace: Option<&str>,
+        scope: Option<&SessionPageScope>,
         live: Vec<CatalogSessionRef>,
-        select: impl FnOnce(&PageCatalog, HashSet<CatalogSessionRef>) -> Result<T>,
+        select: impl FnOnce(&PageCatalog, &CatalogRows, HashSet<CatalogSessionRef>) -> Result<T>,
     ) -> Result<T> {
-        self.check_catalog_scope(workspace).await?;
+        let workspace = scope.and_then(SessionPageScope::workspace);
+        drop(self.confirmed_catalog(workspace).await?);
         // The existing projection cache observes each home once. No history
         // row is projected just to discover which sessions have obligations.
-        let coordination: Vec<_> = self
-            .homes
-            .session_dirs_for(workspace)
-            .into_iter()
-            .map(|(owners, sessions)| {
-                let home = sessions.parent().expect("sessions have a home");
-                (
-                    owners.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
-                    self.coordination.candidates(home),
-                )
-            })
-            .collect();
-        let cache = self.catalog()?;
-        let mut keys = cache.pending.clone();
-        keys.extend(live);
-        for (owners, ids) in coordination {
-            if let Some(ids) = ids {
-                for owner in owners {
-                    keys.extend(ids.iter().map(|id| CatalogSessionRef {
-                        workspace_id: owner.clone(),
-                        id: id.clone(),
-                    }));
-                }
-            } else {
-                // An unavailable coordinator makes its entire scope unknown.
-                keys.extend(cache.objects.window(None)
-                    .filter(|meta| owners.contains(&meta.workspace_id))
-                    .map(|meta| meta.catalog_ref()));
+        let mut keys: HashSet<_> = live.into_iter().collect();
+        let mut unknown = HashSet::new();
+        for (owners, sessions) in self.homes.session_dirs_for(workspace) {
+            let home = sessions.parent().expect("sessions have a home");
+            let Some(ids) = super::coordination::candidates(&self.summary_source, home) else {
+                unknown.extend(owners.into_iter().map(|(id, _)| id));
+                continue;
+            };
+            for (workspace_id, _) in owners {
+                keys.extend(ids.iter().map(|id| CatalogSessionRef {
+                    workspace_id: workspace_id.clone(),
+                    id: id.clone(),
+                }));
             }
         }
-        keys.retain(|key| workspace.is_none_or(|id| id == key.workspace_id) && cache.objects.get(key).is_some());
-        select(&cache, keys)
+        let cache = self.catalog()?;
+        keys.extend(cache.pending.iter().cloned());
+        cache.objects.read(|rows| {
+            // An unavailable coordinator makes its entire scope unknown.
+            if !unknown.is_empty() {
+                keys.extend(
+                    rows.window(None)
+                        .filter(|meta| unknown.contains(&meta.workspace_id))
+                        .map(|meta| meta.catalog_ref()),
+                );
+            }
+            keys.retain(|key| {
+                rows.get(key).is_some_and(|meta| {
+                    scope.is_none_or(|scope| scope.includes(&meta.workspace_id, meta.archived))
+                })
+            });
+            select(&cache, rows, keys)
+        })
     }
 
     pub(super) async fn activity_metadata(
-        &self, workspace: Option<&str>, live: Vec<CatalogSessionRef>,
+        &self,
+        scope: &SessionPageScope,
+        live: Vec<CatalogSessionRef>,
     ) -> Result<Vec<Arc<SessionMeta>>> {
-        self.with_activity(workspace, live, |cache, keys| {
-            cache.check_scope(workspace)?;
-            let mut keys: Vec<_> = keys.iter().map(|key| (cache.objects.sort_key(key).unwrap(), key)).collect();
-            keys.sort_unstable_by_key(|(order, _)| std::cmp::Reverse(*order));
-            Ok(keys.into_iter().map(|(_, key)| cache.objects.get(key).unwrap().clone()).collect())
-        }).await
+        self.with_activity(Some(scope), live, |cache, rows, keys| {
+            cache.check_scope(scope.workspace())?;
+            Ok(rows.newest_subset(&keys))
+        })
+        .await
     }
 
     pub(super) fn writes_session(&self, workspace_id: &str, session_id: &str) -> bool {
@@ -2101,36 +2772,37 @@ impl Store {
 
     /// Sessions, loaded or not, that still owe the user an answer.
     pub(super) async fn pending_interactions(&self, workspaces: &[String]) -> Result<Vec<String>> {
-        let revision = self.homes_revision();
-        let mut pending = Vec::new();
-        let mut observed = HashSet::new();
-        for workspace in workspaces {
-            if !self.homes.root(workspace).is_ok_and(|root| observed.insert(root)) {
-                continue;
-            }
-            let scan = self.fresh_metadata_scan(Some(workspace)).await?;
-            if let Some(reason) = scan.iter().flat_map(HomeLooked::failures).next() {
-                anyhow::bail!("{reason}");
-            }
-            pending.extend(
-                scan.iter()
-                    .flat_map(HomeLooked::metadata)
-                    .filter(|meta| workspaces.contains(&meta.workspace_id) && !meta.execution_retired && meta.has_pending_interaction())
-                    .map(|meta| meta.id.clone()),
-            );
+        let scopes: Vec<_> = workspaces.iter().map(String::as_str).collect();
+        let scan = self.fresh_metadata_scan(Some(&scopes)).await?;
+        if let Some(reason) = scan.iter().flat_map(HomeLooked::failures).next() {
+            anyhow::bail!("{reason}");
         }
-        anyhow::ensure!(self.homes_revision() == revision, "workspace registration changed; retry");
-        Ok(pending)
+        Ok(HomeLooked::metadata(&scan)
+            .filter(|meta| {
+                scopes.contains(&meta.workspace_id.as_str())
+                    && !meta.execution_retired
+                    && meta.has_pending_interaction()
+            })
+            .map(|meta| meta.id.clone())
+            .collect())
     }
 
-    /// Track activity and wake the directory only for visible state changes.
-    pub(super) fn note_activity(&self, session: CatalogSessionRef, visible: bool) {
-        if let Ok(mut cache) = self.page_catalog.lock() {
-            cache.objects.edit(&session);
-        }
-        if visible {
-            self.summary_source.invalidate();
-        }
+    /// Confirm activity once for all views affected by the event.
+    pub(super) fn note_activity(
+        &self,
+        session: CatalogSessionRef,
+        source: &crate::dataplane::sync::Projection,
+        visible: bool,
+        refresh_session: bool,
+    ) {
+        let cache = self.page_catalog.lock();
+        let sources = [&self.summary_source, source];
+        let affected = &sources[..1 + usize::from(visible || refresh_session)];
+        let quiet = (!visible).then_some(&self.summary_source);
+        crate::dataplane::sync::Projection::confirm_observation_many(affected, quiet, || {
+            let edited = cache.is_ok_and(|cache| cache.objects.edit(&session, |_| ()).is_some());
+            edited || visible || refresh_session
+        });
     }
 
     /// Sessions in `workspaces` that changed after `since` (a sequence from
@@ -2139,104 +2811,202 @@ impl Store {
     /// writers appear once the background sweep has looked at them.
     pub(super) async fn catalog_changes(
         &self,
-        workspaces: &HashSet<String>,
+        workspaces: &HashSet<&str>,
         since: Option<&str>,
         limit: usize,
     ) -> Result<ChangePage<CatalogSessionRef, Arc<SessionMeta>>> {
         let since = since.map(continuation).transpose()?;
-        self.ensure_catalog().await?;
-        let cache = self.catalog()?;
-        let visible = |key: &CatalogSessionRef| workspaces.contains(&key.workspace_id);
-        Ok(cache.objects.page(since, limit, visible))
+        let cache = self.confirmed_catalog(None).await?;
+        Ok(cache.objects.read(|rows| {
+            rows.page(since, limit, |key| {
+                workspaces.contains(key.workspace_id.as_str())
+            })
+        }))
     }
 
     pub(super) fn confirmed_metadata(&self, key: &CatalogSessionRef) -> Option<Arc<SessionMeta>> {
-        self.page_catalog.lock().ok()?.objects.get(key).cloned()
+        self.page_catalog.lock().ok()?.objects.get(key)
     }
 
-    pub(super) fn metadata_source(&self, key: CatalogSessionRef) -> crate::dataplane::sync::Projection {
-        self.page_catalog.lock().unwrap_or_else(|e| e.into_inner()).objects.source(key)
+    pub(super) fn metadata_source(
+        &self,
+        key: CatalogSessionRef,
+    ) -> crate::dataplane::sync::Projection {
+        self.page_catalog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .objects
+            .source(key)
     }
 
     /// Head membership, changed rows and uncertain scopes describe one cut.
     pub(super) async fn confirmed_window(
-        &self, after: Option<u64>, known: Vec<(String, CatalogSessionRef, bool)>,
-        live: Vec<CatalogSessionRef>, history: Option<bool>, limit: usize,
+        &self,
+        after: Option<u64>,
+        known: Vec<(&str, CatalogSessionRef, bool)>,
+        live: Vec<CatalogSessionRef>,
+        history: Option<bool>,
+        limit: usize,
         references: &crate::dataplane::sync::ConfirmedObjects,
     ) -> Result<DirectoryCut> {
-        self.with_activity(None, live, |cache, mut wanted| {
+        self.with_activity(None, live, |cache, index, mut wanted| {
             let errors = cache.scope_errors();
-            let mut head = Vec::new();
-            if let Some(include_archived) = history.filter(|_| errors.is_empty()) {
-                head.extend(cache.metadata_rows(None, include_archived, None).take(limit + 1).cloned());
-                for meta in head.iter().take(limit) {
-                    let key = serde_json::to_string(&["session", &meta.workspace_id, &meta.id])?;
-                    if !references.contains_key(&key) {
-                        wanted.insert(meta.catalog_ref());
-                    }
+            let (head, cursor) = history
+                .filter(|_| errors.is_empty())
+                .map(|archived| {
+                    let scope = SessionPageScope::new(None, archived, false);
+                    metadata_page(index, &scope, None, limit)
+                })
+                .unwrap_or_default();
+            let mut head_keys = HashSet::with_capacity(head.len());
+            for meta in head {
+                let key = meta.directory_key()?;
+                if !references.contains_key(&key) {
+                    wanted.insert(meta.catalog_ref());
                 }
+                head_keys.insert(key);
             }
-            let rows = cache.objects.observe_window(after, known, wanted, |key| {
-                errors.iter().any(|error| error.workspace_id.as_ref().is_none_or(|id| id == &key.workspace_id))
+            let rows = index.observe_window(after, known, wanted, |key| {
+                errors.iter().any(|error| {
+                    error
+                        .workspace_id
+                        .as_ref()
+                        .is_none_or(|id| id == &key.workspace_id)
+                })
             });
-            Ok((rows, head, errors))
-        }).await
+            Ok((rows, head_keys, cursor, errors))
+        })
+        .await
     }
 
-    pub(super) async fn ensure_catalog(&self) -> Result<()> {
-        let revision = self.homes_revision();
-        {
+    async fn confirmed_catalog(
+        &self,
+        workspace: Option<&str>,
+    ) -> Result<std::sync::MutexGuard<'_, PageCatalog>> {
+        // Once the registered homes are loaded, all-scope reads use the confirmed
+        // projection. Only a scoped read validates its physical home on demand.
+        if workspace.is_none() {
             let cache = self.catalog()?;
-            // A presentation read uses the current projection. Expiry belongs
-            // to background reconciliation, never to an already-cached page.
-            // New/changed home registrations still need their initial scan.
-            if cache.reconciled.is_some_and(|(observed, _)| observed == revision) {
-                return Ok(());
+            if cache
+                .reconciled
+                .is_some_and(|(observed, _)| observed == self.homes_revision())
+            {
+                return Ok(cache);
             }
         }
-        self.reconcile_observation(None).await
+        self.reconcile_observation(workspace).await?;
+        self.catalog()
+    }
+
+    pub(super) async fn observe_catalog(&self) -> Result<()> {
+        let result = self.reconcile_observation(None).await;
+        if self.summary_source.has_watchers() {
+            let mut budget = crate::blocking::WorkBudget::new();
+            for (_, sessions) in self.homes.session_dirs_for(None) {
+                budget.checkpoint().await;
+                super::coordination::observe(
+                    &self.summary_source,
+                    sessions.parent().expect("sessions have a home"),
+                );
+            }
+        }
+        result
     }
 
     /// Discovery sweeps all homes on their cadence. A scoped read instead
     /// shares its physical home's short validation window.
     pub(super) async fn reconcile_observation(&self, workspace: Option<&str>) -> Result<()> {
         let _sweep = if workspace.is_none() {
-            Some(crate::diagnostics::read::observe("catalog_global_lock", None, None, async {
-                Ok(self.sweep.lock().await)
-            }).await?)
-        } else { None };
+            let sweep = crate::blocking::shared_entry(&mut self.catalog()?.sweep_locks, None);
+            Some(
+                crate::diagnostics::read::observe("catalog_global_lock", None, None, async move {
+                    Ok(sweep.lock_owned().await)
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
+        self.sweep_current_catalog(workspace.as_ref().map(std::slice::from_ref), None)
+            .await
+            .map(drop)
+    }
+
+    /// Unpublished validation pins the registration it checks, while routine
+    /// observation can retry against a newer registration.
+    async fn sweep_current_catalog(
+        &self,
+        scopes: Option<&[&str]>,
+        validate_revision: Option<u64>,
+    ) -> Result<Vec<HomeLooked>> {
+        let validate_durable = validate_revision.is_some();
+        let workspace = match scopes {
+            Some([id]) => Some(*id),
+            _ => None,
+        };
         loop {
             let revision = self.homes_revision();
-            let directory = workspace.map(|id| self.homes.sessions_dir(id)).transpose()?;
+            anyhow::ensure!(
+                validate_revision.is_none_or(|expected| expected == revision),
+                "workspace registration changed; retry"
+            );
+            let directory = workspace
+                .filter(|_| !validate_durable)
+                .map(|id| self.homes.sessions_dir(id))
+                .transpose()?;
             let generation = {
                 let cache = self.catalog()?;
-                let reusable = match directory {
-                    Some(ref directory) => cache.homes.get(directory)
-                        .and_then(|home| home.validated)
-                        .is_some_and(|(observed, at)| observed == revision && at.elapsed() < SCOPE_REUSE),
-                    None => cache.reconciled.is_some_and(|(observed, due)|
-                        observed == revision && std::time::Instant::now() < due),
+                let stamp = match directory {
+                    Some(ref directory) => {
+                        cache.homes.get(directory).and_then(|home| home.validated)
+                    }
+                    None => cache.reconciled,
                 };
+                let reusable = !validate_durable && observation_current(stamp, revision);
                 if reusable && self.homes_revision() == revision {
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 cache.generation
             };
-            let operation = if workspace.is_some() { "catalog_scope_refresh" } else { "catalog_global_refresh" };
-            if crate::diagnostics::read::observe(
-                operation, workspace, None, self.sweep_catalog(workspace, revision, generation, None),
-            ).await? {
-                return Ok(());
+            let sweep = async {
+                self.sweep_catalog(
+                    workspace,
+                    revision,
+                    generation,
+                    validate_durable,
+                    self.homes.session_dirs_for_scopes(scopes),
+                )
+                .await
+            };
+            let operation = if workspace.is_some() {
+                "catalog_scope_refresh"
+            } else {
+                "catalog_global_refresh"
+            };
+            let scanned = if validate_durable {
+                sweep.await?
+            } else {
+                crate::diagnostics::read::observe(operation, workspace, None, sweep).await?
+            };
+            if let Some(scanned) = scanned {
+                return Ok(scanned);
             }
             // A registry or deletion fence changed during enumeration. Retry the current source.
         }
     }
 
     fn homes_revision(&self) -> u64 {
-        self.homes.revision.load(std::sync::atomic::Ordering::Acquire)
+        self.homes
+            .revision
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn catalog_generation_matches(&self, cache: &PageCatalog, revision: u64, generation: u64) -> bool {
+    fn catalog_generation_matches(
+        &self,
+        cache: &PageCatalog,
+        revision: u64,
+        generation: u64,
+    ) -> bool {
         cache.generation == generation && self.homes_revision() == revision
     }
 
@@ -2248,23 +3018,48 @@ impl Store {
         registered: Option<HashSet<PathBuf>>,
     ) -> Result<bool> {
         let mut cache = self.catalog()?;
-        if !self.catalog_generation_matches(&cache, revision, generation) {
-            return Ok(false);
-        }
-        let now = std::time::Instant::now();
-        for (home, write_revision, observed) in observations {
-            if cache.homes.get(&home.sessions).map(|home| home.observation_revision) == observed {
-                cache.apply_home(home, write_revision, registered.is_none().then_some(revision), now);
+        self.summary_source.confirm_change(|| {
+            // Match workspace commits: lock the projection before checking
+            // which registration owns each observed path.
+            let _registration = self.homes.registration()?;
+            if !self.catalog_generation_matches(&cache, revision, generation) {
+                return Ok((false, false));
             }
-        }
-        if let Some(registered) = registered {
-            let stale: Vec<_> = cache.homes.keys().filter(|path| !registered.contains(*path)).cloned().collect();
-            for path in stale {
-                cache.forget_home(&path);
+            let previous = cache.objects.revision();
+            let previous_errors = cache.errors.revision();
+            let now = std::time::Instant::now();
+            for (home, write_revision, observed) in observations {
+                if cache
+                    .homes
+                    .get(&home.sessions)
+                    .map(|home| home.observation_revision)
+                    == observed
+                {
+                    cache.apply_home(
+                        home,
+                        write_revision,
+                        registered.is_none().then_some(revision),
+                        now,
+                    );
+                }
             }
-            cache.reconciled = Some((revision, now + CATALOG_SWEEP_EVERY));
-        }
-        Ok(true)
+            if let Some(registered) = registered {
+                let stale: Vec<_> = cache
+                    .homes
+                    .keys()
+                    .filter(|path| !registered.contains(*path))
+                    .cloned()
+                    .collect();
+                for path in stale {
+                    cache.forget_home(&path);
+                }
+                cache.reconciled = Some((revision, now + CATALOG_SWEEP_EVERY));
+            }
+            Ok((
+                true,
+                previous != cache.objects.revision() || previous_errors != cache.errors.revision(),
+            ))
+        })
     }
 
     /// One pass over what is due: a stat per due path, a directory listing
@@ -2275,37 +3070,41 @@ impl Store {
         scope: Option<&str>,
         revision: u64,
         generation: u64,
-        mut validation: Option<&mut Vec<HomeLooked>>,
-    ) -> Result<bool> {
+        validate_durable: bool,
+        registered: Vec<(ProjectOwners, PathBuf)>,
+    ) -> Result<Option<Vec<HomeLooked>>> {
         let started = std::time::Instant::now();
         let workload = crate::diagnostics::work::Window::start();
-        let registered = self.homes.session_dirs_for(scope);
-        let registered_dirs = (scope.is_none() && validation.is_none()).then(|| registered
-            .iter().map(|(_, sessions)| sessions.clone()).collect());
+        let registered_dirs = (scope.is_none() && !validate_durable).then(|| {
+            registered
+                .iter()
+                .map(|(_, sessions)| sessions.clone())
+                .collect()
+        });
         let mut budget = crate::blocking::WorkBudget::new();
         let mut lock_wait = std::time::Duration::ZERO;
         let mut counts = SweepCounts::default();
         let mut looked = Vec::new();
+        let mut scanned = Vec::new();
         for (projects, sessions) in registered {
             counts.checkpoint(&mut budget).await;
-            if scope.is_none() && validation.is_none() {
-                let cache = self.catalog()?;
+            let gate = {
+                let mut cache = self.catalog()?;
                 // Most registered homes are cold and have no work this tick.
                 // Avoid allocating a mutex and timed span for them. A due home
                 // still acquires its physical lock and replans after waiting;
                 // final generation/registry fences also cover skipped homes.
-                if cache.homes.get(&sessions).is_some_and(|home| {
-                    home.seen.owners == projects
-                        && !home.listing.due(started)
-                        && !home.tombstones.due(started)
-                        && home.metadata_due.is_none_or(|due| due > started)
-                }) {
+                if registered_dirs.is_some()
+                    && cache.homes.get(&sessions).is_some_and(|home| {
+                        home.seen.owners == projects
+                            && !home.listing.due(started)
+                            && !home.tombstones.due(started)
+                            && home.metadata_due.is_none_or(|due| due > started)
+                    })
+                {
                     continue;
                 }
-            }
-            let gate = {
-                let mut cache = self.catalog()?;
-                crate::blocking::shared_entry(&mut cache.home_sweeps, sessions.clone())
+                crate::blocking::shared_entry(&mut cache.sweep_locks, Some(sessions.clone()))
             };
             let lock_started = std::time::Instant::now();
             let _home = crate::diagnostics::read::observe(
@@ -2320,56 +3119,53 @@ impl Store {
             // its revision so a later scoped refresh wins at publication.
             let (plan, write_revision, observation_revision) = {
                 let cache = self.catalog()?;
-                if !self.catalog_generation_matches(&cache, revision, generation)
-                {
-                    return Ok(false);
+                if !self.catalog_generation_matches(&cache, revision, generation) {
+                    return Ok(None);
                 }
                 let force = scope.is_some();
-                let plan = if let Some(home) = cache
-                    .homes
-                    .get(&sessions)
-                    .filter(|home| validation.is_none() && home.seen.owners == projects)
+                let home = cache.homes.get(&sessions);
+                let prior = home.filter(|home| !validate_durable && home.seen.owners == projects);
+                // Another scoped reader may have refreshed this home before
+                // we acquired its physical lock.
+                if force && prior.is_some_and(|home| observation_current(home.validated, revision))
                 {
-                    // Another reader of this home may have refreshed it while
-                    // this request was waiting for the same directory.
-                    if force && home.validated.is_some_and(|(observed, at)| observed == revision && at.elapsed() < SCOPE_REUSE) {
-                        continue;
-                    }
-                    let entries: BTreeMap<_, _> = cache.home_files(&sessions).map(|(path, id, observed)| {
-                        let due = !home.seen.deleted.contains(id.to_string_lossy().as_ref())
-                            && (force || observed.watch.as_ref().is_none_or(|watch| watch.due(started)));
-                        let probe = due.then(|| {
-                            // Retry failures even with an unchanged stamp. Local writes need no settling.
-                            let file = observed.file.as_ref().filter(|_| !cache.errors.contains_key(path));
-                            (file.and_then(|f| f.stamp), file.is_some_and(|f| f.changed > 0))
-                        });
-                        (id.to_os_string(), probe)
-                    }).collect();
-                    let list = force || home.listing.due(started);
-                    let tombstones = force || home.tombstones.due(started);
-                    if !list && !tombstones && entries.values().all(Option::is_none) {
-                        continue;
-                    }
-                    HomePlan {
-                        sessions,
-                        projects,
-                        prior: Some(home.seen.clone()),
-                        list,
-                        tombstones,
-                        entries,
-                    }
-                } else {
-                    let mut plan = HomePlan::fresh(sessions, projects);
-                    if validation.is_none() {
-                        plan.entries = cache.home_files(&plan.sessions)
-                            .map(|(_, id, _)| (id.to_os_string(), None)).collect();
-                    }
-                    plan
-                };
-                let observation_revision = cache
-                    .homes
-                    .get(&plan.sessions)
-                    .map(|home| home.observation_revision);
+                    continue;
+                }
+                let mut plan = HomePlan::fresh(sessions, projects);
+                if let Some(home) = prior {
+                    plan.list = force || home.listing.due(started);
+                    plan.tombstones = force || home.tombstones.due(started);
+                }
+                if !validate_durable {
+                    plan.entries = cache
+                        .home_files(&plan.sessions)
+                        .map(|(path, id, observed)| {
+                            let due = prior.is_some_and(|home| {
+                                !home.seen.deleted.contains(id.to_string_lossy().as_ref())
+                                    && (force
+                                        || observed
+                                            .watch
+                                            .as_ref()
+                                            .is_none_or(|watch| watch.due(started)))
+                            });
+                            let probe = due.then(|| {
+                                // Retry failures even with an unchanged stamp. Local writes need no settling.
+                                let file =
+                                    observed.file.as_ref().filter(|_| !cache.has_error(path));
+                                (
+                                    file.and_then(|f| f.stamp),
+                                    file.is_some_and(|f| f.changed > 0),
+                                )
+                            });
+                            (id.to_os_string(), probe)
+                        })
+                        .collect();
+                }
+                if !plan.list && !plan.tombstones && plan.entries.values().all(Option::is_none) {
+                    continue;
+                }
+                plan.prior = prior.map(|home| home.seen.clone());
+                let observation_revision = home.map(|home| home.observation_revision);
                 // A committed local write advances this source with the
                 // catalog lock held. Later observations must not replace it
                 // with a file they read before that commit.
@@ -2391,28 +3187,32 @@ impl Store {
                 observations = home.looked.len(),
                 "session directory observation ready for publication"
             );
-            if let Some(validation) = validation.as_mut() {
-                validation.push(home);
+            if validate_durable {
+                scanned.push(home);
             } else {
                 let observation = (home, write_revision, observation_revision);
-                if scope.is_none() {
+                if registered_dirs.is_some() {
                     looked.push(observation);
                 } else if !self.publish_catalog(revision, generation, [observation], None)? {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
-        if validation.is_some() {
-            let catalog = self.catalog()?;
-            if !self.catalog_generation_matches(&catalog, revision, generation) {
-                return Ok(false);
-            }
-        } else if !self.publish_catalog(revision, generation, looked, registered_dirs)? {
-            return Ok(false);
+        let stable = if let Some(registered) = registered_dirs {
+            self.publish_catalog(revision, generation, looked, Some(registered))?
+        } else {
+            self.catalog_generation_matches(&*self.catalog()?, revision, generation)
+        };
+        if !stable {
+            return Ok(None);
         }
         let elapsed = started.elapsed();
         tracing::debug!(
-            event = if validation.is_some() { "session_catalog_reconciled" } else { "session_catalog_swept" },
+            event = if validate_durable {
+                "session_catalog_reconciled"
+            } else {
+                "session_catalog_swept"
+            },
             scoped = scope.is_some(),
             homes = counts.homes,
             listings = counts.listings,
@@ -2422,7 +3222,7 @@ impl Store {
             "swept session metadata stamps"
         );
         counts.report_slow(elapsed, scope.is_some(), lock_wait, workload);
-        Ok(true)
+        Ok(Some(scanned))
     }
 
     async fn sweep_home(
@@ -2445,7 +3245,11 @@ impl Store {
         let mut reap_pending = false;
         let mut looked = Vec::new();
         if plan.tombstones {
-            if let Some((names, _)) = seen.tombstones.observe(&tombstones_dir, fresh, false, budget, counts).await {
+            if let Some((names, _)) = seen
+                .tombstones
+                .observe(&tombstones_dir, fresh, false, budget, counts)
+                .await
+            {
                 if seen.tombstones.error.is_none() {
                     seen.deleted.clear();
                 }
@@ -2459,31 +3263,40 @@ impl Store {
             // Files of a deleted session wait for their writer; retry until
             // they are gone, on every pass that looks at tombstones.
             if let Some((workspace, _)) = plan.projects.first() {
-                let waiting: Vec<String> = seen
-                    .deleted
-                    .iter()
-                    .filter(|id| fresh || entries.contains_key(OsStr::new(id)))
-                    .cloned()
-                    .collect();
-                for id in waiting {
-                    let dir = plan.sessions.join(&id);
-                    self.reap_tombstoned_session(workspace, &id, &dir);
+                for id in &seen.deleted {
+                    if !fresh && !entries.contains_key(OsStr::new(id)) {
+                        continue;
+                    }
+                    let dir = plan.sessions.join(id);
+                    self.reap_tombstoned_session(workspace, id, &dir);
                     let pending = dir.exists();
                     reap_pending |= pending;
-                    looked.push((dir.join("meta.json"), if pending { Look::Missing } else { Look::Gone }));
-                    if pending { entries.entry(id.into()).or_default(); }
-                    else { entries.remove(OsStr::new(&id)); }
+                    looked.push((
+                        dir.join("meta.json"),
+                        if pending { Look::Missing } else { Look::Gone },
+                    ));
+                    if pending {
+                        entries.insert(id.as_str().into(), None);
+                    } else {
+                        entries.remove(OsStr::new(id));
+                    }
                 }
             }
         }
         let mut listing_changed = false;
         let (listed, tombstones_looked) = (plan.list, plan.tombstones);
         if plan.list && seen.tombstones.error.is_none() {
-            if let Some((listed, changed)) = seen.listing.observe(&plan.sessions, fresh, true, budget, counts).await {
+            if let Some((listed, changed)) = seen
+                .listing
+                .observe(&plan.sessions, fresh, true, budget, counts)
+                .await
+            {
                 listing_changed = changed;
                 if seen.listing.error.is_none() {
                     entries.retain(|name, _| {
-                        if listed.contains(name) { return true; }
+                        if listed.contains(name) {
+                            return true;
+                        }
                         looked.push((plan.sessions.join(name).join("meta.json"), Look::Gone));
                         listing_changed = true;
                         false
@@ -2492,7 +3305,7 @@ impl Store {
                 for name in listed {
                     let known = entries.contains_key(&name);
                     listing_changed |= !known;
-                    if fresh || !known {
+                    if !known || fresh && !seen.deleted.contains(name.to_string_lossy().as_ref()) {
                         entries.insert(name, Some((None, false)));
                     }
                 }
@@ -2502,7 +3315,9 @@ impl Store {
             entries.clear();
         }
         for (name, probe) in entries {
-            let Some((prior, trusted)) = probe else { continue; };
+            let Some((prior, trusted)) = probe else {
+                continue;
+            };
             counts.checkpoint(budget).await;
             let path = plan.sessions.join(&name).join("meta.json");
             let id = name.to_string_lossy();
@@ -2525,7 +3340,9 @@ impl Store {
                 continue;
             }
             let stamp = stamp.ok();
-            if let Some(current) = stamp.filter(|_| stamp == prior && (trusted || settled(prior.as_ref()))) {
+            if let Some(current) =
+                stamp.filter(|_| stamp == prior && (trusted || settled(prior.as_ref())))
+            {
                 looked.push((path, Look::Same(current)));
                 continue;
             }
@@ -2536,8 +3353,12 @@ impl Store {
                 continue;
             }
             counts.reads += 1;
-            let look = match self.read_catalog_file(&plan.projects, &id, &path, stamp) {
-                Ok(Some(file)) => Look::Changed(file),
+            let look = match self.read_owned_metadata(&plan.projects, &id, &path) {
+                Ok(Some(meta)) => Look::Changed(CatalogFile {
+                    stamp,
+                    meta: meta.map(Arc::new),
+                    changed: 0,
+                }),
                 Ok(None) => Look::Missing,
                 Err(error) => Look::Unavailable(stamp, format!("{error:#}")),
             };
@@ -2556,85 +3377,86 @@ impl Store {
     }
 
     /// Reads and normalizes one `meta.json`. `None` when it is not there.
-    fn read_catalog_file(
+    fn read_owned_metadata(
         &self,
         projects: &[(String, Arc<WorkspaceHome>)],
         session_id: &str,
         path: &Path,
-        stamp: Option<MetadataStamp>,
-    ) -> Result<Option<CatalogFile>> {
-        match self.read_metadata(path, session_id, |key| Self::metadata_owner(projects, key)) {
-            Ok(meta) => Ok(Some(CatalogFile { stamp, meta: meta.map(Arc::new), changed: 0 })),
-            Err(error) if error.downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => Ok(None),
+    ) -> Result<Option<Option<SessionMeta>>> {
+        match self.read_metadata(path, session_id, |key| {
+            Self::metadata_owner(projects.iter().map(|(id, home)| (id, home)), key)
+        }) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
 
-    async fn fresh_metadata_scan(&self, workspace: Option<&str>) -> Result<Arc<Vec<HomeLooked>>> {
+    async fn fresh_metadata_scan(&self, scopes: Option<&[&str]>) -> Result<Vec<HomeLooked>> {
         let revision = self.homes_revision();
-        crate::blocking::coalesce(&self.catalog_reads, (revision, workspace.map(str::to_owned)), || async {
-            loop {
-                let generation = self.catalog()?.generation;
-                let mut observations = Vec::new();
-                if self.sweep_catalog(workspace, revision, generation, Some(&mut observations)).await? {
-                    return Ok(Arc::new(observations));
-                }
-                anyhow::ensure!(self.homes_revision() == revision, "workspace registration changed; retry");
-            }
-        }).await
+        // A previous scan can already have sampled a file that an external
+        // writer has since changed without advancing this daemon's revision.
+        self.summary_source
+            .confirmed_read(|_| self.sweep_current_catalog(scopes, Some(revision)))
+            .await
+            .1
     }
 
     /// Locate the requested conversation by its directory, without reading
     /// every other conversation. Project keys and tombstones still decide
     /// whether a registered view can expose that directory.
     pub async fn find_meta(&self, session_id: &str) -> Option<SessionMeta> {
-        self.find_meta_at(session_id, false).await
+        self.find_meta_at(session_id, None, true).await
     }
 
     /// Resolve mutations and inherited files against all registered homes.
     /// A later copy of the same conversation may not be in the view yet.
     pub(super) async fn find_meta_latest(&self, session_id: &str) -> Option<SessionMeta> {
-        self.find_meta_at(session_id, true).await
+        self.find_meta_at(session_id, None, false).await
+    }
+
+    pub(super) async fn find_bound_meta(&self, key: &CatalogSessionRef) -> Option<SessionMeta> {
+        self.find_meta_at(&key.id, Some(&key.workspace_id), false)
+            .await
+            .filter(|meta| meta.workspace_id == key.workspace_id)
     }
 
     async fn find_meta_at(
         &self,
         session_id: &str,
-        full_scope: bool,
+        workspace: Option<&str>,
+        prefer_observed: bool,
     ) -> Option<SessionMeta> {
-        if session_id.is_empty()
-            || session_id.contains(['/', '\\'])
-            || !matches!(
-                Path::new(session_id).components().next(),
-                Some(std::path::Component::Normal(_))
-            )
-        {
-            return None;
-        }
-        let homes = self.homes.session_dirs_for(None);
-        if !full_scope {
-            // Previously observed physical files are located by their path
-            // from the current registration. A fresh read still owns the fact.
-            let observed = self.catalog().ok().filter(|cache| cache.reconciled.is_some())
-                .map(|cache| homes.iter().filter(|(_, directory)| {
-                    let path = directory.join(session_id).join("meta.json");
-                    cache.files.get(&path).and_then(|observed| observed.file.as_ref())
-                        .and_then(|file| file.meta.as_ref()).is_some_and(|meta| meta.id == session_id)
-                }).collect::<Vec<_>>()).unwrap_or_default();
-            if let Some(meta) = self.find_meta_in(session_id, observed).await { return Some(meta); }
-        }
-        self.find_meta_in(session_id, &homes).await
-    }
-
-    async fn find_meta_in<'a>(
-        &self,
-        session_id: &str,
-        homes: impl IntoIterator<Item = &'a (ProjectOwners, PathBuf)>,
-    ) -> Option<SessionMeta> {
+        let session_id = session_file_name(session_id).ok()?;
+        let homes = self.homes.session_dirs_for(workspace);
+        // The index determines search order, and every candidate is read once
+        // from the current registration. Authoritative lookup compares all copies.
+        let (observed, remaining) = match prefer_observed.then(|| self.catalog().ok()).flatten() {
+            Some(cache) if cache.reconciled.is_some() => {
+                homes.into_iter().partition(|(_, directory)| {
+                    cache
+                        .files
+                        .get(&directory.join(session_id).join("meta.json"))
+                        .and_then(|observed| observed.file.as_ref()?.meta.as_ref())
+                        .is_some_and(|meta| meta.id == session_id)
+                })
+            }
+            _ => (Vec::new(), homes),
+        };
+        let observed_count = observed.len();
         let mut found: Option<SessionMeta> = None;
         let mut budget = crate::blocking::WorkBudget::new();
-        for (workspaces, sessions) in homes {
+        for (index, (workspaces, sessions)) in observed.iter().chain(&remaining).enumerate() {
+            // A successful indexed lookup does not inspect unobserved copies.
+            if index == observed_count && found.is_some() {
+                break;
+            }
             budget.checkpoint().await;
             let Some(home) = sessions.parent() else {
                 continue;
@@ -2644,29 +3466,31 @@ impl Store {
                 continue;
             }
             let path = sessions.join(session_id).join("meta.json");
-            let file = match self.read_catalog_file(workspaces, session_id, &path, None) {
-                Ok(Some(file)) => file,
-                Ok(None) => continue,
+            let meta = match self.read_owned_metadata(workspaces, session_id, &path) {
+                Ok(Some(Some(meta))) if meta.id == session_id => meta,
+                Ok(_) => continue,
                 Err(error) => {
                     tracing::warn!(session = %session_id, error = %format_args!("{error:#}"), "skipping a session whose meta could not be read");
                     continue;
                 }
             };
-            if let Some(meta) = file.meta.filter(|meta| meta.id == session_id) {
-                let _ = self.establish_home(home);
-                if found
-                    .as_ref()
-                    .is_none_or(|known| meta.updated_at_ms > known.updated_at_ms)
-                {
-                    found = Some(Arc::unwrap_or_clone(meta));
-                }
+            let _ = self.establish_home(home);
+            if found
+                .as_ref()
+                .is_none_or(|known| meta.updated_at_ms > known.updated_at_ms)
+            {
+                found = Some(meta);
             }
         }
         found
     }
 
-    fn metadata_owner<'a>(workspaces: &'a [(String, Arc<WorkspaceHome>)], project_key: &str) -> Option<&'a str> {
-        workspaces.iter().find(|(_, home)| project_key.is_empty() || home.claims(project_key))
+    fn metadata_owner<'a>(
+        mut workspaces: impl Iterator<Item = (&'a String, &'a Arc<WorkspaceHome>)>,
+        project_key: &str,
+    ) -> Option<&'a str> {
+        workspaces
+            .find(|(_, home)| project_key.is_empty() || home.claims(project_key))
             .map(|(id, _)| id.as_str())
     }
 
@@ -2674,28 +3498,35 @@ impl Store {
         if !dir.exists() {
             return;
         }
-        let Ok(home) = self.homes.home_dir(workspace_id) else {
+        let Ok(workspace) = self.homes.workspace(workspace_id) else {
             return;
         };
+        let home = workspace.root.join(HOME_DIR_NAME);
         if let Err(error) = self.homes.claim_compatibility(workspace_id, &home) {
             tracing::warn!(event = "session_cleanup_deferred", reason = "legacy_writer", workspace = %workspace_id, session = %session_id, %error, "deleted session cleanup is waiting for an older GeneHub");
             return;
         }
-        if !self.homes.holds(workspace_id, session_id) {
-            if let Err(error) = self.homes.claim(workspace_id, session_id, dir) {
-                tracing::warn!(event = "session_cleanup_deferred", reason = "session_writer", workspace = %workspace_id, session = %session_id, %error, "deleted session cleanup is waiting for its writer");
-                return;
-            }
+        if let Err(error) = self.homes.claim(workspace_id, session_id, dir) {
+            tracing::warn!(event = "session_cleanup_deferred", reason = "session_writer", workspace = %workspace_id, session = %session_id, %error, "deleted session cleanup is waiting for its writer");
+            return;
         }
-        if let Err(error) = self.unlink_tombstoned_session(workspace_id, session_id, dir) {
+        if let Err(error) =
+            self.unlink_tombstoned_session(workspace_id, session_id, &workspace.root, dir)
+        {
             tracing::warn!(event = "session_cleanup_deferred", reason = "lock_release", workspace = %workspace_id, session = %session_id, %error, "could not release deleted session before cleanup");
         }
     }
 
-    fn unlink_tombstoned_session(&self, workspace_id: &str, session_id: &str, dir: &Path) -> Result<()> {
+    fn unlink_tombstoned_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        root: &Path,
+        dir: &Path,
+    ) -> Result<()> {
         // Once the logical deletion is confirmed, future writers reject the
         // tombstone after acquiring the lock. Windows needs it released here.
-        self.homes.release(workspace_id, session_id)?;
+        self.homes.release_in(root, session_id)?;
         match fs::remove_dir_all(dir) {
             Ok(()) => tracing::info!(
                 event = "session_cleanup_succeeded",
@@ -2704,39 +3535,85 @@ impl Store {
                 "removed files left by a logically deleted session"
             ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(event = "session_cleanup_deferred", reason = "filesystem", workspace = %workspace_id, session = %session_id, %error, "deleted session is still awaiting physical cleanup"),
+            Err(error) => {
+                tracing::warn!(event = "session_cleanup_deferred", reason = "filesystem", workspace = %workspace_id, session = %session_id, %error, "deleted session is still awaiting physical cleanup")
+            }
         }
         Ok(())
     }
 
     // -- chat layer ---------------------------------------------------------
 
-    /// Appends settled narrative items. Existing lines are never rewritten, so
-    /// a crash can lose the tail but cannot corrupt what came before.
-    ///
-    /// Tool calls and reasoning are rejected rather than silently dropped:
-    /// they belong to a round's trunk files, and a caller that sends one here
-    /// has a bug that would otherwise show up much later as a session whose
-    /// narrative mysteriously contains work.
-    pub fn append_chat_items(
+    /// Append narrative through the history log's confirmation boundary.
+    pub(super) fn append_chat_items(
         &self,
+        source: Option<&Projection>,
         workspace_id: &str,
         session_id: &str,
         items: &[TimelineItem],
     ) -> Result<()> {
-        self.append_chat_rows(workspace_id, session_id, narrative_rows(items))
+        self.append_history_confirmed(
+            source,
+            workspace_id,
+            session_id,
+            narrative_rows(items),
+            || {},
+        )
     }
 
-    /// Repair a possible partial append without writing the same durable body twice.
-    pub(super) fn ensure_chat_item(&self, workspace: &str, session: &str, item: &TimelineItem) -> Result<()> {
-        if self.load_chat(workspace, session)?.items.iter().any(|old| old.id() == item.id()) {
+    /// Recover a lost acknowledgment only when this append reached the durable boundary.
+    pub(super) fn append_history_confirmed<'a>(
+        &self,
+        source: Option<&Projection>,
+        workspace_id: &str,
+        session_id: &str,
+        rows: impl Iterator<Item = ChatRow<&'a TimelineItem, &'a RoundRecord>>,
+        install: impl FnOnce(),
+    ) -> Result<()> {
+        let mut rows = rows.peekable();
+        if rows.peek().is_none() {
             return Ok(());
         }
-        self.append_chat_items(workspace, session, std::slice::from_ref(item))
+        let committed = std::cell::Cell::new(false);
+        let persist =
+            || self.append_chat_rows(workspace_id, session_id, rows, || committed.set(true));
+        Projection::commit_confirmed_many(
+            source.as_slice(),
+            || Projection::confirm_write(persist, |_| Ok(committed.get().then_some(()))),
+            |_| install(),
+        )
     }
 
-    /// Records a round's current state. Called twice per round — once when it
-    /// opens, once when it settles — and read last-wins per `roundId`.
+    /// Install the body before publishing. Stable receipts reconcile a possible
+    /// prior append and defer notification until their enclosing write commits.
+    pub(super) fn confirm_chat_item(
+        &self,
+        workspace: &str,
+        session: &str,
+        item: &TimelineItem,
+        fresh_source: Option<&Projection>,
+        install: impl FnOnce(),
+    ) -> Result<()> {
+        if fresh_source.is_none()
+            && self
+                .load_chat(workspace, session)?
+                .items
+                .iter()
+                .any(|old| old.id() == item.id())
+        {
+            install();
+            return Ok(());
+        }
+        self.append_history_confirmed(
+            fresh_source,
+            workspace,
+            session,
+            narrative_rows(std::slice::from_ref(item)),
+            install,
+        )
+    }
+
+    #[cfg(test)]
     pub fn append_round(
         &self,
         workspace_id: &str,
@@ -2747,6 +3624,7 @@ impl Store {
             workspace_id,
             session_id,
             [ChatRow::Round { round: record }],
+            || {},
         )
     }
 
@@ -2755,27 +3633,122 @@ impl Store {
         workspace_id: &str,
         session_id: &str,
         rows: impl IntoIterator<Item = ChatRow<&'a TimelineItem, &'a RoundRecord>>,
+        on_commit: impl FnOnce(),
     ) -> Result<()> {
-        let mut rows = rows.into_iter().peekable();
-        if rows.peek().is_none() {
-            return Ok(());
-        }
         let path = self.writable_session_file(workspace_id, session_id, "chat.jsonl")?;
+        // The session lease excludes other processes. Inbox, execution and
+        // recovery also need to serialize appends to this file in this process.
+        let writer = crate::blocking::shared_entry(
+            &mut self.homes.chat_appends.lock().expect("chat append writers"),
+            path.clone(),
+        );
+        let _append = writer.lock().expect("chat append lock");
         let mut file = crate::config::open_append(&path)?;
         crate::config::restrict_to_owner(&path)?;
-        // Separate a previous interrupted append from this batch. Empty lines
-        // are ignored on load; an incomplete JSON row must not swallow a retry.
-        writeln!(file)?;
-        write_history_rows(&mut file, rows)?;
-        file.flush()?;
-        file.sync_all()?;
-        // As with save_private, directory syncing depends on the host OS
-        // (including when this code runs as WASI on Windows). File contents
-        // must sync successfully; directory sync is attempted where supported.
-        if let Ok(directory) = File::open(path.parent().expect("chat has a parent")) {
-            let _ = directory.sync_all();
+        let marker = path.with_file_name(CHAT_APPEND_FILE);
+        let receipt = path.with_file_name(CHAT_APPEND_RECEIPT);
+        // Separate a legacy interrupted row from this batch.
+        let mut intent = vec![0; 8];
+        intent.push(b'\n');
+        write_history_rows(&mut intent, rows)?;
+        let prefix = match read_append_intent(&marker)? {
+            Some((prefix, intent)) => {
+                recover_append_prefix(&mut file, prefix, intent)?;
+                Some(prefix)
+            }
+            None if confirm_append_receipt(&mut file, &receipt, &intent[8..])? => None,
+            None => Some(file.metadata()?.len()),
+        };
+        if let Some(prefix) = prefix {
+            intent[..8].copy_from_slice(&prefix.to_le_bytes());
+            crate::config::save_private_confirmed(&marker, &intent)?;
+            #[cfg(test)]
+            Self::check_chat_append_fault(&path, ChatAppendPoint::Started)?;
+            file.write_all(&intent[8..])?;
+            file.flush()?;
+            #[cfg(test)]
+            Self::check_chat_append_fault(&path, ChatAppendPoint::BeforeSync)?;
+            file.sync_all()?;
+            #[cfg(test)]
+            Self::check_chat_append_fault(&path, ChatAppendPoint::BeforeCommit)?;
+            Projection::confirm_write(
+                || {
+                    crate::config::replace_private(&marker, &receipt)?;
+                    #[cfg(test)]
+                    Self::check_chat_append_fault(&path, ChatAppendPoint::MarkerMoved)?;
+                    crate::config::sync_parent(&receipt)?;
+                    Ok(())
+                },
+                |_| {
+                    if marker.try_exists()? {
+                        return Ok(None);
+                    }
+                    Ok(confirm_append_receipt(&mut file, &receipt, &intent[8..])?.then_some(()))
+                },
+            )?;
         }
+        // The rename is already durable. A retained receipt is safe to retry.
+        let _ = fs::remove_file(&receipt);
+        on_commit();
+        #[cfg(test)]
+        Self::check_chat_append_fault(&path, ChatAppendPoint::AfterSync)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_chat_append_after_sync(path: &Path) {
+        Self::fail_next_chat_append(path, ChatAppendPoint::AfterSync);
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_chat_append(path: &Path, point: ChatAppendPoint) {
+        Self::inject_chat_append_fault(path, point, ChatAppendFault::Error);
+    }
+
+    #[cfg(test)]
+    fn inject_chat_append_fault(path: &Path, point: ChatAppendPoint, fault: ChatAppendFault) {
+        CHAT_APPEND_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert((path.to_owned(), point), fault);
+    }
+
+    #[cfg(test)]
+    fn check_chat_append_fault(path: &Path, point: ChatAppendPoint) -> Result<()> {
+        let fault = CHAT_APPEND_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .remove(&(path.to_owned(), point));
+        match fault {
+            None => Ok(()),
+            Some(ChatAppendFault::Error) => anyhow::bail!(
+                "injected chat append error at {point:?} for {}",
+                path.display()
+            ),
+            Some(ChatAppendFault::Park(ready)) => {
+                fs::write(ready, b"ready")?;
+                loop {
+                    std::thread::park();
+                }
+            }
+            Some(ChatAppendFault::Wait(started, resume)) => {
+                started.wait();
+                resume.wait();
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn chat_version(&self, workspace_id: &str, session_id: &str) -> Option<ChatVersion> {
+        let path = self
+            .session_dir(workspace_id, session_id)
+            .ok()?
+            .join("chat.jsonl");
+        let stamp = MetadataStamp::read(&path);
+        let pending = MetadataStamp::read(&path.with_file_name(CHAT_APPEND_FILE));
+        Some((path, stamp, pending))
     }
 
     /// Reads the chat layer back, skipping lines that do not parse.
@@ -2783,19 +3756,56 @@ impl Store {
     /// A single bad line — a half-written record from a power cut, or a record
     /// from a newer version — must not make the whole conversation unopenable.
     pub fn load_chat(&self, workspace_id: &str, session_id: &str) -> Result<ChatLog> {
-        let path = self.session_dir(workspace_id, session_id)?.join("chat.jsonl");
-        let mut log = ChatLog::default();
-        let mut item_positions = HashMap::new();
-        let mut round_positions = HashMap::new();
-        for row in read_history_rows::<ChatRow>(&path, false)?.into_iter().flatten() {
+        self.fold_chat(workspace_id, session_id, Some)
+    }
+
+    pub(super) fn load_round_records(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<RoundRecord>> {
+        self.fold_chat::<serde::de::IgnoredAny>(workspace_id, session_id, |_| None)
+            .map(|chat| chat.rounds)
+    }
+
+    fn fold_chat<I: serde::de::DeserializeOwned>(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        project_item: impl Fn(I) -> Option<TimelineItem>,
+    ) -> Result<ChatLog> {
+        let path = self
+            .session_dir(workspace_id, session_id)?
+            .join("chat.jsonl");
+        let Some(file) = open_history_file(&path)? else {
+            return Ok(ChatLog::default());
+        };
+        let prefix = chat_prefix(&file, &path.with_file_name(CHAT_APPEND_FILE))?;
+        let mut items = IndexMap::new();
+        let mut rounds = IndexMap::new();
+        for row in history_rows::<ChatRow<I>>(
+            BufReader::new(file.take(prefix)),
+            &path,
+            HistoryRead::Legacy,
+        ) {
             // A retry can follow a partial append. Retain one fact per id in original order.
-            match row? {
-                ChatRow::Item { item } => replace_history_row(&mut item_positions, &mut log.items, item, TimelineItem::id),
-                ChatRow::Round { round } => replace_history_row(&mut round_positions, &mut log.rounds, round, |round| &round.round_id),
+            match row?.1 {
+                ChatRow::Item { item } => {
+                    if let Some(item) = project_item(item) {
+                        items.insert(item.id().to_owned(), item);
+                    }
+                }
+                ChatRow::Round { round } => {
+                    rounds.insert(round.round_id.clone(), round);
+                }
             }
         }
-        log.rounds.sort_by_key(|round| round.ord);
-        Ok(log)
+        let mut rounds: Vec<_> = rounds.into_values().collect();
+        rounds.sort_by_key(|round| round.ord);
+        Ok(ChatLog {
+            items: items.into_values().collect(),
+            rounds,
+        })
     }
 
     // -- the turn in progress -----------------------------------------------
@@ -2829,11 +3839,14 @@ impl Store {
         workspace_id: &str,
         session_id: &str,
     ) -> Result<Vec<TimelineItem>> {
-        let path = self.session_dir(workspace_id, session_id)?.join(OPEN_TURN_FILE);
-        let rows = read_history_rows::<ChatRow>(&path, true)
+        let path = self
+            .session_dir(workspace_id, session_id)?
+            .join(OPEN_TURN_FILE);
+        let rows = read_history_rows::<ChatRow>(&path, HistoryRead::Recovery)
             .context("reading the interrupted answer before accepting new writes")?;
-        rows.into_iter().flatten()
-            .map(|row| match row? {
+        rows.into_iter()
+            .flatten()
+            .map(|row| match row?.1 {
                 ChatRow::Item { item } => Ok(item),
                 _ => anyhow::bail!("unexpected row in the interrupted answer"),
             })
@@ -2848,98 +3861,111 @@ impl Store {
 
     // -- round layer --------------------------------------------------------
 
-    /// Writes one trunk in full and records its summary.
-    ///
-    /// A trunk file is always written whole rather than appended to, so it is
-    /// never half a trunk: the open trunk is rewritten at each turn boundary
-    /// and the last write is the settled one. At a hundred rows the rewrite is
-    /// a few tens of kilobytes, which is cheaper than the bookkeeping needed to
-    /// append safely across turn boundaries.
-    pub fn write_trunk_for_round(
+    /// Claim the physical writer and finish any legacy metadata upgrade before
+    /// the caller takes the history projection's commit lock.
+    pub(super) fn prepare_round_trunk(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        ord: u32,
+    ) -> Result<PathBuf> {
+        let dir = self.round_dir(workspace_id, session_id, ord)?;
+        self.prepare_write(workspace_id, session_id, &dir)?;
+        let meta = self.load_meta(workspace_id, session_id)?;
+        anyhow::ensure!(
+            meta.format <= SESSION_FORMAT,
+            "session format {} is newer than this build supports",
+            meta.format
+        );
+        if meta.format < SESSION_FORMAT {
+            self.save_meta(&meta)?;
+        }
+        Ok(dir)
+    }
+
+    pub(super) fn write_trunk(
+        dir: &Path,
+        round_id: Option<&str>,
+        blob_search_hints: &HashMap<String, super::rounds::BlobSearchHint>,
+        trunk: &RoundTrunk,
+    ) -> Result<()> {
+        let trunk_path = dir.join(trunk_file_name(trunk.summary.index));
+        let body = trunk_body_bytes(trunk, round_id, blob_search_hints)?;
+        // The summary header and rows share one atomically replaced file. A
+        // crash can therefore expose the previous complete trunk or the new
+        // complete trunk, never a summary from one write with rows from another.
+        crate::config::save_private_confirmed(&trunk_path, &body)
+            .with_context(|| format!("committing {}", trunk_path.display()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_trunk_for_round(
         &self,
         workspace_id: &str,
         session_id: &str,
         ord: u32,
         round_id: Option<&str>,
-        blob_search_hints: &HashMap<String, super::rounds::BlobSearchHint>,
+        hints: &HashMap<String, super::rounds::BlobSearchHint>,
         trunk: &RoundTrunk,
     ) -> Result<()> {
-        let dir = self.round_dir(workspace_id, session_id, ord)?;
-        self.prepare_write(workspace_id, session_id, &dir)?;
-        // Prepare the index before touching the trunk's last confirmed body.
-        let index_path = dir.join("index.jsonl");
-        let mut value = serde_json::to_value(&trunk.summary)?;
-        if let (Some(round_id), Some(obj)) = (round_id, value.as_object_mut()) {
-            obj.insert(
-                "roundId".to_string(),
-                serde_json::Value::String(round_id.to_string()),
-            );
-        }
-        // Upsert by trunk index: an open trunk is rewritten by each periodic
-        // checkpoint, and appending would leave several rows naming the same
-        // file. The index is one small file per round.
-        let index = u64::from(trunk.summary.index);
-        let mut index_body = Vec::new();
-        let context = || format!("reading {} before rewriting it", index_path.display());
-        if let Some(file) = open_history_file(&index_path).with_context(context)? {
-            for line in BufReader::new(file).lines() {
-                let line = line.with_context(context)?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let same_index = serde_json::from_str::<serde_json::Value>(&line)
-                    .ok()
-                    .and_then(|row| row.get("index").and_then(serde_json::Value::as_u64))
-                    == Some(index);
-                if !same_index {
-                    writeln!(index_body, "{line}")?;
-                }
-            }
-        }
-        write_history_rows(&mut index_body, [value])?;
-        let rows = trunk.batches.iter().flat_map(|batch| {
-            let header = TrunkWriteRow::Batch {
-                summary: &batch.summary,
-                round_id,
-                monologue: batch.monologue.as_deref(),
-            };
-            let blobs = batch.blobs.iter().map(|blob| {
-                let hint = blob_search_hints.get(&blob.item_id);
-                let mut overview = std::borrow::Cow::Borrowed(blob);
-                if let Some(text) = hint.and_then(|hint| hint.overview.as_ref()) {
-                    overview.to_mut().overview.clone_from(text);
-                }
-                TrunkWriteRow::Blob {
-                    overview,
-                    input: hint.and_then(|hint| hint.input.as_deref()),
-                    output: hint.and_then(|hint| hint.output.as_deref()),
-                }
-            });
-            std::iter::once(header).chain(blobs)
-        });
-        let path = self.trunk_path(workspace_id, session_id, ord, trunk.summary.index)?;
-        save_history_rows(&path, rows)?;
-        crate::config::save_private(&index_path, &index_body)
+        let dir = self.prepare_round_trunk(workspace_id, session_id, ord)?;
+        Self::write_trunk(&dir, round_id, hints, trunk)
     }
 
-    /// One round's trunk index, last write per trunk index winning.
+    /// One round's summaries. New files carry their own summary; index rows are
+    /// consulted only to read old v10/v11 layouts until those trunks are saved.
     pub fn load_trunk_index(
         &self,
         workspace_id: &str,
         session_id: &str,
         ord: u32,
     ) -> Result<Vec<RoundTrunkSummary>> {
-        let path = self.trunk_index_path(workspace_id, session_id, ord)?;
+        let dir = self.round_dir(workspace_id, session_id, ord)?;
+        let index_path = dir.join(TRUNK_INDEX_FILE);
         let mut summaries = BTreeMap::new();
-        for row in read_history_rows::<RoundTrunkSummary>(&path, false)?.into_iter().flatten() {
-            let summary = row?;
+        for row in read_history_rows::<LegacyTrunkSummary>(&index_path, HistoryRead::Legacy)?
+            .into_iter()
+            .flatten()
+        {
+            let summary = match row {
+                Ok((_, row)) => row.summary,
+                Err(error)
+                    if error.chain().any(|source| {
+                        source
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData)
+                    }) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             summaries.insert(summary.index, summary);
+        }
+        let entries = crate::config::ignore_not_found(fs::read_dir(&dir))
+            .with_context(|| format!("reading {}", dir.display()))?;
+        if let Some(entries) = entries {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let Some(index) = name
+                    .strip_prefix("t-")
+                    .and_then(|name| name.strip_suffix(".jsonl"))
+                    .and_then(|digits| digits.parse::<u32>().ok())
+                    .filter(|&index| name == trunk_file_name(index))
+                else {
+                    continue;
+                };
+                if let Some((summary, _)) = open_confirmed_trunk(&entry.path(), index)? {
+                    summaries.insert(index, summary);
+                }
+            }
         }
         Ok(summaries.into_values().collect())
     }
 
-    /// One trunk's batches. The summary comes from the caller's index read, so
-    /// this touches exactly one small file.
+    /// One trunk's summary and batches from the same committed file snapshot.
     pub fn load_trunk(
         &self,
         workspace_id: &str,
@@ -2947,47 +3973,59 @@ impl Store {
         ord: u32,
         summary: &RoundTrunkSummary,
     ) -> Result<RoundTrunk> {
-        let path = self.trunk_path(workspace_id, session_id, ord, summary.index)?;
-        let Some(rows) = read_history_rows::<TrunkRow>(&path, false)? else {
-            return Ok(RoundTrunk {
-                summary: summary.clone(),
-                batches: Vec::new(),
-            });
-        };
-        let mut batches: Vec<RoundBatch> = Vec::new();
-        for row in rows {
-            match row? {
-                TrunkRow::Batch { summary, monologue, .. } => batches.push(RoundBatch {
-                    summary,
-                    monologue,
-                    blobs: Vec::new(),
-                }),
-                TrunkRow::Blob { overview, .. } => {
-                    // A blob row before any batch row means a truncated write.
-                    // Attaching it to a synthetic batch keeps the content
-                    // visible instead of silently dropping it.
-                    if batches.is_empty() {
-                        batches.push(RoundBatch {
-                            summary: RoundBatchSummary {
-                                index: 0,
-                                first_item_id: overview.item_id.clone(),
-                                blob_count: 0,
-                                text: String::new(),
-                                marker: None,
-                                timing: Default::default(),
-                            },
-                            monologue: None,
-                            blobs: Vec::new(),
-                        });
-                    }
-                    batches.last_mut().expect("just ensured non-empty").blobs.push(overview);
-                }
-            }
+        let dir = self.round_dir(workspace_id, session_id, ord)?;
+        let stable_path = dir.join(trunk_file_name(summary.index));
+        if let Some((summary, reader)) = open_confirmed_trunk(&stable_path, summary.index)? {
+            return assemble_trunk(
+                summary,
+                history_rows(reader, &stable_path, HistoryRead::Trunk(1)),
+            );
         }
-        let batches = rounds::split_produced_image_batches(batches);
-        let mut summary = summary.clone();
-        summary.batches = batches.iter().map(|batch| batch.summary.clone()).collect();
-        Ok(RoundTrunk { summary, batches })
+        let index_path = dir.join(TRUNK_INDEX_FILE);
+        for _ in 0..64 {
+            let Some(entry) = Self::trunk_index_entry(&index_path, summary.index)? else {
+                anyhow::bail!(
+                    "trunk {} is no longer present in the committed index",
+                    summary.index
+                );
+            };
+            let path = match &entry.body_sha256 {
+                Some(digest) => dir.join(format!("t-{:04}-{digest}.jsonl", summary.index)),
+                None => stable_path.clone(),
+            };
+            let trunk = if let Some(expected) = &entry.body_sha256 {
+                match fs::read(&path) {
+                    Ok(body) if format!("{:x}", Sha256::digest(&body)) == *expected => {
+                        assemble_trunk(
+                            entry.summary.clone(),
+                            history_rows(std::io::Cursor::new(body), &path, HistoryRead::Trunk(0)),
+                        )
+                        .map(Some)
+                    }
+                    Ok(_) => Err(anyhow::anyhow!(
+                        "trunk body digest mismatch: {}",
+                        path.display()
+                    )),
+                    Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+                }
+            } else {
+                read_history_rows(&path, HistoryRead::Legacy)?
+                    .map(|rows| assemble_trunk(entry.summary.clone(), rows))
+                    .transpose()
+            };
+            let after = Self::trunk_index_entry(&index_path, summary.index)?;
+            if after.as_ref().map(|after| after.line.as_str()) != Some(entry.line.as_str()) {
+                continue;
+            }
+            return Ok(trunk?.unwrap_or_else(|| RoundTrunk {
+                summary: entry.summary,
+                batches: Vec::new(),
+            }));
+        }
+        anyhow::bail!(
+            "trunk index changed repeatedly while reading trunk {}",
+            summary.index
+        )
     }
 
     // -- blob layer ---------------------------------------------------------
@@ -3092,34 +4130,34 @@ impl Store {
     /// Missing files are not an error: this is also the cleanup path for a
     /// session that never got as far as being written.
     pub fn delete(&self, workspace_id: &str, session_id: &str) -> Result<()> {
-        let dir = self.raw_session_dir(workspace_id, session_id)?;
-        let tombstone = self.tombstone_path(workspace_id, session_id)?;
+        let workspace = self.homes.workspace(workspace_id)?;
+        let home = workspace.root.join(HOME_DIR_NAME);
+        let session_id = session_file_name(session_id)?;
+        let dir = home.join("sessions").join(session_id);
+        let tombstones = home.join(TOMBSTONES_DIR);
+        let tombstone = tombstones.join(format!("{session_id}.json"));
         if tombstone.exists() {
-            self.commit_deleted(&dir, || Ok(()))?;
+            self.commit_deleted(workspace_id, &workspace, &dir, || Ok(()))?;
             self.reap_tombstoned_session(workspace_id, session_id, &dir);
             return Ok(());
         }
         if !dir.exists() {
-            return self.commit_deleted(&dir, || Ok(()));
+            return self.commit_deleted(workspace_id, &workspace, &dir, || Ok(()));
         }
-        let home = self.homes.home_dir(workspace_id)?;
         self.establish_home(&home)?;
         self.homes.claim_compatibility(workspace_id, &home)?;
-        if !self.homes.holds(workspace_id, session_id) {
-            self.homes.claim(workspace_id, session_id, &dir)?;
-        }
-        let tombstones = tombstone
-            .parent()
-            .expect("a tombstone path always has a parent");
-        fs::create_dir_all(tombstones)
+        self.homes.claim(workspace_id, session_id, &dir)?;
+        fs::create_dir_all(&tombstones)
             .with_context(|| format!("creating {}", tombstones.display()))?;
-        crate::config::restrict_dir_to_owner(tombstones)?;
+        crate::config::restrict_dir_to_owner(&tombstones)?;
         let marker = serde_json::json!({
             "sessionId": session_id,
             "deletedAtMs": now_ms(),
         });
         let body = serde_json::to_vec_pretty(&marker)?;
-        self.commit_deleted(&dir, || crate::config::save_private(&tombstone, &body))?;
+        self.commit_deleted(workspace_id, &workspace, &dir, || {
+            crate::config::save_private_confirmed(&tombstone, &body)
+        })?;
         tracing::info!(
             event = "session_tombstoned",
             workspace = %workspace_id,
@@ -3127,7 +4165,7 @@ impl Store {
             "session was logically deleted"
         );
 
-        self.unlink_tombstoned_session(workspace_id, session_id, &dir)
+        self.unlink_tombstoned_session(workspace_id, session_id, &workspace.root, &dir)
     }
 }
 
@@ -3180,8 +4218,13 @@ pub fn prompt_title(text: &str) -> Option<String> {
 }
 
 pub(super) fn forwarded_title<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let labeled = names.into_iter().map(str::trim).filter(|name| !name.is_empty())
-        .map(|name| format!("「{name}」")).collect::<Vec<_>>().join("、");
+    let labeled = names
+        .into_iter()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("「{name}」"))
+        .collect::<Vec<_>>()
+        .join("、");
     (!labeled.is_empty()).then(|| format!("转发自{labeled}"))
 }
 
@@ -3374,7 +4417,11 @@ pub fn first_user_title(chat: &ChatLog) -> Option<String> {
 
 impl Store {
     /// Replace a catalog heading only if the observed metadata still owns it.
-    pub(super) fn repair_catalog_noise_title(&self, meta: &SessionMeta, chat: Option<&ChatLog>) -> Option<SessionMeta> {
+    pub(super) fn repair_catalog_noise_title(
+        &self,
+        meta: &SessionMeta,
+        chat: Option<&ChatLog>,
+    ) -> Option<SessionMeta> {
         if meta.title_locked || !meta.title.as_deref().is_some_and(is_catalog_noise_title) {
             return None;
         }
@@ -3382,15 +4429,19 @@ impl Store {
             let loaded;
             let chat = match chat {
                 Some(chat) => chat,
-                None => { loaded = self.load_chat(&meta.workspace_id, &meta.id)?; &loaded }
+                None => {
+                    loaded = self.load_chat(&meta.workspace_id, &meta.id)?;
+                    &loaded
+                }
             };
-            let Some(title) = first_user_title(chat) else { return Ok(None); };
-            let next = SessionMeta { title: Some(title), ..meta.clone() };
-            self.save_meta_checked(&next, || {
-                let current = self.load_meta(&meta.workspace_id, &meta.id)?;
-                anyhow::ensure!(current == *meta, "session metadata changed during title repair");
-                Ok(())
-            })?;
+            let Some(title) = first_user_title(chat) else {
+                return Ok(None);
+            };
+            let next = SessionMeta {
+                title: Some(title),
+                ..meta.clone()
+            };
+            self.commit_metadata(next.clone(), Some(meta), None, |_| {})?;
             Ok(Some(next))
         })();
         repair.unwrap_or_else(|error| {
@@ -3475,49 +4526,932 @@ mod project_home_tests {
         let homes = WorkspaceHomes::default();
         homes.attach_project("w1", "folder", root.path());
         let store = Store::new(homes);
-        let path = store.trunk_index_path("w1", "s1", 0).unwrap();
+        let path = store
+            .round_dir("w1", "s1", 0)
+            .unwrap()
+            .join(TRUNK_INDEX_FILE);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, concat!(
-            r#"{"index":4,"firstItemId":"c","itemCount":0,"overview":"previous"}"#, "\n",
-            "unreadable\n",
-            r#"{"index":1,"firstItemId":"a","blobCount":0,"title":"first"}"#, "\n",
-            r#"{"index":4,"firstItemId":"c","blobCount":0,"title":"last"}"#, "\n",
-        )).unwrap();
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"index":4,"firstItemId":"c","itemCount":0,"overview":"previous"}"#,
+                "\n",
+                "unreadable\n",
+                r#"{"index":1,"firstItemId":"a","blobCount":0,"title":"first"}"#,
+                "\n",
+                r#"{"index":4,"firstItemId":"c","blobCount":0,"title":"last"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
         let rows = store.load_trunk_index("w1", "s1", 0).unwrap();
-        assert_eq!(rows.iter().map(|row| (row.index, row.title.as_str())).collect::<Vec<_>>(),
-            [(1, "first"), (4, "last")]);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.index, row.title.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "first"), (4, "last")]
+        );
     }
 
     #[test]
-    fn unreadable_index_does_not_replace_the_last_confirmed_trunk_body() {
+    fn unreadable_legacy_index_does_not_block_atomic_trunk_replacement() {
         let root = tempfile::tempdir().unwrap();
         let homes = WorkspaceHomes::default();
         homes.attach_project("w1", "folder", root.path());
         let store = Store::new(homes);
+        store.save_meta(&meta("s1", "w1", root.path())).unwrap();
         let mut trunk = RoundTrunk {
             summary: serde_json::from_value(serde_json::json!({
                 "index": 4, "firstItemId": "body", "blobCount": 0, "title": "original"
-            })).unwrap(),
+            }))
+            .unwrap(),
             batches: Vec::new(),
         };
         let batch: RoundBatchSummary = serde_json::from_value(serde_json::json!({
             "index": 0, "firstItemId": "body", "blobCount": 0, "text": "original"
-        })).unwrap();
-        trunk.batches.push(RoundBatch { summary: batch, monologue: None, blobs: Vec::new() });
-        store.write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &trunk).unwrap();
-        let path = store.trunk_path("w1", "s1", 0, trunk.summary.index).unwrap();
-        let body = fs::read(&path).unwrap();
-        let index = store.trunk_index_path("w1", "s1", 0).unwrap();
-        let previous = fs::read(&index).unwrap();
-
+        }))
+        .unwrap();
+        trunk.batches.push(RoundBatch {
+            summary: batch,
+            monologue: None,
+            blobs: Vec::new(),
+        });
+        store
+            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &trunk)
+            .unwrap();
+        let index = store
+            .round_dir("w1", "s1", 0)
+            .unwrap()
+            .join(TRUNK_INDEX_FILE);
         fs::write(&index, [0xff]).unwrap();
         trunk.batches[0].summary.text = "new body".into();
-        assert!(store.write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &trunk).is_err());
-        assert_eq!(fs::read(path).unwrap(), body);
+        store
+            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &trunk)
+            .unwrap();
+        let rows = store.load_trunk_index("w1", "s1", 0).unwrap();
+        assert_eq!(rows[0].title, trunk.summary.title);
+        assert_eq!(
+            store.load_trunk("w1", "s1", 0, &rows[0]).unwrap().batches[0]
+                .summary
+                .text,
+            "new body"
+        );
+    }
 
-        fs::write(index, previous).unwrap();
-        assert_eq!(store.load_trunk_index("w1", "s1", 0).unwrap()[0].title, trunk.summary.title);
-        assert_eq!(store.load_trunk("w1", "s1", 0, &trunk.summary).unwrap().batches[0].summary.text, "original");
+    #[test]
+    fn the_trunk_index_lists_confirmed_trunks_with_five_digit_indexes() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes.clone());
+        store.save_meta(&meta("s1", "w1", root.path())).unwrap();
+        let mut trunk = make_trunk("later trunk", "later body");
+        trunk.summary.index = 10_000;
+        trunk.summary.batches = trunk
+            .batches
+            .iter()
+            .map(|batch| batch.summary.clone())
+            .collect();
+        store
+            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &trunk)
+            .unwrap();
+
+        let reopened = Store::new(homes);
+        let rows = reopened.load_trunk_index("w1", "s1", 0).unwrap();
+        assert_eq!(rows, [trunk.summary.clone()]);
+        assert_eq!(reopened.load_trunk("w1", "s1", 0, &rows[0]).unwrap(), trunk);
+    }
+
+    fn make_trunk(title: &str, text: &str) -> RoundTrunk {
+        let summary: RoundTrunkSummary = serde_json::from_value(serde_json::json!({
+            "index": 0, "firstItemId": "body", "blobCount": 0, "title": title
+        }))
+        .unwrap();
+        let batch: RoundBatchSummary = serde_json::from_value(serde_json::json!({
+            "index": 0, "firstItemId": "body", "blobCount": 0, "text": text
+        }))
+        .unwrap();
+        RoundTrunk {
+            summary,
+            batches: vec![RoundBatch {
+                summary: batch,
+                monologue: None,
+                blobs: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_trunk_body_must_belong_to_the_requested_index() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes);
+        store.save_meta(&meta("s1", "w1", root.path())).unwrap();
+        let trunk = make_trunk("matching", "matching body");
+        store
+            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &trunk)
+            .unwrap();
+        let mut other = make_trunk("another index", "another body");
+        other.summary.index = 1;
+        let path = store
+            .round_dir("w1", "s1", 0)
+            .unwrap()
+            .join(trunk_file_name(0));
+        fs::write(
+            path,
+            trunk_body_bytes(&other, None, &HashMap::new()).unwrap(),
+        )
+        .unwrap();
+
+        let error = store.load_trunk("w1", "s1", 0, &trunk.summary).unwrap_err();
+        assert!(error.to_string().contains("trunk header index mismatch"));
+    }
+
+    #[test]
+    fn failed_trunk_commit_keeps_old_or_complete_new_round_after_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes.clone());
+        store.save_meta(&meta("s1", "w1", root.path())).unwrap();
+        let meta_path = root.path().join(".genethub/sessions/s1/meta.json");
+        let mut old_format: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        old_format["format"] = Value::from(10);
+        fs::write(&meta_path, serde_json::to_vec(&old_format).unwrap()).unwrap();
+
+        let old = make_trunk("old", "old");
+        let trunk_path = store
+            .round_dir("w1", "s1", 0)
+            .unwrap()
+            .join(trunk_file_name(0));
+        let index_path = store
+            .round_dir("w1", "s1", 0)
+            .unwrap()
+            .join(TRUNK_INDEX_FILE);
+        crate::config::fail_next_private_save(&meta_path);
+        assert!(store
+            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &old)
+            .is_err());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&meta_path).unwrap()).unwrap()["format"],
+            10
+        );
+        assert!(!trunk_path.exists());
+
+        store
+            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &old)
+            .unwrap();
+        let committed_body = fs::read(&trunk_path).unwrap();
+        assert!(
+            !index_path.exists(),
+            "new trunk writes use one file commit point"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&meta_path).unwrap()).unwrap()["format"],
+            SESSION_FORMAT
+        );
+
+        let next = make_trunk("new", "new");
+        crate::config::tests::file_replace_test_hooks::fail_next_file_replace_at(
+            &trunk_path,
+            crate::config::tests::file_replace_test_hooks::Step::BeforeReplace,
+        );
+        assert!(store
+            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &next)
+            .is_err());
+        assert_eq!(fs::read(&trunk_path).unwrap(), committed_body);
+        let reopened = Store::new(homes);
+        let old_summary = reopened.load_trunk_index("w1", "s1", 0).unwrap().remove(0);
+        let still_old = reopened.load_trunk("w1", "s1", 0, &old_summary).unwrap();
+        assert_eq!(still_old.summary.title, "old");
+        assert_eq!(still_old.batches[0].summary.text, "old");
+
+        let mut confirmed = String::from("old");
+        for (index, step) in [
+            crate::config::tests::file_replace_test_hooks::Step::TempCreated,
+            crate::config::tests::file_replace_test_hooks::Step::PermissionsSet,
+            crate::config::tests::file_replace_test_hooks::Step::BodyWritten,
+            crate::config::tests::file_replace_test_hooks::Step::FileSynced,
+            crate::config::tests::file_replace_test_hooks::Step::BeforeReplace,
+            crate::config::tests::file_replace_test_hooks::Step::Replaced,
+            crate::config::tests::file_replace_test_hooks::Step::DirectorySynced,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let candidate = make_trunk(&format!("step-{index}"), &format!("step-{index}"));
+            let reached = Arc::new(std::sync::Barrier::new(2));
+            let proceed = Arc::new(std::sync::Barrier::new(2));
+            crate::config::tests::file_replace_test_hooks::fail_next_file_replace_at(
+                &trunk_path,
+                step,
+            );
+            crate::config::tests::file_replace_test_hooks::pause_next_file_replace_at(
+                &trunk_path,
+                step,
+                reached.clone(),
+                proceed.clone(),
+            );
+            let writer_store = reopened.clone();
+            let writer = std::thread::spawn(move || {
+                writer_store.write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &candidate)
+            });
+            reached.wait();
+            let before_replace = matches!(
+                step,
+                crate::config::tests::file_replace_test_hooks::Step::TempCreated
+                    | crate::config::tests::file_replace_test_hooks::Step::PermissionsSet
+                    | crate::config::tests::file_replace_test_hooks::Step::BodyWritten
+                    | crate::config::tests::file_replace_test_hooks::Step::FileSynced
+                    | crate::config::tests::file_replace_test_hooks::Step::BeforeReplace
+            );
+            let visible = Store::new(reopened.homes.clone());
+            let summary = visible.load_trunk_index("w1", "s1", 0).unwrap().remove(0);
+            let observed = visible.load_trunk("w1", "s1", 0, &summary).unwrap();
+            let expected = if before_replace {
+                confirmed.clone()
+            } else {
+                format!("step-{index}")
+            };
+            assert_eq!(observed.summary.title, expected);
+            assert_eq!(observed.batches[0].summary.text, expected);
+            proceed.wait();
+            let result = writer.join().unwrap();
+            assert_eq!(result.is_ok(), !before_replace);
+            if result.is_ok() {
+                confirmed = expected;
+            }
+            let reopened_again = Store::new(reopened.homes.clone());
+            let summary = reopened_again
+                .load_trunk_index("w1", "s1", 0)
+                .unwrap()
+                .remove(0);
+            let committed = reopened_again.load_trunk("w1", "s1", 0, &summary).unwrap();
+            assert_eq!(committed.summary.title, confirmed);
+            assert_eq!(committed.batches[0].summary.text, confirmed);
+        }
+
+        crate::config::tests::file_replace_test_hooks::fail_next_file_replace_at(
+            &trunk_path,
+            crate::config::tests::file_replace_test_hooks::Step::Replaced,
+        );
+        reopened
+            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &next)
+            .unwrap();
+        let after_commit = reopened.load_trunk("w1", "s1", 0, &old_summary).unwrap();
+        assert_eq!(after_commit.summary.title, "new");
+        assert_eq!(after_commit.batches[0].summary.text, "new");
+
+        let after_directory_sync = make_trunk("directory-synced", "directory-synced");
+        crate::config::tests::file_replace_test_hooks::fail_next_file_replace_at(
+            &trunk_path,
+            crate::config::tests::file_replace_test_hooks::Step::DirectorySynced,
+        );
+        reopened
+            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &after_directory_sync)
+            .unwrap();
+        let reopened_final = Store::new(reopened.homes.clone());
+        let summary = reopened_final
+            .load_trunk_index("w1", "s1", 0)
+            .unwrap()
+            .remove(0);
+        let complete_new = reopened_final.load_trunk("w1", "s1", 0, &summary).unwrap();
+        assert_eq!(complete_new.summary.title, "directory-synced");
+        assert_eq!(complete_new.batches[0].summary.text, "directory-synced");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn trunk_writer_killed_during_atomic_replace_never_tears() {
+        use crate::config::tests::file_replace_test_hooks::{pause_next_file_replace_at, Step};
+        use std::process::{Command, Stdio};
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        const ROOT: &str = "GENET_TEST_TRUNK_CRASH_ROOT";
+        const STEP: &str = "GENET_TEST_TRUNK_CRASH_STEP";
+        const STEPS: [Step; 7] = [
+            Step::TempCreated,
+            Step::PermissionsSet,
+            Step::BodyWritten,
+            Step::FileSynced,
+            Step::BeforeReplace,
+            Step::Replaced,
+            Step::DirectorySynced,
+        ];
+        let open = |path: &Path| {
+            let homes = WorkspaceHomes::default();
+            homes.attach_project("w1", "folder", path);
+            Store::new(homes)
+        };
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let step = STEPS[std::env::var(STEP).unwrap().parse::<usize>().unwrap()];
+            let store = open(&root);
+            let file = store
+                .round_dir("w1", "s1", 0)
+                .unwrap()
+                .join(trunk_file_name(0));
+            let reached = Arc::new(Barrier::new(2));
+            pause_next_file_replace_at(&file, step, reached.clone(), Arc::new(Barrier::new(2)));
+            let failed = root.join("replace-failed");
+            std::thread::spawn(move || {
+                if let Err(error) = store.write_trunk_for_round(
+                    "w1",
+                    "s1",
+                    0,
+                    None,
+                    &HashMap::new(),
+                    &make_trunk("new", "new"),
+                ) {
+                    fs::write(failed, format!("{error:#}")).unwrap();
+                }
+            });
+            reached.wait();
+            fs::write(root.join("replace-paused"), b"ready").unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+
+        for (index, step) in STEPS.into_iter().enumerate() {
+            let root = tempfile::tempdir().unwrap();
+            let store = open(root.path());
+            store.save_meta(&meta("s1", "w1", root.path())).unwrap();
+            store
+                .write_trunk_for_round(
+                    "w1",
+                    "s1",
+                    0,
+                    None,
+                    &HashMap::new(),
+                    &make_trunk("old", "old"),
+                )
+                .unwrap();
+            drop(store);
+            let mut writer = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::store::project_home_tests::trunk_writer_killed_during_atomic_replace_never_tears",
+                ])
+                .env(ROOT, root.path())
+                .env(STEP, index.to_string())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let ready = root.path().join("replace-paused");
+            let failed = root.path().join("replace-failed");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready.is_file()
+                && !failed.is_file()
+                && Instant::now() < deadline
+                && writer.try_wait().unwrap().is_none()
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let observe = || -> Result<(String, String)> {
+                let reader = open(root.path());
+                let summaries = reader.load_trunk_index("w1", "s1", 0)?;
+                let summary = summaries.first().context("missing round index")?;
+                let trunk = reader.load_trunk("w1", "s1", 0, summary)?;
+                let batch = trunk.batches.first().context("missing trunk body")?;
+                Ok((summary.title.clone(), batch.summary.text.clone()))
+            };
+            let before = ready.is_file().then(observe);
+            let killed = writer.kill();
+            let status = writer.wait().unwrap();
+            assert!(
+                before.is_some(),
+                "writer never reached {step:?}: {status} {}",
+                fs::read_to_string(failed).unwrap_or_default()
+            );
+            killed.unwrap();
+            assert!(!status.success(), "writer must be killed at {step:?}");
+            let expected = if matches!(step, Step::Replaced | Step::DirectorySynced) {
+                "new"
+            } else {
+                "old"
+            };
+            let expected = (expected.to_owned(), expected.to_owned());
+            assert_eq!(before.unwrap().unwrap(), expected, "reader during {step:?}");
+            assert_eq!(
+                observe().unwrap(),
+                expected,
+                "reopen after kill at {step:?}"
+            );
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn chat_append_killed_mid_transaction_keeps_a_confirmed_prefix() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "GENET_TEST_CHAT_APPEND_ROOT";
+        const PHASE: &str = "GENET_TEST_CHAT_APPEND_PHASE";
+        const POINTS: [ChatAppendPoint; 5] = [
+            ChatAppendPoint::Started,
+            ChatAppendPoint::BeforeSync,
+            ChatAppendPoint::BeforeCommit,
+            ChatAppendPoint::MarkerMoved,
+            ChatAppendPoint::AfterSync,
+        ];
+        let open = |root: &Path| {
+            let homes = WorkspaceHomes::default();
+            homes.attach_project("w1", "folder", root);
+            Store::new(homes)
+        };
+        let item = |id: &str| TimelineItem::UserMessage {
+            id: id.into(),
+            text: id.into(),
+            attachments: Vec::new(),
+            origin: None,
+        };
+        let next = [item("new-first"), item("new-last")];
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let point = POINTS[std::env::var(PHASE).unwrap().parse::<usize>().unwrap()];
+            let store = open(&root);
+            let chat = store.session_dir("w1", "s1").unwrap().join("chat.jsonl");
+            Store::inject_chat_append_fault(
+                &chat,
+                point,
+                ChatAppendFault::Park(root.join("paused")),
+            );
+            store.append_chat_items(None, "w1", "s1", &next).unwrap();
+            panic!("append did not pause at {point:?}");
+        }
+
+        for (index, point) in POINTS.into_iter().enumerate() {
+            let root = tempfile::tempdir().unwrap();
+            let store = open(root.path());
+            let old = item("confirmed");
+            store.save_meta(&meta("s1", "w1", root.path())).unwrap();
+            store
+                .append_chat_items(None, "w1", "s1", std::slice::from_ref(&old))
+                .unwrap();
+            let chat = store.session_dir("w1", "s1").unwrap().join("chat.jsonl");
+            drop(store);
+
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "session::store::project_home_tests::chat_append_killed_mid_transaction_keeps_a_confirmed_prefix"])
+                .env(CHILD, root.path())
+                .env(PHASE, index.to_string())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let paused = root.path().join("paused");
+            let end = Instant::now() + Duration::from_secs(10);
+            while !paused.is_file() && child.try_wait().unwrap().is_none() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let during = paused
+                .is_file()
+                .then(|| open(root.path()).load_chat("w1", "s1"));
+            let killed = child.kill();
+            let status = child.wait().unwrap();
+            assert!(during.is_some(), "writer never reached {point:?}: {status}");
+            killed.unwrap();
+            assert!(!status.success());
+            let reopened = open(root.path());
+            let old = vec![old];
+            let new = [&old[..], &next].concat();
+            let expected = if matches!(
+                point,
+                ChatAppendPoint::MarkerMoved | ChatAppendPoint::AfterSync
+            ) {
+                &new
+            } else {
+                &old
+            };
+            assert_eq!(
+                &during.unwrap().unwrap().items,
+                expected,
+                "reader during {point:?}"
+            );
+            assert_eq!(
+                &reopened.load_chat("w1", "s1").unwrap().items,
+                expected,
+                "reopen after {point:?}"
+            );
+            if point != ChatAppendPoint::AfterSync {
+                if point == ChatAppendPoint::BeforeSync {
+                    let partial = OpenOptions::new().write(true).open(&chat).unwrap();
+                    partial
+                        .set_len(partial.metadata().unwrap().len() - 1)
+                        .unwrap();
+                }
+                reopened.append_chat_items(None, "w1", "s1", &next).unwrap();
+                assert_eq!(reopened.load_chat("w1", "s1").unwrap().items, new);
+                assert_eq!(
+                    fs::read_to_string(&chat)
+                        .unwrap()
+                        .matches("\"id\":\"new-last\"")
+                        .count(),
+                    1
+                );
+            }
+            assert!(!chat.with_file_name(CHAT_APPEND_FILE).exists());
+            assert!(!chat.with_file_name(CHAT_APPEND_RECEIPT).exists());
+        }
+    }
+
+    #[test]
+    fn chat_append_confirms_a_marker_move_reported_as_failed() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes);
+        store.save_meta(&meta("s1", "w1", root.path())).unwrap();
+        let chat = store.session_dir("w1", "s1").unwrap().join("chat.jsonl");
+        let item = TimelineItem::UserMessage {
+            id: "confirmed-once".into(),
+            text: "data".into(),
+            attachments: Vec::new(),
+            origin: None,
+        };
+        let source = Projection::default();
+        Store::fail_next_chat_append(&chat, ChatAppendPoint::MarkerMoved);
+        store
+            .append_chat_items(Some(&source), "w1", "s1", std::slice::from_ref(&item))
+            .unwrap();
+        assert_eq!(source.revision(), 1);
+        assert_eq!(store.load_chat("w1", "s1").unwrap().items, vec![item]);
+        assert_eq!(
+            fs::read_to_string(&chat)
+                .unwrap()
+                .matches("\"id\":\"confirmed-once\"")
+                .count(),
+            1
+        );
+        assert!(!chat.with_file_name(CHAT_APPEND_FILE).exists());
+        assert!(!chat.with_file_name(CHAT_APPEND_RECEIPT).exists());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn chat_append_serializes_distinct_logical_sources_on_one_file() {
+        use std::sync::{mpsc, Barrier};
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes.clone());
+        let other = Store::new(homes);
+        store.save_meta(&meta("s1", "w1", root.path())).unwrap();
+        let path = store.session_dir("w1", "s1").unwrap().join("chat.jsonl");
+        let started = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        Store::inject_chat_append_fault(
+            &path,
+            ChatAppendPoint::Started,
+            ChatAppendFault::Wait(started.clone(), resume.clone()),
+        );
+        let item = |id: &str| TimelineItem::UserMessage {
+            id: id.into(),
+            text: id.into(),
+            attachments: Vec::new(),
+            origin: None,
+        };
+        let left = crate::dataplane::sync::Projection::default();
+        let right = crate::dataplane::sync::Projection::default();
+        std::thread::scope(|scope| {
+            let first =
+                scope.spawn(|| store.append_chat_items(Some(&left), "w1", "s1", &[item("first")]));
+            started.wait();
+            let (entered, entering) = mpsc::channel();
+            let (done, completing) = mpsc::channel();
+            let (writer_store, source) = (&other, &right);
+            let second = scope.spawn(move || {
+                entered.send(()).unwrap();
+                let result =
+                    writer_store.append_chat_items(Some(source), "w1", "s1", &[item("second")]);
+                let _ = done.send(());
+                result
+            });
+            entering.recv().unwrap();
+            let raced = completing.recv_timeout(Duration::from_millis(100)).is_ok();
+            let during = other.load_chat("w1", "s1");
+            resume.wait();
+            assert!(
+                !raced,
+                "a second writer committed the first writer's pending file"
+            );
+            assert!(during.unwrap().items.is_empty());
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        assert_eq!(left.revision(), 1);
+        assert_eq!(right.revision(), 1);
+        assert_eq!(
+            store.load_chat("w1", "s1").unwrap().items,
+            [item("first"), item("second")]
+        );
+    }
+
+    #[test]
+    fn chat_append_recovery_does_not_remove_unexpected_log_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes);
+        store.save_meta(&meta("s1", "w1", root.path())).unwrap();
+        let item = |id: &str| TimelineItem::UserMessage {
+            id: id.into(),
+            text: id.into(),
+            attachments: Vec::new(),
+            origin: None,
+        };
+        store
+            .append_chat_items(None, "w1", "s1", &[item("confirmed")])
+            .unwrap();
+        let path = store.session_dir("w1", "s1").unwrap().join("chat.jsonl");
+        Store::fail_next_chat_append(&path, ChatAppendPoint::BeforeSync);
+        assert!(store
+            .append_chat_items(None, "w1", "s1", &[item("unconfirmed")])
+            .is_err());
+        let pending = fs::read_to_string(&path).unwrap();
+        let external = pending.replacen("unconfirmed", "outside-log", 1);
+        assert_eq!(external.len(), pending.len());
+        assert_ne!(external, pending);
+        crate::config::save_private(&path, external.as_bytes()).unwrap();
+
+        let error = store
+            .append_chat_items(None, "w1", "s1", &[item("retry")])
+            .unwrap_err();
+        assert!(error.to_string().contains("unexpected bytes"));
+        assert_eq!(fs::read(&path).unwrap(), external.as_bytes());
+        assert_eq!(
+            store.load_chat("w1", "s1").unwrap().items,
+            [item("confirmed")]
+        );
+    }
+
+    #[test]
+    fn legacy_digest_trunk_body_remains_readable_and_verified() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes);
+        store.save_meta(&meta("s1", "w1", root.path())).unwrap();
+        let summary: RoundTrunkSummary = serde_json::from_value(serde_json::json!({
+            "index": 0, "firstItemId": "body", "blobCount": 0, "title": "confirmed"
+        }))
+        .unwrap();
+        let batch: RoundBatchSummary = serde_json::from_value(serde_json::json!({
+            "index": 0, "firstItemId": "body", "blobCount": 0, "text": "confirmed"
+        }))
+        .unwrap();
+        let trunk = RoundTrunk {
+            summary,
+            batches: vec![RoundBatch {
+                summary: batch,
+                monologue: None,
+                blobs: Vec::new(),
+            }],
+        };
+        let combined = trunk_body_bytes(&trunk, None, &HashMap::new()).unwrap();
+        let header_end = combined
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .expect("header row");
+        let legacy_body = &combined[header_end + 1..];
+        let digest = format!("{:x}", Sha256::digest(legacy_body));
+        let mut index_row = serde_json::to_value(&trunk.summary).unwrap();
+        index_row["bodySha256"] = Value::String(digest.clone());
+        let index_path = store
+            .round_dir("w1", "s1", 0)
+            .unwrap()
+            .join(TRUNK_INDEX_FILE);
+        fs::create_dir_all(index_path.parent().unwrap()).unwrap();
+        fs::write(&index_path, format!("{}\n", index_row)).unwrap();
+        let path = index_path.with_file_name(format!("t-0000-{digest}.jsonl"));
+        fs::write(&path, legacy_body).unwrap();
+        let summary = store.load_trunk_index("w1", "s1", 0).unwrap().remove(0);
+        let expanded = store.load_trunk("w1", "s1", 0, &summary).unwrap();
+        assert_eq!(expanded.summary.index, summary.index);
+        assert_eq!(expanded.summary.title, summary.title);
+        assert_eq!(expanded.summary.batches, [trunk.batches[0].summary.clone()]);
+        assert_eq!(expanded.batches[0].summary.text, "confirmed");
+        fs::write(&path, b"tampered\n").unwrap();
+        let error = store.load_trunk("w1", "s1", 0, &summary).unwrap_err();
+        assert!(error.to_string().contains("trunk body digest mismatch"));
+
+        for invalid in [Value::Null, Value::String("z".repeat(64))] {
+            index_row["bodySha256"] = invalid;
+            fs::write(&index_path, format!("{index_row}\n")).unwrap();
+            assert_eq!(
+                store.load_trunk_index("w1", "s1", 0).unwrap(),
+                [summary.clone()]
+            );
+            let error = store.load_trunk("w1", "s1", 0, &summary).unwrap_err();
+            assert!(error.to_string().contains("invalid bodySha256"));
+        }
+
+        // The older, unheaded body is indexed separately and has always
+        // tolerated unknown or torn JSON rows after its readable facts.
+        fs::write(
+            &index_path,
+            format!("{}\n", serde_json::to_value(&trunk.summary).unwrap()),
+        )
+        .unwrap();
+        let plain = index_path.with_file_name(trunk_file_name(summary.index));
+        fs::write(plain, [legacy_body, b"{torn\n"].concat()).unwrap();
+        let expanded = store.load_trunk("w1", "s1", 0, &summary).unwrap();
+        assert_eq!(expanded.batches[0].summary.text, "confirmed");
+    }
+
+    #[test]
+    fn concurrent_round_reads_never_mix_committed_summary_and_body_versions() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Barrier,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes);
+        store.save_meta(&meta("s1", "w1", root.path())).unwrap();
+        let make_trunk = |version: usize| {
+            let value = format!("version-{version}");
+            let summary: RoundTrunkSummary = serde_json::from_value(serde_json::json!({
+                "index": 0, "firstItemId": "body", "blobCount": 0, "title": value
+            }))
+            .unwrap();
+            let batch: RoundBatchSummary = serde_json::from_value(serde_json::json!({
+                "index": 0, "firstItemId": "body", "blobCount": 0, "text": value
+            }))
+            .unwrap();
+            RoundTrunk {
+                summary,
+                batches: vec![RoundBatch {
+                    summary: batch,
+                    monologue: None,
+                    blobs: Vec::new(),
+                }],
+            }
+        };
+        // Start on the legacy representation while readers and the writer
+        // race the upgrade to a trunk with a header.
+        let legacy = make_trunk(0);
+        let dir = store.prepare_round_trunk("w1", "s1", 0).unwrap();
+        let bytes = trunk_body_bytes(&legacy, None, &HashMap::new()).unwrap();
+        let body = bytes.splitn(2, |byte| *byte == b'\n').nth(1).unwrap();
+        fs::write(dir.join(trunk_file_name(0)), body).unwrap();
+        fs::write(
+            dir.join(TRUNK_INDEX_FILE),
+            format!("{}\n", serde_json::to_value(&legacy.summary).unwrap()),
+        )
+        .unwrap();
+        let store = Arc::new(store);
+        let start = Arc::new(Barrier::new(3));
+        let done = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let writer_store = store.clone();
+            let writer_start = start.clone();
+            let writer_done = done.clone();
+            let writer = scope.spawn(move || {
+                writer_start.wait();
+                for version in 1..=100 {
+                    writer_store
+                        .write_trunk_for_round(
+                            "w1",
+                            "s1",
+                            0,
+                            None,
+                            &HashMap::new(),
+                            &make_trunk(version),
+                        )
+                        .unwrap();
+                    std::thread::yield_now();
+                }
+                writer_done.store(true, Ordering::Release);
+            });
+            let reader_store = store.clone();
+            let reader_start = start.clone();
+            let reader_done = done.clone();
+            let reader = scope.spawn(move || {
+                reader_start.wait();
+                loop {
+                    for summary in reader_store.load_trunk_index("w1", "s1", 0).unwrap() {
+                        let trunk = reader_store.load_trunk("w1", "s1", 0, &summary).unwrap();
+                        assert_eq!(trunk.batches[0].summary.text, trunk.summary.title);
+                    }
+                    if reader_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            });
+            start.wait();
+            writer.join().unwrap();
+            reader.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn concurrent_trunk_commits_publish_all_stable_summary_files() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let store = Store::new(homes);
+        store.save_meta(&meta("s1", "w1", root.path())).unwrap();
+        let store = std::sync::Arc::new(store);
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let store = store.clone();
+                scope.spawn(move || {
+                    for index in (worker..100).step_by(4) {
+                        let summary: RoundTrunkSummary =
+                            serde_json::from_value(serde_json::json!({
+                                "index": index, "firstItemId": format!("item-{index}"),
+                                "blobCount": 0, "title": format!("trunk-{index}")
+                            }))
+                            .unwrap();
+                        let trunk = RoundTrunk {
+                            summary,
+                            batches: Vec::new(),
+                        };
+                        store
+                            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &trunk)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let rows = store.load_trunk_index("w1", "s1", 0).unwrap();
+        assert_eq!(rows.len(), 100);
+        for (index, summary) in rows.iter().enumerate() {
+            assert_eq!(summary.index, index as u32);
+            assert_eq!(summary.title, format!("trunk-{index}"));
+            assert_eq!(
+                store
+                    .load_trunk("w1", "s1", 0, summary)
+                    .unwrap()
+                    .summary
+                    .title,
+                summary.title
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn checks_pending_interactions_under_one_confirmation_across_homes() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let last = root.path().join("last");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&last).unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "owner-1", &first);
+        homes.attach_project("w2", "owner-2", &last);
+        let store = Store::new(homes);
+        let mut session = meta("s_first", "w1", &first);
+        store.save_meta(&session).unwrap();
+        store.save_meta(&meta("s_last", "w2", &last)).unwrap();
+
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        store.catalog().unwrap().sweep_locks.insert(
+            Some(store.homes.sessions_dir("w2").unwrap()),
+            Arc::downgrade(&gate),
+        );
+        let held = gate.lock().await;
+        let reading = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .pending_interactions(&["w1".into(), "w2".into()])
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&gate) == 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the observation reached the second home");
+
+        session.pending_permission = Some(PermissionRequest {
+            id: "permission".into(),
+            kind: genehub_proto::PermissionRequestKind::Permission,
+            title: "Continue?".into(),
+            detail: None,
+            tool_call_id: None,
+            options: Vec::new(),
+            questions: None,
+        });
+        store.save_meta(&session).unwrap();
+        drop(held);
+        let pending = tokio::time::timeout(std::time::Duration::from_secs(5), reading)
+            .await
+            .expect("the observation restarted and finished")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending, ["s_first"]);
     }
 
     fn meta(id: &str, workspace_id: &str, cwd: &Path) -> SessionMeta {
@@ -3551,6 +5485,7 @@ mod project_home_tests {
             updated_at_ms: 1,
             archived: false,
             persist: None,
+            context_seed_generation: None,
             agent_pid: None,
             pending_permission: None,
             human_continuation: None,
@@ -3558,6 +5493,76 @@ mod project_home_tests {
             history_only: false,
             imported: None,
         }
+    }
+
+    #[tokio::test]
+    async fn durable_metadata_validation_does_not_join_an_older_observation() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        let reader = Store::new(homes.clone());
+        let writer = Store::new(homes);
+        let mut session = meta("s_observed", "w1", root.path());
+        writer.save_meta(&session).unwrap();
+
+        let sampled = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let old_read = {
+            let reader = reader.clone();
+            let sampled = sampled.clone();
+            let release = release.clone();
+            tokio::spawn(async move {
+                let revision = reader.homes_revision();
+                let key = serde_json::to_string(&(revision, Some("w1"))).unwrap();
+                reader
+                    .summary_source
+                    .query(Some(&key), |_| async {
+                        let observed = reader
+                            .sweep_current_catalog(Some(&["w1"]), Some(revision))
+                            .await?;
+                        sampled.notify_one();
+                        release.notified().await;
+                        anyhow::Ok(Arc::new(observed))
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), sampled.notified())
+            .await
+            .expect("the older validation sampled the disk");
+        let revision = reader.summary_source.revision();
+        session.title = Some("written by another daemon".into());
+        session.imported = Some(ImportedSessionMeta {
+            source_key: "durable-import".into(),
+            agent_id: session.agent_id.clone(),
+            continuation: ImportContinuation::Native,
+            warnings: vec![],
+            coverage: None,
+        });
+        writer.save_meta(&session).unwrap();
+        assert_eq!(reader.summary_source.revision(), revision);
+
+        let current = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader.imported_source_keys("w1"),
+        )
+        .await;
+        release.notify_one();
+        let previous = old_read.await.unwrap().unwrap();
+        assert_eq!(
+            HomeLooked::metadata(&previous)
+                .next()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("s_observed")
+        );
+        assert_eq!(
+            current
+                .expect("this validation must read the current file")
+                .unwrap(),
+            HashSet::from(["durable-import".into()])
+        );
     }
 
     #[tokio::test]
@@ -3577,19 +5582,42 @@ mod project_home_tests {
         store.summary_source.invalidate();
         store.save_meta(&meta("s_new", "w1", root.path())).unwrap();
         store.delete("w1", "s_remove").unwrap();
-        assert!(!store.publish_catalog(
-            revision, 0, observed.iter().cloned().map(|home| (home, write, None)), Some(registered.clone()),
-        ).unwrap());
+        assert!(!store
+            .publish_catalog(
+                revision,
+                0,
+                observed.iter().cloned().map(|home| (home, write, None)),
+                Some(registered.clone()),
+            )
+            .unwrap());
         let generation = store.catalog().unwrap().generation;
-        assert!(store.publish_catalog(
-            revision, generation, observed.iter().cloned().map(|home| (home, write, None)), Some(registered.clone()),
-        ).unwrap());
+        assert!(store
+            .publish_catalog(
+                revision,
+                generation,
+                observed.iter().cloned().map(|home| {
+                    assert!(matches!(
+                        store.homes.homes.try_write(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    (home, write, None)
+                }),
+                Some(registered.clone()),
+            )
+            .unwrap());
         {
             let catalog = store.catalog().unwrap();
             let indexed: Vec<_> = catalog
                 .files
                 .values()
-                .filter_map(|entry| entry.file.as_ref()?.meta.as_ref().map(|meta| meta.id.as_str()))
+                .filter_map(|entry| {
+                    entry
+                        .file
+                        .as_ref()?
+                        .meta
+                        .as_ref()
+                        .map(|meta| meta.id.as_str())
+                })
                 .collect();
             assert_eq!(indexed, ["s_new"]);
             assert!(catalog
@@ -3602,11 +5630,171 @@ mod project_home_tests {
         let mut updated = meta("s_new", "w1", root.path());
         updated.title = Some("scoped observation wins".into());
         write_elsewhere(root.path(), &updated, None);
+        let before_scoped = store.summary_source.revision();
         store.reconcile_observation(Some("w1")).await.unwrap();
-        assert!(store.publish_catalog(
-            revision, generation, observed.iter().cloned().map(|home| (home, write, Some(seen))), Some(registered),
-        ).unwrap());
-        assert_eq!(store.confirmed_metadata(&updated.catalog_ref()).unwrap().title, updated.title);
+        assert_eq!(store.summary_source.revision(), before_scoped + 1);
+        assert!(store
+            .publish_catalog(
+                revision,
+                generation,
+                observed
+                    .iter()
+                    .cloned()
+                    .map(|home| (home, write, Some(seen))),
+                Some(registered),
+            )
+            .unwrap());
+        assert_eq!(store.summary_source.revision(), before_scoped + 1);
+        assert_eq!(
+            store
+                .confirmed_metadata(&updated.catalog_ref())
+                .unwrap()
+                .title,
+            updated.title
+        );
+    }
+
+    #[test]
+    fn metadata_commit_cannot_publish_after_its_workspace_moves() {
+        let original = tempfile::tempdir().unwrap();
+        let replacement = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", original.path());
+        let store = Store::new(homes.clone());
+        let candidate = meta("s_rebind", "w1", original.path());
+        let before = store.summary_source.revision();
+        let old_session = sessions_dir(original.path()).join(&candidate.id);
+
+        std::thread::scope(|scope| {
+            let catalog = store.catalog().unwrap();
+            let writer = scope.spawn(|| store.save_meta(&candidate));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !old_session.join(WRITER_NAME).exists() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "metadata writer never acquired its original home"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            homes.attach("w1", replacement.path());
+            drop(catalog);
+            let error = writer.join().unwrap().unwrap_err();
+            assert!(error.to_string().contains("workspace registration changed"));
+        });
+
+        assert!(!old_session.join("meta.json").exists());
+        assert!(!sessions_dir(replacement.path())
+            .join(&candidate.id)
+            .join("meta.json")
+            .exists());
+        assert!(store.confirmed_metadata(&candidate.catalog_ref()).is_none());
+        assert_eq!(store.summary_source.revision(), before);
+        store.save_meta(&candidate).unwrap();
+        assert!(sessions_dir(replacement.path())
+            .join(&candidate.id)
+            .join("meta.json")
+            .is_file());
+    }
+
+    #[test]
+    fn workspace_remains_bound_while_confirmed_metadata_is_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", root.path());
+        let store = Store::new(homes.clone());
+        let candidate = meta("s_install_binding", "w1", root.path());
+        let key = candidate.catalog_ref();
+        let path = sessions_dir(root.path())
+            .join(&candidate.id)
+            .join("meta.json");
+        let before = store.summary_source.revision();
+        store
+            .commit_metadata(candidate, None, None, |installed| {
+                assert!(path.is_file());
+                assert_eq!(installed.catalog_ref(), key);
+                assert_eq!(store.summary_source.revision(), before);
+                let could_rebind = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| homes.homes.try_write().is_ok())
+                        .join()
+                        .unwrap()
+                });
+                assert!(
+                    !could_rebind,
+                    "the workspace binding retired before publication"
+                );
+            })
+            .unwrap();
+        assert!(homes.homes.try_write().is_ok());
+        assert_eq!(store.summary_source.revision(), before + 1);
+        assert!(store.confirmed_metadata(&key).is_some());
+    }
+
+    #[test]
+    fn deleting_a_session_cannot_commit_against_a_retired_workspace_binding() {
+        let original = tempfile::tempdir().unwrap();
+        let replacement = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", original.path());
+        let store = Store::new(homes.clone());
+        let session = meta("s_delete_rebind", "w1", original.path());
+        store.save_meta(&session).unwrap();
+        let original_path = store.raw_session_dir("w1", &session.id).unwrap();
+        let tombstone = store.tombstone_path("w1", &session.id).unwrap();
+        let before = store.summary_source.revision();
+
+        let result = std::thread::scope(|scope| {
+            let catalog = store.catalog().unwrap();
+            let deletion = scope.spawn(|| store.delete("w1", &session.id));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !tombstone.parent().unwrap().is_dir() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "deletion did not prepare its workspace"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            homes.attach("w1", replacement.path());
+            drop(catalog);
+            deletion.join().unwrap()
+        });
+
+        assert!(
+            original_path.join("meta.json").is_file(),
+            "retired workspace lost its session"
+        );
+        assert!(!tombstone.exists());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("workspace registration changed"));
+        assert_eq!(store.summary_source.revision(), before);
+    }
+
+    #[test]
+    fn uses_one_catalog_epoch_for_a_confirmed_workspace_group() {
+        use std::sync::atomic::Ordering;
+
+        let first = Path::new("first");
+        let second = Path::new("second");
+        let homes = WorkspaceHomes::default();
+        homes.attach("retired", first);
+        homes.attach("unchanged", second);
+        let revision = homes.revision.load(Ordering::Acquire);
+        let home = |root: &Path| WorkspaceHome {
+            root: root.to_owned(),
+            project_key: "folder".into(),
+            aliases: Vec::new(),
+        };
+        let group = || [("child-a", home(first)), ("child-b", home(second))];
+        homes.update_registration(group(), ["retired"]);
+        assert_eq!(homes.revision.load(Ordering::Acquire), revision + 1);
+        assert!(homes.root("retired").is_err());
+        assert_eq!(homes.root("unchanged").unwrap(), second);
+        assert_eq!(homes.root("child-a").unwrap(), first);
+        assert_eq!(homes.root("child-b").unwrap(), second);
+        homes.update_registration(group(), ["retired"]);
+        assert_eq!(homes.revision.load(Ordering::Acquire), revision + 1);
     }
 
     #[tokio::test]
@@ -3622,9 +5810,29 @@ mod project_home_tests {
         write_elsewhere(other.path(), &unrelated, None);
         let store = Store::new(homes);
 
-        assert_eq!(store.metadata_window(Some("w1"), true, None, 10).await.unwrap()[0].id, owned.id);
+        assert_eq!(
+            store
+                .metadata_page(
+                    &SessionPageScope::new(Some("w1".into()), true, false),
+                    None,
+                    10
+                )
+                .await
+                .unwrap()
+                .0[0]
+                .id,
+            owned.id
+        );
         assert!(store.confirmed_metadata(&unrelated.catalog_ref()).is_none());
-        assert_eq!(store.metadata_window(None, true, None, 10).await.unwrap().len(), 2);
+        assert_eq!(
+            store
+                .metadata_page(&SessionPageScope::new(None, true, false), None, 10)
+                .await
+                .unwrap()
+                .0
+                .len(),
+            2
+        );
         assert!(store.catalog().unwrap().reconciled.is_some());
     }
 
@@ -3651,6 +5859,8 @@ mod project_home_tests {
 
     #[test]
     fn a_failed_tombstone_save_keeps_the_confirmed_row_and_version() {
+        use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
+
         let root = tempfile::tempdir().unwrap();
         let homes = WorkspaceHomes::default();
         homes.attach_project("w1", "folder", root.path());
@@ -3661,12 +5871,97 @@ mod project_home_tests {
         let revision = source.revision();
         let directory = store.raw_session_dir("w1", "s1").unwrap();
         let marker = store.tombstone_path("w1", "s1").unwrap();
-        std::fs::create_dir_all(&marker).unwrap();
 
-        assert!(store.commit_deleted(&directory, || crate::config::save_private(&marker, b"{}")).is_err());
+        fail_next_file_replace_at(&marker, Step::BeforeReplace);
+        assert!(store.delete("w1", "s1").is_err());
+        assert!(!marker.exists());
         assert_eq!(source.revision(), revision);
-        assert_eq!(store.confirmed_metadata(&meta.catalog_ref()).as_deref(), Some(&meta));
+        assert_eq!(
+            store.confirmed_metadata(&meta.catalog_ref()).as_deref(),
+            Some(&meta)
+        );
         assert!(directory.join("meta.json").exists());
+
+        fail_next_file_replace_at(&marker, Step::Replaced);
+        store.delete("w1", "s1").unwrap();
+        assert!(marker.is_file());
+        assert_eq!(source.revision(), revision + 1);
+        assert!(store.confirmed_metadata(&meta.catalog_ref()).is_none());
+        let homes = WorkspaceHomes::default();
+        homes.attach_project("w1", "folder", root.path());
+        assert!(Store::new(homes).load_meta("w1", "s1").is_err());
+    }
+
+    #[test]
+    fn reconstructed_context_only_advances_to_the_confirmed_seed() {
+        use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
+
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", root.path());
+        let store = Store::new(homes);
+        let meta = meta("s1", "w1", root.path());
+        let owner = meta.catalog_ref();
+        store.save_meta(&meta).unwrap();
+        let path = store.session_dir("w1", "s1").unwrap().join("seed.json");
+        let pending = ContextSeed {
+            state: ContextSeedState::Pending,
+            generation: None,
+            text: "inherited context".into(),
+            target_agent_id: Some("agent".into()),
+            target_model_id: None,
+        };
+        store.save_seed(&owner, &pending).unwrap();
+        let applying = ContextSeed {
+            state: ContextSeedState::Applying,
+            ..pending.clone()
+        };
+        fail_next_file_replace_at(&path, Step::BeforeReplace);
+        assert!(store.save_seed(&owner, &applying).is_err());
+        assert_eq!(store.load_seed("w1", "s1").unwrap(), Some(pending));
+        fail_next_file_replace_at(&path, Step::Replaced);
+        store.save_seed(&owner, &applying).unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", root.path());
+        assert_eq!(
+            Store::new(homes).load_seed("w1", "s1").unwrap(),
+            Some(applying)
+        );
+    }
+
+    #[test]
+    fn operation_intent_recovers_the_exact_id_after_replacement() {
+        use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
+
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", root.path());
+        let store = Store::new(homes);
+        let parameters = serde_json::json!({"agent": "agent"});
+        let (id, directory, _) = store
+            .creation_intent("w1", "operation", &parameters)
+            .unwrap();
+        let path = directory.join("creation.json");
+        fail_next_file_replace_at(&path, Step::Replaced);
+        let (reserved, summary) = store
+            .reserve_creation("w1", "operation", &parameters)
+            .unwrap();
+        assert_eq!(reserved, id);
+        assert!(summary.is_none());
+        assert_eq!(
+            store
+                .reserve_creation("w1", "operation", &parameters)
+                .unwrap()
+                .0,
+            id
+        );
+        assert!(store
+            .reserve_creation(
+                "w1",
+                "operation",
+                &serde_json::json!({"agent": "different"})
+            )
+            .is_err());
     }
 
     #[tokio::test]
@@ -3680,15 +5975,49 @@ mod project_home_tests {
         let mut original = meta("s_copy", "w_first", first.path());
         original.updated_at_ms = 10;
         store.save_meta(&original).unwrap();
-        store.ensure_catalog().await.unwrap();
+        drop(store.confirmed_catalog(None).await.unwrap());
 
         let mut copy = meta("s_copy", "w_second", second.path());
         copy.updated_at_ms = 20;
         write_elsewhere(second.path(), &copy, None);
 
-        assert_eq!(store.find_meta("s_copy").await.unwrap().workspace_id, "w_first");
-        assert_eq!(store.find_meta_latest("s_copy").await.unwrap().workspace_id, "w_second");
+        assert_eq!(
+            store.find_meta("s_copy").await.unwrap().workspace_id,
+            "w_first"
+        );
+        assert_eq!(
+            store.find_meta_latest("s_copy").await.unwrap().workspace_id,
+            "w_second"
+        );
         assert!(store.find_meta_latest("../s_copy").await.is_none());
+        for id in ["", "."] {
+            assert!(store.find_meta(id).await.is_none());
+            assert!(store.session_dir("w_first", id).is_err());
+            assert!(store.tombstone_path("w_first", id).is_err());
+        }
+        assert_eq!(
+            store
+                .find_bound_meta(&original.catalog_ref())
+                .await
+                .unwrap()
+                .workspace_id,
+            "w_first"
+        );
+
+        let original_file = store
+            .session_dir("w_first", "s_copy")
+            .unwrap()
+            .join("meta.json");
+        std::fs::remove_file(original_file).unwrap();
+        assert!(store
+            .find_bound_meta(&original.catalog_ref())
+            .await
+            .is_none());
+        assert_eq!(
+            store.find_meta("s_copy").await.unwrap().workspace_id,
+            "w_second",
+            "a stale index hit still falls back to the unobserved home"
+        );
     }
 
     #[tokio::test]
@@ -3706,14 +6035,14 @@ mod project_home_tests {
             .save_meta(&meta("s_workspace", "w_workspace", root.path()))
             .unwrap();
 
-        let listed = store.list_meta_for(None).await.unwrap();
+        let listed = store.list_meta_for_recovery().await.unwrap();
         assert_eq!(listed.len(), 2, "the shared directory is scanned once");
         assert!(listed.iter().any(|meta| meta.workspace_id == "w_folder"));
         assert!(listed.iter().any(|meta| meta.workspace_id == "w_workspace"));
         assert!(store.load_meta("w_workspace", "s_folder").is_err());
 
         homes.detach("w_folder");
-        let listed = store.list_meta_for(None).await.unwrap();
+        let listed = store.list_meta_for_recovery().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].workspace_id, "w_workspace");
         assert!(root
@@ -3722,7 +6051,7 @@ mod project_home_tests {
             .is_file());
 
         homes.attach_project("w_folder", "folder", root.path());
-        assert_eq!(store.list_meta_for(None).await.unwrap().len(), 2);
+        assert_eq!(store.list_meta_for_recovery().await.unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -3742,7 +6071,7 @@ mod project_home_tests {
             &["workspace:filehash".into()],
             root.path(),
         );
-        let listed = store.list_meta_for(None).await.unwrap();
+        let listed = store.list_meta_for_recovery().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "s_old");
         assert_eq!(listed[0].workspace_id, "w_dir");
@@ -3802,6 +6131,7 @@ mod project_home_tests {
         store.save_meta(&session).unwrap();
         store
             .append_chat_items(
+                None,
                 "w1",
                 "s1",
                 &[TimelineItem::UserMessage {
@@ -3899,12 +6229,16 @@ mod project_home_tests {
     }
 
     async fn title_of(store: &Store, workspace: Option<&str>, id: &str) -> Option<String> {
-        store.check_catalog_scope(workspace).await.unwrap();
-        let cached = store.page_catalog.lock().unwrap();
-        let meta = cached.objects.window(None).find(|meta| {
-            meta.id == id && workspace.is_none_or(|workspace| workspace == meta.workspace_id)
-        })?;
-        meta.title.clone()
+        let cached = store.confirmed_catalog(workspace).await.unwrap();
+        cached.objects.read(|rows| {
+            rows.window(None)
+                .find(|meta| {
+                    meta.id == id
+                        && workspace.is_none_or(|workspace| workspace == meta.workspace_id)
+                })?
+                .title
+                .clone()
+        })
     }
 
     impl Store {
@@ -3913,7 +6247,11 @@ mod project_home_tests {
             let mut cache = self.page_catalog.lock().unwrap();
             let now = std::time::Instant::now();
             cache.invalidate_reconciliation();
-            for watch in cache.files.values_mut().filter_map(|file| file.watch.as_mut()) {
+            for watch in cache
+                .files
+                .values_mut()
+                .filter_map(|file| file.watch.as_mut())
+            {
                 watch.hurry(now);
             }
             for home in cache.homes.values_mut() {
@@ -3981,15 +6319,32 @@ mod project_home_tests {
         let first = store.sweep_home(fresh(), &mut budget, &mut counts).await;
         let problem = first.failures().next().unwrap().to_owned();
         let prior = first.seen;
-        let next = store.sweep_home(HomePlan {
-            prior: Some(prior.clone()), list: false, tombstones: false, ..fresh()
-        }, &mut budget, &mut counts).await;
+        let next = store
+            .sweep_home(
+                HomePlan {
+                    prior: Some(prior.clone()),
+                    list: false,
+                    tombstones: false,
+                    ..fresh()
+                },
+                &mut budget,
+                &mut counts,
+            )
+            .await;
         assert_eq!(next.failures().next(), Some(problem.as_str()));
 
         fs::remove_file(&sessions).unwrap();
         fs::create_dir(&sessions).unwrap();
-        let recovered = store.sweep_home(HomePlan { prior: Some(prior), ..fresh() },
-            &mut budget, &mut counts).await;
+        let recovered = store
+            .sweep_home(
+                HomePlan {
+                    prior: Some(prior),
+                    ..fresh()
+                },
+                &mut budget,
+                &mut counts,
+            )
+            .await;
         assert!(recovered.failures().next().is_none());
     }
 
@@ -4008,8 +6363,21 @@ mod project_home_tests {
         let external = titled("s1", "awaiting confirmation", root.path());
         write_elsewhere(root.path(), &external, None);
         store.age_catalog();
-        assert!(store.metadata_window(Some("w1"), true, None, 10).await.is_err());
-        assert_eq!(store.confirmed_metadata(&before.catalog_ref()).unwrap().title, before.title);
+        assert!(store
+            .metadata_page(
+                &SessionPageScope::new(Some("w1".into()), true, false),
+                None,
+                10
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            store
+                .confirmed_metadata(&before.catalog_ref())
+                .unwrap()
+                .title,
+            before.title
+        );
         let cold = Store::new(homes);
         cold.reconcile_observation(None).await.unwrap();
         assert!(cold.confirmed_metadata(&before.catalog_ref()).is_none());
@@ -4017,6 +6385,39 @@ mod project_home_tests {
         fs::remove_file(tombstones).unwrap();
         store.age_catalog();
         assert_eq!(title_of(&store, Some("w1"), "s1").await, external.title);
+    }
+
+    #[tokio::test]
+    async fn a_tombstone_awaiting_its_writer_is_observed_once() {
+        let root = tempfile::tempdir().unwrap();
+        let store = || {
+            let homes = WorkspaceHomes::default();
+            homes.attach("w1", root.path());
+            Store::new(homes)
+        };
+        let writer = store();
+        writer
+            .save_meta(&titled("s1", "written", root.path()))
+            .unwrap();
+        let observer = store();
+        let marker = observer.tombstone_path("w1", "s1").unwrap();
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(marker, b"{}").unwrap();
+        let (owners, sessions) = observer.homes.session_dirs_for(Some("w1")).pop().unwrap();
+        let plan = HomePlan::fresh(sessions.clone(), owners);
+        let observation = observer
+            .sweep_home(
+                plan,
+                &mut crate::blocking::WorkBudget::new(),
+                &mut SweepCounts::default(),
+            )
+            .await;
+        assert!(observation.reap_pending);
+        assert!(sessions.join("s1/meta.json").exists());
+        assert!(matches!(
+            observation.looked.as_slice(),
+            [(_, Look::Missing)]
+        ));
     }
 
     #[cfg(unix)]
@@ -4036,23 +6437,67 @@ mod project_home_tests {
         symlink("meta.json", &path).unwrap();
         store.forget_validation();
         assert!(store
-            .metadata_window(Some("w1"), true, None, 10)
+            .metadata_page(
+                &SessionPageScope::new(Some("w1".into()), true, false),
+                None,
+                10
+            )
             .await
             .is_err());
         {
             let catalog = store.page_catalog.lock().unwrap();
             assert!(catalog.objects.get(&item.catalog_ref()).is_some());
-            assert!(catalog.errors.contains_key(&path));
+            assert!(catalog.has_error(&path));
         }
+        let unreadable = store.summary_source.revision();
+        store.forget_validation();
+        store.reconcile_observation(Some("w1")).await.unwrap();
+        assert_eq!(store.summary_source.revision(), unreadable);
 
         write_elsewhere(root.path(), &item, hour_ago());
         store.forget_validation();
-        let rows = store
-            .metadata_window(Some("w1"), true, None, 10)
+        let (rows, _) = store
+            .metadata_page(
+                &SessionPageScope::new(Some("w1".into()), true, false),
+                None,
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert!(store.catalog().unwrap().scope_errors().is_empty());
+        assert_eq!(store.summary_source.revision(), unreadable + 1);
+    }
+
+    #[tokio::test]
+    async fn detaching_an_outer_home_retains_a_registered_nested_homes_error() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join(".genethub/sessions/project-root");
+        let homes = WorkspaceHomes::default();
+        homes.attach("outer", root.path());
+        homes.attach("nested", &nested);
+        let store = Store::new(homes.clone());
+        let broken = |workspace| {
+            let directory = store.session_dir(workspace, "broken").unwrap();
+            fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("meta.json");
+            fs::write(&path, b"{missing JSON").unwrap();
+            path
+        };
+        let outer = broken("outer");
+        let child = broken("nested");
+        store.reconcile_observation(None).await.unwrap();
+        {
+            let catalog = store.catalog().unwrap();
+            assert!(catalog.has_error(&outer));
+            assert!(catalog.has_error(&child));
+        }
+        homes.detach("outer");
+        store.reconcile_observation(None).await.unwrap();
+        let catalog = store.catalog().unwrap();
+        assert!(!catalog.has_error(&outer));
+        assert!(catalog.has_error(&child));
+        assert!(catalog.check_scope(Some("nested")).is_err());
     }
 
     #[tokio::test]
@@ -4072,7 +6517,11 @@ mod project_home_tests {
             let mut cache = store.page_catalog.lock().unwrap();
             let now = std::time::Instant::now();
             cache.invalidate_reconciliation();
-            for watch in cache.files.values_mut().filter_map(|file| file.watch.as_mut()) {
+            for watch in cache
+                .files
+                .values_mut()
+                .filter_map(|file| file.watch.as_mut())
+            {
                 watch.hurry(now);
             }
         }
@@ -4105,7 +6554,7 @@ mod project_home_tests {
                 ..meta("s_other", "w2", other.path())
             })
             .unwrap();
-        let scope: HashSet<String> = ["w1".to_string()].into();
+        let scope = ["w1"].into();
 
         let first = store.catalog_changes(&scope, None, 2).await.unwrap();
         assert_eq!(first.changed.len(), 2);
@@ -4129,7 +6578,24 @@ mod project_home_tests {
         store
             .save_meta(&titled("s_b", "edited", root.path()))
             .unwrap();
-        store.note_activity(CatalogSessionRef { workspace_id: "w1".into(), id: "s_c".into() }, true);
+        let key = CatalogSessionRef {
+            workspace_id: "w1".into(),
+            id: "s_c".into(),
+        };
+        let source = store.metadata_source(key.clone());
+        let activity = (store.summary_source.revision(), source.revision());
+        let mut directory = store.summary_source.subscribe();
+        store.note_activity(key.clone(), &source, true, true);
+        assert_eq!(*directory.borrow_and_update(), activity.0 + 1);
+        assert_eq!(source.revision(), activity.1 + 1);
+        store.note_activity(key.clone(), &source, false, true);
+        assert!(!directory.has_changed().unwrap());
+        assert_eq!(store.summary_source.revision(), activity.0 + 2);
+        assert_eq!(source.revision(), activity.1 + 2);
+        store.note_activity(key, &source, false, false);
+        assert!(!directory.has_changed().unwrap());
+        assert_eq!(store.summary_source.revision(), activity.0 + 3);
+        assert_eq!(source.revision(), activity.1 + 2);
         store.delete("w1", "s_a").unwrap();
         let next = store
             .catalog_changes(&scope, Some(&quiet.cursor), 50)
@@ -4153,6 +6619,47 @@ mod project_home_tests {
         let mut restarted = ids(&foreign);
         restarted.sort_unstable();
         assert_eq!(restarted, ["s_b", "s_c"]);
+    }
+
+    #[tokio::test]
+    async fn quiet_activity_retries_a_pending_catalog_cut_without_waking_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", root.path());
+        let store = Store::new(homes);
+        store
+            .save_meta(&titled("s1", "active", root.path()))
+            .unwrap();
+        let key = CatalogSessionRef {
+            workspace_id: "w1".into(),
+            id: "s1".into(),
+        };
+        let session = store.metadata_source(key.clone());
+        let scopes = HashSet::from(["w1"]);
+        let initial = store.catalog_changes(&scopes, None, 10).await.unwrap();
+        let directory = store.summary_source.subscribe();
+        let before = store.summary_source.revision();
+        let (revision, after) = store
+            .summary_source
+            .confirmed_read(|revision| {
+                let (store, scopes, initial, key, session) =
+                    (&store, &scopes, &initial, &key, &session);
+                async move {
+                    let page = store
+                        .catalog_changes(&scopes, Some(&initial.cursor), 10)
+                        .await
+                        .unwrap();
+                    if revision == before {
+                        assert!(page.changed.is_empty());
+                        store.note_activity(key.clone(), session, false, false);
+                    }
+                    page
+                }
+            })
+            .await;
+        assert_eq!(revision, before + 1);
+        assert_eq!(after.changed[0].id, key.id);
+        assert!(!directory.has_changed().unwrap());
     }
 
     #[tokio::test]

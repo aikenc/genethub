@@ -2,9 +2,10 @@ import type { CatalogScopeError, CatalogSessionRow, CatalogWorkspaceRow, Session
 import type { Target } from "../protocol/target";
 import type { Client, ClientOptions } from "../protocol/client";
 import { MachineConnections, accessDenied, sameMachine, withDeadline, type MachineSource, type MachineRetireReason } from "../protocol/machine-connections";
-import { catalogSources, readPages, readSessionPage, readSessionPages, sessionObject } from "../protocol/scopes";
+import { catalogSources, readSessionPage, readSessionPages, sessionObject, type CatalogSource } from "../protocol/scopes";
+import { batchScopePublication, confirmedScopeReadKeys, linkScopeCache, notifyScopeCache, readPages, seedScopeObjects, sourceScopeCache, subscribeScopeCache } from "../protocol/scope-cache";
 export { sessionObject } from "../protocol/scopes";
-import { forgetScope, identifyScopeCache, reconcileScopeObject, onScopeCachesCleared, persistScope, restoreScope, scopeCacheEpoch, scopeCacheKey, type ScopeCache, type ScopeObjects } from "../protocol/scope-cache";
+import { beginScopeRead, clearScopeQueryState, confirmScopeObject, forgetScope, invalidateScopeReads, memoScopeProjection, onScopeCachesCleared, restoreScope, scheduleScopePersistence, scopeCacheEpoch, scopeCacheKey, scopeQueryCursor, type ScopeCache } from "../protocol/scope-cache";
 
 export type SummarySource = MachineSource;
 export type SummaryState = "deferred" | "waiting" | "loading" | "ready" | "offline" | "denied" | "timeout" | "unavailable" | "notChecked" | "partial" | "rateLimited";
@@ -16,7 +17,13 @@ interface SourceStatus {
   refreshing?: boolean;
   cached?: boolean;
 }
-type ScopeSubscription = { ready: Promise<void>; stop(): void; refresh(): Promise<void> };
+type ScopeSubscription = {
+  binding: CatalogSource;
+  confirmed(): boolean;
+  ready(): Promise<void>;
+  stop(): void;
+  refresh(): Promise<void>;
+};
 export const machineReady = ({ state }: SourceStatus) => state === "ready" || state === "partial";
 const timedOut = (state: SummaryState) => state === "timeout" || state === "unavailable";
 const TIMEOUT_MS = 45_000;
@@ -50,8 +57,35 @@ export interface SummaryDirectory {
   complete: boolean;
   checked: number;
 }
-const sourceReaders = new WeakMap<Client, Set<(row: MachineSummary) => void>>();
 export const catalogSourceSnapshot = (client: Client | null) => client && catalogSources.get(client)?.current;
+type SessionIndex = { byId: Map<string, SessionSummary>; byWorkspace: Map<string, SessionSummary[]> };
+const sessionIndexes = new WeakMap<SessionSummary[], SessionIndex>();
+function sessionIndex(sessions: SessionSummary[]): SessionIndex {
+  const existing = sessionIndexes.get(sessions);
+  if (existing) return existing;
+  const byId = new Map<string, SessionSummary>(), byWorkspace = new Map<string, SessionSummary[]>();
+  for (const session of sessions) {
+    if (!byId.has(session.id)) byId.set(session.id, session);
+    const group = byWorkspace.get(session.workspaceId);
+    if (group) group.push(session);
+    else byWorkspace.set(session.workspaceId, [session]);
+  }
+  const index = { byId, byWorkspace };
+  sessionIndexes.set(sessions, index);
+  return index;
+}
+export function catalogWorkspaceSessions(sessions: SessionSummary[] | undefined, workspaceId?: string): readonly SessionSummary[] {
+  return (sessions && workspaceId !== undefined ? sessionIndex(sessions).byWorkspace.get(workspaceId) : undefined) ?? [];
+}
+export function selectCatalogSession(sessions: SessionSummary[] | undefined, id: string | null, workspaceId?: string): SessionSummary | undefined {
+  if (!id || !sessions) return;
+  const index = sessionIndex(sessions);
+  const indexed = index.byId.get(id);
+  return workspaceId === undefined || indexed?.workspaceId === workspaceId
+    ? indexed : index.byWorkspace.get(workspaceId)?.find(session => session.id === id);
+}
+export const catalogSession = (client: Client | null, id: string | null, workspaceId?: string) =>
+  selectCatalogSession(catalogSourceSnapshot(client)?.sessions, id, workspaceId);
 export function confirmSessionObservation(client: Client, summary: SessionSummary, observation: unknown) {
   if (Array.isArray(observation) && Number.isSafeInteger(observation[0]) && observation[0] >= 0
       && typeof observation[1] === "string" && /^[0-9a-f]{64}:[01]$/.test(observation[1])) {
@@ -59,36 +93,44 @@ export function confirmSessionObservation(client: Client, summary: SessionSummar
   }
 }
 export function notifyCatalogSource(client: Client, row: MachineSummary, failed?: () => void) {
-  const source = catalogSources.get(client);
-  if (row.state === "denied") catalogSources.set(client, { current: row });
-  else if (source) source.current = row;
-  for (const read of sourceReaders.get(client) ?? []) try { read(row); } catch { failed?.(); }
+  const source = row.state === "denied" ? {} : catalogSources.get(client) ?? {};
+  source.current = row;
+  source.onReaderError = failed;
+  catalogSources.set(client, source);
+  notifyScopeCache(sourceScopeCache(client));
 }
 export function observeCatalogSource(client: Client, reader: (row: MachineSummary) => void): () => void {
-  let readers = sourceReaders.get(client);
-  if (!readers) {readers=new Set(); sourceReaders.set(client,readers);}
-  readers.add(reader);
-  const row = catalogSourceSnapshot(client); if (row) reader(row);
-  return () => readers!.delete(reader);
+  let last = catalogSourceSnapshot(client);
+  const stop = subscribeScopeCache(sourceScopeCache(client), () => {
+    const source = catalogSources.get(client);
+    if (last === source?.current) return;
+    last = source?.current;
+    if (last) try { reader(last); } catch { source?.onReaderError?.(); }
+  });
+  if (last) reader(last);
+  return stop;
 }
-export function readCatalogSource(client: Client, signal?: AbortSignal): Promise<MachineSummary> {
+function awaitCatalogSource(client: Client, signal?: AbortSignal) {
   let stop = () => {};
-  return withDeadline(() => new Promise<MachineSummary>((resolve, reject) => {
+  return withDeadline(() => new Promise<{ row: MachineSummary; source: CatalogSource }>((resolve, reject) => {
     stop = observeCatalogSource(client, row => {
-      if (row.catalogRevision !== undefined && machineReady(row) && !row.refreshing) resolve(row);
+      const source = catalogSources.get(client);
+      if (source?.current === row && row.catalogRevision !== undefined && machineReady(row) && !row.refreshing) resolve({ row, source });
       else if (["denied", "offline", "timeout", "unavailable"].includes(row.state)) reject(new Error("目录读取未完成，请重试。"));
     });
   }), 45_000, "目录尚未就绪，请重试。", signal).finally(() => stop());
 }
+export function readCatalogSource(client: Client, signal?: AbortSignal): Promise<MachineSummary> {
+  return awaitCatalogSource(client, signal).then(({ row }) => row);
+}
 /** Load history into the directory already used by the source's Workbench. */
 export async function readWorkspaceHistory(client: Client, workspaceId: string, complete: boolean, signal: AbortSignal) {
-  await readCatalogSource(client, signal);
+  const { source } = await awaitCatalogSource(client, signal);
   signal.throwIfAborted();
-  const source = catalogSources.get(client);
-  if (!source) throw new Error("目录连接尚未恢复。");
+  const wanted = () => !signal.aborted && catalogSources.get(client) === source;
+  if (!wanted()) throw new DOMException("Cancelled", "AbortError");
   const archived = source.includeArchived;
   if (archived === undefined) return;
-  const wanted = () => !signal.aborted && catalogSources.get(client) === source;
   for await (const _page of readPages(cursor => readSessionPage(client,
     { workspaceId, cursor, limit: complete ? 100 : 10 }, archived, wanted))) {
     if (!complete || !wanted()) return;
@@ -97,27 +139,37 @@ export async function readWorkspaceHistory(client: Client, workspaceId: string, 
 
 type DirectoryViewFields = Pick<MachineSummary, "sessions" | "workspaces" | "activeSessionKeys" | "catalogErrors">;
 
-interface SourceRow extends Omit<MachineSummary, keyof DirectoryViewFields | "pointChecks"> {
-  watch?: ScopeSubscription & { client: Client; pass?: number };
+interface SourceRow extends Omit<MachineSummary, keyof DirectoryViewFields | "pointChecks" | "nextCursor" | "catalogRevision" | "activityComplete"> {
+  watch?: ScopeSubscription & { client: Client };
   attempted?: boolean;
   retry?: { at: number; step: number };
   hydrated?: boolean;
   cache?: ScopeCache;
-  generation?: symbol;
   dirty?: boolean;
 }
 
-function summaryOf({ cache, generation: _generation, watch: _watch, retry: _retry, attempted: _attempted, hydrated: _hydrated, dirty: _dirty, ...row }: SourceRow): MachineSummary {
-  return { ...row, ...directoryObjects(cache), pointChecks: cache?.observed };
+function summaryOf({ cache, watch, retry: _retry, attempted: _attempted, hydrated: _hydrated, dirty: _dirty, ...row }: SourceRow): MachineSummary {
+  const objects = directoryObjects(cache);
+  return {
+    ...row, ...objects,
+    activityComplete: machineReady(row) && watch?.confirmed() === true && !objects.catalogErrors?.length,
+    nextCursor: cache ? directoryCursor(cache) : null, pointChecks: cache?.observed,
+    catalogRevision: cache?.version === undefined ? undefined : Number(cache.version),
+  };
 }
 export const pointCheckedAt = (source: MachineSummary | null, session: SessionSummary) =>
   source?.pointChecks?.get(sessionObject(session.workspaceId, session.id))?.at ?? 0;
 const workspaceObject = (workspace: string) => JSON.stringify(["workspace", workspace]);
 const errorsObject = JSON.stringify(["errors"]);
 const pageObject = JSON.stringify(["page"]);
+const directoryPageQuery = "directory.page";
+
+function directoryCursor(cache: ScopeCache): string | null {
+  return scopeQueryCursor(cache, directoryPageQuery) ?? null;
+}
 
 function cacheOf(row: SourceRow): ScopeCache {
-  return row.cache ??= { objects: new Map(), recoverObjects: true };
+  return row.cache ??= { objects: new Map() };
 }
 
 type CacheRows = Pick<MachineSummary, "updatedAt"> & {
@@ -172,32 +224,37 @@ function cacheRows(row: SourceRow): CacheRows {
 }
 
 const emptyDirectory: DirectoryViewFields = { sessions: [], workspaces: [] };
-const selections = new WeakMap<ScopeCache, { objects: ScopeObjects; value: DirectoryViewFields }>();
-
-function directoryObjects(cache?: ScopeCache): DirectoryViewFields {
+const directorySelections = memoScopeProjection<DirectoryViewFields>();
+const directoryObjects = (cache?: ScopeCache): DirectoryViewFields => {
   if (!cache) return emptyDirectory;
-  const { objects } = cache, previous = selections.get(cache);
-  if (previous?.objects === objects) return previous.value;
-  const sessions: SessionSummary[] = [], workspaces: WorkspaceInfo[] = [];
-  const activeSessionKeys = new Set<string>();
-  for (const [key, value] of objects) {
-    if (!value || typeof value !== "object") continue;
-    if ("summary" in value) {
-      const item = value as CatalogSessionRow;
-      sessions.push(item.summary);
-      if (item.active) activeSessionKeys.add(key);
-    } else if ("workspace" in value) workspaces.push((value as CatalogWorkspaceRow).workspace);
-  }
-  const selection = {
-    sessions, activeSessionKeys, catalogErrors: (objects.get(errorsObject) ?? []) as CatalogScopeError[],
-    workspaces: previous?.value.workspaces.length === workspaces.length &&
-      workspaces.every((workspace, index) => workspace === previous.value.workspaces[index]) ? previous.value.workspaces : workspaces,
-  };
-  selections.set(cache, { objects, value: selection });
-  return selection;
-}
+  const { objects } = cache;
+  return directorySelections.read(cache, objects, previous => {
+    const sessions: SessionSummary[] = [], workspaces: WorkspaceInfo[] = [];
+    const activeSessionKeys = new Set<string>();
+    for (const [key, value] of objects) {
+      if (!value || typeof value !== "object") continue;
+      if (key.startsWith('["session",') && "summary" in value) {
+        const item = value as CatalogSessionRow;
+        sessions.push(item.summary);
+        if (item.active) activeSessionKeys.add(key);
+      } else if (key.startsWith('["workspace",') && "workspace" in value) {
+        workspaces.push((value as CatalogWorkspaceRow).workspace);
+      }
+    }
+    return {
+      sessions, activeSessionKeys, catalogErrors: (objects.get(errorsObject) ?? []) as CatalogScopeError[],
+      workspaces: previous?.workspaces.length === workspaces.length &&
+        workspaces.every((workspace, index) => workspace === previous.workspaces[index]) ? previous.workspaces : workspaces,
+    };
+  });
+};
 
 const MAX_ITEMS_PER_SOURCE = 500;
+
+function directoryState(cache: ScopeCache): "partial" | "ready" {
+  const { catalogErrors, workspaces } = directoryObjects(cache);
+  return directoryCursor(cache) || workspaces.length > MAX_ITEMS_PER_SOURCE || catalogErrors?.length ? "partial" : "ready";
+}
 
 type CatalogOptions = Pick<ClientOptions, "socketFactory" | "onDiagnostic"> & {
   cacheScope?: () => Promise<string | null>;
@@ -221,14 +278,18 @@ export class MachineSummaryDirectory {
 
   private cacheEpoch = scopeCacheEpoch();
   private readonly stopCacheClear: () => void;
-  private persistTimer?: ReturnType<typeof setTimeout>;
 
   constructor(source: SummarySource | MachineConnections, private readonly options: CatalogOptions = {}) {
     this.ownsConnections = !(source instanceof MachineConnections);
     this.connections = source instanceof MachineConnections ? source : new MachineConnections(source, options);
     this.unbind = this.connections.onInvalidated(target => {
-      for (const row of this.rows) if (row.target.id === target.id || target.deviceHandle && row.target.deviceHandle === target.deviceHandle) this.deny(row);
-      this.emit();
+      let changed = false;
+      for (const row of this.rows) {
+        if (row.target.id === target.id || target.deviceHandle && row.target.deviceHandle === target.deviceHandle) {
+          changed = this.deny(row) || changed;
+        }
+      }
+      if (changed) this.emit();
     });
     this.stopCacheClear = onScopeCachesCleared(() => this.revoke());
   }
@@ -256,13 +317,14 @@ export class MachineSummaryDirectory {
     return !this.disposed && !this.directoryDenied && row.state !== "denied" && this.rows.includes(row);
   }
   private stop(row: SourceRow): Client | undefined {
+    if (row.cache) invalidateScopeReads(row.cache, directoryPageQuery);
     const watch = row.watch;
     row.watch = undefined;
-    if (watch) {
-      catalogSources.delete(watch.client);
-      watch.stop();
-      return watch.client;
-    }
+    if (!watch) return;
+    const owned = catalogSources.get(watch.client) === watch.binding;
+    if (owned) catalogSources.delete(watch.client);
+    watch.stop();
+    if (owned) return watch.client;
   }
 
   private retired(row: SourceRow, client: Client, reason: MachineRetireReason): void {
@@ -282,7 +344,7 @@ export class MachineSummaryDirectory {
     const watch = row.watch;
     if (watch?.client === client) {
       if (client.connectionState !== "ready") throw new Error("目录连接尚未恢复，上次状态仍保留。 ");
-      await (force || row.cached ? watch.refresh() : watch.ready);
+      await (force || row.cached ? watch.refresh() : watch.ready());
       if (row.cached) throw new Error("目录尚未恢复，上次状态仍保留。");
       return;
     }
@@ -293,23 +355,19 @@ export class MachineSummaryDirectory {
       retired: reason => this.retired(row, client, reason),
       preferred: () => this.preferred.has(row.target.id),
     });
-    const followed = row.watch = { ...observed, client, stop: () => { observed.stop(); release?.(); } };
-    try { await followed.ready; }
+    let stop: (() => void) | undefined;
+    const followed = row.watch = {
+      client, binding: observed.binding, confirmed: observed.confirmed, ready: observed.ready, refresh: observed.refresh,
+      stop: () => { stop?.(); release?.(); },
+    };
+    const unsubscribe = observed.subscribe();
+    if (row.watch === followed) stop = unsubscribe;
+    else unsubscribe();
+    try { await followed.ready(); }
     catch (error) {
       if (client.connectionState === "closed" && row.watch === followed) this.stop(row);
       throw error;
     }
-  }
-
-  private useSource<T>(target: Target, action: (client: Client) => Promise<T>, signal?: AbortSignal): Promise<T> {
-    return this.connections.use(target, async client => {
-      // A scoped read can still succeed while observation is recovering.
-      try {
-        const row = this.source(target);
-        if (row) await this.follow(row, client, false);
-      } catch (error) { if (accessDenied(error)) throw error; }
-      return action(client);
-    }, signal, true);
   }
 
   private emit(): SummaryDirectory {
@@ -317,21 +375,20 @@ export class MachineSummaryDirectory {
     if (this.disposed) return value;
     for (const observer of [...this.observers]) {
       try { observer(value); } catch { this.diagnostic("summary.observer", "failed"); }
+      if (this.publishedView !== value) return this.publishedView ?? value;
     }
-    this.rows.forEach((row, index) => {
-      const source = value.sources[index];
-      if (row.watch && source) notifyCatalogSource(row.watch.client, source, () => this.diagnostic("summary.reader", "failed"));
-    });
-    if (this.owner && !this.persistTimer && this.rows.some(row => row.dirty)) {
-      this.persistTimer = setTimeout(() => {
-        this.persistTimer = undefined;
-        for (const row of this.rows) if (row.dirty) {
-          row.dirty = false;
-          if (this.canPublish(row) && row.activityComplete) {
-            void persistScope(scopeCacheKey(this.owner, row.target), this.cacheEpoch, cacheRows(row), trimRows);
-          }
-        }
-      }, 300);
+    for (const [index, row] of this.rows.entries()) {
+      const source = value.sources[index]!;
+      const watch = row.watch;
+      if (watch && catalogSources.get(watch.client) === watch.binding) {
+        notifyCatalogSource(watch.client, source, () => this.diagnostic("summary.reader", "failed"));
+        if (this.publishedView !== value) return this.publishedView ?? value;
+      }
+      if (!this.owner || !row.dirty) continue;
+      row.dirty = false;
+      if (this.canPublish(row) && source.activityComplete) {
+        scheduleScopePersistence(scopeCacheKey(this.owner, row.target), this.cacheEpoch, cacheRows(row), trimRows);
+      }
     }
     return value;
   }
@@ -354,7 +411,6 @@ export class MachineSummaryDirectory {
   }
   close(): void {
     this.stopCacheClear();
-    clearTimeout(this.persistTimer);
     this.disposed = true;
     this.controller?.abort();
     this.observers.clear();
@@ -380,7 +436,7 @@ export class MachineSummaryDirectory {
     const current = controller.signal;
     const publish = () => { if (!current.aborted) this.emit(); };
     try {
-      const targets = await withDeadline(() => this.connections.targets(), TIMEOUT_MS, "machine directory timed out", current);
+      const targets = await withDeadline(signal => this.connections.targets(signal), TIMEOUT_MS, "machine directory timed out", current);
       current.throwIfAborted();
       this.directoryDenied = false;
       let owner = this.owner;
@@ -416,7 +472,6 @@ export class MachineSummaryDirectory {
           row.state = sourceIds && !sourceIds.has(target.id) ? "deferred" : !active.has(target.id) ? "notChecked" : target.online === false ? "offline" : "waiting";
           row.stateSource = "directory";
           row.observedAt = new Date().toISOString();
-          row.activityComplete = false;
         }
         return row;
       });
@@ -448,14 +503,14 @@ export class MachineSummaryDirectory {
             row.refreshing = false;
             if ((error as { code?: string })?.code === "capacity") {
               Object.assign(row, prior.get(id) ?? {state: "notChecked"}, {retry: undefined});
+            } else if (state === "denied") {
+              this.deny(row);
             } else {
               Object.assign(row, {state, stateSource: "request", observedAt: new Date().toISOString()});
-              row.activityComplete = false;
               if (timedOut(state)) {
                 const step = Math.min((row.retry?.step ?? -1) + 1, RETRY_MS.length - 1);
                 row.retry = {step, at: Date.now() + RETRY_MS[step]!};
               }
-              if (state === "denied") this.deny(row);
             }
           }
           publish();
@@ -480,32 +535,34 @@ export class MachineSummaryDirectory {
   private async restore(row: SourceRow, signal: AbortSignal): Promise<void> {
     row.hydrated = true;
     const cached = await restoreScope(scopeCacheKey(this.owner, row.target), validRows);
-    if (cached && row.catalogRevision === undefined && !signal.aborted && this.canPublish(row)) {
-      cacheOf(row).objects = new Map(cached.objects);
-      Object.assign(row, { cached: true, activityComplete: false, updatedAt: cached.updatedAt });
+    if (cached && row.cache?.version === undefined && !signal.aborted && this.canPublish(row)) {
+      seedScopeObjects(cacheOf(row), cached.objects);
+      Object.assign(row, { cached: true, updatedAt: cached.updatedAt });
     }
   }
   private freeze(row: SourceRow, refreshing = false): void {
-    row.generation = Symbol();
     row.refreshing = refreshing;
     row.cached = Boolean(row.updatedAt);
-    row.activityComplete = false;
   }
   private view(): SummaryDirectory {
+    const sources = this.rows.map(summaryOf);
     return {
-      sources: this.rows.map(summaryOf),
-      complete: !this.directoryDenied && this.rows.every(row =>
+      sources,
+      complete: !this.directoryDenied && sources.every(row =>
         row.state === "ready" && !row.refreshing && !row.cached && (row.catalogRevision === undefined || row.activityComplete === true)),
       checked: this.rows.filter(row => !row.refreshing && !["deferred", "waiting", "loading", "notChecked"].includes(row.state)).length,
     };
   }
-  private deny(row: SourceRow): void {
+  private deny(row: SourceRow): boolean {
+    if (row.state === "denied" && !row.cache && !row.watch) return false;
+    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),updatedAt:null,version:undefined,cached:false});
     const client = this.stop(row);
+    if (row.cache) clearScopeQueryState(row.cache, directoryPageQuery);
     row.cache = undefined;
     row.dirty = false;
     void forgetScope(scopeCacheKey(this.owner, row.target));
-    Object.assign(row, {state:"denied",refreshing:false,stateSource:"request",observedAt:new Date().toISOString(),activityComplete:false,updatedAt:null,nextCursor:null,version:undefined,catalogRevision:undefined,cached:false});
     if (client) notifyCatalogSource(client, summaryOf(row), () => this.diagnostic("summary.reader", "failed"));
+    return true;
   }
 
   private get archived() { return this.options.includeArchived ?? false; }
@@ -513,106 +570,102 @@ export class MachineSummaryDirectory {
   /** Continue a source's history without redialing or re-reading earlier pages. */
   async loadMore(target: Target, signal?: AbortSignal): Promise<void> {
     const row = this.source(target);
-    if (!row?.nextCursor || !this.canPublish(row)) return;
+    if (!row?.cache || !directoryCursor(row.cache) || !this.canPublish(row)) return;
     const wanted = () => !signal?.aborted && this.canPublish(row);
-    await this.useSource(target, async client => {
-      const cursor = row.nextCursor;
+    await this.connections.use(target, async client => {
+      if (!wanted()) return;
+      // A scoped read can still succeed while observation is recovering.
+      try { await this.follow(row, client, false); }
+      catch (error) { if (accessDenied(error)) throw error; }
+      const cursor = directoryCursor(cacheOf(row));
       if (!cursor || !wanted()) return;
-      const page = await readSessionPage(client, { workspaceId: null, cursor, limit: 100 }, this.archived, wanted);
-      if (!wanted() || row.nextCursor !== cursor) return;
-      row.nextCursor = page.nextCursor;
-      row.state = page.nextCursor ? "partial" : "ready";
-      this.emit();
-    }, signal);
+      await readSessionPage(client, { workspaceId: null, cursor, limit: 100 }, this.archived, wanted, {
+        key: directoryPageQuery, prefix: directoryPageQuery, expectedCursor: cursor,
+      });
+    }, signal, true);
   }
 
   private observe(row: SourceRow, client: Client) {
-    const cache = cacheOf(row);
-    catalogSources.set(client, {
+    const cache = linkScopeCache(client, cacheOf(row));
+    row.cache = cache;
+    const current = () => this.canPublish(row) && catalogSources.get(client) === binding;
+    const binding: CatalogSource = {
       current: summaryOf(row),
       pages: {
-        cache, fence: () => this.canPublish(row) && row.watch?.client === client ? row.generation : false,
-        accepted: () => { row.dirty = true; this.emit(); },
+        active: current,
+        accepted: continued => {
+          if (continued) row.state = directoryState(cache);
+          row.dirty = true;
+          this.emit();
+        },
       },
-      confirm: (summary, revision, version) => {
-        if (!this.canPublish(row) || row.watch?.client !== client ||
-            cache.instance !== client.identity?.daemonInstanceId || revision < Number(cache.version ?? 0)) return false;
+      confirm: (summary, revision, version) => batchScopePublication(cache, () => {
+        if (!current()) return false;
         const key = sessionObject(summary.workspaceId, summary.id);
-        const latest = cache.observed?.get(key);
-        if (latest && (latest.revision > revision || latest.revision === revision && latest.at !== undefined)) return false;
-        const objects = new Map(cache.objects);
-        const known = objects.get(key) as CatalogSessionRow | undefined;
+        const known = cache.objects.get(key) as CatalogSessionRow | undefined;
         const value = known?.version === version ? known : { summary, active: version.endsWith(":1"), version };
-        objects.set(key, reconcileScopeObject(cache, key, revision, value, Date.now()));
-        cache.objects = objects;
+        if (!confirmScopeObject(cache, key, revision, value, client.identity?.daemonInstanceId)) return false;
         this.emit();
         return true;
-      },
+      }),
       includeArchived: this.archived,
-    });
-    const updateIdentity = () => {
-      if (identifyScopeCache(cache, client.identity?.daemonInstanceId)) row.nextCursor = null;
-      row.version = client.identity?.daemonVersion;
     };
-    updateIdentity();
-    let removedWorkspaces = false;
-    let revision = 0, previousPage: unknown;
+    catalogSources.set(client, binding);
+    row.version = client.identity?.daemonVersion;
+    let removedWorkspace = false;
     const scope = client.watchScope("directory", {
       query: this.archived,
       cache,
+      queryCursor: { key: directoryPageQuery, objectKey: pageObject },
+      recoverObjects: true,
       operation: "catalog.sync",
       onPublication: ({batch, bytes, first}, initial, requestId) => {
+        if (first) removedWorkspace = false;
+        let summaryRows = 0, workspaceRows = 0, removedRows = 0;
         for (const op of batch.ops) {
-          if (op.op === "put" && !matchesObject(op.key, op.value)) throw new Error("invalid summary object identity");
+          const { key } = op;
+          if (op.op === "put" && !matchesObject(key, op.value)) throw new Error("invalid summary object identity");
+          if (key.startsWith('["session",')) {
+            if (op.op === "put") summaryRows++;
+            else removedRows++;
+          } else if (key.startsWith('["workspace",')) {
+            if (op.op === "put") workspaceRows++;
+            else removedWorkspace ||= cache.objects.has(key);
+          }
         }
-        if (first) {
-          previousPage = cache.objects.get(pageObject);
-          removedWorkspaces = false;
-        }
-        const removed = batch.ops.filter(op => op.op === "remove");
-        removedWorkspaces ||= removed.some(op => op.key.startsWith('["workspace",'));
-        revision = Number(batch.version);
+        const revision = Number(batch.version);
         return {
           operation: "catalog.receive", requestId, phase: "finish", outcome: "ok", snapshot: initial,
           complete: batch.complete, revision, previousRevision: initial ? revision : Number(batch.baseVersion),
-          summaryRows: batch.ops.filter(op => op.op === "put" && op.key.startsWith('["session",')).length,
-          workspaceRows: batch.ops.filter(op => op.op === "put" && op.key.startsWith('["workspace",')).length,
-          removedRows: removed.filter(op => op.key.startsWith('["session",')).length, responseBytes: bytes,
+          summaryRows, workspaceRows, removedRows, responseBytes: bytes,
         };
       },
       onUnavailable: error => {
-        if (!this.canPublish(row) || row.watch && row.watch.client !== client) return;
+        if (!current()) return;
         if (error && accessDenied(error)) {
           this.deny(row);
           this.emit();
           return;
         }
-        updateIdentity();
+        row.version = client.identity?.daemonVersion;
         this.freeze(row, !error && client.connectionState === "ready");
         if (error && client.connectionState === "ready") row.state=classify(error);
         this.emit();
       },
     });
-    const stop = scope.subscribe((objects, initial) => {
-      if (!this.canPublish(row) || row.watch?.client !== client) return;
-      if (initial) row.generation = Symbol();
-      row.catalogRevision = revision;
-      const page = objects.get(pageObject);
-      if (initial || row.nextCursor === (previousPage ?? null)) {
-        row.nextCursor = typeof page === "string" ? page : null;
-      }
-      const { catalogErrors, workspaces } = directoryObjects(row.cache);
-      row.activityComplete = !catalogErrors?.length;
+    const subscribe = () => scope.subscribe((_objects, initial) => {
+      if (!current()) return;
       row.updatedAt = new Date().toISOString();
       row.dirty = true;
       if (initial || !row.cached) {
-        row.state = row.nextCursor || workspaces.length > MAX_ITEMS_PER_SOURCE || catalogErrors?.length ? "partial" : "ready";
+        row.state = directoryState(cache);
         Object.assign(row, { cached: false, refreshing: false, stateSource: "daemon", observedAt: row.updatedAt, retry: undefined });
       }
-      if (initial || removedWorkspaces) this.repairVisible(row, client);
+      if (initial || removedWorkspace) this.repairVisible(row, client);
+      removedWorkspace = false;
       this.emit();
     });
-    return { stop, ready: scope.ready(), refresh: scope.refresh };
+    return { binding, subscribe, confirmed: () => current() && scope.confirmed(), ready: scope.ready, refresh: scope.refresh };
   }
 
   /** Load only previews needed by the project list. */
@@ -620,8 +673,8 @@ export class MachineSummaryDirectory {
     const watch = row.watch;
     if (watch?.client !== client || !this.canPublish(row)) return;
     const target = row.target.deviceHandle ?? row.target.id;
-    const pass = watch.pass = (watch.pass ?? 0) + 1;
-    const live = () => this.canPublish(row) && row.watch === watch && watch.pass === pass;
+    const live = beginScopeRead(cacheOf(row), `${directoryPageQuery}.repair`, client.identity?.daemonInstanceId,
+      () => this.canPublish(row) && row.watch === watch);
     const fail = (error: unknown) => {
       if (!live()) return;
       if (classify(error) === "denied") {this.deny(row); this.emit();}
@@ -629,7 +682,7 @@ export class MachineSummaryDirectory {
     };
     void (async () => {
       const previewed = new Set<string>();
-      for (const key of Object.keys(cacheOf(row).confirmedReads ?? {})) {
+      for (const key of confirmedScopeReadKeys(cacheOf(row))) {
         const [id, cursor] = JSON.parse(key) as [string | null, string | null];
         if (id && cursor === null) previewed.add(id);
       }

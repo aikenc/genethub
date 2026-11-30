@@ -1,20 +1,26 @@
 use std::path::Path;
 
 use genehub_proto::{
-    AccessReport, AgentSpaceChangePlan, AgentSpacePlanQuery, AgentSpaceReceiptQuery, BackgroundProcess, CallerAuthority, DeviceInventory,
-    DirectoryListing, ErrorCode, FileAccessInfo, HubMachine, HubStatus, LogEntry, LogTail, PreviewReviewDraft, ProtocolError,
-    SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery, SessionQuery, SessionSummary,
-    SpeechContextPack, SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
+    AgentSpaceChangePlan, AgentSpacePlanQuery, AgentSpaceReceiptQuery, BackgroundProcess,
+    CatalogSessionRef, DeviceInventory, DirectoryListing, ErrorCode, FileAccessInfo, HubMachine,
+    HubStatus, LogEntry, LogTail, PreviewReviewDraft, ProtocolError, SessionChangesQuery,
+    SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery, SessionQuery, SessionSummary,
+    SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{agent_error, hub_status, protocol_failure, record_operation, remote_status};
-use crate::{authz::Principal, state::Shared};
-use std::collections::BTreeMap;
+use super::{agent_error, hub_status, protocol_failure, record_operation, rejected, remote_status};
+use crate::{
+    authz::Principal,
+    dataplane::sync::{ConfirmedObjects, Snapshot},
+    session::manager::{HistoryQuery, HistoryRead},
+    state::Shared,
+};
 
 macro_rules! projection {
     ($state:ident) => { None };
+    ($state:ident, $mode:ident: workspace_view) => { None };
     ($state:ident, SessionWatch: $view:ident) => { None };
     ($state:ident, NativeWatch: session_catalog) => { Some($state.sessions.summary_source()) };
     ($state:ident, $mode:ident: $($source:ident).+) => { Some(&$state.$($source).+) };
@@ -40,27 +46,74 @@ const PROCESS_ROWS: &[(&str, &[&str])] = &[(
     ],
 )];
 
-macro_rules! view_value {
-    ((observed $handler:tt $(, $field:ident)?), $state:ident, $caller:ident, $query:expr, $observation:ident) => {{
-        let revision = $state.sessions.summary_source().revision();
-        let value = view_value!($handler, $state, $caller, $query, $observation);
-        let (_, version) = crate::session::manager::summary_version(&value$(.$field)?).map_err(protocol_failure)?;
-        $observation = Some(serde_json::json!([revision, version]));
-        value
+macro_rules! owner_call {
+    ($owner:expr, $method:ident, $input:expr, $($field:ident $(.$convert:ident)?),+) => {{
+        let input = $input;
+        ($owner).$method($(input.$field$(.$convert())?),+).await
     }};
-    ((config $module:ident::$reader:ident), $state:ident, $caller:ident, $query:expr, $observation:ident) => {
-        { let () = $query; crate::$module::$reader(&*$state.config.read().await) }
+    ($owner:expr, $method:ident, $input:expr) => {{
+        let () = $input;
+        ($owner).$method().await
+    }};
+}
+
+macro_rules! view_value {
+    ((observed $handler:tt $(, $field:ident)?), $state:ident, $caller:ident, $query:ident, $bound:ident) => {{
+        let (revision, value) = $state.sessions.summary_source().confirmed_read(|_| async {
+            let (value, _): (_, Option<Value>) = view_value!($handler, $state, $caller, $query.clone(), $bound);
+            Ok::<_, ProtocolError>(value)
+        }).await;
+        let value = value?;
+        let (_, version) = crate::session::manager::summary_version(&value$(.$field)?).map_err(protocol_failure)?;
+        (value, Some(serde_json::json!([revision, version])))
+    }};
+    ((with_observation $handler:ident), $state:ident, $caller:ident, $query:ident, $bound:ident) => {
+        $handler($state, $caller, $query, $bound).await?
     };
-    (($owner:ident $method:ident, $key:ident), $state:ident, $caller:ident, $query:expr, $observation:ident) => {
-        $state.$owner.$method(&$query.$key).await.map_err(protocol_failure)?
+    ((session $reader:ident $(, $field:ident $(.$convert:ident)?)*), $state:ident, $caller:ident, $query:expr, $bound:ident) => {{
+        let input = $query;
+        ($state.sessions.$reader(input.session_id.as_str(), $bound $(, input.$field$(.$convert())?)*).await.map_err(protocol_failure)?, None)
+    }};
+    ((config $module:ident::$reader:ident), $state:ident, $caller:ident, $query:expr, $bound:ident) => {
+        { let () = $query; (crate::$module::$reader(&*$state.config.read().await), None) }
     };
-    ((await $($method:ident).+), $state:ident, $caller:ident, $query:expr, $observation:ident) => {{ let () = $query; $state.$($method).+().await }};
-    (($($method:ident).+), $state:ident, $caller:ident, $query:expr, $observation:ident) => {{ let () = $query; $state.$($method).+() }};
-    ($handler:ident, $state:ident, $caller:ident, $query:expr, $observation:ident) => { $handler($state, $caller, $query).await? };
+    (($owner:ident $method:ident, $($fields:tt)+), $state:ident, $caller:ident, $query:expr, $bound:ident) => {
+        (owner_call!($state.$owner, $method, $query, $($fields)+).map_err(protocol_failure)?, None)
+    };
+    ((read $($method:ident).+), $state:ident, $caller:ident, $query:expr, $bound:ident) => {{
+        let () = $query;
+        ($state.$($method).+().await.map_err(protocol_failure)?, None)
+    }};
+    ((query $reader:path, $($field:ident.$convert:ident),+), $state:ident, $caller:ident, $query:expr, $bound:ident) => {
+        ($reader($state, $(( $query ).$field.$convert()),+).await.map_err(protocol_failure)?, None)
+    };
+    ((caller $method:ident), $state:ident, $caller:ident, $query:expr, $bound:ident) => {{ let () = $query; ($caller.$method(), None) }};
+    ((await $($method:ident).+), $state:ident, $caller:ident, $query:expr, $bound:ident) => {{ let () = $query; ($state.$($method).+().await, None) }};
+    ((await $reader:path), $state:ident, $caller:ident, $query:expr, $bound:ident) => {{ let () = $query; ($reader($state).await, None) }};
+    (($($method:ident).+), $state:ident, $caller:ident, $query:expr, $bound:ident) => {{ let () = $query; ($state.$($method).+(), None) }};
+    ($handler:ident, $state:ident, $caller:ident, $query:expr, $bound:ident) => { ($handler($state, $caller, $query).await?, None) };
+}
+
+macro_rules! view_snapshot {
+    ((workspace_view) $(: $output:ty)?, $state:ident, $caller:ident, $query:ident, $key:literal, $rows:expr, $after:ident, $known:ident, $bound:ident) => {{
+        let () = $query;
+        unreachable!("workspace views are read by their observed workspace owner")
+    }};
+    ((indexed $handler:ident) $(: $output:ty)?, $state:ident, $caller:ident, $query:ident, $key:literal, $rows:expr, $after:ident, $known:ident, $bound:ident) => {
+        $handler($state, $query, $after, $known).await.map_err(protocol_failure)
+    };
+    ($handler:tt $(: $output:ty)?, $state:ident, $caller:ident, $query:ident, $key:literal, $rows:expr, $after:ident, $known:ident, $bound:ident) => {{
+        let (value, observation) $(: ($output, Option<Value>))? = view_value!($handler, $state, $caller, $query, $bound);
+        let mut value = serde_json::to_value(value).map_err(|error| protocol_failure(error.into()))?;
+        let mut objects = genehub_proto::session_views::project_rows(&mut value, $rows);
+        objects.extend(observation.map(|revision| ("catalog.revision".into(), revision)));
+        objects.insert($key.into(), value);
+        Snapshot::new(objects).map_err(protocol_failure)
+    }};
 }
 
 macro_rules! handlers {
-    ($($scope:literal => ($query:ty, $handler:tt $(=> $output:ty)?, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)?);)+) => {
+    ($($scope:literal => ($query:ty, $handler:tt $(=> $output:ty)?, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)? $(, debounce: $debounce:literal)?);)+) => {
         pub(crate) fn registered_projection<'a>(
             state: &'a Shared, scope: &str,
         ) -> Option<&'a crate::dataplane::sync::Projection> {
@@ -69,33 +122,54 @@ macro_rules! handlers {
                 _ => None,
             }
         }
+        pub(crate) fn valid_query(scope: &str, query: Option<&Value>) -> bool {
+            let query = query.unwrap_or(&Value::Null);
+            match scope {
+                $($scope => <$query>::deserialize(query).is_ok(),)+
+                _ => false,
+            }
+        }
+
         pub(crate) async fn snapshot(
-            state: &Shared, caller: &Principal, scope: &str, query: Option<Value>,
-        ) -> Result<BTreeMap<String, Value>, ProtocolError> {
-            let mut observation = None;
-            let query = query.unwrap_or_default();
-            let (key, result, rows): (_, _, &[(&str, &[&str])]) = match scope {
+            state: &Shared, caller: &Principal, scope: &str, query: Option<&Value>,
+            after: Option<u64>, known: &ConfirmedObjects,
+            bound: Option<&CatalogSessionRef>,
+        ) -> Result<Snapshot, ProtocolError> {
+            let query = query.unwrap_or(&Value::Null);
+            match scope {
                 $($scope => {
-                    let query: $query = serde_json::from_value(query).map_err(|_| ProtocolError {
+                    let query: $query = <$query>::deserialize(query).map_err(|_| ProtocolError {
                         code: ErrorCode::BadRequest,
                         message: "invalid view query".into(),
                     })?;
-                    let value $( : $output )? = view_value!($handler, state, caller, query, observation);
-                    ($key, serde_json::to_value(value), rows!($($rows)?))
+                    view_snapshot!($handler $(: $output)?, state, caller, query, $key, rows!($($rows)?), after, known, bound)
                 },)+
                 _ => unreachable!("native views use the same registration for lookup and dispatch"),
-            };
-            let mut result = result.map_err(|error| protocol_failure(error.into()))?;
-            let mut objects = genehub_proto::session_views::project_rows(&mut result, rows);
-            if let Some(observation) = observation {
-                objects.insert("catalog.revision".into(), observation);
             }
-            objects.insert(key.into(), result);
-            Ok(objects)
         }
     };
 }
 genehub_proto::native_sync_views!(handlers);
+
+async fn read_directory(
+    state: &Shared,
+    history: Option<bool>,
+    after: Option<u64>,
+    known: &ConfirmedObjects,
+) -> anyhow::Result<Snapshot> {
+    state
+        .sessions
+        .summary_source()
+        .query_source(&state.machine, None, |read| async move {
+            let mut snapshot = state
+                .sessions
+                .query_directory(&read, known, after, history)
+                .await?;
+            snapshot.include(state.workspaces.summary_objects().await?.as_ref());
+            Ok(snapshot)
+        })
+        .await
+}
 
 pub(crate) fn reply_body(reply: impl serde::Serialize) -> Result<Vec<u8>, ProtocolError> {
     serde_json::to_vec(&reply).map_err(|error| protocol_failure(error.into()))
@@ -108,29 +182,61 @@ pub(crate) fn action_body<T: serde::Serialize>(data: T) -> Result<Vec<u8>, Proto
         kind: &'static str,
         data: T,
     }
-    reply_body(ActionReply { kind: "action", data })
+    reply_body(ActionReply {
+        kind: "action",
+        data,
+    })
 }
 
-use genehub_proto::{AccessSetupResult, AgentTestResult, ClientDebugValue, DeviceCredential, DeviceInvite, HubClaimResult, HubTicket, PreviewFeedbackResponse, ProviderOperationReceipt, SessionArtifactBundle, SessionArtifactUpload, SpeechCapabilities, SpeechFeedbackReceipt, UpdateStatus};
+use genehub_proto::{
+    AccessSetupResult, AgentTestResult, ClientDebugValue, DeviceCredential, DeviceInvite,
+    HubClaimResult, HubTicket, PreviewFeedbackResponse, ProviderOperationReceipt,
+    SessionArtifactBundle, SessionArtifactUpload, SpeechCapabilities, SpeechFeedbackReceipt,
+    UpdateStatus,
+};
 
 macro_rules! scoped_peer {
-    (preview, $caller:expr) => { matches!($caller, Principal::PreviewShare { .. }) };
+    (preview, $caller:expr) => {
+        matches!($caller, Principal::PreviewShare { .. })
+    };
 }
 
 macro_rules! peer_arg {
-    (preview, $peer:expr) => { $peer };
+    (preview, $peer:expr) => {
+        $peer
+    };
 }
 
 // The registry can call an owner directly when an action needs no other
 // product decisions. These handlers still pass the common admission checks.
 macro_rules! action_value {
-    ((session $method:ident $(, $mode:ident $field:ident)*), $state:ident, $caller:ident, $args:ident) => {
-        $state.sessions.$method(
-            &$args.session_id $(, action_value!(@argument $mode $args.$field))*,
-        ).await.map_err(protocol_failure)
+    ((artifact $method:ident, $($field:ident $(.$convert:ident)?),+), $state:ident, $caller:ident, $args:ident) => {
+        $state.sessions.artifact_storage(&$args.session_id).await
+            .and_then(|storage| storage.$method($($args.$field$(.$convert())?),+))
+            .map_err(protocol_failure)
     };
-    (@argument take $args:ident.$field:ident) => { $args.$field };
-    (@argument borrow $args:ident.$field:ident) => { &$args.$field };
+    ((write $method:ident), $state:ident, $caller:ident, $args:ident) => {
+        $state.$method($args).await.map_err(protocol_failure)
+    };
+    ((delegate $method:path => $map:path, $($field:ident $(.$convert:ident)?),+), $state:ident, $caller:ident, $args:ident) => {
+        $method($state, $($args.$field$(.$convert())?),+).await.map_err($map)
+    };
+    ((ready $receiver:path => $method:ident, $map:path $(, $field:ident $(.$convert:ident)?)*), $state:ident, $caller:ident, $args:ident) => {
+        match $receiver($state) {
+            Ok(owner) => owner_call!(owner, $method, $args $(, $field$(.$convert)?)*).map_err($map),
+            Err(error) => Err(error),
+        }
+    };
+    ((agent $method:ident, $($fields:tt)+), $state:ident, $caller:ident, $args:ident) => {
+        owner_call!($state.registry, $method, &$args, agent_id.as_str, $($fields)+)
+            .map_err(|error| agent_error($state, &$args.agent_id, error))
+    };
+    (($owner:ident $method:ident @ $map:ident, $($fields:tt)+), $state:ident, $caller:ident, $args:ident) => {
+        owner_call!($state.$owner, $method, $args, $($fields)+).map_err(super::$map)
+    };
+    (($owner:ident $method:ident, $($fields:tt)+), $state:ident, $caller:ident, $args:ident) => {
+        owner_call!($state.$owner, $method, $args, $($fields)+).map_err(protocol_failure)
+    };
     ($handler:ident, $state:ident, $caller:ident, $args:ident $(, $peer:expr)?) => {
         super::$handler($state, $caller, $args $(, $peer)?).await
     };
@@ -165,14 +271,6 @@ macro_rules! action_handlers {
 }
 genehub_proto::native_sync_actions!(action_handlers);
 
-async fn agents(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<Vec<genehub_proto::AgentInfo>, ProtocolError> {
-    Ok(super::agent_infos(state).await)
-}
-
 async fn devices(
     state: &Shared,
     _: &Principal,
@@ -182,14 +280,6 @@ async fn devices(
         devices: state.devices.list(),
         remote: super::remote_status(state).await,
     })
-}
-
-async fn hub_status_view(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<HubStatus, ProtocolError> {
-    Ok(hub_status(state).await)
 }
 
 async fn session_creation_receipt(
@@ -219,87 +309,34 @@ async fn session_creation_receipt(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HistoryQuery {
-    session_id: String,
-    through_round_id: Option<String>,
-    cursor: Option<String>,
-    limit: Option<u32>,
-    item_id: Option<String>,
-    token_budget: Option<u64>,
+#[serde(untagged)]
+enum SessionHistoryQuery {
+    Window(SnapshotQuery),
+    Layer(HistoryQuery),
 }
 
-async fn history_components(
+async fn session_read(
     state: &Shared,
-    _: &Principal,
-    query: HistoryQuery,
-) -> Result<Vec<genehub_proto::ComponentInstanceInfo>, ProtocolError> {
-    super::session_components(state, &query.session_id)
-        .await
-        .map_err(protocol_failure)
-}
-
-async fn history_inspect(
-    state: &Shared,
-    _: &Principal,
-    query: HistoryQuery,
-) -> Result<genehub_proto::SessionInspection, ProtocolError> {
-    state
+    _caller: &Principal,
+    query: SessionHistoryQuery,
+    _bound: Option<&CatalogSessionRef>,
+) -> Result<(HistoryRead, Option<Value>), ProtocolError> {
+    let query = match query {
+        SessionHistoryQuery::Window(window) => {
+            let (snapshot, observation) = view_value!(
+                (observed (sessions history_snapshot, session_id.as_str, recent_rounds, before_item_id.as_deref), summary),
+                state, _caller, window, _bound
+            );
+            return Ok((HistoryRead::Snapshot(Box::new(snapshot)), observation));
+        }
+        SessionHistoryQuery::Layer(query) => query,
+    };
+    let layer = state
         .sessions
-        .inspect(&query.session_id, query.through_round_id.as_deref())
+        .read_history_layer(query)
         .await
-        .map_err(protocol_failure)
-}
-
-async fn history_narrative(
-    state: &Shared,
-    _: &Principal,
-    query: HistoryQuery,
-) -> Result<genehub_proto::SessionNarrativePage, ProtocolError> {
-    state
-        .sessions
-        .narrative_page(
-            &query.session_id,
-            query.through_round_id.as_deref(),
-            query.item_id.as_deref(),
-            query.cursor.as_deref(),
-            query.limit,
-        )
-        .await
-        .map_err(protocol_failure)
-}
-
-async fn history_rounds(
-    state: &Shared,
-    _: &Principal,
-    query: HistoryQuery,
-) -> Result<genehub_proto::SessionRoundPage, ProtocolError> {
-    state
-        .sessions
-        .round_page(
-            &query.session_id,
-            query.through_round_id.as_deref(),
-            query.cursor.as_deref(),
-            query.limit,
-        )
-        .await
-        .map_err(protocol_failure)
-}
-
-async fn history_context(
-    state: &Shared,
-    _: &Principal,
-    query: HistoryQuery,
-) -> Result<genehub_proto::SessionContext, ProtocolError> {
-    state
-        .sessions
-        .session_context(
-            &query.session_id,
-            query.through_round_id.as_deref(),
-            query.token_budget,
-        )
-        .await
-        .map_err(protocol_failure)
+        .map_err(protocol_failure)?;
+    Ok((layer, None))
 }
 
 #[derive(Deserialize)]
@@ -307,18 +344,6 @@ async fn history_context(
 struct TrunksQuery {
     session_id: String,
     refs: Vec<genehub_proto::TrunkLocator>,
-}
-
-async fn round_trunks(
-    state: &Shared,
-    _: &Principal,
-    query: TrunksQuery,
-) -> Result<Vec<genehub_proto::RoundTrunk>, ProtocolError> {
-    state
-        .sessions
-        .round_trunks(&query.session_id, &query.refs)
-        .await
-        .map_err(protocol_failure)
 }
 
 #[derive(Deserialize)]
@@ -345,48 +370,12 @@ async fn session_import_candidates(
         .map_err(protocol_failure)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RoundLayerQuery {
-    session_id: String,
-    round_id: String,
-    cursor: Option<String>,
-    limit: Option<u32>,
-}
-
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SnapshotQuery {
     session_id: String,
     recent_rounds: Option<u32>,
     before_item_id: Option<String>,
-}
-
-async fn session_snapshot(
-    state: &Shared,
-    _: &Principal,
-    query: SnapshotQuery,
-) -> Result<genehub_proto::SessionSnapshot, ProtocolError> {
-    state.sessions.history_snapshot(
-        &query.session_id, query.recent_rounds, query.before_item_id.as_deref(),
-    ).await.map_err(protocol_failure)
-}
-
-async fn round_layer(
-    state: &Shared,
-    _: &Principal,
-    query: RoundLayerQuery,
-) -> Result<genehub_proto::RoundLayer, ProtocolError> {
-    state
-        .sessions
-        .round_layer(
-            &query.session_id,
-            &query.round_id,
-            query.cursor.as_deref(),
-            query.limit,
-        )
-        .await
-        .map_err(protocol_failure)
 }
 
 async fn session_pages(
@@ -402,40 +391,45 @@ async fn session_pages(
         || requests.len() > 10
         || requests
             .iter()
-            .any(|r| r.limit == 0 || r.limit > 100 || !scopes.insert(r.workspace_id.clone()))
+            .any(|r| r.limit == 0 || r.limit > 100 || !scopes.insert(r.workspace_id.as_deref()))
         || requests.iter().map(|r| r.limit as u64).sum::<u64>() > 100
         || (requests.len() > 1 && requests.iter().any(|r| r.workspace_id.is_none()))
     {
-        return Err(ProtocolError {
-            code: ErrorCode::BadRequest,
-            message:
-                "page requests must be unique, bounded to 100 rows, and global scope must be alone"
-                    .into(),
-        });
+        return rejected(
+            ErrorCode::BadRequest,
+            "page requests must be unique, bounded to 100 rows, and global scope must be alone",
+        );
     }
-    use crate::dataplane::sync::{SourceTokens, FOREIGN_CURSOR};
-    let tokens = SourceTokens::new(&state.machine);
-    let mut pages = Vec::with_capacity(requests.len());
-    for mut request in requests {
-        let page = async {
-            if let Some(raw) = request.cursor.take() {
-                request.cursor = Some(tokens.decode(&raw).ok_or_else(|| anyhow::anyhow!(FOREIGN_CURSOR))?);
+    let key = serde_json::to_string(&(&requests, include_archived))
+        .map_err(|error| protocol_failure(error.into()))?;
+    state
+        .sessions
+        .summary_source()
+        .query_source(&state.machine, Some(&key), |read| {
+            let requests = &requests;
+            async move {
+                let mut pages = Vec::with_capacity(requests.len());
+                for request in requests {
+                    let page = crate::diagnostics::read::observe(
+                        "session_page",
+                        request.workspace_id.as_deref(),
+                        None,
+                        state.sessions.read_page(&read, request, include_archived),
+                    )
+                    .await;
+                    pages.push(
+                        page.unwrap_or_else(|error| genehub_proto::SessionPageResult {
+                            workspace_id: request.workspace_id.clone(),
+                            error: Some(format!("{error:#}")),
+                            ..Default::default()
+                        }),
+                    );
+                }
+                Ok(pages)
             }
-            state.sessions.page(&request, include_archived).await
-        }.await;
-        match page {
-            Ok(mut page) => {
-                page.next_cursor = page.next_cursor.as_deref().map(|cursor| tokens.encode(cursor));
-                pages.push(page);
-            }
-            Err(error) => pages.push(genehub_proto::SessionPageResult {
-                workspace_id: request.workspace_id,
-                error: Some(format!("{error:#}")),
-                ..Default::default()
-            }),
-        }
-    }
-    Ok(pages)
+        })
+        .await
+        .map_err(protocol_failure)
 }
 
 async fn session_changes(
@@ -454,24 +448,27 @@ async fn session_changes(
         || unique.len() != workspace_ids.len()
         || !(1..=500).contains(&limit)
     {
-        return Err(ProtocolError {
-            code: ErrorCode::BadRequest,
-            message: "session changes need 1..100 distinct projects and a limit of 1..500".into(),
-        });
+        return rejected(
+            ErrorCode::BadRequest,
+            "session changes need 1..100 distinct projects and a limit of 1..500",
+        );
     }
-    let tokens = crate::dataplane::sync::SourceTokens::new(&state.machine);
-    let resumed = since.as_deref().and_then(|cursor| tokens.decode(cursor));
-    let mut changes = state.sessions
-        .changes(&workspace_ids, resumed.as_deref(), include_archived, lean, limit)
+    let key = serde_json::to_string(&(&workspace_ids, &since, include_archived, lean, limit))
+        .map_err(|error| protocol_failure(error.into()))?;
+    state
+        .sessions
+        .summary_source()
+        .query_source(&state.machine, Some(&key), |read| {
+            let (workspace_ids, since) = (&workspace_ids, since.as_deref());
+            async move {
+                state
+                    .sessions
+                    .changes(&read, workspace_ids, since, include_archived, lean, limit)
+                    .await
+            }
+        })
         .await
-        .map_err(protocol_failure)?;
-    changes.cursor = tokens.encode(&changes.cursor);
-    changes.reset |= since.is_some() && resumed.is_none();
-    Ok(changes)
-}
-
-async fn access(state: &Shared, _: &Principal, (): ()) -> Result<AccessReport, ProtocolError> {
-    Ok(crate::access::report(state).await)
+        .map_err(protocol_failure)
 }
 
 async fn hub_machines(
@@ -509,10 +506,7 @@ async fn space_children(
         .workspaces
         .schedulable_children(&query.workspace_id)
         .await
-        .map_err(|error| ProtocolError {
-            code: ErrorCode::BadRequest,
-            message: format!("{error:#}"),
-        });
+        .map_err(super::bad_request);
     record_operation(state, "agentSpace.children", &result);
     result
 }
@@ -548,14 +542,6 @@ async fn agent_space_receipt(
         .map(|entry| entry.workspace.clone()))
 }
 
-async fn speech_runtime_probe(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<genehub_proto::SpeechRuntimeStatus, ProtocolError> {
-    Ok(state.probe_speech_runtime().await)
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AgentLogQuery {
@@ -575,14 +561,6 @@ async fn agent_logs(
             query.lines.unwrap_or(200).clamp(1, 500) as usize,
         )
         .map_err(|error| agent_error(state, &query.agent_id, error))
-}
-
-async fn caller_authority(
-    _state: &Shared,
-    caller: &Principal,
-    (): (),
-) -> Result<CallerAuthority, ProtocolError> {
-    Ok(caller.authority())
 }
 
 async fn diagnostics(
@@ -648,21 +626,6 @@ struct SpeechContextQuery {
     draft: Option<String>,
 }
 
-async fn speech_context(
-    state: &Shared,
-    _caller: &Principal,
-    query: SpeechContextQuery,
-) -> Result<SpeechContextPack, ProtocolError> {
-    crate::speech::compile_context_for_state(
-        state,
-        &query.workspace_id,
-        query.session_id.as_deref(),
-        query.draft.as_deref(),
-    )
-    .await
-    .map_err(protocol_failure)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,18 +634,37 @@ mod tests {
     #[tokio::test]
     async fn speech_adapter_registration_requires_local_transport() {
         let root = tempfile::tempdir().unwrap();
-        let state = crate::AppState::build(crate::config::Paths::new(root.path())).await.unwrap();
-        let change = || NativeAction::SpeechRuntimeConfigure(SpeechRuntimeChange {
-            command: None,
-            args: None,
-        });
+        let state = crate::AppState::build(crate::config::Paths::new(root.path()))
+            .await
+            .unwrap();
+        let change = || {
+            NativeAction::SpeechRuntimeConfigure(SpeechRuntimeChange {
+                command: None,
+                args: None,
+            })
+        };
         let denied = Box::pin(execute_action(
-            &state, &Principal::LocalUser, TransportKind::Forwarded, change(), None,
-        )).await.unwrap_err();
+            &state,
+            &Principal::LocalUser,
+            TransportKind::Forwarded,
+            change(),
+            None,
+        ))
+        .await
+        .unwrap_err();
         assert_eq!(denied.code, ErrorCode::Forbidden);
-        assert_eq!(denied.message, "语音 runtime 只能由这台电脑上的本地用户注册或移除");
+        assert_eq!(
+            denied.message,
+            "语音 runtime 只能由这台电脑上的本地用户注册或移除"
+        );
         Box::pin(execute_action(
-            &state, &Principal::LocalUser, TransportKind::Loopback, change(), None,
-        )).await.expect("a local caller can unregister the speech adapter");
+            &state,
+            &Principal::LocalUser,
+            TransportKind::Loopback,
+            change(),
+            None,
+        ))
+        .await
+        .expect("a local caller can unregister the speech adapter");
     }
 }

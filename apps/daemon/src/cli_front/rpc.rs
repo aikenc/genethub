@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::dataplane::client::ClientEndpoint;
+use crate::dataplane::client::{ClientEndpoint, ClientStream};
 use genehub_proto::{
-    Call, HelloResult, HubClaimResult, HubStatus, HubTicket, LiveOpen, PeerAuth, PeerHello,
-    ProtocolError, SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
+    Call, HelloResult, HubClaimResult, HubTicket, LiveOpen, PeerAuth, PeerHello, ProtocolError,
+    SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
 };
 use serde_json::{json, Value};
 
@@ -15,58 +15,56 @@ use super::machines::PairedMachine;
 use super::{fail, EXIT_UNREACHABLE};
 pub use crate::transport::fabric::Refusal;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum RpcError {
+    #[error("{}: {}", crate::router::error_code_names(.0.code).1, .0.message)]
     Remote(ProtocolError),
+    #[error("{0}")]
     Transport(String),
+    #[error("{0}")]
     Protocol(String),
 }
 
-impl std::fmt::Display for RpcError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl RpcError {
+    pub(super) fn message(&self) -> &str {
         match self {
-            RpcError::Remote(error) => write!(
-                formatter,
-                "{}: {}",
-                error_code_name(error.code),
-                error.message
-            ),
-            RpcError::Transport(message) | RpcError::Protocol(message) => {
-                formatter.write_str(message)
-            }
+            Self::Remote(error) => &error.message,
+            Self::Transport(message) | Self::Protocol(message) => message,
         }
     }
 }
 
-impl std::error::Error for RpcError {}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ConnectError {
+    #[error("{0}")]
     Unavailable(String),
+    #[error("{message}")]
     Refused { reason: Refusal, message: String },
+    #[error("{}: {}", crate::router::error_code_names(.0.code).1, .0.message)]
     Rejected(ProtocolError),
+    #[error("{0}")]
     Protocol(String),
 }
 
-impl std::fmt::Display for ConnectError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl ConnectError {
+    pub(super) fn credential_rejection(&self) -> Option<&str> {
         match self {
-            ConnectError::Unavailable(message)
-            | ConnectError::Protocol(message)
-            | ConnectError::Refused { message, .. } => formatter.write_str(message),
-            ConnectError::Rejected(error) => write!(
-                formatter,
-                "{}: {}",
-                error_code_name(error.code),
-                error.message
-            ),
+            Self::Refused {
+                reason: Refusal::Credential,
+                message,
+            }
+            | Self::Rejected(ProtocolError {
+                code: genehub_proto::ErrorCode::Unauthorized,
+                message,
+            }) => Some(message),
+            _ => None,
         }
     }
 }
-
-impl std::error::Error for ConnectError {}
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) type OpenStream = (genehub_proto::ExchangeResponseHead, ClientStream);
+
 pub struct Rpc {
     endpoint: ClientEndpoint,
     // This monitor owns the Fabric pump until the endpoint has sent CLOSE.
@@ -202,33 +200,22 @@ impl Rpc {
         args: Value,
     ) -> Result<T, RpcError> {
         let call = Call::from_arguments(name, args).map_err(encode_error)?;
-        self.call_result(&call).await
+        self.call_result(&call, None).await
     }
 
-    pub(super) async fn call_result<T: serde::de::DeserializeOwned>(&self, call: &Call) -> Result<T, RpcError> {
-        action_result(&self.endpoint, call).await
-    }
-
-    pub(super) async fn pair_hub(
+    pub(super) async fn call_result<T: serde::de::DeserializeOwned>(
         &self,
-        url: &str,
-        display_name: Option<&str>,
-    ) -> Result<HubStatus, RpcError> {
-        self.action(
-            "hub.pair",
-            json!({"hubUrl": url, "displayName": display_name}),
-        )
-        .await
+        call: &Call,
+        wrong_kind: Option<&str>,
+    ) -> Result<T, RpcError> {
+        action_data(self.call_envelope(call).await?, wrong_kind)
     }
 
     pub(super) async fn hub_claim(&self) -> Result<HubClaimResult, RpcError> {
         self.action("hub.claimLink", Value::Null).await
     }
 
-    pub(super) async fn follow_live(
-        &self,
-        open: LiveOpen,
-    ) -> Result<(u64, JsonFrames), RpcError> {
+    pub(super) async fn follow_live(&self, open: LiveOpen) -> Result<(u64, JsonFrames), RpcError> {
         if !self.live_allowed {
             return Err(RpcError::Transport(
                 "a shared connection carries no event stream; connect a dedicated one".into(),
@@ -238,10 +225,13 @@ impl Rpc {
             .map_err(|error| RpcError::Transport(format!("encode live scope: {error}")))?;
         tokio::time::timeout(CALL_TIMEOUT, async {
             let (head, stream) = self.open_exchange(LIVE_METHOD, Value::Null, body).await?;
-            if head.metadata["codec"] != "json-u32be" || head.metadata["sessionId"] != open.session_id {
+            if head.metadata["codec"] != "json-u32be"
+                || head.metadata["sessionId"] != open.session_id
+            {
                 return Err(RpcError::Transport("invalid live response".into()));
             }
-            let base = head.metadata["baseRevision"].as_u64()
+            let base = head.metadata["baseRevision"]
+                .as_u64()
                 .ok_or_else(|| RpcError::Transport("missing live base revision".into()))?;
             Ok((base, JsonFrames::new(stream)))
         })
@@ -250,22 +240,40 @@ impl Rpc {
     }
 
     pub async fn call_envelope(&self, call: &Call) -> Result<Value, RpcError> {
-        json_exchange(&self.endpoint, genehub_proto::CALL_METHOD, call).await
+        call_envelope(&self.endpoint, call).await
     }
 
-    pub(super) async fn read_content(&self, method: &str, args: Value) -> Result<Vec<Value>, RpcError> {
+    pub(super) async fn read_content(
+        &self,
+        method: &str,
+        args: Value,
+    ) -> Result<Vec<Value>, RpcError> {
         json_exchange(&self.endpoint, method, &args).await
     }
 
     pub async fn read_scope(&self, read: &SyncRead) -> Result<HashMap<String, Value>, RpcError> {
-        read_scope(&self.endpoint, read).await
+        let request = serde_json::to_vec(read).map_err(encode_error)?;
+        let body = exchange(&self.endpoint, genehub_proto::SYNC_METHOD, request).await?;
+        decode_sync_snapshot(&body).map_err(|error| {
+            RpcError::Transport(format!("decode sync view {}: {error:#}", read.scope))
+        })
+    }
+
+    pub(super) async fn watch_scope(
+        &self,
+        scope: &str,
+        query: Option<Value>,
+    ) -> Result<OpenStream, RpcError> {
+        let body = serde_json::to_vec(&initial_scope(scope, query, true)).map_err(encode_error)?;
+        self.open_exchange(genehub_proto::SYNC_METHOD, Value::Null, body)
+            .await
     }
 
     pub async fn read_object(&self, scope: &str, query: Option<Value>) -> Result<Value, RpcError> {
         let (key, _) = genehub_proto::registry::view_registration(scope)
             .and_then(|view| view.object)
             .ok_or_else(|| RpcError::Transport(format!("unknown object view {scope}")))?;
-        let mut objects = self.read_scope(&once(scope, query)).await?;
+        let mut objects = self.read_scope(&initial_scope(scope, query, false)).await?;
         let value = objects
             .remove(key)
             .ok_or_else(|| RpcError::Transport(format!("sync object missing in {scope}")))?;
@@ -285,13 +293,7 @@ impl Rpc {
         method: &str,
         metadata: Value,
         body: Vec<u8>,
-    ) -> Result<
-        (
-            genehub_proto::ExchangeResponseHead,
-            crate::dataplane::client::ClientStream,
-        ),
-        RpcError,
-    > {
+    ) -> Result<OpenStream, RpcError> {
         let exchange = async {
             let mut stream = if method == genehub_proto::PTY_METHOD {
                 self.endpoint
@@ -337,7 +339,11 @@ impl JsonFrames {
         &mut self,
     ) -> anyhow::Result<Option<T>> {
         loop {
-            if let Some((frame, size)) = crate::dataplane::frame::json_message(&self.buffer, 3 * 1024 * 1024, "invalid JSON frame length")? {
+            if let Some((frame, size)) = crate::dataplane::frame::json_message(
+                &self.buffer,
+                3 * 1024 * 1024,
+                "invalid JSON frame length",
+            )? {
                 self.buffer.drain(..size);
                 return Ok(Some(frame));
             }
@@ -412,9 +418,12 @@ impl Pairing {
         invite_id: &str,
         device_name: &str,
     ) -> Result<genehub_proto::DeviceCredential, RpcError> {
-        let call = Call::from_arguments("device.claim", json!({"code": invite_id, "deviceName": device_name}))
-            .map_err(encode_error)?;
-        action_result(&self.endpoint, &call).await
+        let call = Call::from_arguments(
+            "device.claim",
+            json!({"code": invite_id, "deviceName": device_name}),
+        )
+        .map_err(encode_error)?;
+        action_data(call_envelope(&self.endpoint, &call).await?, None)
     }
 }
 
@@ -443,7 +452,11 @@ async fn link_up(
         .query_pairs()
         .into_owned()
         .partition(|(name, _)| name == "route");
-    if routes.len() > 1 || routes.first().is_some_and(|(_, value)| value != route_ticket) {
+    if routes.len() > 1
+        || routes
+            .first()
+            .is_some_and(|(_, value)| value != route_ticket)
+    {
         return Err(ConnectError::Protocol("ambiguous rendezvous route".into()));
     }
     transport_url.set_query(None);
@@ -534,28 +547,34 @@ fn verify_remote_identity(
     Ok(())
 }
 
-fn once(scope: &str, query: Option<Value>) -> SyncRead {
+pub(super) fn initial_scope(
+    scope: impl Into<String>,
+    query: Option<Value>,
+    watch: bool,
+) -> SyncRead {
     SyncRead {
         scope: scope.into(),
         query,
-        watch: false,
+        watch,
         known: None,
         known_items: None,
     }
 }
 
-async fn action_result<T: serde::de::DeserializeOwned>(
-    endpoint: &ClientEndpoint, call: &Call,
-) -> Result<T, RpcError> {
-    action_data(json_exchange(endpoint, genehub_proto::CALL_METHOD, call).await?, None)
+async fn call_envelope(endpoint: &ClientEndpoint, call: &Call) -> Result<Value, RpcError> {
+    json_exchange(endpoint, genehub_proto::CALL_METHOD, call).await
 }
 
 pub(super) fn action_data<T: serde::de::DeserializeOwned>(
-    mut reply: Value, wrong_kind: Option<&str>,
+    mut reply: Value,
+    wrong_kind: Option<&str>,
 ) -> Result<T, RpcError> {
     let actual = reply["type"].as_str().unwrap_or("unknown reply");
     if actual != "action" {
-        let message = wrong_kind.map_or_else(|| format!("the daemon returned {actual}, expected action"), str::to_owned);
+        let message = wrong_kind.map_or_else(
+            || format!("the daemon returned {actual}, expected action"),
+            str::to_owned,
+        );
         return Err(RpcError::Protocol(message));
     }
     serde_json::from_value(reply["data"].take())
@@ -571,24 +590,17 @@ fn decode_error(error: serde_json::Error) -> RpcError {
 }
 
 async fn json_exchange<T: serde::de::DeserializeOwned>(
-    endpoint: &ClientEndpoint, method: &str, request: &impl serde::Serialize,
-) -> Result<T, RpcError> {
-    let body = exchange(endpoint, method, serde_json::to_vec(request).map_err(encode_error)?).await?;
-    serde_json::from_slice(&body).map_err(decode_error)
-}
-
-async fn read_scope(
     endpoint: &ClientEndpoint,
-    read: &SyncRead,
-) -> Result<HashMap<String, Value>, RpcError> {
+    method: &str,
+    request: &impl serde::Serialize,
+) -> Result<T, RpcError> {
     let body = exchange(
         endpoint,
-        genehub_proto::SYNC_METHOD,
-        serde_json::to_vec(read).map_err(encode_error)?,
+        method,
+        serde_json::to_vec(request).map_err(encode_error)?,
     )
     .await?;
-    decode_sync_snapshot(&body)
-        .map_err(|error| RpcError::Transport(format!("decode sync view {}: {error:#}", read.scope)))
+    serde_json::from_slice(&body).map_err(decode_error)
 }
 
 async fn exchange(
@@ -630,8 +642,17 @@ fn decode_sync_snapshot(mut body: &[u8]) -> anyhow::Result<HashMap<String, Value
     let mut version = None;
     let mut objects = HashMap::new();
     loop {
-        let Some((batch, size)) = crate::dataplane::frame::json_message::<SyncBatch>(body, genehub_proto::MAX_SYNC_READ_BYTES, "invalid JSON frame length")? else {
-            anyhow::bail!(if body.len() < 4 { "missing sync length prefix" } else { "truncated sync snapshot" });
+        let Some((batch, size)) = crate::dataplane::frame::json_message::<SyncBatch>(
+            body,
+            genehub_proto::MAX_SYNC_READ_BYTES,
+            "invalid JSON frame length",
+        )?
+        else {
+            anyhow::bail!(if body.len() < 4 {
+                "missing sync length prefix"
+            } else {
+                "truncated sync snapshot"
+            });
         };
         anyhow::ensure!(
             batch.base_version.is_none() && version.as_ref().is_none_or(|v| v == &batch.version),
@@ -651,20 +672,6 @@ fn decode_sync_snapshot(mut body: &[u8]) -> anyhow::Result<HashMap<String, Value
         }
     }
     Ok(objects)
-}
-
-fn error_code_name(code: genehub_proto::ErrorCode) -> &'static str {
-    use genehub_proto::ErrorCode::*;
-    match code {
-        BadRequest => "bad_request",
-        Unauthorized => "unauthorized",
-        NotFound => "not_found",
-        Conflict => "conflict",
-        Unsupported => "unsupported",
-        Forbidden => "forbidden",
-        Internal => "internal",
-        WebProtocol => "protocol_mismatch",
-    }
 }
 
 #[cfg(test)]
@@ -718,9 +725,16 @@ mod tests {
         ] {
             let identity = serde_json::to_vec(&json!({ "webProtocol": advertised })).unwrap();
             let problem = decode_identity(&identity).unwrap_err().to_string();
-            let upgrade = if advertised > genehub_proto::WEB_PROTOCOL_VERSION { "CLI" } else { "App" };
+            let upgrade = if advertised > genehub_proto::WEB_PROTOCOL_VERSION {
+                "CLI"
+            } else {
+                "App"
+            };
             assert!(problem.contains("WebProtocol"), "{problem}");
-            assert!(problem.ends_with(&format!("Upgrade the {upgrade}.")), "{problem}");
+            assert!(
+                problem.ends_with(&format!("Upgrade the {upgrade}.")),
+                "{problem}"
+            );
             assert!(!problem.contains("speaks data plane"), "{problem}");
         }
     }

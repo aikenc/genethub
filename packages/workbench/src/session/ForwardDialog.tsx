@@ -1,4 +1,4 @@
-import type { RoundSummary, SessionSummary } from "@genehub/proto";
+import type { RoundSummary } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -15,12 +15,11 @@ import {
   DEFAULT_FORWARD_BUDGET,
   FORWARD_BUDGET_TIERS,
   type BuiltCapsule,
-  type CapsuleData,
   type CapsuleMessage,
   type ForwardSource,
 } from "./forwardCapsule";
 import { historySource, useSessions, useAgentPreferences, useAgents, useWorkbench, useWorkspaces } from "./store";
-import { historyFor, readPages, readRoundPage } from "../protocol/scopes";
+import { historyFor, loadRoundTrunks, useSourceCache } from "../protocol/scopes";
 import type { ForwardController, ForwardTarget } from "./TimelineView";
 
 const BUDGET_LABELS: Record<number, string> = {
@@ -80,7 +79,9 @@ export function ForwardDialog({
   const selectSession = useWorkbench((state) => state.selectSession);
   const setForwardDraft = useWorkbench((state) => state.setForwardDraft);
   const setCompletionNotice = useWorkbench((state) => state.setCompletionNotice);
-  const [built, setBuilt] = useState<BuiltCapsule | null>(null);
+  const [prepared, setPrepared] = useState<{ capsule: BuiltCapsule; current(): boolean } | null>(null);
+  const confirmedCapsule = () => prepared?.current() ? prepared.capsule : null;
+  const built = useSourceCache(client, confirmedCapsule, () => null);
   const automaticTags = built?.imageAttachments.length ? [IMAGE_TAG] : [];
 
   const sourceMachine = controller?.sourceMachine ?? CURRENT_MACHINE;
@@ -94,8 +95,8 @@ export function ForwardDialog({
     route,
     loadingMachines,
     loadingCatalog,
+    remoteSessions,
     problem: machineProblem,
-    setProblem: setMachineProblem,
     pickMachine,
   } = useMachineCatalog({
     sourceMachine,
@@ -108,6 +109,7 @@ export function ForwardDialog({
     automaticTags,
     listMachines: controller?.listMachines,
     loadCatalog: controller?.loadCatalog,
+    loadSessions: controller?.loadSessions,
   });
 
   // The capsule input is a snapshot of the selection at open time; identity
@@ -127,8 +129,6 @@ export function ForwardDialog({
 
   const [destination, setDestination] = useState<"new" | "existing">("new");
   const [targetSessionId, setTargetSessionId] = useState<string | null>(null);
-  const [remoteSessions, setRemoteSessions] = useState<SessionSummary[]>([]);
-  const [loadingSessions, setLoadingSessions] = useState(false);
   const [budget, setBudget] = useState<number>(DEFAULT_FORWARD_BUDGET);
   const [includeToolDetails, setIncludeToolDetails] = useState(false);
   const [includeBlobBodies, setIncludeBlobBodies] = useState(false);
@@ -141,35 +141,9 @@ export function ForwardDialog({
 
   const onSourceMachine = selectedMachine.id === sourceMachine.id;
 
-  // The existing-session list belongs to the machine under the radio: the
-  // store's list for the one on screen, a fetch for any other.
-  useEffect(() => {
-    setTargetSessionId(null);
-    if (onSourceMachine || !controller) {
-      setRemoteSessions([]);
-      setLoadingSessions(false);
-      return;
-    }
-    let cancelled = false;
-    setLoadingSessions(true);
-    void controller
-      .loadSessions(selectedMachine)
-      .then((loaded) => {
-        if (!cancelled) setRemoteSessions(loaded);
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setRemoteSessions([]);
-          setMachineProblem(error instanceof Error ? error.message : String(error));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingSessions(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [controller, onSourceMachine, selectedMachine, setMachineProblem]);
+  const loadingSessions = !onSourceMachine && remoteSessions === null;
+  const destinationSessions = onSourceMachine ? sessions : remoteSessions ?? [];
+  useEffect(() => setTargetSessionId(null), [remoteSessions, selectedMachine.id, onSourceMachine]);
 
   // Assemble the capsule, fetching detail layers in batches while the budget
   // says more would fit. Re-runs from scratch on any option change: the build
@@ -178,24 +152,16 @@ export function ForwardDialog({
     if (!client) return;
     const cancel = new AbortController();
     const sessionId = stableSource.sessionId;
-    const admitted = historySource(useWorkbench.getState, client);
-    const current = () => !cancel.signal.aborted && admitted() && useWorkbench.getState().activeSessionId === sessionId;
+    const current = historySource(useWorkbench.getState, client, sessionId, () => !cancel.signal.aborted);
     setBuilding(true);
     setProblem(null);
     void (async () => {
       try {
         for (const { roundId } of stableRounds) {
-          const layer = () => historyFor(client, sessionId).layers[roundId];
-          if (layer() && !layer()?.nextCursor) continue;
-          for await (const _ of readPages(async cursor => {
-            await readRoundPage(client, sessionId, roundId, current, cursor ?? layer()?.nextCursor ?? undefined, 100);
-            return layer() ?? {};
-          })) {
-            if (!current()) return;
-          }
+          await loadRoundTrunks(client, sessionId, roundId, current);
+          if (!current()) return;
         }
-        const layers: CapsuleData["layers"] = Object.fromEntries(stableRounds.map(({ roundId }) =>
-          [roundId, historyFor(client, sessionId).layers[roundId]?.trunks ?? []]));
+        const { layers } = historyFor(client, sessionId);
         const options = {
           budgetTokens: budget,
           includeToolDetails,
@@ -206,7 +172,7 @@ export function ForwardDialog({
           if (!current()) return;
           const capsule = buildForwardCapsule(stableSource, stableMessages, stableRounds,
             { ...historyFor(client, sessionId), layers }, options);
-          setBuilt(capsule);
+          setPrepared({ capsule, current });
           const { trunks, blobs } = capsule.wanted;
           if (!trunks.length && !blobs.length) break;
           if (trunks.length && !await fetchTrunkDetails(sessionId, trunks)) break;
@@ -236,12 +202,15 @@ export function ForwardDialog({
   }, [busy, onClose, optionsOpen]);
 
   const target: ForwardTarget | null = destination === "existing"
-    ? targetSessionId ? { kind: "session", sessionId: targetSessionId } : null
+    ? targetSessionId && destinationSessions.some(session => session.id === targetSessionId && !session.archived)
+      ? { kind: "session", sessionId: targetSessionId }
+      : null
     : route && catalog.workspaces.some(workspace => workspace.id === workspaceId)
       ? { kind: "new", workspaceId, target: routeTarget(route) } : null;
 
   const confirm = () => {
-    if (!built || built.overBudget || !target) return;
+    const capsule = confirmedCapsule();
+    if (!capsule || capsule.overBudget || !target || building) return;
     if (onSourceMachine) {
       // Same machine: park the capsule on a composer, reviewed before sending.
       const sessionId = target.kind === "session" ? target.sessionId : null;
@@ -250,12 +219,12 @@ export function ForwardDialog({
       }
       setForwardDraft({
         sessionId,
-        capsule: built.text,
-        itemCount: built.stats.selectedCount,
-        estimatedTokens: built.estimatedTokens,
+        capsule: capsule.text,
+        itemCount: capsule.stats.selectedCount,
+        estimatedTokens: capsule.estimatedTokens,
         sourceSessionId: stableSource.sessionId,
         sourceTitle: stableSource.sessionTitle,
-        ...(built.imageAttachments.length > 0 ? { attachments: built.imageAttachments } : {}),
+        ...(capsule.imageAttachments.length > 0 ? { attachments: capsule.imageAttachments } : {}),
       });
       if (sessionId) void selectSession(sessionId);
       else onNewSession?.();
@@ -267,7 +236,7 @@ export function ForwardDialog({
     setBusy(true);
     setProblem(null);
     void controller
-      .deliver(machine, target, built.text)
+      .deliver(machine, target, capsule.text)
       .then(({ sessionId }) => {
         setCompletionNotice({
           text:
@@ -361,7 +330,7 @@ export function ForwardDialog({
             sourceMachineId={sourceMachine.id}
             disabled={busy || loadingMachines}
             loading={loadingMachines}
-            onPick={pickMachine}
+            onPick={machine => { setTargetSessionId(null); pickMachine(machine); }}
           />
 
           {destination === "new" ? (
@@ -377,7 +346,7 @@ export function ForwardDialog({
               <legend className="text-xs font-medium uppercase tracking-wide text-faint">目标会话</legend>
               <div className="mt-2">
                 <SessionPicker
-                  sessions={onSourceMachine ? sessions : remoteSessions}
+                  sessions={destinationSessions}
                   workspaces={onSourceMachine ? workspaces : catalog.workspaces}
                   selectedId={targetSessionId}
                   onSelect={setTargetSessionId}

@@ -5,8 +5,8 @@
 //! stay centralized in `target` and `connect_selected`.
 
 use genehub_proto::{
-    BlobRef, ErrorCode, HelloResult, ProtocolError, RoundTrunk, SessionPageRequest,
-    SessionPageResult, WorkspaceInfo,
+    BlobRef, ErrorCode, HelloResult, ProtocolError, RoundTrunk, SessionChangesQuery,
+    SessionPageRequest, SessionPagesQuery, WorkspaceInfo,
 };
 use serde_json::{json, Value};
 
@@ -15,10 +15,8 @@ use super::output::{self, CliFailure, CLI_SCHEMA};
 use super::rpc::{ConnectError, Refusal, Rpc, RpcError};
 use super::target::{Routing, Selection};
 
-pub async fn run(args: &[String], selection: &Selection) -> i32 {
-    execute(args, selection).await
-        .map(|(kind, data)| output::succeed(kind, data))
-        .unwrap_or_else(output::fail)
+pub(super) fn unknown_arguments() -> CliFailure {
+    CliFailure::invalid_args("use genet schema to find the command and accepted arguments")
 }
 
 /// Only a command path followed by a help flag is help. In particular, do
@@ -32,11 +30,8 @@ pub(super) fn help(args: &[String]) -> Option<i32> {
         return None;
     }
     let name = path.join(".");
-    if command_names().contains(&name.as_str()) {
-        return Some(output::succeed(
-            "help",
-            json!({"command": command_schema(&name)}),
-        ));
+    if let Some(command) = command_schema(&name) {
+        return Some(output::succeed("help", json!({"command": command})));
     }
     let prefix = format!("{name}.");
     let commands: Vec<_> = command_names()
@@ -58,26 +53,29 @@ pub(super) fn help(args: &[String]) -> Option<i32> {
     ))
 }
 
-fn parse_schema(args: &[String]) -> Result<Option<String>, CliFailure> {
+fn schema(args: &[String]) -> Result<Value, CliFailure> {
     let command = match args {
-        [] => None,
-        [one] => Some(one.clone()),
-        [group, verb] => Some(format!("{group}.{verb}")),
+        [] => {
+            return Ok(json!({
+                "commands": command_names().iter().map(|name| command_schema(name).expect("cataloged command")).collect::<Vec<_>>()
+            }))
+        }
+        [one] => one.clone(),
+        [group, verb] => format!("{group}.{verb}"),
         _ => return Err(CliFailure::invalid_args("usage: genet schema [command]")),
     };
-    if let Some(name) = command.as_deref() {
-        if !command_names().contains(&name) {
-            return Err(CliFailure::invalid_args(format!(
-                "unknown schema command '{name}'; use `genet schema` to list commands"
-            )));
-        }
-    }
-    Ok(command)
+    command_schema(&command)
+        .map(|schema| json!({"command": schema}))
+        .ok_or_else(|| {
+            CliFailure::invalid_args(format!(
+                "unknown schema command '{command}'; use `genet schema` to list commands"
+            ))
+        })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct SessionListArguments {
+pub(super) struct SessionListArguments {
     workspace_ids: Vec<String>,
     since: Option<String>,
     labels: Vec<String>,
@@ -89,8 +87,9 @@ struct SessionListArguments {
     cursor: Option<String>,
 }
 
-fn parse_session_list(words: &[String]) -> Result<SessionListArguments, CliFailure> {
-    let mut args: SessionListArguments = super::generic::command_arguments("session.list", words)?;
+fn validate_session_list(
+    mut args: SessionListArguments,
+) -> Result<SessionListArguments, CliFailure> {
     if std::collections::HashSet::<_>::from_iter(&args.workspace_ids).len()
         != args.workspace_ids.len()
     {
@@ -142,28 +141,44 @@ fn parse_session_list(words: &[String]) -> Result<SessionListArguments, CliFailu
     Ok(args)
 }
 
-async fn execute(args: &[String], selection: &Selection) -> Result<(&'static str, Value), CliFailure> {
-    match args {
-        [command, rest @ ..] if command == "schema" =>
-            Ok(("schema", schema_data(parse_schema(rest)?.as_deref()))),
-        [command] if command == "capabilities" => Ok(("capabilities", capabilities_data())),
-        [command] if command == "context" => {
+#[derive(Clone, Copy)]
+pub(super) enum Discovery {
+    Schema,
+    Capabilities,
+    Context,
+}
+
+pub(super) async fn discover(
+    command: Discovery,
+    args: &[String],
+    selection: &Selection,
+) -> Result<Value, CliFailure> {
+    match command {
+        Discovery::Schema => schema(args),
+        Discovery::Capabilities if args.is_empty() => Ok(capabilities_data()),
+        Discovery::Context if args.is_empty() => {
             let rpc = connect_selected(selection).await?;
-            let authority = rpc.read_object("caller.authority", None).await.map_err(rpc_error)?;
-            Ok(("context", context_data(rpc.hello(), selection.machine.as_deref(), authority)))
+            let authority = rpc.read_object("caller.authority", None).await?;
+            Ok(context_data(
+                rpc.hello(),
+                selection.machine.as_deref(),
+                authority,
+            ))
         }
-        [command, verb, rest @ ..] if command == "session" && verb == "list" =>
-            session_list(parse_session_list(rest)?, selection).await.map(|data| ("session.list", data)),
-        _ => Err(CliFailure::invalid_args(
-            "use genet schema to find the command and accepted arguments",
-        )),
+        _ => Err(unknown_arguments()),
     }
 }
 
-async fn session_list(
+pub(super) async fn session_list(
+    scope: &str,
     args: SessionListArguments,
     selection: &Selection,
 ) -> Result<Value, CliFailure> {
+    use crate::dataplane::{
+        client::read_pages,
+        sync::{ACTIVITY_PAGE_CHANGED, FOREIGN_CURSOR},
+    };
+
     let SessionListArguments {
         mut workspace_ids,
         since,
@@ -174,26 +189,8 @@ async fn session_list(
         active,
         limit,
         cursor,
-    } = args;
-    if let Some(raw) = since {
-        let rpc = connect_selected(selection).await?;
-        let since = (raw != "start").then_some(raw);
-        let changes: genehub_proto::SessionChangesResult = rpc
-            .read_data(
-                "session.changes",
-                Some(json!({"workspaceIds": workspace_ids, "since": since,
-                "includeArchived": include_archived, "lean": lean, "limit": 200})),
-            )
-            .await
-            .map_err(rpc_error)?;
-        return Ok(
-            json!({"workspaceIds": workspace_ids, "sessions": changes.sessions,
-            "removed": changes.removed, "cursor": changes.cursor,
-            "complete": changes.complete, "reset": changes.reset, "machineId": rpc.hello().machine_id}),
-        );
-    }
-    let workspace_id = workspace_ids.pop();
-    if !active && limit.is_none() {
+    } = validate_session_list(args)?;
+    if since.is_none() && !active && limit.is_none() {
         return Err(CliFailure::business(
             "unboundedQueryDisabled",
             "旧完整列表写法已禁用。查状态：session get <id>，读取 data.summary（--summary 仅为兼容别名）；查当前工作：session list --active --include-archived，可加 --workspace/--label/--source-kind；查历史：session list --limit 50，可加 --workspace，按 nextCursor 续页至 complete:true。--lean 是兼容字段选项，不能代替查询范围。修改原脚本，保留任务、会话 ID 和回执；读取失败表示未知，不要原样重试或重新派单。",
@@ -201,102 +198,79 @@ async fn session_list(
         ));
     }
     let rpc = connect_selected(selection).await?;
-    let mut request = SessionPageRequest {
-        workspace_id: workspace_id.clone(),
-        cursor,
-        limit: limit.unwrap_or(100),
-        active_only: active.then_some(true),
-        if_none_match: None,
-    };
-    let mut sessions = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut restarts = 0;
-    let next = loop {
-        let page = read_session_page(&rpc, &request, include_archived).await?;
-        if let Some(error) = page.error {
-            if error == crate::dataplane::sync::FOREIGN_CURSOR {
-                return Err(CliFailure::invalid_args(error));
-            }
-            if limit.is_none()
-                && error == "activity changed; restart activity pages"
-                && restarts < 2
-            {
-                restarts += 1;
-                sessions.clear();
-                seen.clear();
-                request.cursor = None;
-                continue;
-            }
-            return Err(CliFailure::business("sessionPageFailed", error, None));
-        }
-        sessions.extend(page.rows.into_iter().map(|row| row.summary));
-        if limit.is_some() {
-            break page.next_cursor;
-        }
-        let Some(next) = page.next_cursor else {
-            break None;
+    if let Some(raw) = since {
+        let query = SessionChangesQuery {
+            workspace_ids,
+            since: (raw != "start").then_some(raw),
+            include_archived,
+            lean,
+            limit: 200,
         };
-        if !seen.insert(next.clone()) {
-            return Err(CliFailure::business(
-                "invalidReply",
-                "session cursor did not advance",
-                None,
-            ));
-        }
-        request.cursor = Some(next);
-    };
-    sessions.retain(|session| {
-        labels.iter().all(|label| session.labels.contains(label))
-            && source_kind.as_deref().is_none_or(|kind| {
-                crate::session::store::derived_source_kind_for(&session.labels) == kind
-            })
-    });
-    Ok(
-        json!({"workspaceId": workspace_id, "sessions": sessions, "complete": next.is_none(), "nextCursor": next, "machineId": rpc.hello().machine_id}),
-    )
-}
-
-async fn read_session_page(
-    rpc: &Rpc,
-    request: &SessionPageRequest,
-    include_archived: bool,
-) -> Result<SessionPageResult, CliFailure> {
-    let [page]: [SessionPageResult; 1] = rpc
-        .read_data(
-            "session.page",
-            Some(json!({"requests": [request], "includeArchived": include_archived})),
-        )
-        .await
-        .map_err(rpc_error)?;
-    if page.workspace_id != request.workspace_id {
-        return Err(CliFailure::business(
-            "invalidReply",
-            "session page has wrong scope",
-            None,
-        ));
+        let changes: genehub_proto::SessionChangesResult =
+            rpc.read_data("session.changes", Some(json!(query))).await?;
+        let mut data = json!(changes);
+        data["workspaceIds"] = json!(query.workspace_ids);
+        data["machineId"] = json!(rpc.hello().machine_id);
+        return Ok(data);
     }
-    Ok(page)
-}
-
-pub(super) async fn open_workspace(
-    rpc: &Rpc,
-    root: &str,
-    mismatch: &str,
-) -> Result<WorkspaceInfo, CliFailure> {
-    let call = genehub_proto::Call::new(
-        "workspace.open".into(),
-        Some(json!({"root": root})),
-        None,
-        None,
-    );
-    let reply = rpc.call_envelope(&call).await.map_err(rpc_error)?;
-    super::rpc::action_data(reply, Some(mismatch)).map_err(rpc_error)
+    let workspace_id = workspace_ids.pop();
+    let (rows, next_cursor) = read_pages(
+        cursor,
+        limit.is_none(),
+        |cursor| async {
+            let query = SessionPagesQuery {
+                requests: vec![SessionPageRequest {
+                    workspace_id: workspace_id.clone(),
+                    cursor,
+                    limit: limit.unwrap_or(100),
+                    active_only: active.then_some(true),
+                    if_none_match: None,
+                }],
+                include_archived,
+            };
+            let [page]: [genehub_proto::SessionPageResult; 1] =
+                rpc.read_data(scope, Some(json!(query))).await?;
+            if let Some(message) = page.error {
+                return Err(if message == FOREIGN_CURSOR {
+                    CliFailure::invalid_args(message)
+                } else {
+                    CliFailure::business("sessionPageFailed", message, None)
+                });
+            }
+            if page.workspace_id != workspace_id {
+                return Err(CliFailure::business(
+                    "invalidReply",
+                    "session page has wrong scope",
+                    None,
+                ));
+            }
+            Ok((page.rows, page.next_cursor))
+        },
+        |error| error.code == "sessionPageFailed" && error.message == ACTIVITY_PAGE_CHANGED,
+        || CliFailure::business("invalidReply", "session cursor did not advance", None),
+    )
+    .await?;
+    let sessions: Vec<_> = rows
+        .into_iter()
+        .map(|row| row.summary)
+        .filter(|session| {
+            labels.iter().all(|label| session.labels.contains(label))
+                && source_kind.as_deref().is_none_or(|kind| {
+                    crate::session::store::derived_source_kind_for(&session.labels) == kind
+                })
+        })
+        .collect();
+    Ok(
+        json!({"workspaceId": workspace_id, "sessions": sessions, "complete": next_cursor.is_none(), "nextCursor": next_cursor, "machineId": rpc.hello().machine_id}),
+    )
 }
 
 /// The workspace catalogue, shared with the conversation surface so both
 /// resolve `--workspace` and `--cwd` against exactly the same list.
 pub async fn list_workspaces(rpc: &Rpc) -> Result<Vec<WorkspaceInfo>, CliFailure> {
-    rpc.read_data("workspace-list", None).await.map_err(rpc_error)
+    rpc.read_data("workspace-list", None)
+        .await
+        .map_err(CliFailure::from)
 }
 
 pub(super) async fn require_workspace(rpc: &Rpc, id: &str) -> Result<WorkspaceInfo, CliFailure> {
@@ -330,20 +304,7 @@ pub(super) fn encoded_blob_refs(trunk: &RoundTrunk) -> Vec<Value> {
 }
 
 pub fn connect_error(error: ConnectError) -> CliFailure {
-    match error {
-        ConnectError::Rejected(ProtocolError {
-            code: ErrorCode::WebProtocol,
-            message,
-        })
-        | ConnectError::Protocol(message) => CliFailure::protocol(message),
-        ConnectError::Rejected(error) => rpc_error(RpcError::Remote(error)),
-        ConnectError::Unavailable(message) | ConnectError::Refused { message, .. } => {
-            CliFailure::daemon_unavailable(format!(
-                "could not reach the local daemon: {message}; run `{} daemon start`",
-                crate::channel::CLI_BINARY
-            ))
-        }
-    }
+    connection_failure(None, error)
 }
 
 /// The same failures, said in the vocabulary of another machine.
@@ -353,6 +314,11 @@ pub fn connect_error(error: ConnectError) -> CliFailure {
 /// connect", but an agent should wait out the first and stop on the second,
 /// and it can only do that if the two arrive under different codes.
 pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure {
+    connection_failure(Some(machine_id), error)
+}
+
+fn connection_failure(machine: Option<&str>, error: ConnectError) -> CliFailure {
+    let machine_id = machine.unwrap_or_default();
     let unavailable = |code, message| CliFailure {
         code,
         message,
@@ -364,24 +330,19 @@ pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure
         code,
         message,
         retryable,
-        details: Some(json!({"machineId": machine_id, "stage": "remoteAdmission", "reason": reason})),
-        exit: if retryable { super::EXIT_UNREACHABLE } else { super::EXIT_FAILED },
+        details: Some(
+            json!({"machineId": machine_id, "stage": "remoteAdmission", "reason": reason}),
+        ),
+        exit: if retryable {
+            super::EXIT_UNREACHABLE
+        } else {
+            super::EXIT_FAILED
+        },
     };
-    match error {
-        ConnectError::Rejected(ProtocolError {
-            code: ErrorCode::WebProtocol,
-            message,
-        })
-        | ConnectError::Protocol(message) => CliFailure::protocol(message),
-        ConnectError::Rejected(ProtocolError {
-            code: ErrorCode::Unauthorized,
-            message,
-        })
-        | ConnectError::Refused {
-            reason: Refusal::Credential,
-            message,
-        } => admission(
-            "credentialRejected", "credentialRejected",
+    if let (Some(_), Some(message)) = (machine, error.credential_rejection()) {
+        return admission(
+            "credentialRejected",
+            "credentialRejected",
             format!(
                 "connection admission or authentication for {machine_id} was rejected ({message}); \
                  this does not prove device revocation. Hub enrollment and target connection \
@@ -389,20 +350,39 @@ pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure
                  before requesting re-pairing or changing authorization"
             ),
             false,
-        ),
-        ConnectError::Rejected(error) => rpc_error(RpcError::Remote(error)),
+        );
+    }
+    match error {
+        ConnectError::Rejected(ProtocolError {
+            code: ErrorCode::WebProtocol,
+            message,
+        })
+        | ConnectError::Protocol(message) => CliFailure::protocol(message),
+        ConnectError::Rejected(error) => CliFailure::from(RpcError::Remote(error)),
+        ConnectError::Unavailable(message) | ConnectError::Refused { message, .. }
+            if machine.is_none() =>
+        {
+            CliFailure::daemon_unavailable(format!(
+                "could not reach the local daemon: {message}; run `{} daemon start`",
+                crate::channel::CLI_BINARY
+            ))
+        }
         // Nothing was consumed finding out that nobody was home, which is
         // exactly why retrying is safe and why a brief absence should not be
         // reported as breakage.
         ConnectError::Refused {
             reason: Refusal::Offline,
             ..
-        } => unavailable("machineOffline", format!("{machine_id} is not currently connected to its relay")),
+        } => unavailable(
+            "machineOffline",
+            format!("{machine_id} is not currently connected to its relay"),
+        ),
         ConnectError::Refused {
             reason: Refusal::Revoked,
             message,
         } => admission(
-            "credentialRevoked", "revoked",
+            "credentialRevoked",
+            "revoked",
             format!(
                 "the authority revoked the route or endpoint for {machine_id} ({message}); \
                  check the revocation with the machine owner. Re-pair only if device access \
@@ -414,7 +394,8 @@ pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure
             reason: Refusal::Expired,
             message,
         } => admission(
-            "credentialExpired", "expired",
+            "credentialExpired",
+            "expired",
             format!(
                 "connection admission for {machine_id} expired ({message}); establish a new \
                  connection using the current identity and a fresh ticket. Do not reuse the \
@@ -427,7 +408,8 @@ pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure
             format!("the relay in front of {machine_id} refused this call: {message}"),
         ),
         ConnectError::Unavailable(message) => unavailable(
-            "relayUnavailable", format!("could not reach {machine_id}: {message}"),
+            "relayUnavailable",
+            format!("could not reach {machine_id}: {message}"),
         ),
     }
 }
@@ -442,20 +424,17 @@ pub async fn connect_selected(selection: &Selection) -> Result<std::sync::Arc<Rp
     connect_target(selection, false).await
 }
 
-pub async fn connect_selected_dedicated(
+pub(super) async fn connect_target(
     selection: &Selection,
+    dedicated: bool,
 ) -> Result<std::sync::Arc<Rpc>, CliFailure> {
-    connect_target(selection, true).await
-}
-
-async fn connect_target(selection: &Selection, dedicated: bool) -> Result<std::sync::Arc<Rpc>, CliFailure> {
     let Some(machine_id) = selection.machine.as_deref() else {
         return Rpc::connect().await.map_err(connect_error);
     };
     // Direct pairing supplies its own credential. Hosted live readers use
     // a dedicated lease so a shared carrier stays available for other calls.
-    match super::machines::lookup(machine_id)? {
-        Some(machine) => Rpc::connect_remote(&machine)
+    match super::machines::lookup(&super::machines::load()?, machine_id) {
+        Some(machine) => Rpc::connect_remote(machine)
             .await
             .map_err(|error| remote_connect_error(machine_id, error)),
         None if dedicated => super::hosted::dedicated(machine_id).await,
@@ -468,8 +447,10 @@ fn context_data(hello: &HelloResult, machine: Option<&str>, authority: Value) ->
     // because proving the shared credential already settled who answered and
     // repeating it would only tell an eavesdropper. So when a machine was
     // named, that name is the honest answer for what this resolved to.
-    let (machine_id, machine_name) =
-        machine.map_or((hello.machine_id.as_str(), hello.machine_name.as_str()), |id| (id, ""));
+    let (machine_id, machine_name) = machine.map_or(
+        (hello.machine_id.as_str(), hello.machine_name.as_str()),
+        |id| (id, ""),
+    );
     json!({
         "source": if machine.is_some() { "remoteDaemon" } else { "localDaemon" },
         "principal": {"type": authority["principalType"], "sessionId": authority["sessionId"],
@@ -571,15 +552,6 @@ fn capabilities_data() -> Value {
     })
 }
 
-fn schema_data(command: Option<&str>) -> Value {
-    match command {
-        Some(command) => json!({"command": command_schema(command)}),
-        None => json!({
-            "commands": command_names().iter().map(|name| command_schema(name)).collect::<Vec<_>>()
-        }),
-    }
-}
-
 fn command_summary(name: &str, metadata: &CommandMetadata) -> Value {
     json!({
         "name": name, "requiresDaemon": metadata.requires_daemon,
@@ -588,17 +560,19 @@ fn command_summary(name: &str, metadata: &CommandMetadata) -> Value {
     })
 }
 
-fn command_schema(name: &str) -> Value {
-    let metadata = command_metadata(name).expect("cataloged command");
+fn command_schema(name: &str) -> Option<Value> {
+    let metadata = command_metadata(name)?;
     let mut schema = command_summary(name, &metadata);
     schema["synopsis"] = json!(metadata.synopsis);
-    schema["inputSchema"] =
-        with_selectors(&metadata, run_selection_schema(name, metadata.input_schema()));
-    schema["outputSchema"] = output_schema(name, metadata.streams());
-    schema
+    schema["inputSchema"] = with_selectors(
+        &metadata,
+        run_selection_schema(name, metadata.input_schema()),
+    );
+    schema["outputSchema"] = output_schema(name, &metadata);
+    Some(schema)
 }
 
-fn output_schema(name: &str, streaming: bool) -> Value {
+fn output_schema(name: &str, metadata: &CommandMetadata) -> Value {
     match name {
         "sync" | "call" | "stream" => json!({"type": "object"}),
         "session.get" => {
@@ -632,7 +606,6 @@ fn output_schema(name: &str, streaming: bool) -> Value {
             });
             schema
         }
-        "update.check" => single_output("update.check"),
         "update.live" | "update.app" | "update.status" => single_output("update.status"),
         "status" | "daemon.status" => json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -641,7 +614,6 @@ fn output_schema(name: &str, streaming: bool) -> Value {
             "properties": {"running": {"type": "boolean"}, "version": {"type": "string"}},
             "$comment": "Native process facts, not a genet.cli/v1 envelope. A successful query may report running:false."
         }),
-        _ if name.starts_with("client.") => single_output("client.debug"),
         "file.download" => json!({
             "type": "object",
             "$comment": "JSON Lines; transfer.started first, transfer.progress every 10s \
@@ -659,7 +631,7 @@ fn output_schema(name: &str, streaming: bool) -> Value {
             schema
         }
         "file.transfer.cancel" => single_output("transfer.cancel"),
-        _ if !streaming => single_output(name),
+        _ if !metadata.streams() => single_output(metadata.envelope_kind(name)),
         "shell" => command_output(),
         _ => stream_output(),
     }
@@ -667,20 +639,29 @@ fn output_schema(name: &str, streaming: bool) -> Value {
 
 fn command_output() -> Value {
     let mut schema = stream_schema(
-        &["shell.started", "shell.output", "shell.truncated", "shell.exit"],
+        &[
+            "shell.started",
+            "shell.output",
+            "shell.truncated",
+            "shell.exit",
+        ],
         "shell.exit",
     );
     schema["x-streams"] = json!(["stdout", "stderr"]);
     schema["x-exitCode"] = json!("shell.exit.data.exitCode, not the exit code of this process");
-    schema["x-timedOut"] = json!("shell.exit.data.timedOut: the command was ended because it \
+    schema["x-timedOut"] = json!(
+        "shell.exit.data.timedOut: the command was ended because it \
                                reached --timeout rather than because it finished. Its exit \
                                code is the one for being killed, which on its own would not \
-                               tell you that retrying with more time is the sensible thing.");
-    schema["x-truncated"] = json!("shell.truncated, if present, means the output did not fit in \
+                               tell you that retrying with more time is the sensible thing."
+    );
+    schema["x-truncated"] = json!(
+        "shell.truncated, if present, means the output did not fit in \
                                 --max-output: the records before it are the beginning and the \
                                 ones after it are the end, and droppedBytes is what was in \
                                 between. The kept end arrives after this record rather than \
-                                in its place in the stream.");
+                                in its place in the stream."
+    );
     schema
 }
 
@@ -739,11 +720,25 @@ fn session_summary_schema() -> Value {
 /// which could equally mean the pipe broke.
 fn stream_output() -> Value {
     let mut schema = stream_schema(
-        &["session.created", "session.attached", "session.desync", "session.event", "session.result"],
+        &[
+            "session.created",
+            "session.attached",
+            "session.desync",
+            "session.event",
+            "session.result",
+        ],
         "session.result",
     );
     schema["x-resultStatuses"] = json!([
-        "completed", "failed", "canceled", "waiting", "detached", "timedOut", "disconnected", "running", "accepted",
+        "completed",
+        "failed",
+        "canceled",
+        "waiting",
+        "detached",
+        "timedOut",
+        "disconnected",
+        "running",
+        "accepted",
     ]);
     schema
 }
@@ -821,29 +816,31 @@ fn routing_failure_name(message: &str) -> Option<&'static str> {
     }
 }
 
-pub fn rpc_error(error: RpcError) -> CliFailure {
-    match error {
-        RpcError::Transport(message) => CliFailure::daemon_unavailable(message),
-        RpcError::Protocol(message) => CliFailure::protocol(message),
-        // The router names its own failures (`agentTagRouteUnavailable: …`,
-        // `agentTagInvalid: …`) at the front of the message. A script that has
-        // to tell "no such route" from "the daemon broke" reads the code, not
-        // the prose, so that name becomes the code.
-        RpcError::Remote(ProtocolError { code, message }) => {
-            let name = match routing_failure_name(&message) {
-                Some(name) => name,
-                None => match code {
-                    ErrorCode::BadRequest => "invalidInput",
-                    ErrorCode::Unauthorized => "unauthenticated",
-                    ErrorCode::NotFound => "targetNotFound",
-                    ErrorCode::Conflict => "conflict",
-                    ErrorCode::Unsupported => "unsupportedCapability",
-                    ErrorCode::Forbidden => "forbidden",
-                    ErrorCode::Internal => "internal",
-                    ErrorCode::WebProtocol => return CliFailure::protocol(message),
-                },
-            };
-            CliFailure::business(name, message, None)
+impl From<RpcError> for CliFailure {
+    fn from(error: RpcError) -> Self {
+        match error {
+            RpcError::Transport(message) => CliFailure::daemon_unavailable(message),
+            RpcError::Protocol(message) => CliFailure::protocol(message),
+            // The router names its own failures (`agentTagRouteUnavailable: …`,
+            // `agentTagInvalid: …`) at the front of the message. A script that has
+            // to tell "no such route" from "the daemon broke" reads the code, not
+            // the prose, so that name becomes the code.
+            RpcError::Remote(ProtocolError { code, message }) => {
+                let name = match routing_failure_name(&message) {
+                    Some(name) => name,
+                    None => match code {
+                        ErrorCode::BadRequest => "invalidInput",
+                        ErrorCode::Unauthorized => "unauthenticated",
+                        ErrorCode::NotFound => "targetNotFound",
+                        ErrorCode::Conflict => "conflict",
+                        ErrorCode::Unsupported => "unsupportedCapability",
+                        ErrorCode::Forbidden => "forbidden",
+                        ErrorCode::Internal => "internal",
+                        ErrorCode::WebProtocol => return CliFailure::protocol(message),
+                    },
+                };
+                CliFailure::business(name, message, None)
+            }
         }
     }
 }
@@ -858,11 +855,21 @@ mod tests {
         input.iter().map(|word| (*word).to_string()).collect()
     }
 
+    fn parse_session_list(words: &[String]) -> Result<SessionListArguments, CliFailure> {
+        let command = command_metadata("session.list").unwrap();
+        assert_eq!(command.alias_target(), Some("session.page"));
+        let args = serde_json::from_value(command.parse_alias("session.list", words)?).unwrap();
+        validate_session_list(args)
+    }
+
     #[test]
     fn parses_the_complete_read_only_command_surface() {
-        assert_eq!(parse_schema(&[]).unwrap(), None);
+        assert!(schema(&[]).unwrap()["commands"].is_array());
         for command in ["context", "capabilities"] {
-            assert_eq!(target::canonical(&words(&[command])).as_deref(), Some(command));
+            assert_eq!(
+                target::canonical(&words(&[command])).as_deref(),
+                Some(command)
+            );
             assert!(command_metadata(command).is_some());
         }
         let workspace_list = super::super::generic::command_metadata("workspace.list").unwrap();
@@ -874,7 +881,12 @@ mod tests {
         let workspace_show = command_metadata("workspace.show").unwrap();
         assert_eq!(workspace_show.alias_target(), Some("workspace-list"));
         for id in ["w_1", "--exact-id"] {
-            assert_eq!(workspace_show.parse_alias("workspace.show", &words(&[id])).unwrap(), json!({"workspaceId": id}));
+            assert_eq!(
+                workspace_show
+                    .parse_alias("workspace.show", &words(&[id]))
+                    .unwrap(),
+                json!({"workspaceId": id})
+            );
         }
         for (argv, action, args) in [
             (
@@ -926,8 +938,8 @@ mod tests {
                     "--limit",
                     "10",
                 ],
-                "session.narrative",
-                json!({"sessionId": "s_1", "throughRoundId": "r_2", "cursor": "before:20", "limit": 10}),
+                "session.history",
+                json!({"sessionId": "s_1", "layer": "narrative", "throughRoundId": "r_2", "cursor": "before:20", "limit": 10}),
             ),
             (
                 &["session", "trunk", "s_1", "--round", "r_2", "--index", "3"],
@@ -936,8 +948,8 @@ mod tests {
             ),
             (
                 &["session", "context", "s_1", "--budget-tokens", "12000"],
-                "session.context",
-                json!({"sessionId": "s_1", "tokenBudget": 12_000}),
+                "session.history",
+                json!({"sessionId": "s_1", "layer": "context", "tokenBudget": 12_000}),
             ),
         ] {
             let words = words(argv);
@@ -990,13 +1002,8 @@ mod tests {
                 ..Default::default()
             }
         );
-        let duplicate = parse_session_list(&words(&[
-            "--workspace",
-            "w_1",
-            "--workspace",
-            "w_2",
-        ]))
-        .unwrap_err();
+        let duplicate =
+            parse_session_list(&words(&["--workspace", "w_1", "--workspace", "w_2"])).unwrap_err();
         assert_eq!(duplicate.code, "invalidArgs");
         assert!(duplicate.message.contains("only once"));
     }
@@ -1023,13 +1030,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_session_list(&words(&[
-                "--workspace",
-                "w_1",
-                "--since",
-                "abc"
-            ]))
-            .unwrap(),
+            parse_session_list(&words(&["--workspace", "w_1", "--since", "abc"])).unwrap(),
             SessionListArguments {
                 workspace_ids: vec!["w_1".into()],
                 since: Some("abc".into()),
@@ -1103,7 +1104,10 @@ mod tests {
         ] {
             let name = target::canonical(&args).unwrap();
             let command = command_metadata(&name).unwrap();
-            assert_eq!(command.parse_alias(&name, &args[2..]).unwrap_err().code, "invalidArgs");
+            assert_eq!(
+                command.parse_alias(&name, &args[2..]).unwrap_err().code,
+                "invalidArgs"
+            );
         }
     }
 
@@ -1115,7 +1119,10 @@ mod tests {
             at: "3:100:42".into(),
         };
         let encoded = crate::dataplane::sync::encode_cursor(&reference);
-        assert_eq!(encoded, "eyJpZCI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyIsImJ5dGVzIjo0MiwiYXQiOiIzOjEwMDo0MiJ9");
+        assert_eq!(
+            encoded,
+            "eyJpZCI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyIsImJ5dGVzIjo0MiwiYXQiOiIzOjEwMDo0MiJ9"
+        );
         assert!(!encoded.contains(['+', '/', '=']));
         assert_eq!(decode_blob_ref(&encoded).unwrap(), reference);
         assert_eq!(decode_blob_ref("not-json").unwrap_err().code, "invalidArgs");
@@ -1127,7 +1134,10 @@ mod tests {
         for words in [&[][..], &words(&["w_1", "extra"])[..]] {
             let failure = command.parse_alias("workspace.show", words).unwrap_err();
             assert_eq!(failure.code, "invalidArgs");
-            assert_eq!(failure.message, "use genet schema to find the command and accepted arguments");
+            assert_eq!(
+                failure.message,
+                "use genet schema to find the command and accepted arguments"
+            );
         }
         for args in [
             words(&["workspace", "list", "extra"]),
@@ -1137,10 +1147,18 @@ mod tests {
         ] {
             let name = target::canonical(&args).unwrap();
             let command = command_metadata(&name).unwrap();
-            assert_eq!(command.parse_alias(&name, &args[2..]).unwrap_err().code, "invalidArgs");
+            assert_eq!(
+                command.parse_alias(&name, &args[2..]).unwrap_err().code,
+                "invalidArgs"
+            );
         }
-        for args in [words(&["context", "extra"]), words(&["schema", "not.real"])] {
-            let error = execute(&args, &Selection::default()).await.unwrap_err();
+        for (command, args) in [
+            (Discovery::Context, words(&["extra"])),
+            (Discovery::Schema, words(&["not.real"])),
+        ] {
+            let error = discover(command, &args, &Selection::default())
+                .await
+                .unwrap_err();
             assert_eq!(error.code, "invalidArgs");
         }
     }
@@ -1166,9 +1184,12 @@ mod tests {
         let authority = json!({"principalType":"sessionController","sessionId":"s-origin","providerOperations":true});
         let data = context_data(&hello(), None, authority.clone());
         assert_eq!(data["authority"], authority);
-        assert_eq!(data["principal"], json!({
-            "type":"sessionController","sessionId":"s-origin","providerOperations":true
-        }));
+        assert_eq!(
+            data["principal"],
+            json!({
+                "type":"sessionController","sessionId":"s-origin","providerOperations":true
+            })
+        );
         assert_eq!(data["source"], "localDaemon");
         assert_eq!(data["target"]["resolvedFrom"], "loopback");
         assert_eq!(data["defaultWorkspaceId"], Value::Null);
@@ -1223,7 +1244,7 @@ mod tests {
                 missing.push(name.to_owned());
                 continue;
             }
-            let actual = command_schema(name);
+            let actual = command_schema(name).expect("cataloged command");
             for kind in ["inputSchema", "outputSchema"] {
                 if let Some(schema) = command.get(kind) {
                     for (key, value) in schema.as_object().expect("object schema") {
@@ -1258,18 +1279,19 @@ mod tests {
         assert_eq!(
             command_names()
                 .iter()
-                .filter(|name| command_metadata(name).is_some_and(|entry| entry.routing == Routing::Routable))
+                .filter(|name| command_metadata(name)
+                    .is_some_and(|entry| entry.routing == Routing::Routable))
                 .count(),
             61
         );
         for &name in command_names() {
-            command_schema(name);
+            assert!(command_schema(name).is_some(), "missing schema for {name}");
         }
     }
 
     #[test]
     fn schema_and_capabilities_are_complete_without_a_daemon() {
-        let schema = schema_data(None);
+        let schema = schema(&[]).unwrap();
         assert_eq!(
             schema["commands"].as_array().unwrap().len(),
             command_names().len()
@@ -1290,12 +1312,12 @@ mod tests {
     #[tokio::test]
     async fn static_introspection_executes_without_opening_an_rpc_connection() {
         let here = Selection::default();
-        let (schema_kind, schema) = execute(&words(&["schema", "session.list"]), &here).await.unwrap();
-        assert_eq!(schema_kind, "schema");
+        let schema = discover(Discovery::Schema, &words(&["session.list"]), &here)
+            .await
+            .unwrap();
         assert_eq!(schema["command"]["name"], "session.list");
 
-        let (capability_kind, capabilities) = execute(&words(&["capabilities"]), &here).await.unwrap();
-        assert_eq!(capability_kind, "capabilities");
+        let capabilities = discover(Discovery::Capabilities, &[], &here).await.unwrap();
         assert_eq!(capabilities["remoteExec"], true);
     }
 
@@ -1309,14 +1331,20 @@ mod tests {
     #[test]
     fn reply_extractors_accept_only_the_expected_variant() {
         use super::super::rpc::action_data;
-        let wrong = action_data::<WorkspaceInfo>(json!({"type": "sessions", "data": []}),
-            Some("workspace.open returned the wrong reply"));
-        assert_eq!(wrong.unwrap_err(), RpcError::Protocol("workspace.open returned the wrong reply".into()));
-        assert!(action_data::<Vec<WorkspaceInfo>>(json!({"type": "action", "data": []}), None)
-        .is_ok());
-        let mismatch = rpc_error(
+        let wrong = action_data::<WorkspaceInfo>(
+            json!({"type": "sessions", "data": []}),
+            Some("workspace.open returned the wrong reply"),
+        );
+        assert_eq!(
+            wrong.unwrap_err(),
+            RpcError::Protocol("workspace.open returned the wrong reply".into())
+        );
+        assert!(
+            action_data::<Vec<WorkspaceInfo>>(json!({"type": "action", "data": []}), None).is_ok()
+        );
+        let mismatch = CliFailure::from(
             action_data::<Vec<WorkspaceInfo>>(json!({"type": "sessions", "data": []}), None)
-            .unwrap_err(),
+                .unwrap_err(),
         );
         assert_eq!(mismatch.code, "protocolIncompatible");
         assert!(mismatch.message.contains("returned sessions"));
@@ -1324,13 +1352,13 @@ mod tests {
 
     #[test]
     fn daemon_error_codes_are_mapped_without_parsing_the_message() {
-        let forbidden = rpc_error(RpcError::Remote(ProtocolError {
+        let forbidden = CliFailure::from(RpcError::Remote(ProtocolError {
             code: ErrorCode::Forbidden,
             message: "translated wording may change".into(),
         }));
         assert_eq!(forbidden.code, "forbidden");
 
-        let version = rpc_error(RpcError::Remote(ProtocolError {
+        let version = CliFailure::from(RpcError::Remote(ProtocolError {
             code: ErrorCode::WebProtocol,
             message: "wrong version".into(),
         }));
@@ -1346,9 +1374,9 @@ mod tests {
     }
     #[test]
     fn schema_accepts_both_dotted_and_command_path_names() {
-        let expected = Some("workspace.list".into());
-        assert_eq!(parse_schema(&words(&["workspace.list"])).unwrap(), expected);
-        assert_eq!(parse_schema(&words(&["workspace", "list"])).unwrap(), expected);
-        assert!(parse_schema(&words(&["workflow.definition"])).is_err());
+        let dotted = schema(&words(&["workspace.list"])).unwrap();
+        assert_eq!(dotted["command"]["name"], "workspace.list");
+        assert_eq!(schema(&words(&["workspace", "list"])).unwrap(), dotted);
+        assert!(schema(&words(&["workflow.definition"])).is_err());
     }
 }

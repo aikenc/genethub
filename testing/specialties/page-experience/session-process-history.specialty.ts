@@ -34,6 +34,10 @@ defineSpecialty({
     await page.getByRole("heading", { name: "过程记录目标", exact: true }).waitFor();
 
     await t.flows.main.sendPrompt(opened.client, target, "Run both commands.");
+    const liveTrunk = page.getByTestId("round-trunk").last();
+    await liveTrunk.waitFor({ timeout: 15_000 });
+    const processToggle = liveTrunk.getByRole("button").first();
+    if (await processToggle.getAttribute("aria-expanded") === "false") await processToggle.click();
     await page.getByTestId("round-batch").first().waitFor({ timeout: 15_000 });
     const nav = page.getByRole("navigation", { name: "工作台导航" });
     await nav.getByRole("button", { name: "会话", exact: true }).click();
@@ -45,7 +49,7 @@ defineSpecialty({
       const reply = await opened.client.readScope<import("@genehub/proto").SessionSnapshot>("session.history", { sessionId: target });
       return Boolean(reply?.summary?.id) && reply.summary.status === "idle";
     }, 45_000);
-    const rounds = await opened.client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId: target, limit: 20, throughRoundId: null, cursor: null });
+    const rounds = await opened.client.readScope<import("@genehub/proto").SessionRoundPage>("session.history", { layer: "rounds", sessionId: target, limit: 20, throughRoundId: null, cursor: null });
     if (!Array.isArray(rounds?.rounds)) throw new Error("missing completed round");
     const roundId = rounds.rounds.at(-1)?.roundId;
     if (!roundId) throw new Error("missing completed round id");

@@ -1,5 +1,6 @@
-import { abortable, Client, type ClientOptions, type ConnectionState, type ProtocolDial } from "./client";
-import type { Endpoint, Target } from "./target";
+import { raceDeadline } from "../dataplane/deferred";
+import { abortable, Client, waitForReady, type ClientOptions, type ConnectionState, type ProtocolDial } from "./client";
+import { accessDenied as deniedAccess, type Endpoint, type Target } from "./target";
 
 export interface MachineRef extends Target {
   /** The route is a dialing instruction; deviceHandle is the daemon identity. */
@@ -86,9 +87,11 @@ export class MachineConnections {
   watchTargets(listener: () => void): (() => void) | undefined {
     return this.source.watchTargets?.(listener);
   }
-  async targets(): Promise<MachineRef[]> {
+  async targets(signal?: AbortSignal): Promise<MachineRef[]> {
     try {
-      const targets = machineRefs(await this.source.targets({ requireComplete: true }));
+      signal?.throwIfAborted();
+      const targets = machineRefs(await abortable(this.source.targets({ requireComplete: true }), signal));
+      signal?.throwIfAborted();
       // A successful directory read is authoritative. A failed read preserves
       // working local connections; an authorization rejection invalidates all.
       for (const entry of this.entries) {
@@ -98,7 +101,7 @@ export class MachineConnections {
       }
       return targets;
     } catch (error) {
-      if (accessDenied(error)) this.invalidateAll();
+      if (!signal?.aborted && accessDenied(error)) this.invalidateAll();
       throw error;
     }
   }
@@ -238,24 +241,23 @@ export class MachineConnections {
       entry.client = client;
       client.setDataChannelEnabled(false);
       client.setRtcEnabled(false);
-      // Admission and reconnects verify the same peer before returning it to a reader.
-      await withDeadline(() => new Promise<void>((resolve, reject) => {
-        const closed = () => Object.assign(new Error(client.failure?.message ?? "目标机器连接已关闭。"), { code: client.failure?.code });
-        const changed = (state: ConnectionState) => {
-          if (state === "reconnecting") this.rtc(entry);
-          if (state === "ready") {
-            try { this.verify(entry, entry.target); resolve(); }
-            catch (error) { reject(error); this.remove(entry, true); }
-          } else if (state === "closed") {
-            reject(closed());
-            this.remove(entry, accessDenied(client.failure));
-          }
-        };
-        const stop = client.onStateChange(changed);
-        entry.stop = () => { stop(); reject(closed()); };
-        if (client.connectionState === "ready" || client.connectionState === "closed") changed(client.connectionState);
-        else client.connect();
-      }), this.options.timeoutMs ?? 10_000, "目标机器连接超时。");
+      // Keep verifying the peer after admission, including on reconnect.
+      let refused: Error | undefined;
+      const changed = (state: ConnectionState) => {
+        if (state === "reconnecting") this.rtc(entry);
+        if (state === "ready") {
+          try { this.verify(entry, entry.target); }
+          catch (error) { refused = error as Error; this.remove(entry, true); }
+        } else if (state === "closed") this.remove(entry, accessDenied(client.failure));
+      };
+      entry.stop = client.onStateChange(changed);
+      if (client.connectionState === "ready" || client.connectionState === "closed") changed(client.connectionState);
+      if (refused) throw refused;
+      const ready = waitForReady(client, this.options.timeoutMs ?? 10_000,
+        () => Object.assign(new Error("目标机器连接超时。"), { code: "timeout" }),
+        () => refused ?? Object.assign(new Error(client.failure?.message ?? "目标机器连接已关闭。"), { code: client.failure?.code }));
+      if (client.connectionState !== "ready" && client.connectionState !== "closed") client.connect();
+      await ready;
     } catch (error) {
       this.remove(entry, accessDenied(error));
       throw error;
@@ -301,27 +303,28 @@ export class MachineConnections {
     const holders = [...entry.holders];
     entry.holders.clear();
     for (const holder of holders) { try { holder.retired(denied ? "denied" : reason); } catch { /* holders do not own the connection */ } }
-    entry.client?.close();
+    entry.client?.close(denied ? "denied" : undefined);
     if (denied) for (const listener of this.invalidated) { try { listener(entry.target); } catch { /* observers do not own the connection */ } }
   }
 }
 export function accessDenied(error: unknown): boolean {
-  const value = error as { status?: number; code?: string; detail?: { code?: string } } | null;
-  return [401, 403, 404].includes(value?.status ?? 0) || ["unauthorized", "unauthenticated", "forbidden"].includes(value?.code ?? value?.detail?.code ?? "");
+  return deniedAccess(error, true);
 }
 export async function withDeadline<T>(
   read: (signal: AbortSignal) => Promise<T>, milliseconds: number, message: string, parent?: AbortSignal,
 ): Promise<T> {
   const deadline = new AbortController();
-  const timeout = setTimeout(() => deadline.abort(Object.assign(new Error(message), { code: "timeout" })), milliseconds);
   const cancel = () => deadline.abort(parent?.reason);
   parent?.addEventListener("abort", cancel, { once: true });
   if (parent?.aborted) cancel();
   try {
     deadline.signal.throwIfAborted();
-    return await abortable(read(deadline.signal), deadline.signal);
+    return await raceDeadline(abortable(read(deadline.signal), deadline.signal), milliseconds, () => {
+      const error = Object.assign(new Error(message), { code: "timeout" });
+      deadline.abort(error);
+      return error;
+    });
   } finally {
-    clearTimeout(timeout);
     parent?.removeEventListener("abort", cancel);
   }
 }

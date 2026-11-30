@@ -6,11 +6,11 @@
 
 use std::collections::HashSet;
 
+use crate::dataplane::live::LiveFeed;
 use genehub_proto::{
     ItemDelta, SessionEvent, TimelineItem, TokenUsageStatus, ToolCallDetail, ToolStatus, Usage,
 };
 use serde_json::Value;
-use crate::dataplane::live::LiveFeed;
 
 /// Roughly chars/4, matching the estimator the frontend uses for the same
 /// strings. Exact tokenizer counts are not available on every adapter wire.
@@ -251,7 +251,10 @@ fn item_tool_output(item: &TimelineItem) -> String {
     }
 }
 
-pub fn fill_usage_from_items<'a>(usage: &mut Usage, items: impl IntoIterator<Item = &'a TimelineItem>) {
+pub fn fill_usage_from_items<'a>(
+    usage: &mut Usage,
+    items: impl IntoIterator<Item = &'a TimelineItem>,
+) {
     let estimate_tool_output = usage.tool_output_tokens == 0;
     let (mut assistant_messages, mut has_work, mut compactions) = (0_u64, false, 0);
     for item in items {
@@ -275,8 +278,11 @@ pub fn fill_usage_from_items<'a>(usage: &mut Usage, items: impl IntoIterator<Ite
 }
 
 /// Tool results that have just settled on the original (pre-overview) event.
-pub fn completed_tool_output(event: &SessionEvent) -> Option<(String, String, String)> {
-    match event {
+pub fn count_tool_output(
+    event: &SessionEvent,
+    counted: &mut HashSet<String>,
+) -> Option<(String, u64)> {
+    let (turn_id, tool_id, text) = match event {
         SessionEvent::Item {
             turn_id,
             item:
@@ -286,7 +292,7 @@ pub fn completed_tool_output(event: &SessionEvent) -> Option<(String, String, St
                     detail,
                     ..
                 },
-        } => Some((turn_id.clone(), id.clone(), tool_output_text(detail))),
+        } => (turn_id, id, tool_output_text(detail)),
         SessionEvent::ItemDelta {
             turn_id,
             item_id,
@@ -296,26 +302,11 @@ pub fn completed_tool_output(event: &SessionEvent) -> Option<(String, String, St
                     detail: Some(detail),
                     ..
                 },
-        } => Some((turn_id.clone(), item_id.clone(), tool_output_text(detail))),
-        _ => None,
-    }
-}
-
-pub fn record_tool_output(
-    event: &SessionEvent,
-    live_usage: &mut std::collections::HashMap<String, Usage>,
-    counted: &mut HashSet<String>,
-) -> Option<SessionEvent> {
-    let (turn_id, tool_id, text) = completed_tool_output(event)?;
-    if text.is_empty() || !counted.insert(tool_id) {
-        return None;
-    }
-    let usage = live_usage.entry(turn_id.clone()).or_default();
-    usage.tool_output_tokens += estimate_tokens(&text);
-    Some(SessionEvent::TurnProgress {
-        turn_id,
-        usage: usage.clone(),
-    })
+        } => (turn_id, item_id, tool_output_text(detail)),
+        _ => return None,
+    };
+    (!text.is_empty() && counted.insert(tool_id.clone()))
+        .then(|| (turn_id.clone(), estimate_tokens(&text)))
 }
 
 fn first_u64(value: &Value, keys: &[&str]) -> Option<u64> {

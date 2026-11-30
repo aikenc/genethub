@@ -15,7 +15,7 @@ use super::authenticated_channel::{authenticated_channel, AuthenticatedWriter, R
 pub use super::authenticated_channel::{carrier_channels, Carrier};
 use crate::authz::{Principal, StreamMethod};
 use crate::channel_auth::SessionKey;
-use crate::dataplane::frame::{Frame, Kind, HEADER_BYTES, MAX_PAYLOAD_BYTES};
+use crate::dataplane::frame::{encode_message, Frame, Kind, HEADER_BYTES, MAX_PAYLOAD_BYTES};
 use crate::router;
 use crate::state::Shared;
 
@@ -241,15 +241,6 @@ pub(crate) enum StreamInput {
     Reset(u32),
 }
 
-pub(super) fn encode_message(message: &impl serde::Serialize) -> Result<Vec<u8>> {
-    let mut wire = Vec::with_capacity(128);
-    wire.extend_from_slice(&[0; 4]);
-    serde_json::to_writer(&mut wire, message)?;
-    let length = u32::try_from(wire.len() - 4).context("event message is too large")?;
-    wire[..4].copy_from_slice(&length.to_be_bytes());
-    Ok(wire)
-}
-
 impl ServerStream {
     /// Moves one request chunk into the handler and releases local queue custody.
     pub(crate) async fn next_input(&mut self) -> Result<StreamInput> {
@@ -313,6 +304,11 @@ impl ServerStream {
         .await
     }
 
+    pub(super) async fn respond_messages(&mut self, mut metadata: serde_json::Value) -> Result<()> {
+        metadata["codec"] = serde_json::Value::String("json-u32be".into());
+        self.respond_data(200, metadata, None).await
+    }
+
     pub(super) async fn send_body(
         &mut self,
         status: u16,
@@ -320,9 +316,12 @@ impl ServerStream {
         body: &[u8],
     ) -> Result<()> {
         use super::logical_connection::WriteClass;
-        self.respond_data(status, metadata, Some(body.len() as u64)).await?;
+        self.respond_data(status, metadata, Some(body.len() as u64))
+            .await?;
         // Small RPC replies must progress while this same peer's preview is busy.
-        let class = if self.head.method == CALL_METHOD && body.len() <= genehub_proto::MAX_EXCHANGE_HEAD_BYTES {
+        let class = if self.head.method == CALL_METHOD
+            && body.len() <= genehub_proto::MAX_EXCHANGE_HEAD_BYTES
+        {
             WriteClass::Control
         } else {
             WriteClass::Ordinary
@@ -479,7 +478,7 @@ impl PeerServices {
             .unwrap_or_else(|| Principal::of(&self.state, &self.access))
     }
 
-    pub(super) fn admission_valid(&self) -> bool {
+    fn admission_valid(&self) -> bool {
         if !device_allowed(&self.state, &self.access) {
             return false;
         }
@@ -487,6 +486,19 @@ impl PeerServices {
             Some(id) => self.state.logical_connections.access(id).is_ok(),
             None => super::logical_registry::validate_access(&self.access).is_ok(),
         }
+    }
+
+    pub(super) fn stream_admitted(&self, method: StreamMethod) -> bool {
+        self.admission_valid() && self.principal().permits_stream(method)
+    }
+
+    pub(super) fn require_admission(&self, message: &str) -> Result<(), ProtocolError> {
+        self.admission_valid()
+            .then_some(())
+            .ok_or_else(|| ProtocolError {
+                code: ErrorCode::Unauthorized,
+                message: message.into(),
+            })
     }
 }
 
@@ -506,7 +518,10 @@ impl Drop for PeerRuntime {
         self.handlers.abort_all();
         self.writer_task.abort();
         if let Some(device_id) = &self.services.access.device_id {
-            self.services.state.devices.mark_disconnected(device_id);
+            self.services
+                .state
+                .devices
+                .connection_changed(device_id, false);
         }
     }
 }
@@ -573,7 +588,10 @@ pub(crate) fn cli_endpoint(
 }
 
 fn device_allowed(state: &Shared, access: &PeerAccess) -> bool {
-    access.device_id.as_ref().is_none_or(|id| state.devices.authorized(id))
+    access
+        .device_id
+        .as_ref()
+        .is_none_or(|id| state.devices.authorized(id))
 }
 
 pub(crate) async fn serve_streams(
@@ -614,7 +632,7 @@ pub(crate) async fn serve_streams(
         );
     }
     if let Some(device_id) = &access.device_id {
-        state.devices.mark_connected(device_id);
+        state.devices.connection_changed(device_id, true);
     }
     let mut peer = PeerRuntime {
         streams: HashMap::new(),
@@ -936,11 +954,13 @@ async fn handle_stream(mut stream: ServerStream, services: Arc<PeerServices>) ->
     let request_id = diagnostic_id(&stream.head.metadata);
     let exchange_method = stream.head.method.clone();
     let request_bytes = stream.head.body_length;
+    let registration = StreamMethod::registration(&exchange_method);
+    let method = registration.map(|(method, _)| method);
     let result = if let Some(timeout_ms) = stream.head.timeout_ms {
         match tokio::time::timeout_at(
             tokio::time::Instant::from_std(started)
                 + std::time::Duration::from_millis(timeout_ms as u64),
-            serve_stream(&mut stream, &services),
+            serve_stream(&mut stream, &services, method),
         )
         .await
         {
@@ -951,7 +971,7 @@ async fn handle_stream(mut stream: ServerStream, services: Arc<PeerServices>) ->
             }
         }
     } else {
-        serve_stream(&mut stream, &services).await
+        serve_stream(&mut stream, &services, method).await
     };
     if result.is_err() {
         stream.reset(RESET_PROTOCOL).await;
@@ -968,7 +988,7 @@ async fn handle_stream(mut stream: ServerStream, services: Arc<PeerServices>) ->
             "error"
         };
         let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        if let Some(operation) = support_stream_operation(&exchange_method) {
+        if let Some((_, Some(operation))) = registration {
             services.state.diagnostics.record(
                 "stream",
                 operation,
@@ -989,49 +1009,54 @@ async fn handle_stream(mut stream: ServerStream, services: Arc<PeerServices>) ->
             log_operation!(tracing::Level::WARN, "data operation failed");
         } else if exchange_method == CALL_METHOD && duration_ms >= 250 {
             log_operation!(tracing::Level::DEBUG, "call exchange completed");
-        } else if exchange_method == "asset.preview" || exchange_method == "rtc.negotiate" {
+        } else if matches!(
+            method,
+            Some(StreamMethod::AssetPreview | StreamMethod::RtcNegotiate)
+        ) {
             log_operation!(tracing::Level::INFO, "data operation completed");
         }
     }
     result
 }
 
-async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+async fn serve_stream(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    method: Option<StreamMethod>,
+) -> Result<()> {
     if stream.head.method == CALL_METHOD {
         return handle_call(stream, services).await;
     }
-    let Some(method) = StreamMethod::parse(&stream.head.method) else {
-        return send_error(stream, 404, ErrorCode::NotFound, "unknown exchange method").await;
+    let Some(method) = method else {
+        return send_error(stream, ErrorCode::NotFound, "unknown exchange method").await;
     };
     let principal = services.principal();
     if !principal.permits_stream(method) {
-        let (status, code, message) = match (method, &principal) {
-            (StreamMethod::ProtocolIdentity, _) => (
-                401, ErrorCode::Unauthorized, "connection authorization revoked",
-            ),
+        let (code, message) = match (method, &principal) {
+            (StreamMethod::ProtocolIdentity, _) => {
+                (ErrorCode::Unauthorized, "connection authorization revoked")
+            }
             (_, Principal::PreviewShare { .. }) => (
-                403, ErrorCode::Forbidden, "preview share does not allow this operation",
+                ErrorCode::Forbidden,
+                "preview share does not allow this operation",
             ),
             _ => (
-                403, ErrorCode::Forbidden, "this connection does not permit this stream",
+                ErrorCode::Forbidden,
+                "this connection does not permit this stream",
             ),
         };
-        return send_error(stream, status, code, message).await;
+        return send_error(stream, code, message).await;
     }
-    if !services.admission_valid() {
-        return send_error(
-            stream,
-            401,
-            ErrorCode::Unauthorized,
-            "connection authorization expired or revoked",
-        )
-        .await;
+    if let Err(error) = services.require_admission("connection authorization expired or revoked") {
+        return send_protocol_error(stream, error).await;
     }
     match method {
         StreamMethod::Pty => super::pty::handle(stream, services).await,
         StreamMethod::Live => super::live::handle(stream, services).await,
         StreamMethod::Sync => super::sync::handle(stream, services).await,
-        StreamMethod::ProtocolIdentity => handle_protocol_identity(stream, services, principal).await,
+        StreamMethod::ProtocolIdentity => {
+            handle_protocol_identity(stream, services, principal).await
+        }
         StreamMethod::AssetPreview => crate::dataplane::preview::handle(stream, services).await,
         StreamMethod::ServicePreview => {
             crate::dataplane::service_preview::handle(stream, services).await
@@ -1039,12 +1064,26 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
         StreamMethod::ShellRun => crate::dataplane::exec::handle(stream, services).await,
         StreamMethod::FileRead => crate::dataplane::file_read::handle(stream, services).await,
         StreamMethod::FileWrite => super::file_read::write(stream, services).await,
-        StreamMethod::BlobRead => content(stream, services, |args: genehub_proto::BlobRead| async move {
-            services.state.sessions.blobs(&args.session_id, &args.blobs).await
-        }).await,
-        StreamMethod::ForkRead => content(stream, services, |args: genehub_proto::ForkRead| async move {
-            services.state.sessions.fork_export(&args.session_id, &args.turn_id).await
-        }).await,
+        StreamMethod::BlobRead => {
+            content(
+                stream,
+                services,
+                async |sessions, args: genehub_proto::BlobRead| {
+                    sessions.blobs(&args.session_id, &args.blobs).await
+                },
+            )
+            .await
+        }
+        StreamMethod::ForkRead => {
+            content(
+                stream,
+                services,
+                async |sessions, args: genehub_proto::ForkRead| {
+                    sessions.fork_export(&args.session_id, &args.turn_id).await
+                },
+            )
+            .await
+        }
         StreamMethod::ArtifactChunk => append_artifact(stream, services).await,
         StreamMethod::GitDiff => super::file_read::git_diff(stream, services).await,
         StreamMethod::RtcNegotiate => crate::dataplane::rtc::handle(stream, services).await,
@@ -1054,34 +1093,56 @@ async fn serve_stream(stream: &mut ServerStream, services: &PeerServices) -> Res
 }
 
 async fn append_artifact(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    let args = match serde_json::from_value::<genehub_proto::SessionArtifactChunk>(stream.head.metadata.clone()) {
+    let args = match serde_json::from_value::<genehub_proto::SessionArtifactChunk>(
+        stream.head.metadata.clone(),
+    ) {
         Ok(args) if stream.head.body_length.is_some() => args,
-        _ => return send_error(stream, 400, ErrorCode::BadRequest, "invalid session artifact chunk target or length").await,
+        _ => {
+            return send_error(
+                stream,
+                ErrorCode::BadRequest,
+                "invalid session artifact chunk target or length",
+            )
+            .await;
+        }
     };
-    let bytes = stream.read_body(crate::session::artifacts::MAX_ARTIFACT_CHUNK_BYTES as usize).await?;
-    if !services.admission_valid() {
-        return send_error(stream, 401, ErrorCode::Unauthorized, "connection authorization revoked").await;
+    let bytes = stream
+        .read_body(crate::session::artifacts::MAX_ARTIFACT_CHUNK_BYTES as usize)
+        .await?;
+    if let Err(error) = services.require_admission("connection authorization revoked") {
+        return send_protocol_error(stream, error).await;
     }
-    let reply = services.state.sessions.write_artifact_chunk(
-        &args.session_id, &args.upload_id, args.file_index, args.offset, &bytes,
-    ).await.map(|()| Vec::new()).map_err(router::protocol_failure);
+    let reply = services
+        .state
+        .sessions
+        .artifact_storage(&args.session_id)
+        .await
+        .and_then(|storage| {
+            storage.write_artifact_chunk(&args.upload_id, args.file_index, args.offset, &bytes)
+        })
+        .map(|()| Vec::new())
+        .map_err(router::protocol_failure);
     send_reply(stream, reply).await
 }
 
 async fn content<Q: serde::de::DeserializeOwned, T: serde::Serialize>(
-    stream: &mut ServerStream, services: &PeerServices,
-    read: impl AsyncFnOnce(Q) -> Result<T>,
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    read: impl AsyncFnOnce(&crate::session::SessionManager, Q) -> Result<T>,
 ) -> Result<()> {
     stream.diagnostic_operation = Some(stream.head.method.clone());
     let body = stream.read_body(genehub_proto::MAX_RPC_BODY_BYTES).await?;
     let Ok(query) = serde_json::from_slice(&body) else {
-        return send_error(stream, 400, ErrorCode::BadRequest, "invalid content request").await;
+        return send_error(stream, ErrorCode::BadRequest, "invalid content request").await;
     };
-    let rows = read(query).await;
-    if !services.admission_valid() {
-        return send_error(stream, 401, ErrorCode::Unauthorized, "connection authorization expired or revoked").await;
-    }
-    send_reply(stream, rows.map_err(router::protocol_failure).and_then(router::views::reply_body)).await
+    let rows = read(&services.state.sessions, query).await;
+    let reply = services
+        .require_admission("connection authorization expired or revoked")
+        .and_then(|()| {
+            rows.map_err(router::protocol_failure)
+                .and_then(router::views::reply_body)
+        });
+    send_reply(stream, reply).await
 }
 
 async fn handle_protocol_identity(
@@ -1110,7 +1171,6 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         Err(error) => {
             return send_error(
                 stream,
-                400,
                 ErrorCode::BadRequest,
                 format!("invalid call operation body: {error}"),
             )
@@ -1126,11 +1186,9 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         "call request decoded"
     );
     if let Some(invite_id) = services.access.bootstrap_invite.as_deref() {
-        let genehub_proto::registry::NativeAction::DeviceClaim(args) = call
-        else {
+        let genehub_proto::registry::NativeAction::DeviceClaim(args) = call else {
             return send_error(
                 stream,
-                401,
                 ErrorCode::Unauthorized,
                 "pairing sessions may only redeem their invitation",
             )
@@ -1139,7 +1197,6 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         if args.code != invite_id {
             return send_error(
                 stream,
-                401,
                 ErrorCode::Unauthorized,
                 "pairing invitation does not match this peer session",
             )
@@ -1157,27 +1214,22 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
                 router::views::action_body(credential)
             }
             Err(error) => {
-                return send_error(stream, 401, ErrorCode::Unauthorized, format!("{error:#}")).await
+                return send_error(stream, ErrorCode::Unauthorized, format!("{error:#}")).await;
             }
         };
         return send_reply(stream, reply).await;
     }
     // Each endpoint owns one admission. Check its live registry entry on
     // every RPC; authorization renewal admits a fresh endpoint.
-    if !services.admission_valid() {
+    if let Err(error) = services.require_admission("hosted admission expired or revoked; reconnect")
+    {
         services.state.diagnostics.record(
             "rpc",
             "authorization",
             "error",
             Some("admissionExpired"),
         );
-        return send_error(
-            stream,
-            401,
-            ErrorCode::Unauthorized,
-            "hosted admission expired or revoked; reconnect".to_string(),
-        )
-        .await;
+        return send_protocol_error(stream, error).await;
     }
     // Resolved once and carried into the router: a request that decides what
     // to enforce on a spawned process must be looking at the same caller the
@@ -1191,8 +1243,14 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
         stream_id = stream.id,
     );
     let handled = router::views::execute_action(
-        &services.state, &caller, services.access.transport, call, Some(&services.access),
-    ).instrument(span).await;
+        &services.state,
+        &caller,
+        services.access.transport,
+        call,
+        Some(&services.access),
+    )
+    .instrument(span)
+    .await;
     send_reply(stream, handled).await
 }
 
@@ -1210,12 +1268,6 @@ fn diagnostic_field(metadata: &serde_json::Value, key: &str, limit: usize) -> Op
     .then(|| value.to_owned())
 }
 
-fn support_stream_operation(method: &str) -> Option<&'static str> {
-    ["asset.preview", "service.preview", "rtc.negotiate", "shell.run", "file.read", "file.write", "git.diff"]
-        .into_iter()
-        .find(|operation| *operation == method)
-}
-
 fn support_status_code(status: Option<u16>, transport_error: bool) -> Option<&'static str> {
     match (transport_error, status) {
         (true, _) => Some("transport"),
@@ -1225,7 +1277,10 @@ fn support_status_code(status: Option<u16>, transport_error: bool) -> Option<&'s
     }
 }
 
-pub(super) async fn send_reply(stream: &mut ServerStream, reply: Result<Vec<u8>, ProtocolError>) -> Result<()> {
+pub(super) async fn send_reply(
+    stream: &mut ServerStream,
+    reply: Result<Vec<u8>, ProtocolError>,
+) -> Result<()> {
     let body = match reply {
         Ok(body) => body,
         Err(error) => return send_protocol_error(stream, error).await,
@@ -1254,10 +1309,26 @@ pub(super) async fn send_protocol_error(
         ErrorCode::WebProtocol => 426,
         ErrorCode::Internal => 500,
     };
-    send_error(stream, status, error.code, error.message).await
+    send_error_at(stream, status, error.code, error.message).await
 }
 
 pub(crate) async fn send_error(
+    stream: &mut ServerStream,
+    code: ErrorCode,
+    message: impl Into<String>,
+) -> Result<()> {
+    send_protocol_error(
+        stream,
+        ProtocolError {
+            code,
+            message: message.into(),
+        },
+    )
+    .await
+}
+
+/// For transport-specific rejection statuses, such as a full stream budget.
+pub(crate) async fn send_error_at(
     stream: &mut ServerStream,
     status: u16,
     code: ErrorCode,
@@ -1395,11 +1466,20 @@ mod tests {
     #[test]
     fn diagnostic_metadata_accepts_only_bounded_opaque_labels() {
         assert_eq!(
-            diagnostic_field(&serde_json::json!({ "operation": "file.tree" }), "operation", 128).as_deref(),
+            diagnostic_field(
+                &serde_json::json!({ "operation": "file.tree" }),
+                "operation",
+                128
+            )
+            .as_deref(),
             Some("file.tree")
         );
         assert_eq!(
-            diagnostic_field(&serde_json::json!({ "operation": "settings/get?token=x" }), "operation", 128),
+            diagnostic_field(
+                &serde_json::json!({ "operation": "settings/get?token=x" }),
+                "operation",
+                128
+            ),
             None
         );
     }

@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import type { Endpoint, Host } from "../host";
 import { LOCATION_MOVED } from "../location/history";
 import { patchWorkbenchLocation, readWorkbenchDialog } from "../location/sync";
+import { usePendingAction } from "../protocol/scopes";
 import { warnOp } from "../session/op-log";
 import { useWorkbench, useWorkspaces } from "../session/store";
 import { WorkspaceKindIcon } from "./WorkspaceIcon";
@@ -48,7 +49,7 @@ export const OpenProject = forwardRef<
   const client = useWorkbench((state) => state.client);
   const workspaces = useWorkspaces();
   const activeWorkspaceId = useWorkbench((state) => state.activeWorkspaceId);
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
   const [error, setError] = useState<string | null>(null);
   const [picker, setPicker] = useState<DirectoryListing | null>(null);
   const pickerDialog = useRef<HTMLDivElement>(null);
@@ -59,7 +60,7 @@ export const OpenProject = forwardRef<
     pickerDialog.current?.querySelector<HTMLButtonElement>("button")?.focus();
     return () => { if (previous instanceof HTMLElement && previous.isConnected) previous.focus(); };
   }, [pickerOpen]);
-  const [pickerBusy, setPickerBusy] = useState(false);
+  const { busy: pickerBusy, run: runPicker } = usePendingAction();
   const [creating, setCreating] = useState(false);
   const [newFolderName, setNewFolderName] = useState("新建文件夹");
   const [nativeChoice, setNativeChoice] = useState(false);
@@ -96,9 +97,8 @@ export const OpenProject = forwardRef<
 
   const open = async (root: string) => {
     if (!root.trim()) return;
-    setBusy(true);
     setError(null);
-    try {
+    await run(async () => {
       if (directoryAction) await directoryAction.onPick(root.trim());
       else await openWorkspace(root.trim());
       rememberPickerDirectory(
@@ -108,37 +108,25 @@ export const OpenProject = forwardRef<
       closePicker();
       setCreating(false);
       onOpened?.();
-    } catch (failure) {
-      setError(warnOp(directoryAction ? "workspace.addRoot" : "workspace.open", failure));
-    } finally {
-      setBusy(false);
-    }
+    }).catch(failure => setError(warnOp(directoryAction ? "workspace.addRoot" : "workspace.open", failure)));
   };
 
   const canBrowseThisMachine = endpoint.via === "loopback" && host.pickDirectory;
 
-  const pickNative = async (
-    pick: (initialDirectory?: string) => Promise<string | null>,
-  ) => {
+  const pickNative = async (pick: (initialDirectory?: string) => Promise<string | null>) => {
     setNativeChoice(false);
-    setBusy(true);
     setError(null);
-    try {
+    await run(async () => {
       const picked = await pick(startingDirectory());
       if (picked) await open(picked);
-    } catch (failure) {
-      setError(warnOp("workspace.pick", failure));
-    } finally {
-      setBusy(false);
-    }
+    }).catch(failure => setError(warnOp("workspace.pick", failure)));
   };
 
   const browse = async (...paths: Array<string | undefined>) => {
     if (!client) { setError("设备尚未连接"); return; }
-    setPickerBusy(true);
     setError(null);
     setCreating(false);
-    try {
+    await runPicker(async () => {
       let failure: unknown = new Error("无法读取项目位置");
       for (const path of paths) {
         try {
@@ -153,9 +141,7 @@ export const OpenProject = forwardRef<
         }
       }
       setError(warnOp("directory.list", failure));
-    } finally {
-      setPickerBusy(false);
-    }
+    });
   };
 
   const beginBrowse = () => {
@@ -211,18 +197,13 @@ export const OpenProject = forwardRef<
       setError("请输入文件夹名称");
       return;
     }
-    setPickerBusy(true);
     setError(null);
-    try {
+    await runPicker(async () => {
       await client.act("directory.mkdir", { parent: picker.path, name });
       if (useWorkbench.getState().client !== client) return;
       setNewFolderName("新建文件夹");
       await browse(picker.path);
-    } catch (failure) {
-      setError(warnOp("directory.mkdir", failure));
-    } finally {
-      setPickerBusy(false);
-    }
+    }).catch(failure => setError(warnOp("directory.mkdir", failure)));
   };
 
   const triggerLabel = pickerBusy ? "读取中…" : busy ? "保存中…" : directoryAction ? "添加目录" : "添加项目";

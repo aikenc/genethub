@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::dataplane::live::LiveReader;
 use anyhow::Result;
 use async_trait::async_trait;
 use genehub_proto::{
@@ -22,7 +23,6 @@ use genehub_proto::{
     TimelineItem,
 };
 use tokio::sync::Mutex;
-use crate::dataplane::live::LiveReader;
 
 use crate::config::ProviderConfig;
 

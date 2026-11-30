@@ -3,6 +3,8 @@ import { useMemo } from "react";
 import { catalogLoaded, catalogUnavailable, useCatalog, useWorkbench } from "../session/store";
 import { sessionObject, type MachineSummary } from "./directory";
 import { sessionAttention } from "../session/attention";
+import { isSystemStarted } from "../session/conversationFilters";
+import { sessionLatest } from "../session/session-order";
 
 type Activity = { count: number; recent: number; pending: number; running: boolean; ownRunning: boolean; teamRunning: boolean; tasks: boolean; blocked: boolean; label: string };
 const noSessions: Activity = { count: 0, recent: 0, pending: 0, running: false, ownRunning: false, teamRunning: false, tasks: false, blocked: false, label: "" };
@@ -18,10 +20,10 @@ function summarize(sessions: SessionSummary[], { activeSessionKeys }: MachineSum
     if (session.archived && !(facts.inProgress || facts.pending || facts.blocked)) continue;
     const activity = agents.get(session.workspaceId) ?? { ...noSessions };
     activity.count++;
-    activity.recent = Math.max(activity.recent, session.messagePreview?.atMs ?? session.updatedAtMs);
+    activity.recent = Math.max(activity.recent, sessionLatest(session));
     activity.running ||= facts.running;
-    activity.ownRunning ||= facts.running && !session.labels?.includes("系统发起");
-    activity.teamRunning ||= facts.running && !!session.labels?.includes("系统发起");
+    activity.ownRunning ||= facts.running && !isSystemStarted(session);
+    activity.teamRunning ||= facts.running && isSystemStarted(session);
     activity.tasks ||= facts.inProgress;
     activity.blocked ||= facts.blocked;
     activity.pending += facts.pending;

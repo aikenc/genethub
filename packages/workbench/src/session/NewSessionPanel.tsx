@@ -1,4 +1,4 @@
-import { readWorkspaceHistory } from "../workspace/directory";
+import { catalogWorkspaceSessions, readWorkspaceHistory } from "../workspace/directory";
 import { FilterBar } from "../ui/FilterBar";
 import { usePageViewState } from "../app/usePageNavigation";
 import { DetailBackButton } from "../ui/ListLayout";
@@ -18,7 +18,8 @@ import { AgentAdvancedSettings } from "../workspace/AgentAdvancedSettings";
 import { RecentSessions } from "../shell/ConversationRows";
 import { useAgentActivities } from "../workspace/useAgentActivity";
 import { hasUnreadReply, useConversationLocalChanges } from "./localConversation";
-import { attentionFilters, hasCurrentWork, matchesAttention, pendingSessions, type AttentionFilter } from "./attention";
+import { attentionFilters, matchesAttention, pendingSessions, type AttentionFilter } from "./attention";
+import { matchesConversationArchive } from "./conversationFilters";
 import { projectPinned, setProjectPinned, useProjectPreferences } from "../workspace/project-preferences";
 import { ImportSessionsDialog } from "./ImportSessionsDialog";
 import { FilesPanel } from "../files/FilesPanel";
@@ -71,7 +72,7 @@ export function NewSessionPanel({ endpoint, surface = "sessions", onSurface, onB
     const filter = surface === "attention" || surface === "activity" ? "running" : null;
     if (filter && view.filter !== filter) setView(old => ({...old, showAll: true, archived: false, historyQuery: "", filter}));
   }, [surface, workspace?.id]);
-  const owned = (activity.sessions ?? []).filter(s => s.workspaceId === workspace?.id);
+  const owned = catalogWorkspaceSessions(activity.sessions, workspace?.id);
   const candidates = filter === "pending" ? pendingSessions(owned) : owned;
   const fullHistory = showAll || archived || Boolean(historyQuery.trim());
   const [history, setHistory] = useState<"loading" | "ready" | "error">("loading");
@@ -86,10 +87,9 @@ export function NewSessionPanel({ endpoint, surface = "sessions", onSurface, onB
     return () => cancel.abort();
   }, [sessionSurface, workspace?.id, wb.client, sessionsLoaded, fullHistory]);
   const rows = candidates.filter((s) =>
-    ((filter === "pending" || filter === "running") && hasCurrentWork(s) || s.archived === archived) &&
+    matchesConversationArchive(s, archived, filter === "pending" || filter === "running") &&
     matchesAttention(s, filter, hasUnreadReply(machine, s)) &&
-    `${s.title ?? ""} ${s.messagePreview?.text ?? ""}`.toLowerCase().includes(historyQuery.toLowerCase()))
-    .sort((a, b) => (b.messagePreview?.atMs ?? b.updatedAtMs) - (a.messagePreview?.atMs ?? a.updatedAtMs) || a.id.localeCompare(b.id));
+    `${s.title ?? ""} ${s.messagePreview?.text ?? ""}`.toLowerCase().includes(historyQuery.toLowerCase()));
   const navigate = (id: string, child = false) => { setChoosing(false); environment?.onOverview?.(id, "sessions", child); };
   if (!workspace) return <p className="p-4 text-sm text-muted">请选择可用项目后开始会话。</p>;
   const setSurface = (value: string, nested = false) => onSurface?.(value, nested);
@@ -132,7 +132,7 @@ export function NewSessionPanel({ endpoint, surface = "sessions", onSurface, onB
           {showAll && <div className="mb-3 flex gap-2"><input aria-label="搜索当前项目会话" placeholder="搜索会话" value={historyQuery} onChange={e => setHistoryQuery(e.target.value)} className="min-h-11 min-w-0 flex-1 rounded-lg bg-raised px-3 text-sm"/>{filter !== "pending" && filter !== "running" && <button type="button" aria-pressed={archived} className="min-h-11 rounded-lg border border-line px-3 text-sm" onClick={() => setArchived(v => !v)}>{archived ? "返回未归档" : "已归档"}</button>}</div>}
           {fullHistory && history !== "ready" && <p role="status" className="py-2 text-xs text-muted">{history === "error" ? "完整会话范围读取失败，请重试。" : "正在读取完整会话范围…"}</p>}
           {!activity.sessions ? <p role="status" className="py-6 text-sm text-muted">{activity.error ? "会话暂时无法读取，请检查连接后重试。" : "正在读取会话…"}</p> : <>
-            <RecentSessions sessions={(showAll || filter !== "all" ? rows : rows.slice(0,10)).map(s => ({...s, unread: hasUnreadReply(machine, s)}))} workspaces={workspaces} activeSessionId={null} onPickSession={id => void wb.selectSession(id)} />
+            <RecentSessions sessions={rows} limit={showAll || filter !== "all" ? undefined : 10} unread={s => hasUnreadReply(machine, s)} workspaces={workspaces} activeSessionId={null} onPickSession={id => void wb.selectSession(id)} />
             {!rows.length && !(fullHistory && history !== "ready") && <p className="py-6 text-center text-sm text-muted">{archived || historyQuery || filter !== "all" ? "没有匹配的会话" : "还没有会话，从下面开始吧"}</p>}
           </>}
         </>}

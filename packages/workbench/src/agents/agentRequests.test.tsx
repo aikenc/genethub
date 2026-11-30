@@ -1,11 +1,11 @@
 import { fixtureAgentInventory, setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { AgentInfo, AgentSelectionPreferences, AgentUserRequest, NativeAction } from "@genehub/proto";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Client } from "../protocol/client";
 import { ModelPicker } from "../session/ModelPicker";
-import { agentRepairPrompt, readAgents, useWorkbench } from "../session/store";
+import { agentRepairPrompt, readAgents, useWorkbench, useWorkbenchAction } from "../session/store";
 
 import { AgentRequestCard, AgentRequestDialog } from "./AgentRequestDialog";
 
@@ -192,11 +192,16 @@ describe("Agent-level user requests in the store", () => {
     listeners.requests?.([LOGIN], false);
     render(<AgentRequestDialog />);
 
-    expect(await useWorkbench.getState().answerAgentRequest("codex", "r_login", { type: "canceled" })).toBe(false);
+    const cancel = screen.getByRole("button", { name: "取消请求" });
+    fireEvent.click(cancel);
+    await waitFor(() => expect(useWorkbench.getState().notice).toBe("连接断开"));
     expect(screen.getByRole("dialog", { name: LOGIN.title })).toBeInTheDocument();
+    expect(cancel).toBeEnabled();
 
     fail = false;
-    expect(await useWorkbench.getState().answerAgentRequest("codex", "r_login", { type: "canceled" })).toBe(true);
+    fireEvent.click(cancel);
+    await waitFor(() => expect(cancel).toBeEnabled());
+    expect(calls.filter(call => call.type === "agent.requestAnswer")).toHaveLength(2);
     act(() => listeners.requests?.([], false));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(calls.at(-1)).toEqual({
@@ -211,10 +216,11 @@ describe("Agent-level user requests in the store", () => {
       "agent.restart": () => { listeners.agents?.(after); return { type: "ack" }; },
     });
     await useWorkbench.getState().attach(client);
-    await useWorkbench.getState().resetAgent("codex");
+    const restart = renderHook(() => useWorkbenchAction("agent.restart"));
+    await restart.result.current({ agentId: "codex", reset: true });
     expect(readAgents(useWorkbench.getState().client)).toBe(after);
     setAgentFixtureState({ agents: [] });
-    await useWorkbench.getState().reloadAgent("codex");
+    await restart.result.current({ agentId: "codex", reset: false });
     expect(readAgents(useWorkbench.getState().client)).toBe(after);
     expect(calls.slice(-2)).toEqual([
       { type: "agent.restart", payload: { agentId: "codex", reset: true } },
@@ -239,15 +245,17 @@ describe("Agent-level user requests in the store", () => {
   });
 
   it("drops a request the daemon closed even if a late answer fails", async () => {
-    const { client, listeners } = fakeClient({
-      "agent.requestAnswer": () => { throw new Error("no such request"); },
-    });
+    const { client, listeners } = fakeClient({});
     await useWorkbench.getState().attach(client);
+    let rejectAnswer!: (error: Error) => void;
+    client.act = () => new Promise<never>((_, reject) => { rejectAnswer = reject; });
     listeners.requests?.([LOGIN], false);
     render(<AgentRequestDialog />);
-    const answering = useWorkbench.getState().answerAgentRequest("codex", "r_login", { type: "canceled" });
+    const cancel = screen.getByRole("button", { name: "取消请求" });
+    fireEvent.click(cancel);
+    expect(cancel).toBeDisabled();
     act(() => listeners.requests?.([], false));
-    expect(await answering).toBe(false);
+    await act(async () => rejectAnswer(new Error("no such request")));
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
@@ -264,11 +272,31 @@ describe("Agent-level user requests in the store", () => {
           })
         : undefined;
     await useWorkbench.getState().attach(client);
-    const reloading = useWorkbench.getState().reloadAgent("codex");
+    const restart = renderHook(() => useWorkbenchAction("agent.restart"));
+    const reloading = restart.result.current({ agentId: "codex", reset: false });
     listeners.agents?.(fresh);
     release(null);
     await reloading;
     expect(readAgents(useWorkbench.getState().client)).toBe(fresh);
+  });
+
+  it("keeps a late Agent action error on the machine that sent it", async () => {
+    const first = fakeClient({}).client;
+    const second = fakeClient({}).client;
+    second.identity = { ...second.identity!, machineId: "m_other" };
+    let refuse!: (error: Error) => void;
+    first.act = () => new Promise<never>((_resolve, reject) => { refuse = reject; });
+    await useWorkbench.getState().attach(first);
+    const action = renderHook(() => useWorkbenchAction("agent.action"));
+    const pending = action.result.current({ agentId: "codex", actionId: "login" });
+
+    await act(async () => useWorkbench.getState().attach(second));
+    refuse(new Error("first machine refused login"));
+    await pending;
+    expect(useWorkbench.getState().notice).toBeNull();
+
+    await act(async () => useWorkbench.getState().attach(first));
+    expect(useWorkbench.getState().notice).toBe("first machine refused login");
   });
 
   it("repairs through a built-in Agent session carrying the logs and directory", async () => {
@@ -287,6 +315,7 @@ describe("Agent-level user requests in the store", () => {
     };
     setAgentFixtureState({
       client,
+      connection: "ready",
       agents: [codex, genet] as unknown as AgentInfo[],
       activeWorkspaceId: "w1",
       newSession,
@@ -294,6 +323,7 @@ describe("Agent-level user requests in the store", () => {
     });
     expect(await useWorkbench.getState().repairAgent("codex")).toBe(true);
     expect(client.readScope).toHaveBeenCalledWith("agent-logs", { agentId: "codex" });
+    expect(client.readScope).not.toHaveBeenCalledWith("agents");
     expect(newSession).toHaveBeenCalledWith("w1", "genet", { addressScope: "workspace" });
     const prompt = agentRepairPrompt({ agentId: "codex", dir, logs: ["Traceback: boom"] });
     expect(send).toHaveBeenCalledWith(prompt);
@@ -309,6 +339,52 @@ describe("Agent-level user requests in the store", () => {
     }
     // Test before reload: a reload of a broken user/ copy is what falls back.
     expect(prompt.indexOf("agent test")).toBeLessThan(prompt.indexOf("agent reload"));
+  });
+
+  it("uses the confirmed Agent watch when the repair target was missing from the cached list", async () => {
+    const { client } = fakeClient({});
+    const genet = {
+      id: "genet", builtin: true, probe: { state: "ready" }, catalog: { models: [{ id: "m" }] },
+    } as AgentInfo;
+    const dir = "/data/agents/builtin/codex";
+    const codex = { id: "codex", dir } as AgentInfo;
+    const publish = fixtureAgentInventory(client, [genet]);
+    const originalWatch = client.watchScope.bind(client);
+    const refresh = vi.fn(async () => publish([genet, codex]));
+    client.watchScope = ((scope: string, options) => {
+      const watched = originalWatch(scope, options);
+      return scope === "agents" ? { ...watched, refresh } : watched;
+    }) as Client["watchScope"];
+    client.readScope = vi.fn(async () => ["repair log"]) as unknown as Client["readScope"];
+    const newSession = vi.fn();
+    const send = vi.fn(async () => true);
+    setAgentFixtureState({
+      client, connection: "ready", agents: [genet], activeWorkspaceId: "w1", newSession, send,
+    });
+    expect(await useWorkbench.getState().repairAgent("codex")).toBe(true);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(client.readScope).toHaveBeenCalledExactlyOnceWith("agent-logs", { agentId: "codex" });
+    expect(newSession).toHaveBeenCalledWith("w1", "genet", { addressScope: "workspace" });
+    expect(send).toHaveBeenCalledExactlyOnceWith(agentRepairPrompt({ agentId: "codex", dir, logs: ["repair log"] }));
+  });
+
+  it("drops late repair logs after the Workbench switches sources", async () => {
+    const { client } = fakeClient({});
+    const nextClient = fakeClient({}).client;
+    let release!: (logs: string[]) => void;
+    client.readScope = vi.fn(() => new Promise<string[]>(resolve => { release = resolve; })) as unknown as Client["readScope"];
+    const newSession = vi.fn();
+    const send = vi.fn(async () => true);
+    setAgentFixtureState({
+      client, connection: "ready", activeWorkspaceId: "w1", newSession, send,
+      agents: [{ id: "genet", builtin: true, probe: { state: "ready" }, catalog: { models: [{ id: "m" }] } }] as AgentInfo[],
+    });
+    const repairing = useWorkbench.getState().repairAgent("codex");
+    useWorkbench.setState({ client: nextClient });
+    release(["logs from the previous source"]);
+    expect(await repairing).toBe(false);
+    expect(newSession).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("keeps a log line that looks like a fence inside the diagnostic block", () => {

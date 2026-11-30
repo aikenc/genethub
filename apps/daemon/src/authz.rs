@@ -94,55 +94,53 @@ impl Principal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamMethod {
-    /// Independent terminal input and output.
-    Pty,
-    /// A session checkpoint and its subsequent events.
-    Live,
-    /// Source-owned state snapshots and object changes.
-    Sync,
-    /// Lean carrier method that returns the advertised WebProtocol.
-    ProtocolIdentity,
-    /// Streams the bytes of a workspace file.
-    AssetPreview,
-    /// Runs a command and streams what it writes.
-    ShellRun,
-    /// Streams one file's bytes from an offset, for a peer downloading it.
-    FileRead,
-    FileWrite,
-    BlobRead,
-    ForkRead,
-    ArtifactChunk,
-    /// Moves this same authenticated peer onto a direct carrier.
-    RtcNegotiate,
-    RtcConfig,
-    /// Provider-neutral speech-to-text duplex flow.
-    SpeechTranscribe,
-    ServicePreview,
-    GitDiff,
+macro_rules! register_stream_methods {
+    ($($(#[$attribute:meta])* $kind:ident => ($wire:expr, $report:expr),)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum StreamMethod { $($(#[$attribute])* $kind,)+ }
+
+        impl StreamMethod {
+            pub fn parse(method: &str) -> Option<Self> {
+                Self::registration(method).map(|(kind, _)| kind)
+            }
+
+            /// Resolve the wire method and the optional name used by support diagnostics.
+            pub(crate) fn registration(method: &str) -> Option<(Self, Option<&'static str>)> {
+                const STREAMS: &[(&str, StreamMethod, bool)] = &[
+                    $(($wire, StreamMethod::$kind, $report),)+
+                ];
+                STREAMS.iter().find_map(|&(wire, kind, report)| {
+                    (wire == method).then_some((kind, report.then_some(wire)))
+                })
+            }
+        }
+    };
 }
 
-impl StreamMethod {
-    pub fn parse(method: &str) -> Option<StreamMethod> {
-        match method {
-            genehub_proto::PTY_METHOD => Some(StreamMethod::Pty),
-            genehub_proto::LIVE_METHOD => Some(StreamMethod::Live),
-            genehub_proto::SYNC_METHOD => Some(StreamMethod::Sync),
-            genehub_proto::PROTOCOL_IDENTITY_METHOD => Some(StreamMethod::ProtocolIdentity),
-            "asset.preview" => Some(StreamMethod::AssetPreview),
-            "service.preview" => Some(StreamMethod::ServicePreview),
-            "shell.run" => Some(StreamMethod::ShellRun),
-            "file.read" => Some(StreamMethod::FileRead),
-            "file.write" => Some(StreamMethod::FileWrite),
-            "blob.read" => Some(StreamMethod::BlobRead),
-            "session.forkExport" => Some(StreamMethod::ForkRead),
-            "session.artifact.chunk" => Some(StreamMethod::ArtifactChunk),
-            "git.diff" => Some(StreamMethod::GitDiff),
-            "rtc.negotiate" => Some(StreamMethod::RtcNegotiate),
-            "rtc.config" => Some(StreamMethod::RtcConfig),
-            genehub_proto::SPEECH_TRANSCRIBE_METHOD => Some(StreamMethod::SpeechTranscribe),
-            _ => None,
-        }
-    }
+register_stream_methods! {
+    /// Independent terminal input and output.
+    Pty => (genehub_proto::PTY_METHOD, false),
+    /// A session's live updates.
+    Live => (genehub_proto::LIVE_METHOD, false),
+    /// Source-owned state snapshots and object changes.
+    Sync => (genehub_proto::SYNC_METHOD, false),
+    /// Lean carrier method that returns the advertised WebProtocol.
+    ProtocolIdentity => (genehub_proto::PROTOCOL_IDENTITY_METHOD, false),
+    /// Streams the bytes of a workspace file.
+    AssetPreview => ("asset.preview", true),
+    ServicePreview => ("service.preview", true),
+    /// Runs a command and streams what it writes.
+    ShellRun => ("shell.run", true),
+    /// Streams one file's bytes from an offset, for a peer downloading it.
+    FileRead => ("file.read", true),
+    FileWrite => ("file.write", true),
+    BlobRead => ("blob.read", false),
+    ForkRead => ("session.forkExport", false),
+    ArtifactChunk => ("session.artifact.chunk", false),
+    GitDiff => ("git.diff", true),
+    /// Moves this same authenticated peer onto a direct carrier.
+    RtcNegotiate => ("rtc.negotiate", true),
+    RtcConfig => ("rtc.config", false),
+    /// Provider-neutral speech-to-text duplex flow.
+    SpeechTranscribe => (genehub_proto::SPEECH_TRANSCRIBE_METHOD, false),
 }

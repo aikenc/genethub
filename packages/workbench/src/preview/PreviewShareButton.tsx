@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Share2, ExternalLink } from "lucide-react";
 import type { Client, ProtocolDial } from "../protocol/client";
+import { usePendingAction } from "../protocol/scopes";
 import type { PreviewShareLink } from "@genehub/proto";
 import { previewFeedback } from "./fileFeedback";
 import { assetPreviewUrl, independentPreviewUrl, isAbsoluteFilePath, type AssetPreviewLocation } from "./url";
@@ -81,7 +82,7 @@ export function PreviewShareButton({ client, source, defaultTtl = 3600, label = 
         : new URL(assetPreviewUrl(source.deviceHandle, source.workspaceHandle, source.path, undefined, undefined, source), window.location.href);
     if (independent && allowReview) existingUrl.searchParams.set("review", "1");
     const [ttl, setTtl] = useState(defaultTtl);
-    const [busy, setBusy] = useState(false);
+    const { busy, run } = usePendingAction();
     const [value, setValue] = useState<{
         url: string;
         link: PreviewShareLink;
@@ -90,15 +91,12 @@ export function PreviewShareButton({ client, source, defaultTtl = 3600, label = 
     const [copied, setCopied] = useState(false);
     const shareUrl = value ? new URL(value.url) : null;
     if (allowReview && review) shareUrl?.searchParams.set("review", "1");
-    const generate = async (seconds: number) => { setBusy(true); setProblem(""); setCopied(false); try {
-        setValue(await mintPreviewShare(client, source, seconds, resources, independent, !!canSelectViewing && viewOnly));
-    }
-    catch (e) {
-        setProblem(String(e));
-    }
-    finally {
-        setBusy(false);
-    } };
+    const generate = (seconds: number) => {
+        setProblem(""); setCopied(false);
+        return run(async () => {
+            setValue(await mintPreviewShare(client, source, seconds, resources, independent, !!canSelectViewing && viewOnly));
+        }).catch(error => setProblem(String(error)));
+    };
     return <>{trigger ? <button type="button" aria-label={label} title={label} className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted hover:bg-raised hover:text-fg" onClick={() => setOpen(true)}>{quick ? <ExternalLink size={14} /> : <Share2 size={14} />}</button> : null}
     {open ? <div role="dialog" aria-modal="true" aria-label="分享预览链接" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setOpen(false); } }} className="fixed inset-0 z-[95] flex items-center justify-center bg-black/60 p-3"><section className="w-full max-w-lg rounded-xl border border-line bg-surface p-4 text-sm text-fg">
       <header className="mb-3 flex items-center justify-between"><h2>{independent ? "创建限时分享" : quick ? "在浏览器打开预览" : "分享预览"}</h2><button aria-label="关闭分享" onClick={() => setOpen(false)}>关闭</button></header>

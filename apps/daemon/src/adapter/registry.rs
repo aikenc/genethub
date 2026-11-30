@@ -11,13 +11,16 @@
 //! Nothing here knows the name of any third-party Agent.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use genehub_proto::{AgentInfo, AgentRequestOutcome, AgentUserRequest, ProbeState};
-use tokio::sync::RwLock;
+use genehub_proto::{
+    AgentInfo, AgentRequestOutcome, AgentRequestSummary, AgentTestResult, AgentUserRequest,
+    ProbeState,
+};
 
 use super::genet::GenetAdapter;
 use super::script::host::{AgentHost, HostEnv};
@@ -25,57 +28,39 @@ use super::script::layout::{self, Layout};
 use super::script::runtime::Runtime;
 use super::script::{ScriptAdapter, SCRIPT_SETTLE_BUDGET};
 use super::{ImportCandidate, ImportedHistory, ProviderMap, SharedAdapter};
-use crate::dataplane::sync::Projection;
+use crate::dataplane::object_versions::ObjectView;
+use crate::dataplane::sync::{Projection, ReconcileSnapshot};
 
 /// How long one native adapter may take to answer `probe` + `catalog`.
 const NATIVE_DEADLINE: Duration = Duration::from_secs(10);
-
-/// What a catalogue depends on, in one string.
-///
-/// A catalogue is not a fact about an Agent alone: it is what that Agent can
-/// reach, which is the configured providers. The start-up warm-up probes before
-/// any provider exists, and a provider configured afterwards — by a CLI, or by
-/// another window — changes the answer. Without this comparison a plain
-/// `agent.list` would keep handing out the empty catalogue that warm-up cached.
-fn catalog_question(providers: &ProviderMap) -> String {
-    providers
-        .iter()
-        .map(|(id, config)| {
-            format!(
-                "{id}|{}|{}|{}|{}",
-                config.base_url.as_deref().unwrap_or_default(),
-                config.dialect.as_deref().unwrap_or_default(),
-                config.api_key.as_deref().unwrap_or_default(),
-                config.models.join(","),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+const NATIVE_VIEW: &str = "agents.native";
 
 struct Script {
     host: Arc<AgentHost>,
     adapter: SharedAdapter,
 }
 
-#[derive(Default)]
 pub(crate) struct RegistryProjection {
     pub(crate) view: Projection,
-    order: std::sync::atomic::AtomicU64,
+    pub(crate) native: Projection,
+    pub(crate) requests: ObjectView<(String, String), u64, AgentUserRequest>,
 }
 
-impl RegistryProjection {
-    pub(crate) fn next_order(&self) -> u64 {
-        self.order
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+impl Default for RegistryProjection {
+    fn default() -> Self {
+        let view = Projection::default();
+        let native = Projection::with_dependent(&view);
+        native.seed_snapshot(NATIVE_VIEW, Vec::<AgentInfo>::new(), None::<ProviderMap>);
+        Self {
+            requests: view.object_rows("agent.requests"),
+            view,
+            native,
+        }
     }
 }
 
 pub struct Registry {
     native: Vec<SharedAdapter>,
-    native_cache: RwLock<BTreeMap<String, AgentInfo>>,
-    /// What the cached catalogues were probed with; see `catalog_question`.
-    catalog_question: RwLock<Option<String>>,
     scripts: std::sync::RwLock<BTreeMap<String, Script>>,
     layout: Option<Layout>,
     runtime: Option<Arc<Runtime>>,
@@ -95,8 +80,6 @@ impl Registry {
         let runtime = Arc::new(Runtime::new(layout.runtime_dir()));
         let registry = Registry {
             native: vec![Arc::new(GenetAdapter::discover())],
-            native_cache: RwLock::new(BTreeMap::new()),
-            catalog_question: RwLock::new(None),
             scripts: std::sync::RwLock::new(BTreeMap::new()),
             layout: Some(layout.clone()),
             runtime: Some(runtime),
@@ -125,8 +108,6 @@ impl Registry {
     pub(crate) fn of(adapters: Vec<SharedAdapter>) -> Self {
         Registry {
             native: adapters,
-            native_cache: RwLock::new(BTreeMap::new()),
-            catalog_question: RwLock::new(None),
             scripts: std::sync::RwLock::new(BTreeMap::new()),
             layout: None,
             runtime: None,
@@ -148,23 +129,31 @@ impl Registry {
 
     fn add_script(&self, id: &str) -> Option<Arc<AgentHost>> {
         let (layout, runtime) = (self.layout.clone()?, self.runtime.clone()?);
-        let host = AgentHost::new(
-            id.to_string(),
-            layout,
-            runtime,
-            self.env.clone(),
-            self.projection.clone(),
-        );
-        let adapter: SharedAdapter = Arc::new(ScriptAdapter::new(host.clone()));
-        // Two reloads of a new id at once must not leave a second host (and
-        // its process) running unregistered.
         let mut scripts = self.scripts.write().expect("never poisoned");
-        let entry = scripts.entry(id.to_string()).or_insert(Script {
-            host: host.clone(),
-            adapter,
-        });
-        self.projection.view.invalidate();
-        Some(entry.host.clone())
+        if let Some(existing) = scripts.get(id) {
+            return Some(existing.host.clone());
+        }
+        self.projection
+            .view
+            .confirm_change(|| {
+                let host = AgentHost::new(
+                    id.to_owned(),
+                    layout,
+                    runtime,
+                    self.env.clone(),
+                    self.projection.clone(),
+                );
+                let adapter: SharedAdapter = Arc::new(ScriptAdapter::new(host.clone()));
+                scripts.insert(
+                    id.to_owned(),
+                    Script {
+                        host: host.clone(),
+                        adapter,
+                    },
+                );
+                Ok::<_, std::convert::Infallible>((host, true))
+            })
+            .ok()
     }
 
     /// Starts every script Agent's process in the background the first time
@@ -235,99 +224,111 @@ impl Registry {
     /// time, bounded by its own deadline, and on a script only until it has
     /// said something at all — an Agent that has not sent its first `state`
     /// frame yet would otherwise be listed as unavailable.
-    pub async fn list(&self, providers: &ProviderMap) -> Vec<AgentInfo> {
+    pub async fn list<F: Future<Output = ProviderMap>>(
+        &self,
+        providers: impl Fn() -> F,
+    ) -> (ProviderMap, Vec<AgentInfo>) {
         self.warm();
         futures_util::future::join_all(self.hosts().into_iter().map(|host| async move {
             host.ensure_settled(SCRIPT_SETTLE_BUDGET).await;
         }))
         .await;
-        let asked = catalog_question(providers);
-        let stale = {
-            let cache = self.native_cache.read().await;
-            let missing = self
-                .native
+        let (providers, native) = self
+            .native_catalog(providers, ReconcileSnapshot::Cached)
+            .await;
+        let mut infos = native.as_ref().clone();
+        let mut pending = self.projection.requests.read(|rows| {
+            let mut by_agent = BTreeMap::new();
+            for request in rows.ordered() {
+                by_agent
+                    .entry(request.agent_id.clone())
+                    .or_insert_with(Vec::new)
+                    .push(AgentRequestSummary {
+                        id: request.id.clone(),
+                        title: request.title.clone(),
+                    });
+            }
+            by_agent
+        });
+        infos.extend(
+            self.hosts()
                 .iter()
-                .any(|adapter| !cache.contains_key(adapter.id()));
-            let changed = self.catalog_question.read().await.as_deref() != Some(asked.as_str());
-            missing || changed
-        };
-        if stale {
-            self.probe_native(providers).await;
-        }
-        self.snapshot().await
+                .map(|host| host.info(pending.remove(&host.id).unwrap_or_default())),
+        );
+        (providers, infos)
     }
 
     /// Asks every Agent to look again. Script answers arrive in the agents view.
-    pub async fn refresh(&self, providers: &ProviderMap) {
+    pub async fn refresh<F: Future<Output = ProviderMap>>(&self, providers: impl Fn() -> F) {
         self.warmed.store(true, std::sync::atomic::Ordering::SeqCst);
         for host in self.hosts() {
             host.refresh();
         }
-        self.probe_native(providers).await;
-    }
-
-    async fn probe_native(&self, providers: &ProviderMap) {
-        let answers =
-            futures_util::future::join_all(self.native.iter().map(|adapter| async move {
-                let asked = tokio::time::timeout(NATIVE_DEADLINE, async {
-                    adapter.invalidate_catalog().await;
-                    let probe = adapter.probe().await;
-                    let catalog = if matches!(probe, ProbeState::Ready) {
-                        adapter.catalog(providers).await
-                    } else {
-                        Default::default()
-                    };
-                    (probe, catalog)
-                })
-                .await;
-                (adapter.clone(), asked)
-            }))
+        self.native_catalog(providers, ReconcileSnapshot::Refresh)
             .await;
-        let mut cache = self.native_cache.write().await;
-        for (adapter, asked) in answers {
-            let Ok((probe, catalog)) = asked else {
-                // Keep the last answer rather than blank the picker.
-                if !cache.contains_key(adapter.id()) {
-                    cache.insert(
-                        adapter.id().to_string(),
-                        native_info(
-                            &adapter,
-                            ProbeState::Unavailable {
-                                reason: "探测超时".into(),
-                            },
-                            Default::default(),
-                        ),
-                    );
+    }
+
+    async fn native_catalog<F: Future<Output = ProviderMap>>(
+        &self,
+        load_providers: impl Fn() -> F,
+        mode: ReconcileSnapshot,
+    ) -> (ProviderMap, Arc<Vec<AgentInfo>>) {
+        loop {
+            // A provider commit invalidates the native view before a probe
+            // using the previous provider map can publish.
+            let revision = self.projection.native.revision();
+            let providers = load_providers().await;
+            let read = |prior: Option<Arc<Vec<AgentInfo>>>| {
+                let providers = &providers;
+                async move {
+                    let agents =
+                        futures_util::future::join_all(self.native.iter().map(|adapter| {
+                            let prior = prior.as_ref();
+                            async move {
+                                let asked = tokio::time::timeout(NATIVE_DEADLINE, async {
+                                    adapter.invalidate_catalog().await;
+                                    let probe = adapter.probe().await;
+                                    let catalog = if matches!(probe, ProbeState::Ready) {
+                                        adapter.catalog(providers).await
+                                    } else {
+                                        Default::default()
+                                    };
+                                    (probe, catalog)
+                                })
+                                .await;
+                                let (probe, catalog) = match asked {
+                                    Ok(ready) => ready,
+                                    Err(_) => {
+                                        if let Some(agent) = prior.and_then(|agents| {
+                                            agents.iter().find(|agent| agent.id == adapter.id())
+                                        }) {
+                                            return agent.clone();
+                                        }
+                                        (
+                                            ProbeState::Unavailable {
+                                                reason: "探测超时".into(),
+                                            },
+                                            Default::default(),
+                                        )
+                                    }
+                                };
+                                native_info(adapter, probe, catalog)
+                            }
+                        }))
+                        .await;
+                    Ok::<_, std::convert::Infallible>(agents)
                 }
-                continue;
             };
-            cache.insert(
-                adapter.id().to_string(),
-                native_info(&adapter, probe, catalog),
-            );
+            let confirmed = self
+                .projection
+                .native
+                .reconcile_snapshot(NATIVE_VIEW, mode, Some(&providers), Some(revision), read)
+                .await
+                .expect("native probes publish a row even on timeout");
+            if let Some(agents) = confirmed {
+                return (providers, agents);
+            }
         }
-        *self.catalog_question.write().await = Some(catalog_question(providers));
-    }
-
-    async fn snapshot(&self) -> Vec<AgentInfo> {
-        let mut infos: Vec<AgentInfo> = {
-            let cache = self.native_cache.read().await;
-            self.native
-                .iter()
-                .filter_map(|adapter| cache.get(adapter.id()).cloned())
-                .collect()
-        };
-        infos.extend(self.hosts().iter().map(|host| host.info()));
-        infos
-    }
-
-    /// Agents the user can actually pick right now.
-    pub async fn available(&self, providers: &ProviderMap) -> Vec<AgentInfo> {
-        self.list(providers)
-            .await
-            .into_iter()
-            .filter(|agent| matches!(agent.probe, ProbeState::Ready))
-            .collect()
     }
 
     // -- script Agent control ---------------------------------------------------
@@ -337,8 +338,8 @@ impl Registry {
             .ok_or_else(|| anyhow!("{id} 不是脚本 Agent，或者它的目录不存在"))
     }
 
-    pub async fn run_action(&self, id: &str, action: &str) -> Result<String> {
-        self.script_host(id)?.run_action(action).await
+    pub async fn run_action(&self, id: &str, action: &str) -> Result<()> {
+        self.script_host(id)?.run_action(action).await.map(drop)
     }
 
     pub async fn answer(
@@ -377,8 +378,9 @@ impl Registry {
         self.script_host(id)?.reset().await
     }
 
-    pub async fn test(&self, id: &str, live: bool) -> Result<(bool, String)> {
-        self.script_host(id)?.test(live).await
+    pub async fn test(&self, id: &str, live: bool) -> Result<AgentTestResult> {
+        let (passed, output) = self.script_host(id)?.test(live).await?;
+        Ok(AgentTestResult { passed, output })
     }
 
     pub fn logs(&self, id: &str, lines: usize) -> Result<Vec<String>> {
@@ -386,13 +388,7 @@ impl Registry {
     }
 
     pub fn requests(&self) -> Vec<AgentUserRequest> {
-        let mut requests: Vec<_> = self
-            .hosts()
-            .iter()
-            .flat_map(|host| host.requests())
-            .collect();
-        requests.sort_unstable_by_key(|(order, _)| *order);
-        requests.into_iter().map(|(_, request)| request).collect()
+        self.projection.requests.ordered().collect()
     }
 
     /// Stops every script process, e.g. before the daemon reloads.
@@ -467,6 +463,7 @@ mod tests {
         struct Cached {
             latest: tokio::sync::RwLock<String>,
             remembered: tokio::sync::RwLock<Option<genehub_proto::Catalog>>,
+            probes: std::sync::atomic::AtomicUsize,
         }
 
         #[async_trait::async_trait]
@@ -484,9 +481,12 @@ mod tests {
                 ProbeState::Ready
             }
             async fn invalidate_catalog(&self) {
+                self.probes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 *self.remembered.write().await = None;
+                tokio::task::yield_now().await;
             }
-            async fn catalog(&self, _providers: &ProviderMap) -> genehub_proto::Catalog {
+            async fn catalog(&self, providers: &ProviderMap) -> genehub_proto::Catalog {
                 if let Some(cached) = self.remembered.read().await.clone() {
                     return cached;
                 }
@@ -498,7 +498,10 @@ mod tests {
                         context_window: None,
                         reasoning: false,
                         efforts: Vec::new(),
-                        input_modalities: None,
+                        input_modalities: providers
+                            .values()
+                            .next()
+                            .and_then(|provider| provider.model_defaults.inputs.clone()),
                         supports_fast: false,
                     }],
                     ..Default::default()
@@ -517,20 +520,76 @@ mod tests {
         let adapter = Arc::new(Cached {
             latest: tokio::sync::RwLock::new("old".into()),
             remembered: tokio::sync::RwLock::new(None),
+            probes: Default::default(),
         });
         let registry = Registry::of(vec![adapter.clone()]);
-        let providers = ProviderMap::new();
-        let first = registry.list(&providers).await;
-        assert_eq!(first[0].catalog.models[0].id, "old");
+        let mut providers = ProviderMap::from([("fixture".to_owned(), Default::default())]);
+        let (first, shared) = tokio::join!(
+            registry.list(|| std::future::ready(providers.clone())),
+            registry.list(|| std::future::ready(providers.clone()))
+        );
+        assert_eq!(first.1[0].catalog.models[0].id, "old");
+        assert_eq!(first, shared);
+        assert_eq!(adapter.probes.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         *adapter.latest.write().await = "new".into();
-        let listed = registry.list(&providers).await;
+        let listed = registry
+            .list(|| std::future::ready(providers.clone()))
+            .await;
         assert_eq!(
-            listed[0].catalog.models[0].id, "old",
+            listed.1[0].catalog.models[0].id, "old",
             "list keeps the cache"
         );
-        registry.refresh(&providers).await;
-        let refreshed = registry.list(&providers).await;
-        assert_eq!(refreshed[0].catalog.models[0].id, "new");
+        let mut changes = registry.projection.view.subscribe();
+        let ((), while_refreshing) = tokio::join!(
+            registry.refresh(|| std::future::ready(providers.clone())),
+            registry.list(|| std::future::ready(providers.clone()))
+        );
+        assert_eq!(while_refreshing.1[0].catalog.models[0].id, "old");
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+        let refreshed = registry
+            .list(|| std::future::ready(providers.clone()))
+            .await;
+        assert_eq!(refreshed.1[0].catalog.models[0].id, "new");
+        registry
+            .refresh(|| std::future::ready(providers.clone()))
+            .await;
+        assert!(!changes.has_changed().unwrap());
+
+        providers.get_mut("fixture").unwrap().model_defaults.inputs = Some(vec!["image".into()]);
+        let refreshed = registry
+            .list(|| std::future::ready(providers.clone()))
+            .await;
+        assert_eq!(
+            refreshed.1[0].catalog.models[0].input_modalities,
+            Some(vec!["image".into()])
+        );
+        assert!(changes.has_changed().unwrap());
+
+        let mut previous = providers.clone();
+        previous.get_mut("fixture").unwrap().model_defaults.inputs = Some(vec!["text".into()]);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let probes = adapter.probes.load(std::sync::atomic::Ordering::Relaxed);
+        let (accepted, agents) = registry
+            .list(|| {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    registry.projection.native.invalidate();
+                    std::future::ready(previous.clone())
+                } else {
+                    std::future::ready(providers.clone())
+                }
+            })
+            .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(
+            adapter.probes.load(std::sync::atomic::Ordering::Relaxed),
+            probes + 1
+        );
+        assert_eq!(accepted, providers);
+        assert_eq!(
+            agents[0].catalog.models[0].input_modalities,
+            Some(vec!["image".into()])
+        );
     }
 }

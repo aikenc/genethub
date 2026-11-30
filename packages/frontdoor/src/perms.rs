@@ -118,9 +118,11 @@ pub fn replace_private(_source: &Path, _destination: &Path) -> Result<()> {
 #[cfg(unix)]
 pub fn restrict_to_owner(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let mut perms = fs::metadata(path)?.permissions();
-    perms.set_mode(0o600);
-    fs::set_permissions(path, perms)?;
+    #[cfg(target_os = "linux")]
+    if fs::metadata(path)?.permissions().mode() & 0o7777 == 0o600 {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 

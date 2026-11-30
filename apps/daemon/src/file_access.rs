@@ -77,13 +77,18 @@ fn relative_to(path: &Path, root: &Path) -> Option<PathBuf> {
     let root = absolute(&display(root)).ok()?;
     let mut remainder = path.components().peekable();
     let windows = crate::guest_paths::windows_host();
-    if !root.components().all(|expected| remainder.next().is_some_and(|actual| {
-        if windows {
-            expected.as_os_str().to_string_lossy().eq_ignore_ascii_case(&actual.as_os_str().to_string_lossy())
-        } else {
-            expected == actual
-        }
-    })) {
+    if !root.components().all(|expected| {
+        remainder.next().is_some_and(|actual| {
+            if windows {
+                expected
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&actual.as_os_str().to_string_lossy())
+            } else {
+                expected == actual
+            }
+        })
+    }) {
         return None;
     }
     remainder.peek()?;
@@ -99,19 +104,30 @@ pub fn info(config: &Config) -> FileAccessInfo {
     let mut roots = BTreeMap::<String, Usage>::new();
     for workspace in config.registered_workspaces() {
         for folder in &workspace.folders {
-            roots.entry(display(&folder.root)).or_default().workspaces.insert(workspace.id.clone());
+            roots
+                .entry(display(&folder.root))
+                .or_default()
+                .workspaces
+                .insert(workspace.id.clone());
         }
     }
-    let additional_directories: Vec<_> = config.file_access.additional_directories.iter()
-        .map(|path| display(path)).collect();
+    let additional_directories: Vec<_> = config
+        .file_access
+        .additional_directories
+        .iter()
+        .map(|path| display(path))
+        .collect();
     for path in &additional_directories {
         roots.entry(path.clone()).or_default().additional = true;
     }
-    let directories: Vec<_> = roots.into_iter().map(|(absolute_path, usage)| FileAccessDirectory {
-        absolute_path,
-        workspace_ids: usage.workspaces.into_iter().collect(),
-        additional: usage.additional,
-    }).collect();
+    let directories: Vec<_> = roots
+        .into_iter()
+        .map(|(absolute_path, usage)| FileAccessDirectory {
+            absolute_path,
+            workspace_ids: usage.workspaces.into_iter().collect(),
+            additional: usage.additional,
+        })
+        .collect();
     let digest = Sha256::digest(
         serde_json::to_vec(&(config.file_access.revision, &directories))
             .expect("serializable directory catalogue"),
@@ -155,7 +171,13 @@ pub async fn configure(
         .checked_add(1)
         .ok_or_else(|| anyhow!("file access revision exhausted"))?;
     let receipt = info(&next);
-    config.commit(&state.paths.config_file(), next, &state.workspaces.projection, || {})?;
+    config.commit(
+        &state.paths.config_file(),
+        next,
+        &[&state.workspaces.projection],
+        None,
+        || {},
+    )?;
     Ok(receipt)
 }
 
@@ -170,18 +192,33 @@ pub async fn resolve(
     resolve_registered(&*state.config.read().await, path, scope)
 }
 
-fn resolve_registered(config: &Config, path: PathBuf, scope: Option<&str>) -> Result<ResolvedWorkspacePath> {
-    let registered = config.registered_workspaces()
+fn resolve_registered(
+    config: &Config,
+    path: PathBuf,
+    scope: Option<&str>,
+) -> Result<ResolvedWorkspacePath> {
+    let registered = config
+        .registered_workspaces()
         .filter(|workspace| scope.is_none_or(|id| workspace.id == id))
-        .flat_map(|workspace| workspace.folders.iter().map(|folder| (&folder.root, Some(&folder.root_handle))));
-    let additional = config.file_access.additional_directories.iter()
+        .flat_map(|workspace| {
+            workspace
+                .folders
+                .iter()
+                .map(|folder| (&folder.root, Some(&folder.root_handle)))
+        });
+    let additional = config
+        .file_access
+        .additional_directories
+        .iter()
         .filter(|_| scope.is_none())
         .map(|root| (root, None));
     let private_history = Path::new(".genethub").join("sessions");
-    let (root, handle, relative) = registered.chain(additional)
+    let (root, handle, relative) = registered
+        .chain(additional)
         .filter_map(|(root, handle)| {
             let relative = relative_to(&path, root)?;
-            (handle.is_none() || !relative.starts_with(&private_history)).then_some((root, handle, relative))
+            (handle.is_none() || !relative.starts_with(&private_history))
+                .then_some((root, handle, relative))
         })
         // The nearest root wins, with the first registration preserved on ties.
         .min_by_key(|(root, _, _)| std::cmp::Reverse(root.components().count()))
@@ -314,11 +351,19 @@ mod tests {
                 { "name": "root", "root": root, "rootHandle": "outer" },
                 { "name": "nested", "root": nested, "rootHandle": "inner" },
             ],
-        })).unwrap();
-        let mut config = Config { workspaces: vec![workspace], ..Default::default() };
+        }))
+        .unwrap();
+        let mut config = Config {
+            workspaces: vec![workspace],
+            ..Default::default()
+        };
         config.file_access.additional_directories = vec![nested.clone()];
         let observed = info(&config);
-        let nested_policy = observed.directories.iter().find(|directory| directory.absolute_path == display(&nested)).unwrap();
+        let nested_policy = observed
+            .directories
+            .iter()
+            .find(|directory| directory.absolute_path == display(&nested))
+            .unwrap();
         assert_eq!(nested_policy.workspace_ids, ["w"]);
         assert!(nested_policy.additional);
         assert_eq!(observed.additional_directories, [display(&nested)]);
@@ -326,9 +371,16 @@ mod tests {
         assert_eq!(selected.root_handle, "inner");
         assert_eq!(selected.relative, Path::new("visible.txt"));
         assert!(resolve_registered(&config, root.to_path_buf(), Some("w")).is_err());
-        assert!(resolve_registered(&config, root.join(".genethub/sessions/s/meta.json"), None).is_err());
+        assert!(
+            resolve_registered(&config, root.join(".genethub/sessions/s/meta.json"), None).is_err()
+        );
         config.workspaces[0].removed = true;
         assert!(resolve_registered(&config, nested.join("visible.txt"), Some("w")).is_err());
-        assert!(resolve_registered(&config, nested.join("visible.txt"), None).unwrap().root_handle.is_empty());
+        assert!(
+            resolve_registered(&config, nested.join("visible.txt"), None)
+                .unwrap()
+                .root_handle
+                .is_empty()
+        );
     }
 }

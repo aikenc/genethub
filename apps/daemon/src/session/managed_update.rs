@@ -15,7 +15,7 @@ impl SessionManager {
         let meta = live.meta.lock().await;
         anyhow::ensure!(
             !meta.inbox.paused
-                && *live.status.lock().await != SessionStatus::Closed
+                && live.status().await != SessionStatus::Closed
                 && !live.closing.load(Ordering::SeqCst),
             "original Session was explicitly paused or closed"
         );
@@ -124,7 +124,7 @@ impl SessionManager {
             let request:Request=records::read(&dir.join("request.json"))?;
             let progress:Progress=records::read(&dir.join("progress.json"))?;
             let closing=live.closing.load(Ordering::SeqCst);
-            if meta.inbox.paused || (!closing && *live.status.lock().await==SessionStatus::Closed) {
+            if meta.inbox.paused || (!closing && live.status().await==SessionStatus::Closed) {
                 c.state="skipped".into();records::write_continuation(&state.paths.root,&c)?;return Ok(false);
             }
             // An old guest draining for reload is not a Human pause/close.
@@ -136,7 +136,7 @@ impl SessionManager {
                 if records::now_ms().saturating_sub(heartbeat)<120_000 {return Ok(true);}
                 anyhow::bail!("update worker stopped reporting progress; inspect the original request before any retry");
             }
-            let current=crate::cli_front::update_runtime();
+            let current=crate::cli_front::update_runtime(state);
             if current.instance_id==request.from.instance_id {
                 // Preparation failed or there was no newer version. The
                 // original execution still owns its input; do not send twice.
@@ -185,7 +185,10 @@ impl SessionManager {
         let receipt = records::receipt(&state.paths.root, &c.request_id).unwrap_or_else(
             |e| serde_json::json!({"requestId":c.request_id,"error":e.to_string()}),
         );
-        format!("Machine update result (daemon metadata, not Human input):\n{receipt}\nInspect this receipt before continuing the original goal. Never repeat a completed installation; reuse requestId {} when querying its outcome.\n\n{text}",c.request_id)
+        format!(
+            "Machine update result (daemon metadata, not Human input):\n{receipt}\nInspect this receipt before continuing the original goal. Never repeat a completed installation; reuse requestId {} when querying its outcome.\n\n{text}",
+            c.request_id
+        )
     }
     pub(super) fn update_delivery_result(
         &self,

@@ -5,6 +5,72 @@
 //! Writing the protocol twice is how frontend and backend drift apart around
 //! the third field rename; generating one from the other makes that impossible.
 
+// Shared wire types use the same base derives and TypeScript export.
+// A wire_optional field is omitted when absent and optional in TypeScript.
+macro_rules! wire_types {
+    ($($(#[$attribute:meta])* pub $kind:ident $name:ident $fields:tt)*) => {
+        $(wire_types!(@$kind [$(#[$attribute])*] $name $fields);)*
+    };
+    (@struct [$($attribute:tt)*] $name:ident $fields:tt) => {
+        wire_types!(@fields [
+            $($attribute)*
+            #[serde(rename_all = "camelCase")]
+            pub struct $name
+        ] [] $fields);
+    };
+    (@enum [$($attribute:tt)*] $name:ident $variants:tt) => {
+        wire_types!(@wire $($attribute)* pub enum $name $variants);
+    };
+    (@wire $($item:tt)*) => {
+        #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+        #[ts(export, export_to = "index.ts")]
+        $($item)*
+    };
+    (@fields $header:tt [$($out:tt)*] {
+        #[wire_optional] $(#[$attr:meta])* pub $name:ident: Option<$ty:ty>, $($rest:tt)*
+    }) => {
+        wire_types!(@fields $header [
+            $($out)*
+            $(#[$attr])*
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            pub $name: Option<$ty>,
+        ] { $($rest)* });
+    };
+    // ts-rs needs to see the Option constructor for explicit ts(optional) fields.
+    (@fields $header:tt [$($out:tt)*] {
+        $(#[$attr:meta])* $vis:vis $name:ident: Option<$ty:ty>, $($rest:tt)*
+    }) => {
+        wire_types!(@fields $header [$($out)* $(#[$attr])* $vis $name: Option<$ty>,] { $($rest)* });
+    };
+    (@fields $header:tt [$($out:tt)*] {
+        $(#[$attr:meta])* $vis:vis $name:ident: $ty:ty, $($rest:tt)*
+    }) => {
+        wire_types!(@fields $header [$($out)* $(#[$attr])* $vis $name: $ty,] { $($rest)* });
+    };
+    (@fields [$($header:tt)*] [$($out:tt)*] {}) => {
+        wire_types!(@wire $($header)* { $($out)* });
+    };
+}
+
+macro_rules! frame_kinds {
+    ($(#[$doc:meta])* $name:ident { $($kind:ident = $code:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum $name { $($kind = $code),+ }
+
+        impl $name {
+            pub fn from_byte(value: u8) -> Option<Self> {
+                match value { $($code => Some(Self::$kind),)+ _ => None }
+            }
+
+            #[cfg(test)]
+            pub(crate) const OPCODES: &[(&str, u8)] = &[$((stringify!($kind), $code)),+];
+        }
+    };
+}
+
 pub mod access;
 pub use access::*;
 pub mod call;
@@ -139,22 +205,36 @@ mod tests {
 
     #[test]
     fn every_request_variant_parses_from_its_wire_name() {
-        let artifact = Call::from_arguments("session.artifact.begin", json!({
-            "sessionId": "s",
-            "files": [{"name": "events.jsonl", "mime": "application/x-ndjson", "bytes": 0}],
-            "metadata": {"schema": "genehub.preview-runtime.v2"}
-        })).unwrap();
-        assert!(matches!(artifact.decode().unwrap(),
-            registry::NativeAction::SessionArtifactBegin(_)));
+        let artifact = Call::from_arguments(
+            "session.artifact.begin",
+            json!({
+                "sessionId": "s",
+                "files": [{"name": "events.jsonl", "mime": "application/x-ndjson", "bytes": 0}],
+                "metadata": {"schema": "genehub.preview-runtime.v2"}
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            artifact.decode().unwrap(),
+            registry::NativeAction::SessionArtifactBegin(_)
+        ));
         for destination in [json!({}), json!({"workspaceId": "w", "tags": ["Max"]})] {
-            let call = Call::from_arguments("session.fork", json!({
-                "source": {"kind": "local", "data": {"sessionId": "s", "turnId": "t"}},
-                "destination": destination,
-            })).unwrap();
-            assert!(matches!(call.decode().unwrap(),
-                registry::NativeAction::SessionFork(_)));
+            let call = Call::from_arguments(
+                "session.fork",
+                json!({
+                    "source": {"kind": "local", "data": {"sessionId": "s", "turnId": "t"}},
+                    "destination": destination,
+                }),
+            )
+            .unwrap();
+            assert!(matches!(
+                call.decode().unwrap(),
+                registry::NativeAction::SessionFork(_)
+            ));
         }
-        assert!(serde_json::from_value::<ForkRead>(json!({"sessionId": "s", "turnId": "t"})).is_ok());
+        assert!(
+            serde_json::from_value::<ForkRead>(json!({"sessionId": "s", "turnId": "t"})).is_ok()
+        );
         let rename = Call::from_arguments(
             "workspace.rename",
             json!({"workspaceId": "w", "name": "demo"}),
@@ -164,8 +244,8 @@ mod tests {
             rename.decode().unwrap(),
             registry::NativeAction::WorkspaceRename(_)
         ));
-        let send = Call::from_arguments("session.send", json!({"sessionId": "s", "text": "go"}))
-            .unwrap();
+        let send =
+            Call::from_arguments("session.send", json!({"sessionId": "s", "text": "go"})).unwrap();
         assert!(matches!(
             send.decode().unwrap(),
             registry::NativeAction::SessionSend(args)
@@ -183,9 +263,18 @@ mod tests {
     #[test]
     fn session_runtime_actions_accept_only_the_registered_arguments() {
         for (name, args) in [
-            ("session.configure", json!({"sessionId": "s", "modelId": "gpt"})),
-            ("session.configure", json!({"sessionId": "s", "axisId": "verbosity", "valueId": "brief"})),
-            ("session.switchAgent", json!({"sessionId": "s", "target": {"agentId": "codex", "modelId": "gpt"}})),
+            (
+                "session.configure",
+                json!({"sessionId": "s", "modelId": "gpt"}),
+            ),
+            (
+                "session.configure",
+                json!({"sessionId": "s", "axisId": "verbosity", "valueId": "brief"}),
+            ),
+            (
+                "session.switchAgent",
+                json!({"sessionId": "s", "target": {"agentId": "codex", "modelId": "gpt"}}),
+            ),
             ("session.route", json!({"sessionId": "s", "tags": ["Pro"]})),
         ] {
             let call = Call::from_arguments(name, args).unwrap();
@@ -193,19 +282,31 @@ mod tests {
             assert!(decoded.is_ok(), "{name} {decoded:?}");
         }
         let bad = json!({"sessionId": "s", "modelId": "gpt", "effortId": "high"});
-        assert!(Call::from_arguments("session.configure", bad).unwrap().decode().is_err());
+        assert!(Call::from_arguments("session.configure", bad)
+            .unwrap()
+            .decode()
+            .is_err());
     }
 
     #[test]
     fn preview_annotation_edits_restore_conditions_from_the_call_envelope() {
-        let call = Call::from_arguments("session.previewAnnotations.edit", json!({
-            "sessionId": "s", "operation": "remove", "expectedRevision": 8, "ids": ["sent"],
-        })).unwrap();
+        let call = Call::from_arguments(
+            "session.previewAnnotations.edit",
+            json!({
+                "sessionId": "s", "operation": "remove", "expectedRevision": 8, "ids": ["sent"],
+            }),
+        )
+        .unwrap();
         assert_eq!(call.if_token, Some(json!(8)));
         let decoded = call.decode().unwrap();
-        assert!(matches!(decoded,
+        assert!(matches!(
+            decoded,
             registry::NativeAction::SessionPreviewAnnotationsEdit(SessionPreviewEditArgs {
-                change: PreviewAnnotationEdit::Remove { expected_revision: Some(8), .. }, ..
+                change: PreviewAnnotationEdit::Remove {
+                    expected_revision: Some(8),
+                    ..
+                },
+                ..
             })
         ));
     }
@@ -233,8 +334,12 @@ mod tests {
         let fork: ForkArgs = serde_json::from_value(json!({
             "source": {"kind": "local", "data": {"sessionId": "s", "turnId": "t"}},
             "destination": {}
-        })).expect("parse a fork without an explicit target");
-        assert!(matches!(fork.destination, ForkDestination::Explicit { target: None }));
+        }))
+        .expect("parse a fork without an explicit target");
+        assert!(matches!(
+            fork.destination,
+            ForkDestination::Explicit { target: None }
+        ));
     }
 
     #[test]
@@ -303,7 +408,9 @@ mod tests {
         round_trip(SessionEvent::ItemDelta {
             turn_id: "t".into(),
             item_id: "i".into(),
-            delta: ItemDelta::Text { delta: "chunk".into() },
+            delta: ItemDelta::Text {
+                delta: "chunk".into(),
+            },
         });
         round_trip(SessionEvent::TurnFailed {
             turn_id: "t".into(),

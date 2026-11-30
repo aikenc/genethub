@@ -155,11 +155,13 @@ fn allowed_update_url(url: &crate::http::Url, allow_loopback_http: bool) -> bool
     if url.scheme() == "https" {
         return true;
     }
-    allow_loopback_http && url.scheme() == "http" && match url.host() {
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        _ => false,
-    }
+    allow_loopback_http
+        && url.scheme() == "http"
+        && match url.host() {
+            Some(url::Host::Ipv4(address)) => address.is_loopback(),
+            Some(url::Host::Ipv6(address)) => address.is_loopback(),
+            _ => false,
+        }
 }
 
 /// Applies the same transport rule after every redirect. Checking only the
@@ -404,11 +406,21 @@ mod tests {
 
     #[test]
     fn only_host_application_uses_the_update_download_action() {
-        use genehub_proto::{registry::{view_registration, NativeAction}, Call};
+        use genehub_proto::{
+            registry::{view_registration, NativeAction},
+            Call,
+        };
         assert!(view_registration("update").is_none());
-        let action = |name| Call::from_arguments(name, serde_json::Value::Null).unwrap().decode();
+        let action = |name| {
+            Call::from_arguments(name, serde_json::Value::Null)
+                .unwrap()
+                .decode()
+        };
         assert!(action("update.dismiss").is_err());
-        assert!(matches!(action("update.download").unwrap(), NativeAction::UpdateDownload(())));
+        assert!(matches!(
+            action("update.download").unwrap(),
+            NativeAction::UpdateDownload(())
+        ));
     }
 
     /// The RPC the workbench's App row asks: the router hands the configured
@@ -418,16 +430,21 @@ mod tests {
     #[tokio::test]
     async fn the_router_answers_an_app_check_with_this_machines_status() {
         let dir = tempfile::tempdir().unwrap();
-        let state = crate::AppState::build(crate::config::Paths::new(dir.path())).await.unwrap();
+        let state = crate::AppState::build(crate::config::Paths::new(dir.path()))
+            .await
+            .unwrap();
         let bytes = Box::pin(crate::router::views::execute_action(
             &state,
             &crate::authz::Principal::LocalUser,
             genehub_proto::TransportKind::Loopback,
             genehub_proto::registry::NativeAction::UpdateCheck(genehub_proto::UpdateComponent::App),
             None,
-        )).await.expect("an app check answers");
+        ))
+        .await
+        .expect("an app check answers");
         let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let status: genehub_proto::UpdateStatus = serde_json::from_value(envelope["data"].clone()).unwrap();
+        let status: genehub_proto::UpdateStatus =
+            serde_json::from_value(envelope["data"].clone()).unwrap();
         assert_eq!(status.current, state.version);
         assert!(status.latest.is_none());
         assert!(!status.newer);

@@ -39,7 +39,12 @@ export function scopeValue(scope: string, objects: ReadonlyMap<string, unknown>)
   if (!Object.hasOwn(registry.nativeKeys, scope)) return objects;
   const value = objects.get(registry.nativeKeys[scope as keyof typeof registry.nativeKeys]);
   if (value === undefined) throw new DataPlaneError("sync object missing");
-  return layoutData(objects, value);
+  const selected = layoutData(objects, value);
+  if (scope === "session.page" &&
+      (!Array.isArray(selected) || selected.some(page => !Array.isArray(page?.rows)))) {
+    throw new DataPlaneError("目标机器没有返回所需的会话页。");
+  }
+  return selected;
 }
 
 export function fileTreeFromSync(objects: ReadonlyMap<string, unknown>): FileNode {

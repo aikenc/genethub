@@ -10,6 +10,7 @@ import {
   type MachineOption,
 } from "./MachineCatalogPicker";
 import { ModelPicker } from "./ModelPicker";
+import { routeTarget } from "./capability-preferences";
 
 export type ForkMachineOption = MachineOption;
 export type ForkCatalog = MachineCatalog;
@@ -216,22 +217,13 @@ export function ForkDialog({
             className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:cursor-not-allowed disabled:opacity-50"
             onClick={() => {
               if (!selectedRoute) return;
-              const target = native
-                ? null
-                : {
-                    agentId: selectedRoute.agent.id,
-                    workspaceId: selectedWorkspaceId,
-                    ...(selectedRoute.modelId ? { modelId: selectedRoute.modelId } : {}),
-                    ...(selectedRoute.modeId ? { modeId: selectedRoute.modeId } : {}),
-                    ...(selectedRoute.effortId ? { effortId: selectedRoute.effortId } : {}),
-                    runtimeValues: selectedRoute.runtimeValues,
-                  };
+              const { fast: _fast, ...runtime } = routeTarget(selectedRoute);
               setBusy(true);
               setProblem(null);
               void onConfirm({
                 machine: selectedMachine,
                 workspaceId: selectedWorkspaceId,
-                target,
+                target: native ? null : { ...runtime, workspaceId: selectedWorkspaceId },
               })
                 .then((created) => {
                   if (created) onClose();

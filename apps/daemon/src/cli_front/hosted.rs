@@ -16,16 +16,16 @@
 //! `retryAfterMs`, and a repeat says plainly that it did not connect.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use genehub_proto::{ErrorCode, HubTicket, ProtocolError};
+use genehub_proto::HubTicket;
 use serde_json::json;
 use tokio::sync::Mutex;
 
 use super::output::CliFailure;
-use super::query::{connect_error, remote_connect_error, rpc_error};
-use super::rpc::{ConnectError, Refusal, Rpc};
+use super::query::{connect_error, remote_connect_error};
+use super::rpc::Rpc;
 
 const IDLE: Duration = Duration::from_secs(90);
 const MAX_AGE: Duration = Duration::from_secs(600);
@@ -68,27 +68,22 @@ impl Held {
 }
 
 #[derive(Default)]
-struct Pool {
+pub(crate) struct Pool {
     slots: HashMap<String, Slot>,
     sweeping: bool,
 }
 
-fn pool() -> &'static StdMutex<Pool> {
-    static POOL: OnceLock<StdMutex<Pool>> = OnceLock::new();
-    POOL.get_or_init(Default::default)
-}
-
-fn slot(key: &str) -> Slot {
-    let mut pool = pool()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+fn slot(pool: &StdMutex<Pool>, key: &str) -> Slot {
+    let mut pool = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     pool.slots.entry(key.to_string()).or_default().clone()
 }
 
 /// A connection for commands that only make calls and open their own streams.
 pub async fn shared(machine_id: &str) -> Result<Arc<Rpc>, CliFailure> {
+    let state = super::local_state().map_err(CliFailure::protocol)?;
+    let pool = &state.hosted_routes;
     let key = format!("{:?}\0{machine_id}", super::caller_principal());
-    let slot = slot(&key);
+    let slot = slot(pool, &key);
     // Held across the dial so concurrent commands to one machine wait for the
     // first connection instead of each spending a ticket on their own.
     let mut held = slot.lock().await;
@@ -132,7 +127,7 @@ pub async fn shared(machine_id: &str) -> Result<Arc<Rpc>, CliFailure> {
         Err(Failed { failure, .. }) => Err(failure),
     };
     drop(held);
-    keep_swept();
+    keep_swept(pool);
     result
 }
 
@@ -193,21 +188,21 @@ pub async fn dedicated(machine_id: &str) -> Result<Arc<Rpc>, CliFailure> {
 
 /// Closes connections nobody reused in time, so an idle machine does not keep
 /// a route and a relay slot open until the next command happens along.
-fn keep_swept() {
+fn keep_swept(pool: &Arc<StdMutex<Pool>>) {
     {
-        let mut pool = pool()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pool = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if pool.sweeping {
             return;
         }
         pool.sweeping = true;
     }
-    tokio::spawn(async {
+    let pool = Arc::downgrade(pool);
+    tokio::spawn(async move {
         loop {
             tokio::time::sleep(SWEEP_EVERY).await;
             let now = Instant::now();
-            let mut pool = pool()
+            let Some(owner) = pool.upgrade() else { return };
+            let mut pool = owner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             pool.slots.retain(|_, slot| match slot.try_lock() {
@@ -241,8 +236,8 @@ async fn dial(machine_id: &str, dedicated: bool) -> Result<Arc<Rpc>, Failed> {
         })?;
         match Rpc::dial_hosted(ticket, dedicated).await {
             Ok(remote) => return Ok(remote),
-            Err(error) => match refused_route(&error) {
-                Some(message) => refused = Some(message),
+            Err(error) => match error.credential_rejection() {
+                Some(message) => refused = Some(message.to_owned()),
                 None => {
                     return Err(Failed {
                         failure: remote_connect_error(machine_id, error),
@@ -269,20 +264,6 @@ async fn dial(machine_id: &str, dedicated: bool) -> Result<Arc<Rpc>, Failed> {
     })
 }
 
-fn refused_route(error: &ConnectError) -> Option<String> {
-    match error {
-        ConnectError::Refused {
-            reason: Refusal::Credential,
-            message,
-        }
-        | ConnectError::Rejected(ProtocolError {
-            code: ErrorCode::Unauthorized,
-            message,
-        }) => Some(message.clone()),
-        _ => None,
-    }
-}
-
 /// The CLI holds no Hub enrolment of its own, so this only works where a local
 /// daemon is running and paired. That is a real limit and it is reported as
 /// one — a machine that is unreachable because nothing here is enrolled must
@@ -293,7 +274,7 @@ async fn ticket(machine_id: &str) -> Result<HubTicket, CliFailure> {
         .action("hub.connect", json!({"machineId": machine_id}))
         .await
         .map_err(|error| {
-            let mut failure = rpc_error(error);
+            let mut failure = CliFailure::from(error);
             failure.message = format!(
                 "Hub ticket request for {machine_id} failed: {}",
                 failure.message
@@ -308,6 +289,40 @@ async fn ticket(machine_id: &str) -> Result<HubTicket, CliFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hosted_retries_are_scoped_to_the_callers_daemon() {
+        use crate::{config::Paths, state::AppState};
+
+        let root = tempfile::tempdir().unwrap();
+        let first = AppState::build(Paths::new(root.path().join("first")))
+            .await
+            .unwrap();
+        let second = AppState::build(Paths::new(root.path().join("second")))
+            .await
+            .unwrap();
+        let hello =
+            crate::router::peer_identity(&first, genehub_proto::TransportKind::Loopback).await;
+        let second_hello =
+            crate::router::peer_identity(&second, genehub_proto::TransportKind::Loopback).await;
+        assert_eq!(
+            hello.daemon_instance_id,
+            super::super::update_runtime(&first).instance_id
+        );
+        assert_ne!(hello.daemon_instance_id, second_hello.daemon_instance_id);
+        let key = "LocalUser\0mch_a";
+        slot(&first.hosted_routes, key).lock().await.failed = Some((Instant::now(), unreachable()));
+        assert!(slot(&first.hosted_routes, key)
+            .lock()
+            .await
+            .failed
+            .is_some());
+        assert!(slot(&second.hosted_routes, key)
+            .lock()
+            .await
+            .failed
+            .is_none());
+    }
 
     fn unreachable() -> CliFailure {
         CliFailure {

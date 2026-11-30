@@ -3,11 +3,13 @@ import type {
   AgentSelectionPreferences,
   WorkspaceInfo,
 } from "@genehub/proto";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { ForkDialog, type ForkMachineOption } from "./ForkDialog";
+import { useMachineCatalog } from "./MachineCatalogPicker";
 
 function agent(id: string, label: string, fork: boolean, ready = true): AgentInfo {
   return {
@@ -70,6 +72,66 @@ const sourceMachine: ForkMachineOption = {
 };
 
 describe("ForkDialog", () => {
+  it("does not present an old catalog in the first render of a refreshed route", async () => {
+    const original = { ...sourceMachine, id: "remote", routeId: "original", label: "远端", kind: "remote" as const };
+    const replaced = { ...original, routeId: "replacement" };
+    const list = async () => [sourceMachine, original];
+    const refresh = async () => [sourceMachine, replaced];
+    const load = async (machine: ForkMachineOption) => ({
+      workspaces: [workspace(machine.routeId, machine.routeId)],
+      agents: [],
+    });
+    const visible: string[][] = [];
+    const { result, rerender } = renderHook(({ listMachines }) => {
+      const selection = useMachineCatalog({
+        sourceMachine, sourceCatalog: { agents: [], workspaces: [] }, sourceWorkspaceId: "local",
+        listMachines, loadCatalog: load,
+      });
+      useLayoutEffect(() => {
+        if (selection.selectedMachine.routeId === replaced.routeId) {
+          visible.push(selection.catalog.workspaces.map(row => row.id));
+        }
+      }, [selection.selectedMachine.routeId, selection.catalog]);
+      return selection;
+    }, { initialProps: { listMachines: list } });
+    await waitFor(() => expect(result.current.machines).toContain(original));
+    act(() => result.current.pickMachine(original));
+    await waitFor(() => expect(result.current.catalog.workspaces[0]?.id).toBe("original"));
+
+    rerender({ listMachines: refresh });
+
+    await waitFor(() => expect(result.current.catalog.workspaces[0]?.id).toBe("replacement"));
+    expect(visible[0]).toEqual([]);
+    expect(visible).not.toContainEqual(["original"]);
+  });
+
+  it("follows the confirmed local catalog while the picker stays open", async () => {
+    const onConfirm = vi.fn(async () => true);
+    const picker = (name: string) => (
+      <ForkDialog
+        sourceMachine={sourceMachine}
+        sourceWorkspaceId="w1"
+        sourceAgentId="codex"
+        sourceModelId="model"
+        sourceCatalog={{
+          agents: [agent("codex", "Codex", true)],
+          workspaces: [workspace("w1", name)],
+          agentPreferences: preferences(["Flash"], [{ agentId: "codex", tags: ["Flash"] }]),
+        }}
+        hasNativeCheckpoint
+        onClose={vi.fn()}
+        onConfirm={onConfirm}
+      />
+    );
+    const view = render(picker("原项目标题"));
+    expect(screen.getByRole("option", { name: /原项目标题/ })).toBeInTheDocument();
+    view.rerender(picker("已确认项目标题"));
+    expect(screen.getByRole("option", { name: /已确认项目标题/ })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /原项目标题/ })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "创建原生分支" }));
+    expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: "w1" }));
+  });
+
   it("locks historical media tags and selects a model that can reconstruct them", () => {
     render(
       <ForkDialog
@@ -228,7 +290,7 @@ describe("ForkDialog", () => {
     expect(screen.getByRole("listbox", { name: "目标项目" })).toBeInTheDocument();
   });
 
-  it("loads the selected machine's workspaces and machine-global tag routes", async () => {
+  it.each([true, false])("loads the selected machine's workspaces and tag routes when the roster contains the current machine: %s", async listsCurrent => {
     const remote: ForkMachineOption = {
       id: "machine-remote",
       routeId: "hub-row-7",
@@ -266,7 +328,9 @@ describe("ForkDialog", () => {
           ]),
         }}
         hasNativeCheckpoint
-        listMachines={async () => [sourceMachine, remote, offline]}
+        listMachines={async () => [
+          ...(listsCurrent ? [{ ...sourceMachine, label: "旧机器名" }] : []), remote, offline,
+        ]}
         loadCatalog={loadCatalog}
         onClose={vi.fn()}
         onConfirm={onConfirm}
@@ -275,6 +339,8 @@ describe("ForkDialog", () => {
 
     await userEvent.click(await screen.findByRole("button", { name: "选择目标机器" }));
     expect(await screen.findByRole("radio", { name: "GPU 工作站" })).toBeEnabled();
+    expect(screen.getByRole("radio", { name: sourceMachine.label })).toBeChecked();
+    expect(screen.queryByRole("radio", { name: "旧机器名" })).not.toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "离线机器 离线" })).toBeDisabled();
     await userEvent.click(screen.getByRole("radio", { name: "GPU 工作站" }));
 

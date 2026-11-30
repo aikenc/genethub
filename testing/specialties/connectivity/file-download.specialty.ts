@@ -66,6 +66,11 @@ defineSpecialty({
 
     await t.stage("download", async () => {
       const target = join(landing, "first.bin");
+      const invalid = await genet(["file", "download", "--from", machineId, "relative.bin", target]);
+      const failure = records(invalid.stdout).at(-1)?.error;
+      t.assertions.assert(invalid.code === 2 && failure?.code === "invalidArgs" &&
+        failure.message === "the source must be an absolute path on the source machine" &&
+        !existsSync(target) && partials().length === 0, "relative source paths must fail before starting a transfer");
       const run = await genet(["file", "download", "--from", machineId, source, target, "--timeout", "120"]);
       const result = records(run.stdout).find(record => record.type === "transfer.result");
       t.assertions.assert(

@@ -94,30 +94,27 @@ pub fn envelope(kind: &str, data: Value) -> Value {
 }
 
 pub fn error_envelope(error: &CliFailure) -> Value {
-    // Errors stay at the same top-level path for a one-shot query and for a
-    // future streaming operation. An Agent can branch on `type`, then inspect
-    // `error.code`, without learning a second envelope shape.
-    json!({
-        "schema": CLI_SCHEMA,
-        "type": "error",
-        "error": {
-            "code": error.code,
-            "message": error.message,
-            "retryable": error.retryable,
-            "details": error.details,
-        }
-    })
+    error_response(
+        error.code,
+        &error.message,
+        error.retryable,
+        error.details.as_ref(),
+    )
 }
 
 pub fn generic_error_envelope(code: &str, message: &str) -> Value {
+    error_response(code, message, false, None)
+}
+
+fn error_response(code: &str, message: &str, retryable: bool, details: Option<&Value>) -> Value {
     json!({
         "schema": CLI_SCHEMA,
         "type": "error",
         "error": {
             "code": code,
             "message": message,
-            "retryable": false,
-            "details": null,
+            "retryable": retryable,
+            "details": details,
         }
     })
 }

@@ -106,8 +106,7 @@ mod tests {
             )
             .unwrap();
         let caps: std::collections::BTreeMap<String, genehub_proto::ModelCapabilities> =
-            serde_json::from_value(request["draft"]["modelCapabilities"].clone())
-                .unwrap();
+            serde_json::from_value(request["draft"]["modelCapabilities"].clone()).unwrap();
         assert_eq!(
             caps["claude-opus-5-5"].thinking.as_deref(),
             Some("adaptive")

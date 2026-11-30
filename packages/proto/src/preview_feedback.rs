@@ -6,32 +6,27 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct PreviewSourceInfo {
-    pub machine_name: String,
-    pub project_name: String,
-    pub root_name: String,
-    pub root_handle: String,
-    pub path: String,
-    pub relative_path: String,
-    pub display_path: String,
-    pub absolute_path: String,
-    pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub feedback_writable: Option<bool>,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct PreviewFeedbackRequest {
-    pub workspace_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub visitor_key: Option<String>,
-    pub operation: PreviewFeedbackOperation,
+wire_types! {
+    pub struct PreviewSourceInfo {
+        pub machine_name: String,
+        pub project_name: String,
+        pub root_name: String,
+        pub root_handle: String,
+        pub path: String,
+        pub relative_path: String,
+        pub display_path: String,
+        pub absolute_path: String,
+        pub version: String,
+        #[wire_optional]
+        pub feedback_writable: Option<bool>,
+    }
+
+    pub struct PreviewFeedbackRequest {
+        pub workspace_id: String,
+        #[wire_optional]
+        pub visitor_key: Option<String>,
+        pub operation: PreviewFeedbackOperation,
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(
@@ -132,60 +127,49 @@ pub enum PreviewFeedbackOperation {
         id: String,
     },
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct PreviewShareLink {
-    pub share_id: String,
-    pub token: String,
-    pub redeem_url: String,
-    #[ts(type = "number")]
-    pub expires_at_ms: i64,
-}
+wire_types! {
+    pub struct PreviewShareLink {
+        pub share_id: String,
+        pub token: String,
+        pub redeem_url: String,
+        #[ts(type = "number")]
+        pub expires_at_ms: i64,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct StaticPreviewGrant {
-    pub action: String,
-    pub code: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub storage_scope: Option<String>,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct PreviewFeedbackDraft {
-    pub id: String,
-    pub source: PreviewSourceInfo,
-    pub review: PreviewReviewDraft,
-    pub bundles: Vec<SessionArtifactBundle>,
-    pub receipt: Option<PreviewFeedbackRecord>,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct PreviewFeedbackRecord {
-    pub id: String,
-    pub source: PreviewSourceInfo,
-    pub description: String,
-    pub annotations: Vec<PreviewAnnotation>,
-    pub bundles: Vec<SessionArtifactBundle>,
-    #[ts(type = "number")]
-    pub submitted_at_ms: i64,
-    pub workspace_path: String,
-    pub trust: String,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct PreviewFeedbackSummary {
-    pub id: String,
-    pub description: String,
-    pub version: String,
-    #[ts(type = "number")]
-    pub submitted_at_ms: i64,
+    pub struct StaticPreviewGrant {
+        pub action: String,
+        pub code: String,
+        #[wire_optional]
+        pub storage_scope: Option<String>,
+    }
+
+    pub struct PreviewFeedbackDraft {
+        pub id: String,
+        pub source: PreviewSourceInfo,
+        pub review: PreviewReviewDraft,
+        pub bundles: Vec<SessionArtifactBundle>,
+        pub receipt: Option<PreviewFeedbackRecord>,
+    }
+
+    pub struct PreviewFeedbackRecord {
+        pub id: String,
+        pub source: PreviewSourceInfo,
+        pub description: String,
+        pub annotations: Vec<PreviewAnnotation>,
+        pub bundles: Vec<SessionArtifactBundle>,
+        #[ts(type = "number")]
+        pub submitted_at_ms: i64,
+        pub workspace_path: String,
+        pub trust: String,
+    }
+
+    pub struct PreviewFeedbackSummary {
+        pub id: String,
+        pub description: String,
+        pub version: String,
+        #[ts(type = "number")]
+        pub submitted_at_ms: i64,
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]

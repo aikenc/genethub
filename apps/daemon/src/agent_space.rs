@@ -247,7 +247,8 @@ pub fn check_tree(registry: &[AgentSpaceEntry], proposed: &AgentSpaceEntry) -> R
     // passing through this Space. A cycle would leave ownership, project
     // scope and the scheduling boundary all unanswerable.
     for (depth, (id, _)) in ancestors(registry, &parent.workspace_id)
-        .take_while(|(_, entry)| entry.is_some()).enumerate()
+        .take_while(|(_, entry)| entry.is_some())
+        .enumerate()
     {
         if depth >= MAX_TREE_DEPTH {
             bail!("the AgentSpace tree is deeper than {MAX_TREE_DEPTH} levels");
@@ -296,14 +297,18 @@ fn check_same_project(
 /// belongs to. Falls back to the Space itself when the chain is broken, so a
 /// malformed registry compares unequal instead of silently matching.
 pub fn project_root(registry: &[AgentSpaceEntry], workspace_id: &str) -> String {
-    ancestors(registry, workspace_id).take(MAX_TREE_DEPTH + 1).last()
-        .map_or(workspace_id, |(id, _)| id).to_owned()
+    ancestors(registry, workspace_id)
+        .take(MAX_TREE_DEPTH + 1)
+        .last()
+        .map_or(workspace_id, |(id, _)| id)
+        .to_owned()
 }
 
 /// Visit leaf to root and report a missing registration as the final entry.
 /// Callers bound the walk or detect cycles according to their policy.
 pub(crate) fn ancestors<'a>(
-    registry: &'a [AgentSpaceEntry], id: &'a str,
+    registry: &'a [AgentSpaceEntry],
+    id: &'a str,
 ) -> impl Iterator<Item = (&'a str, Option<&'a AgentSpaceEntry>)> {
     let entry = |id| (id, registry.iter().find(|space| space.workspace_id == id));
     std::iter::successors(Some(entry(id)), move |(_, current)| {

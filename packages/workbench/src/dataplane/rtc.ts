@@ -7,7 +7,7 @@ import type {
 
 import type { ConnectionPolicy } from "./frame";
 import { DataEndpoint, type RecordCarrier } from "./endpoint";
-import { collectBody } from "./exchange";
+import { collectBody, finishRequest } from "./exchange";
 import { DATA_PLANE_VERSION, DataReset, MAX_DATA_FRAME_BYTES } from "./frame";
 import { decodePeerWelcome, preparePeerHandshake } from "./handshake";
 import { binaryMessage } from "./websocket";
@@ -75,8 +75,7 @@ export async function openRtcDataLink(
   let iceServers: RTCIceServer[] = [];
   const configStream=base.open({version:DATA_PLANE_VERSION,method:"rtc.config",metadata:null,bodyLength:0,timeoutMs:5000});
   try {
-    await configStream.finish();
-    const head=await configStream.responseHead;
+    const head = await finishRequest(configStream);
     if(head.status===200&&!head.error){
       const config=JSON.parse(new TextDecoder().decode(await collectBody(configStream.body(),16*1024)));
       if(Array.isArray(config.iceServers))iceServers=config.iceServers.slice(0,8).map((s:{urls?:unknown})=>({urls:Array.isArray(s.urls)?s.urls.filter((u:unknown)=>typeof u==="string"&&u.startsWith("stun:")&&u.length<=256):[]}));
@@ -132,9 +131,7 @@ export async function openRtcDataLink(
     });
     const answer = await withDeadline(
       (async () => {
-        await stream.write(body);
-        await stream.finish();
-        const response = await stream.responseHead;
+        const response = await finishRequest(stream, body);
         if (response.error) throw new Error(response.error.message);
         if (response.status !== 200) {
           throw new Error(`RTC negotiation failed (${response.status})`);

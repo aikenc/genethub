@@ -10,6 +10,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::dataplane::live::{LiveFeed, LiveReader};
 use crate::os_process::{Child, ChildStdin, Command};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -21,7 +22,6 @@ use genehub_proto::{
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
-use crate::dataplane::live::{LiveFeed, LiveReader};
 
 use super::stdio::write_json_line;
 use super::usage;
@@ -826,26 +826,35 @@ fn translate_frame(frame: &Value, state: &mut TurnState, events: &LiveFeed) {
             });
         }
 
-        "text_start" => {
+        "text_start" | "thinking_start" => {
             let id = state.next_item_id();
-            state.text_item = Some(id.clone());
-            emit(SessionEvent::Item {
-                turn_id,
-                item: TimelineItem::AssistantMessage {
+            let item = if kind == "text_start" {
+                state.text_item = Some(id.clone());
+                TimelineItem::AssistantMessage {
                     id,
                     text: String::new(),
                     received_at_ms: None,
-                },
-            });
+                }
+            } else {
+                state.reasoning_item = Some(id.clone());
+                TimelineItem::Reasoning {
+                    id,
+                    text: String::new(),
+                    received_at_ms: None,
+                }
+            };
+            emit(SessionEvent::Item { turn_id, item });
         }
-        "text_delta" => {
-            if let (Some(id), Some(delta)) = (
-                state.text_item.clone(),
-                frame.get("delta").and_then(Value::as_str),
-            ) {
+        "text_delta" | "thinking_delta" => {
+            let item_id = if kind == "text_delta" {
+                &state.text_item
+            } else {
+                &state.reasoning_item
+            };
+            if let (Some(id), Some(delta)) = (item_id, frame.get("delta").and_then(Value::as_str)) {
                 emit(SessionEvent::ItemDelta {
                     turn_id,
-                    item_id: id,
+                    item_id: id.clone(),
                     delta: ItemDelta::Text {
                         delta: delta.to_string(),
                     },
@@ -870,32 +879,6 @@ fn translate_frame(frame: &Value, state: &mut TurnState, events: &LiveFeed) {
             }
         }
 
-        "thinking_start" => {
-            let id = state.next_item_id();
-            state.reasoning_item = Some(id.clone());
-            emit(SessionEvent::Item {
-                turn_id,
-                item: TimelineItem::Reasoning {
-                    id,
-                    text: String::new(),
-                    received_at_ms: None,
-                },
-            });
-        }
-        "thinking_delta" => {
-            if let (Some(id), Some(delta)) = (
-                state.reasoning_item.clone(),
-                frame.get("delta").and_then(Value::as_str),
-            ) {
-                emit(SessionEvent::ItemDelta {
-                    turn_id,
-                    item_id: id,
-                    delta: ItemDelta::Text {
-                        delta: delta.to_string(),
-                    },
-                });
-            }
-        }
         "thinking_end" => {
             state.reasoning_item = None;
         }
@@ -2104,7 +2087,8 @@ mod tests {
         );
         translate_frame(&update(json!({"type": "thinking_start"})), &mut state, &tx);
         // `drain` drops progress, and the order of progress is what is tested.
-        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().map(Arc::unwrap_or_clone)).collect();
+        let events: Vec<_> =
+            std::iter::from_fn(|| rx.try_recv().map(Arc::unwrap_or_clone)).collect();
         assert!(matches!(
             &events[0],
             SessionEvent::TurnProgress { usage, .. } if usage.llm_rounds == 1

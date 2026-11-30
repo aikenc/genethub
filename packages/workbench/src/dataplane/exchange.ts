@@ -4,11 +4,21 @@ import type {
 } from "@genehub/proto";
 
 import { DataEndpoint, DataPlaneError, type DataStream } from "./endpoint";
+import { raceDeadline } from "./deferred";
 
 export interface ExchangeResponse {
   head: ExchangeResponseHead;
   body: AsyncIterable<Uint8Array>;
   stream: DataStream;
+}
+
+/** Finish sending a request before admitting its response head. */
+export async function finishRequest(
+  stream: DataStream, body?: Uint8Array,
+): Promise<ExchangeResponseHead> {
+  if (body?.byteLength) await stream.write(body);
+  await stream.finish();
+  return stream.responseHead;
 }
 
 export async function exchange(
@@ -17,10 +27,7 @@ export async function exchange(
   body: Uint8Array = new Uint8Array(),
 ): Promise<ExchangeResponse> {
   const stream = endpoint.open(head);
-  if (body.byteLength > 0) await stream.write(body);
-  await stream.finish();
-  const response = await stream.responseHead;
-  return { head: response, body: stream.body(), stream };
+  return { head: await finishRequest(stream, body), body: stream.body(), stream };
 }
 
 export async function collectBody(
@@ -118,28 +125,10 @@ function nextBodyChunk(
 ): Promise<IteratorResult<Uint8Array>> {
   const pending = iterator.next();
   if (options.stallTimeoutMs === undefined) return pending;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      try {
-        options.onStall?.();
-        reject(
-          options.stallError?.() ??
-            new DataPlaneError("exchange response body stalled before completion"),
-        );
-      } catch (error) {
-        reject(error);
-      }
-    }, options.stallTimeoutMs);
-    pending.then(
-      (result) => {
-        clearTimeout(timer);
-        resolve(result);
-      },
-      (error: unknown) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
+  return raceDeadline(pending, options.stallTimeoutMs, () => {
+    options.onStall?.();
+    return options.stallError?.() ??
+      new DataPlaneError("exchange response body stalled before completion");
   });
 }
 

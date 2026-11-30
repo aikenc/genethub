@@ -88,18 +88,23 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// A path seen for the first time, just looked at with `stamp`.
-    pub fn first(path: &Path, stamp: Option<&Stamp>, now: Instant, cadence: Cadence) -> Self {
-        let mut watch = Watch {
-            changed: None,
-            due: now,
-        };
-        watch.due = if settled(stamp) {
-            now + spread(path, cadence.cold)
+    /// A path just observed for the first time. Recent discoveries start hot.
+    pub fn first(
+        path: &Path,
+        stamp: Option<Stamp>,
+        now: Instant,
+        cadence: Cadence,
+        warm: bool,
+    ) -> Self {
+        let delay = if warm || !settled(stamp.as_ref()) {
+            cadence.hot
         } else {
-            now + cadence.hot
+            spread(path, cadence.cold)
         };
-        watch
+        Self {
+            changed: warm.then_some(now),
+            due: now + delay,
+        }
     }
 
     /// A path that has to be looked at on the next pass.
@@ -128,9 +133,11 @@ impl Watch {
     }
 
     /// GeneHub itself just wrote this path: keep looking at it for a while.
-    pub fn wrote(&mut self, now: Instant, cadence: Cadence) {
-        self.changed = Some(now);
-        self.due = now + cadence.hot;
+    pub fn written(now: Instant, cadence: Cadence) -> Self {
+        Self {
+            changed: Some(now),
+            due: now + cadence.hot,
+        }
     }
 
     /// Look at this path on the next pass.
@@ -204,7 +211,7 @@ mod tests {
         let stamp = Stamp::read(&path).unwrap();
         assert!(!stamp.settled());
         let now = Instant::now();
-        let watch = Watch::first(&path, Some(&stamp), now, CADENCE);
+        let watch = Watch::first(&path, Some(stamp), now, CADENCE, false);
         assert!(!watch.due(now));
         assert!(watch.due(now + CADENCE.hot));
     }
@@ -215,7 +222,7 @@ mod tests {
         let mut dues = std::collections::HashSet::new();
         for index in 0..50 {
             let path = std::path::PathBuf::from(format!("/spaces/s_{index}/meta.json"));
-            let watch = Watch::first(&path, None, now, CADENCE);
+            let watch = Watch::first(&path, None, now, CADENCE, false);
             assert!(watch.due(now + CADENCE.cold));
             dues.insert(watch.due);
         }
@@ -225,12 +232,24 @@ mod tests {
     #[test]
     fn a_change_keeps_a_path_hot_then_it_cools() {
         let now = Instant::now();
-        let mut watch = Watch::first(Path::new("/x"), None, now, CADENCE);
+        let mut watch = Watch::first(Path::new("/x"), None, now, CADENCE, false);
         watch.looked(None, true, now, CADENCE);
         assert!(watch.due(now + CADENCE.hot));
         let later = now + CADENCE.hot_for;
         watch.looked(None, false, later, CADENCE);
         assert!(!watch.due(later + CADENCE.hot));
         assert!(watch.due(later + CADENCE.cold));
+    }
+
+    #[test]
+    fn a_new_path_in_a_primed_source_stays_hot_without_another_change() {
+        let now = Instant::now();
+        let mut watch = Watch::first(Path::new("/x"), None, now, CADENCE, true);
+        assert_eq!(watch.next_due(), now + CADENCE.hot);
+        watch.looked(None, false, now + CADENCE.hot, CADENCE);
+        assert_eq!(watch.next_due(), now + CADENCE.hot * 2);
+        let later = now + CADENCE.hot_for;
+        watch.looked(None, false, later, CADENCE);
+        assert_eq!(watch.next_due(), later + CADENCE.cold);
     }
 }

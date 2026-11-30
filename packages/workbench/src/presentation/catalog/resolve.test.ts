@@ -11,7 +11,6 @@ import {
   resolveEffortBadge,
   resolveModeBadge,
   resolveModelPresentation,
-  resolveModelTraits,
   truncateGraphemes,
 } from "./resolve";
 import badgeConfig from "./runtime-badges.json";
@@ -245,19 +244,6 @@ describe("runtime badges", () => {
       shortLabel: "ex",
       fullLabel: "extreme",
     });
-  });
-
-  it("reads vision off well-known model families and never guesses it away", () => {
-    expect(
-      resolveModelTraits({ id: "anthropic/claude-sonnet-4", label: "Sonnet 4", reasoning: true }),
-    ).toEqual({ reasoning: true, multimodal: true });
-    expect(
-      resolveModelTraits({ id: "qwen/qwen3-vl-plus", label: "Qwen3 VL", reasoning: false }),
-    ).toEqual({ reasoning: false, multimodal: true });
-    // Unlisted is unknown, and unknown shows nothing rather than a claim.
-    expect(
-      resolveModelTraits({ id: "private/in-house-1", label: "In house", reasoning: false }),
-    ).toEqual({ reasoning: false, multimodal: false });
   });
 
   it("separates a permission policy from a workflow selector", () => {

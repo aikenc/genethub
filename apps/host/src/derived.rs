@@ -142,8 +142,12 @@ pub fn store_precompiled(wasm_bytes: &[u8], precompiled: &[u8]) -> Result<()> {
     };
     let meta_bytes = serde_json::to_vec(&meta).context("encoding derived meta")?;
 
-    write_atomic(&dir.join(format!("{wasm_digest}.cwasm")), precompiled)?;
-    write_atomic(&dir.join(format!("{wasm_digest}.json")), &meta_bytes)?;
+    for (extension, bytes) in [("cwasm", precompiled), ("json", meta_bytes.as_slice())] {
+        let path = dir.join(format!("{wasm_digest}.{extension}"));
+        crate::store::replace_bytes(&path, bytes)
+            .with_context(|| format!("persisting {}", path.display()))?;
+        crate::store::sync_directory(&dir)?;
+    }
     Ok(())
 }
 
@@ -216,27 +220,6 @@ fn hex_prefix(digest: &[u8]) -> String {
     hex
 }
 
-/// Atomic write: temp file in the same directory, sync, rename, sync the
-/// directory. Owner-only permissions on the file itself.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("derived artifact path has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    use std::io::Write;
-    temporary.as_file_mut().write_all(bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    set_owner_only_file(temporary.path())?;
-    temporary
-        .persist(path)
-        .map_err(|error| anyhow::anyhow!("persisting {}: {}", path.display(), error.error))?;
-    #[cfg(unix)]
-    {
-        fs::File::open(parent)?.sync_all()?;
-    }
-    Ok(())
-}
-
 fn discard(meta_path: &Path, cwasm_path: &Path) {
     let _ = fs::remove_file(meta_path);
     let _ = fs::remove_file(cwasm_path);
@@ -251,18 +234,6 @@ fn set_owner_only_dir(path: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 fn set_owner_only_dir(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_owner_only_file(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_owner_only_file(_path: &Path) -> Result<()> {
     Ok(())
 }
 

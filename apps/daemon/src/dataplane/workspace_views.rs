@@ -1,13 +1,12 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use genehub_proto::FileNode;
 use serde_json::json;
 
 use super::sync::{Objects, Projection};
-use crate::fs_observe::{watch_while, FileObservation};
+use crate::fs_observe::{FileObservation, Observations};
 
 const MAX_OBSERVED_SCOPES: usize = 128;
 /// A single guest-side readiness probe, with no filesystem reads while quiet.
@@ -109,15 +108,7 @@ impl View {
 
 /// One native watch set per active view and one guest signal pump per daemon.
 #[derive(Default)]
-pub(crate) struct WorkspaceViews {
-    inner: Mutex<Active>,
-}
-
-#[derive(Default)]
-struct Active {
-    views: HashMap<View, Weak<ObservedView>>,
-    polling: bool,
-}
+pub(crate) struct WorkspaceViews(Observations<View, ObservedView>);
 
 #[derive(Default)]
 pub(super) struct ObservedView {
@@ -142,72 +133,59 @@ impl ObservedView {
         }
         Ok(())
     }
+
+    fn poll(&self, due: bool) {
+        let mut dirty = due;
+        for watch in self.watches.lock().unwrap().iter_mut().flatten() {
+            dirty |= watch.poll(true, due);
+        }
+        if dirty {
+            self.source.invalidate();
+        }
+    }
 }
 
 impl WorkspaceViews {
+    pub(super) fn active(&self, view: &View) -> Option<Arc<ObservedView>> {
+        self.0.get(view)
+    }
+
     pub(super) async fn observe(
-        self: &Arc<Self>,
+        &self,
         state: &crate::state::Shared,
         view: &View,
     ) -> anyhow::Result<Option<Arc<ObservedView>>> {
-        let source = {
-            let mut active = self.inner.lock().unwrap();
-            if let Some(source) = active.views.get(view).and_then(Weak::upgrade) {
-                source
-            } else {
-                active.views.retain(|_, source| source.strong_count() > 0);
-                if active.views.len() >= MAX_OBSERVED_SCOPES {
-                    return Ok(None);
-                }
-                let source = Arc::new(ObservedView::default());
-                active.views.insert(view.clone(), Arc::downgrade(&source));
-                if !active.polling {
-                    active.polling = true;
-                    let owner = Arc::clone(self);
-                    tokio::spawn(watch_while(SIGNAL_CHECK, CONTROL_RECONCILIATION, move |recheck| owner.poll(recheck)));
-                }
-                source
-            }
-        };
-        source.bind(view, state).await?;
-        Ok(Some(source))
-    }
-
-    fn poll(&self, recheck: bool) -> bool {
-        let sources = {
-            let mut active = self.inner.lock().unwrap();
-            let sources: Vec<_> = active.views.values().filter_map(Weak::upgrade).collect();
-            if sources.is_empty() {
-                active.views.clear();
-                active.polling = false;
-                return false;
-            }
-            sources
-        };
-        for source in sources {
-            let mut dirty = recheck;
-            for watch in source.watches.lock().unwrap().iter_mut().flatten() {
-                // A lost watch invalidates the view as well. Actual reads
-                // and their errors always come from the original source.
-                dirty |= watch.take().unwrap_or(true);
-            }
-            if dirty {
-                source.source.invalidate();
-            }
+        let source = self.0.open(
+            view.clone(),
+            MAX_OBSERVED_SCOPES,
+            (SIGNAL_CHECK, CONTROL_RECONCILIATION),
+            ObservedView::default,
+            ObservedView::poll,
+        );
+        if let Some(source) = &source {
+            source.bind(view, state).await?;
         }
-        true
+        Ok(source)
     }
 
-    pub(crate) fn changed(&self, workspace: &str, registration_changed: bool) {
-        for (view, observed) in &self.inner.lock().unwrap().views {
-            if let Some(observed) = observed.upgrade().filter(|_| view.workspace() == workspace) {
+    pub(crate) fn files_changed(&self, workspace: &str) {
+        self.changed(|id| id == workspace, false);
+    }
+
+    pub(crate) fn registration_changed(&self, affected: impl Fn(&str) -> bool) {
+        self.changed(affected, true);
+    }
+
+    fn changed(&self, affected: impl Fn(&str) -> bool, registration_changed: bool) {
+        self.0.visit(|view, observed| {
+            if affected(view.workspace()) {
                 let mut watches = registration_changed.then(|| observed.watches.lock().unwrap());
                 if let Some(watches) = &mut watches {
                     watches.take();
                 }
                 observed.source.invalidate();
             }
-        }
+        });
     }
 }
 
@@ -264,7 +242,20 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let read_lease = state.workspaces.views.active(&view).unwrap();
+        assert!(Arc::ptr_eq(&lease, &read_lease));
+        drop(read_lease);
         let mut changes = lease.source.subscribe();
+        let mut directory = state.sessions.summary_source().subscribe();
+        let revision = *directory.borrow();
+
+        state
+            .workspaces
+            .rename(&workspace.id, "updated label")
+            .await
+            .unwrap();
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(*directory.borrow_and_update(), revision + 1);
 
         let second = root.join("second");
         crate::config::fail_next_private_save(&state.paths.config_file());
@@ -274,6 +265,7 @@ mod tests {
             .await
             .is_err());
         assert!(!changes.has_changed().unwrap());
+        assert!(!directory.has_changed().unwrap());
         assert_eq!(
             view.snapshot(&state, Some(&lease)).await.unwrap()["children/"]
                 .as_array()
@@ -287,6 +279,7 @@ mod tests {
             .add_root(&workspace.id, &second)
             .await
             .unwrap();
+        assert_eq!(*directory.borrow_and_update(), revision + 2);
         tokio::time::timeout(Duration::from_secs(1), changes.changed())
             .await
             .expect("confirmed folder membership must wake the open file tree")

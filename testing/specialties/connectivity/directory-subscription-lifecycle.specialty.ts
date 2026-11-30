@@ -189,6 +189,17 @@ defineSpecialty({
     t.assertions.assert(repairs.length === 2 && repairs.every(page => page.outcome === "ok"), "project preview repair did not complete in two bounded batches");
     t.assertions.assert(repairs.reduce((total, page) => total + page.unchangedPages, 0) === projects.length,
       "project preview repair did not revalidate every already confirmed page");
+    const removed = await act(node.client, "workspace.lifecycle", { operation: "remove", workspaceId: projects[0]! });
+    t.assertions.assert(removed.includes(projects[0]!), "the selected project was not removed");
+    await t.tools.waitUntil(() => {
+      const row = directory!.value.sources[0];
+      return row && !row.workspaces.some(project => project.id === projects[0]) &&
+        !row.sessions.some(session => session.id === sessions[0]) &&
+        sessions.slice(1).every(id => row.sessions.some(session => session.id === id));
+    }, 15000);
+    await t.tools.waitUntil(() => pages.length - baseline >= 4, 20000);
+    t.assertions.assert(pages.slice(baseline + 2).every(page => page.outcome === "ok"),
+      "project removal dropped retained project page validation");
   } finally {
     stop(); directory?.close(); pool?.close(); await closeNodes(nodes, extra);
   }

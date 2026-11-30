@@ -38,7 +38,11 @@ pub enum ToolKind {
 /// lives inside each adapter on purpose: a single global table would become a
 /// coupling point between every adapter we ever add.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 #[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
 pub enum ToolCallDetail {
     /// The only tool shape retained by the session boundary. Adapters may
@@ -62,14 +66,25 @@ pub enum ToolCallDetail {
         content: String,
         truncated: bool,
     },
-    Edit { path: String, diff: String },
-    Write { path: String, content: String },
+    Edit {
+        path: String,
+        diff: String,
+    },
+    Write {
+        path: String,
+        content: String,
+    },
     Search {
         query: String,
         matches: Vec<SearchMatch>,
     },
-    Fetch { url: String, summary: String },
-    Plan { markdown: String },
+    Fetch {
+        url: String,
+        summary: String,
+    },
+    Plan {
+        markdown: String,
+    },
     SubAgent {
         agent: String,
         prompt: String,
@@ -77,7 +92,9 @@ pub enum ToolCallDetail {
     },
     /// The fallback that keeps unknown agents renderable. Never drop an event
     /// just because we have no dedicated renderer for it.
-    Unknown { raw: Value },
+    Unknown {
+        raw: Value,
+    },
 }
 
 // Match the two input slots and primary output once for both update paths.
@@ -179,92 +196,77 @@ fn retain_text(incoming: &mut String, previous: &str) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SearchMatch {
-    pub path: String,
-    #[ts(optional)]
-    pub line: Option<u32>,
-    pub preview: String,
+wire_types! {
+    pub struct SearchMatch {
+        pub path: String,
+        #[ts(optional)]
+        pub line: Option<u32>,
+        pub preview: String,
+    }
+
+    #[derive(Copy, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub enum ToolStatus {
+        Pending,
+        Running,
+        Ok,
+        Error,
+        Canceled,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub enum ToolStatus {
-    Pending,
-    Running,
-    Ok,
-    Error,
-    Canceled,
-}
+wire_types! {
+    /// An image the agent read or produced, extracted from a tool result.
+    ///
+    /// `data_base64` is adapter→daemon transport only: the daemon strips it at
+    /// intake — thumbnails are generated, produced images move to the blob layer,
+    /// read images keep only their workspace path — before the item is persisted,
+    /// condensed or published. It must never reach disk or clients.
+    pub struct ToolImage {
+        /// Source description, e.g. `Read: assets/logo.png` or a tool name.
+        pub alt: String,
+        pub mime: String,
+        #[wire_optional]
+        pub data_base64: Option<String>,
+        #[wire_optional]
+        pub thumb: Option<ImageThumb>,
+        #[wire_optional]
+        /// Workspace-relative path when the image is a file the agent read.
+        pub path: Option<String>,
+    }
 
-/// An image the agent read or produced, extracted from a tool result.
-///
-/// `data_base64` is adapter→daemon transport only: the daemon strips it at
-/// intake — thumbnails are generated, produced images move to the blob layer,
-/// read images keep only their workspace path — before the item is persisted,
-/// condensed or published. It must never reach disk or clients.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct ToolImage {
-    /// Source description, e.g. `Read: assets/logo.png` or a tool name.
-    pub alt: String,
-    pub mime: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub data_base64: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub thumb: Option<ImageThumb>,
-    /// Workspace-relative path when the image is a file the agent read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub path: Option<String>,
-}
+    /// Which Agent Session wrote an input, as declared by the daemon that hosts it.
+    ///
+    /// Attribution, not authority: a peer that may send at all may send as the
+    /// owner, so a declared origin can only make the receiver treat the text as
+    /// Agent output rather than a Human instruction.
+    #[derive(Eq)]
+    pub struct InputOrigin {
+        pub machine_id: String,
+        #[wire_optional]
+        pub machine_name: Option<String>,
+        pub session_id: String,
+    }
 
-/// Which Agent Session wrote an input, as declared by the daemon that hosts it.
-///
-/// Attribution, not authority: a peer that may send at all may send as the
-/// owner, so a declared origin can only make the receiver treat the text as
-/// Agent output rather than a Human instruction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct InputOrigin {
-    pub machine_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub machine_name: Option<String>,
-    pub session_id: String,
-}
+    pub struct Attachment {
+        pub name: String,
+        pub mime: String,
+        #[ts(optional)]
+        pub path: Option<String>,
+        /// Inline payload, base64. Only set for small pastes such as screenshots.
+        #[ts(optional)]
+        pub data_base64: Option<String>,
+        /// Original file size in bytes, when the attachment is a stored file.
+        /// The daemon fills this from the filesystem before persisting the item.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        pub bytes: Option<u64>,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct Attachment {
-    pub name: String,
-    pub mime: String,
-    #[ts(optional)]
-    pub path: Option<String>,
-    /// Inline payload, base64. Only set for small pastes such as screenshots.
-    #[ts(optional)]
-    pub data_base64: Option<String>,
-    /// Original file size in bytes, when the attachment is a stored file.
-    /// The daemon fills this from the filesystem before persisting the item.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number")]
-    pub bytes: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct TodoEntry {
-    pub text: String,
-    pub status: TodoStatus,
+    pub struct TodoEntry {
+        pub text: String,
+        pub status: TodoStatus,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -282,7 +284,11 @@ pub enum TodoStatus {
 /// `id` is assigned by the daemon, not the agent, so that deltas can address an
 /// item regardless of whether the underlying agent has a concept of message ids.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 #[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
 pub enum TimelineItem {
     UserMessage {
@@ -328,7 +334,10 @@ pub enum TimelineItem {
         #[ts(optional, type = "number")]
         finished_at_ms: Option<i64>,
     },
-    Todo { id: String, items: Vec<TodoEntry> },
+    Todo {
+        id: String,
+        items: Vec<TodoEntry>,
+    },
     Compaction {
         id: String,
         reason: String,
@@ -336,9 +345,15 @@ pub enum TimelineItem {
         #[ts(optional, type = "number")]
         received_at_ms: Option<i64>,
     },
-    Error { id: String, message: String },
+    Error {
+        id: String,
+        message: String,
+    },
     /// The durable footer for one completed, failed or canceled turn.
-    TurnSummary { id: String, stats: TurnStats },
+    TurnSummary {
+        id: String,
+        stats: TurnStats,
+    },
 }
 
 impl TimelineItem {
@@ -382,8 +397,18 @@ impl TimelineItem {
     /// Preserve the first observation when a live item is replaced or settled.
     pub fn observe_times(&mut self, previous: Option<&Self>, now: i64) {
         match self {
-            Self::ToolCall { status, started_at_ms, finished_at_ms, .. } => {
-                if let Some(Self::ToolCall { started_at_ms: start, finished_at_ms: end, .. }) = previous {
+            Self::ToolCall {
+                status,
+                started_at_ms,
+                finished_at_ms,
+                ..
+            } => {
+                if let Some(Self::ToolCall {
+                    started_at_ms: start,
+                    finished_at_ms: end,
+                    ..
+                }) = previous
+                {
                     *started_at_ms = earlier_ms(*started_at_ms, *start);
                     *finished_at_ms = earlier_ms(*finished_at_ms, *end);
                 }
@@ -394,7 +419,9 @@ impl TimelineItem {
             }
             Self::AssistantMessage { received_at_ms, .. }
             | Self::Reasoning { received_at_ms, .. }
-            | Self::Compaction { received_at_ms, .. } if received_at_ms.is_none() => {
+            | Self::Compaction { received_at_ms, .. }
+                if received_at_ms.is_none() =>
+            {
                 *received_at_ms = Some(previous.and_then(Self::received_at_ms).unwrap_or(now));
             }
             _ => {}

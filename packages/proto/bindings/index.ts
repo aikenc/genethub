@@ -1448,6 +1448,11 @@ export type RoundLayer = { round: RoundSummary, trunks: Array<RoundTrunkSummary>
 export type RoundLayerOutcome = "completed" | "failed" | "canceled" | "superseded" | "running";
 
 /**
+ * Observe the current round or read one explicitly selected round page.
+ */
+export type RoundLayerQuery = { sessionId: string, roundId?: string, cursor?: string, limit?: number, };
+
+/**
  * Compact session-layer description of one user request.
  */
 export type RoundSummary = { roundId: string, userItemId?: string, startedAtMs: number, endedAtMs: number, outcome: RoundLayerOutcome, trunkCount: number, };
@@ -1553,7 +1558,7 @@ export type SessionArtifactKey = { sessionId: string, uploadId: string, };
 /**
  * Daemon-computed identity of one finalized file.
  */
-export type SessionArtifactStoredFile = { name: string, mime: string, bytes: number, sha256: string, };
+export type SessionArtifactStoredFile = { sha256: string, name: string, mime: string, bytes: number, };
 
 /**
  * Upload lease returned by `session.artifact.begin`.

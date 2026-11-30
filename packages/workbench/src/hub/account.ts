@@ -22,15 +22,13 @@ import type { Host } from "../host";
  */
 export async function openAccount(host: Host): Promise<void> {
   const { client, claimLink } = useWorkbench.getState();
+  if (!client) {
+    useWorkbench.setState({ notice: "这台机器还没有连到 Hub，还没有账户可以打开。" });
+    return;
+  }
   try {
-    const hub = client && await client.readScope("hub-status");
-    if (useWorkbench.getState().client !== client) return;
-    if (hub?.state !== "paired") {
-      useWorkbench.setState({ notice: "这台机器还没有连到 Hub，还没有账户可以打开。" });
-      return;
-    }
     const claim = await claimLink();
-    if (!claim) throw new Error("Hub 没有给出链接");
+    if (!claim || useWorkbench.getState().client !== client) return;
     host.openExternal(`${claim.claimUrl}?next=${encodeURIComponent(ACCOUNT_PATH)}`);
   } catch (error) {
     if (useWorkbench.getState().client !== client) return;

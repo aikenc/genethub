@@ -1,11 +1,10 @@
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { describe, expect, it } from "vitest";
-
+import { catalogWorkspaceSessions } from "../workspace/directory";
 import {
   SYSTEM_STARTED_LABEL,
-  defaultConversationFilter,
   isDefaultConversationSession,
-  matchesConversation,
+  matchesConversationArchive,
 } from "./conversationFilters";
 
 const workspace = (id: string, parentWorkspaceId?: string) =>
@@ -15,28 +14,33 @@ const session = (patch: Partial<SessionSummary>) =>
   ({ id: "s", workspaceId: "w", status: "idle", ...patch }) as unknown as SessionSummary;
 
 const workspaces = [workspace("w"), workspace("child", "w")];
-const shown = (s: SessionSummary, filter = defaultConversationFilter) =>
-  matchesConversation(s, workspaces, filter);
 
-describe("matchesConversation", () => {
-  it("shows a plain session of a primary Workspace by default", () => {
-    expect(shown(session({}))).toBe(true);
+describe("confirmed conversation scopes", () => {
+  it("includes unarchived sessions in the current view", () => {
+    const current = session({ archived: false });
+    expect(matchesConversationArchive(current, false, true)).toBe(true);
+    expect(matchesConversationArchive(current, true, false)).toBe(false);
   });
 
-  it("hides a session in a child Space and one that another session started", () => {
-    expect(shown(session({ workspaceId: "child" }))).toBe(false);
-    expect(shown(session({ labels: [SYSTEM_STARTED_LABEL] }))).toBe(false);
+  it("keeps work that still needs attention in a view that asks for it", () => {
+    const pending = session({ archived: true, status: "waiting" });
+    expect(matchesConversationArchive(pending, false, true)).toBe(true);
+    expect(matchesConversationArchive(pending, false, false)).toBe(false);
   });
 
-  it("lists those hidden sessions under the children filter", () => {
-    const children = { ...defaultConversationFilter, ownership: "children" as const };
-    expect(shown(session({ workspaceId: "child" }), children)).toBe(true);
-    expect(shown(session({ labels: [SYSTEM_STARTED_LABEL] }), children)).toBe(true);
-    expect(shown(session({}), children)).toBe(false);
+  it("keeps system and member sessions available in their own project histories", () => {
+    const front = session({ id: "front" });
+    const member = session({ id: "member", workspaceId: "child" });
+    const system = session({ id: "system", labels: [SYSTEM_STARTED_LABEL] });
+    const source = [front, member, system];
+    expect(catalogWorkspaceSessions(source, "child")).toEqual([member]);
+    expect(catalogWorkspaceSessions(source, "w")).toEqual([front, system]);
   });
 
   it("still separates archived from live sessions", () => {
-    expect(shown(session({ archived: true }))).toBe(false);
+    const archived = session({ archived: true });
+    expect(matchesConversationArchive(archived, false, true)).toBe(false);
+    expect(matchesConversationArchive(archived, true, false)).toBe(true);
   });
 });
 

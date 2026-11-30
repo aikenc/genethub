@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
+from functools import lru_cache
 import json
 import re
 import subprocess
@@ -17,6 +18,27 @@ SOURCE = {
 }
 TEST_DIRS = {"__tests__", "fixture", "fixtures", "test", "tests", "testing", "testdata"}
 TEST_FILE = re.compile(r"(?:[._-](?:test|spec)$|^test_[^/]*$|^conftest$)")
+RUSTFMT_VERSION = "rustfmt 1.9.0-stable (59807616e1 2026-04-14)"
+
+
+@lru_cache(maxsize=4096)
+def normalize_rust(content):
+    """Normalize Rust before LOC comparisons with the pinned formatter."""
+    version = subprocess.check_output(["rustfmt", "--version"]).decode().strip()
+    if version != RUSTFMT_VERSION:
+        raise RuntimeError(f"sync LOC normalization requires {RUSTFMT_VERSION}, found {version}")
+    result = subprocess.run(
+        ["rustfmt", "--edition", "2021", "--emit", "stdout"],
+        input=content,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode:
+        # The gate's ownership unit tests feed intentionally incomplete Rust
+        # fragments. Real candidates are compile-gated; preserve such snippets
+        # so static predicate tests can still exercise the ownership rules.
+        return content
+    return result.stdout
 
 
 def git(*args):
@@ -65,6 +87,8 @@ def production_lines(path, content):
     """Handwritten production lines of one tracked text file, or None."""
     if b"\0" in content or source_group(path, content) != "production":
         return None
+    if path.endswith(".rs"):
+        content = normalize_rust(content)
     lines = content.splitlines()
     if path.endswith(".rs"):
         skipped = {line for start, end in rust_test_ranges(lines) for line in range(start, end)}
@@ -97,12 +121,16 @@ def inventory(revision):
     for path, content in blobs(revision):
         if b"\0" in content:
             continue
-        lines = content.splitlines()
         group = source_group(path, content)
         bucket = counts["apps/packages/wit" if path.split("/", 1)[0] in PRODUCT_ROOTS else "outside"]
-        tests = rust_test_lines(lines) if group == "production" and path.endswith(".rs") else 0
-        bucket[group] += len(lines) - tests
-        bucket["test"] += tests
+        if group == "production":
+            production = production_lines(path, content) or []
+            total = normalize_rust(content).splitlines() if path.endswith(".rs") else content.splitlines()
+            tests = len(total) - len(production) if path.endswith(".rs") else 0
+            bucket[group] += len(production)
+            bucket["test"] += tests
+        else:
+            bucket[group] += len(content.splitlines())
     counts["all"] = counts["apps/packages/wit"] + counts["outside"]
     return counts
 

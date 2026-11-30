@@ -13,19 +13,7 @@ use super::output::CliFailure;
 // Parsing `--machine` and `--cwd` is front-door work: it happens before any
 // verb exists. The table below — which verbs a selector *means* something for —
 // is business, and stays here with the verbs.
-pub use genet_frontdoor::selectors::{split, Selection};
-
-/// Whether a command means the same thing when aimed at another machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Routing {
-    /// Same meaning locally and remotely.
-    Routable,
-    /// Acts on this process or on this machine's daemon lifecycle, so it has
-    /// no remote meaning at all.
-    LocalOnly,
-    /// Answered from the binary itself, without reaching any daemon.
-    Static,
-}
+pub use genet_frontdoor::selectors::{split, Routing, Selection};
 
 /// Command heads and the retired workflow name are reserved from Agent shorthand.
 pub(super) fn reserved() -> &'static std::collections::BTreeSet<&'static str> {
@@ -40,84 +28,58 @@ pub(super) fn reserved() -> &'static std::collections::BTreeSet<&'static str> {
     })
 }
 
-/// The canonical dotted name for an argument list, used to look up routing and
-/// to name the command in errors.
+/// Resolve the routing name and the arguments following the recognized path.
 ///
 /// A first token that is neither reserved nor a flag is an agent id, but only
 /// when something follows it — `genet <agentId>` with nothing to say is a
 /// mistake, not a conversation, and it keeps a plain typo reporting the usage
 /// error instead of dialling the daemon.
-pub fn canonical(args: &[String]) -> Option<String> {
+pub(super) fn invocation(args: &[String]) -> Option<(String, &[String])> {
     let first = args.first()?.as_str();
     if first.starts_with('-') {
         return None;
     }
     let verb = args.get(1).map(String::as_str);
     if !reserved().contains(first) {
-        return args.get(1).map(|_| "agent.run".to_string());
+        return verb.map(|_| ("agent.run".into(), &args[1..]));
     }
-    match (first, verb) {
+    let (name, consumed) = match (first, verb) {
         ("space", Some(group @ ("component" | "parent" | "lifecycle"))) => {
-            args.get(2).map(|verb| format!("space.{group}.{verb}"))
+            (format!("space.{group}.{}", args.get(2)?), 3)
         }
-        ("speech", Some("runtime")) => args.get(2).map(|verb| format!("speech.runtime.{verb}")),
-        ("process", None) => Some("process.list".to_string()),
-        ("process", Some("kill-all")) => Some("process.killAll".to_string()),
-        ("schema" | "context" | "capabilities" | "status" | "update", _) => Some(first.to_string()),
+        ("speech", Some("runtime")) => (format!("speech.runtime.{}", args.get(2)?), 3),
+        ("preview", Some("feedback")) => ("preview.feedback".into(), 3),
+        ("process", None) => ("process.list".into(), 1),
+        ("process", Some("kill-all")) => ("process.killAll".into(), 2),
+        ("schema" | "context" | "capabilities" | "status" | "update", _) => (first.into(), 1),
         // Everything after `shell` is the command line, so the token following
         // it is not a verb. Reading it as one would make `genet shell ls` a
         // request to route a command called `shell.ls`, which exists nowhere.
-        ("shell" | "sync" | "call" | "stream", _) => Some(first.to_string()),
-        (_, Some(verb)) if !verb.starts_with('-') => Some(format!("{first}.{verb}")),
-        _ => None,
-    }
+        ("shell" | "sync" | "call" | "stream", _) => (first.into(), 1),
+        (_, Some(verb)) if !verb.starts_with('-') => (format!("{first}.{verb}"), 2),
+        _ => return None,
+    };
+    Some((name, args.get(consumed..).unwrap_or_default()))
+}
+
+#[cfg(test)]
+pub(super) fn canonical(args: &[String]) -> Option<String> {
+    invocation(args).map(|(name, _)| name)
 }
 
 /// The one place that decides what a selector means for a command it does not
 /// apply to. Keeping it central is why the classification cannot drift into
 /// scattered `if` statements.
 pub fn enforce(selection: &Selection, command: Option<&str>) -> Result<(), CliFailure> {
-    let Some(command) = command else {
-        return Ok(());
-    };
-    let metadata = super::generic::command_metadata(command);
-    if selection.machine.is_some() {
-        match metadata.as_ref().map_or(Routing::LocalOnly, |entry| entry.routing) {
-            Routing::Static => {
-                return Err(not_routable(
-                    command,
-                    "it is answered by this binary and never reaches a daemon",
-                ))
-            }
-            Routing::LocalOnly => {
-                return Err(not_routable(
-                    command,
-                    "it acts on this machine's own daemon process, which a remote daemon cannot \
-                     do for you",
-                ))
-            }
-            // Routed for real. Dispatch resolves the machine through
-            // `query::connect_selected`, which is the single place a selector
-            // turns into a different socket.
-            Routing::Routable => {}
-        }
-    }
-    if selection.cwd.is_some() && !metadata.is_some_and(|entry| entry.cwd) {
-        return Err(CliFailure::invalid_args(format!(
-            "{command} has no working directory; --cwd applies to commands that run something"
-        )));
-    }
-    Ok(())
-}
-
-fn not_routable(command: &str, why: &str) -> CliFailure {
-    CliFailure {
-        code: "commandNotRoutable",
-        message: format!("{command} cannot run on another machine: {why}"),
-        retryable: false,
-        details: Some(serde_json::json!({"command": command})),
-        exit: super::EXIT_INVALID_ARGS,
-    }
+    let metadata = command.and_then(super::generic::command_metadata);
+    genet_frontdoor::selectors::enforce(
+        selection,
+        command,
+        metadata
+            .as_ref()
+            .map_or(Routing::LocalOnly, |entry| entry.routing),
+        metadata.is_some_and(|entry| entry.cwd),
+    )
 }
 
 #[cfg(test)]
@@ -137,6 +99,39 @@ mod tests {
             (&["process", "kill-all"][..], "process.killAll"),
         ] {
             assert_eq!(canonical(&words(args)).as_deref(), Some(name));
+        }
+    }
+
+    #[test]
+    fn routing_and_alias_dispatch_share_the_consumed_path() {
+        for (argv, name, tail) in [
+            (&["context"][..], "context", &[][..]),
+            (
+                &["process", "kill-all", "--session", "s_1"],
+                "process.killAll",
+                &["--session", "s_1"],
+            ),
+            (
+                &["space", "parent", "set", "--workspace", "w_1"],
+                "space.parent.set",
+                &["--workspace", "w_1"],
+            ),
+            (
+                &["speech", "runtime", "register", "--command", "/some/file"],
+                "speech.runtime.register",
+                &["--command", "/some/file"],
+            ),
+            (
+                &["preview", "feedback", "show", "feedback-id"],
+                "preview.feedback",
+                &["feedback-id"],
+            ),
+            (&["codex", "work"], "agent.run", &["work"]),
+        ] {
+            let argv = words(argv);
+            let (actual, arguments) = invocation(&argv).unwrap();
+            assert_eq!(actual, name);
+            assert_eq!(arguments, words(tail));
         }
     }
 

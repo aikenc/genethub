@@ -4,7 +4,8 @@
 //! small Rust half keeps CLI and integration clients on the exact same binary
 //! framing, bounded queue and E2EE contract as every other peer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
@@ -22,6 +23,46 @@ const COMMAND_QUEUE: usize = 256;
 const STREAM_QUEUE: usize = 256;
 const MAX_REQUEST_BODY_BYTES: usize = 3 * 1024 * 1024;
 const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Consume an opaque continuation one bounded read at a time. Restarting a
+/// complete read discards every row obtained from the previous attempt.
+pub(crate) async fn read_pages<T, E, F>(
+    mut cursor: Option<String>,
+    drain: bool,
+    mut read: impl FnMut(Option<String>) -> F,
+    restart: impl Fn(&E) -> bool,
+    repeated: impl FnOnce() -> E,
+) -> Result<(Vec<T>, Option<String>), E>
+where
+    F: Future<Output = Result<(Vec<T>, Option<String>), E>>,
+{
+    let mut rows = Vec::new();
+    let mut visited = HashSet::new();
+    let mut restarts = 0;
+    loop {
+        let (page, next) = match read(cursor).await {
+            Err(error) if drain && restarts < 2 && restart(&error) => {
+                restarts += 1;
+                rows.clear();
+                visited.clear();
+                cursor = None;
+                continue;
+            }
+            result => result?,
+        };
+        if !drain {
+            return Ok((page, next));
+        }
+        rows.extend(page);
+        let Some(next) = next else {
+            return Ok((rows, None));
+        };
+        if !visited.insert(next.clone()) {
+            return Err(repeated());
+        }
+        cursor = Some(next);
+    }
+}
 
 #[derive(Debug)]
 pub struct ExchangeResponse {
@@ -147,9 +188,19 @@ impl ClientEndpoint {
         maximum_response_bytes: usize,
     ) -> Result<ExchangeResponse> {
         let (answer, outcome) = oneshot::channel();
-        self.enqueue(method.into(), metadata, body, timeout_ms, true, ResponseTarget::Unary {
-            answer: Some(answer), maximum: maximum_response_bytes, body: Vec::new(),
-        }).await?;
+        self.enqueue(
+            method.into(),
+            metadata,
+            body,
+            timeout_ms,
+            true,
+            ResponseTarget::Unary {
+                answer: Some(answer),
+                maximum: maximum_response_bytes,
+                body: Vec::new(),
+            },
+        )
+        .await?;
         outcome
             .await
             .map_err(|_| anyhow!("the data endpoint closed before answering"))?
@@ -189,9 +240,19 @@ impl ClientEndpoint {
         let (head, head_receiver) = oneshot::channel();
         let (chunks, chunk_receiver) = mpsc::channel(STREAM_QUEUE);
         let (terminal, terminal_receiver) = oneshot::channel();
-        self.enqueue(method, metadata, body, timeout_ms, finish, ResponseTarget::Streaming {
-            head: Some(head), chunks, terminal: Some(terminal),
-        }).await?;
+        self.enqueue(
+            method,
+            metadata,
+            body,
+            timeout_ms,
+            finish,
+            ResponseTarget::Streaming {
+                head: Some(head),
+                chunks,
+                terminal: Some(terminal),
+            },
+        )
+        .await?;
         Ok(ClientStream {
             head: head_receiver,
             chunks: chunk_receiver,
@@ -209,7 +270,10 @@ impl ClientEndpoint {
         finish: bool,
         target: ResponseTarget,
     ) -> Result<()> {
-        anyhow::ensure!(body.len() <= MAX_REQUEST_BODY_BYTES, "exchange request body is too large");
+        anyhow::ensure!(
+            body.len() <= MAX_REQUEST_BODY_BYTES,
+            "exchange request body is too large"
+        );
         if method.is_empty() || method.len() > 128 || target.maximum_bytes() == 0 {
             anyhow::bail!(match &target {
                 ResponseTarget::Unary { .. } => "invalid exchange bounds",
@@ -223,8 +287,10 @@ impl ClientEndpoint {
             body_length: finish.then_some(u64::try_from(body.len())?),
             timeout_ms,
         };
-        self.commands.send(Call { head, body, target })
-            .await.map_err(|_| anyhow!("the data endpoint is closed"))
+        self.commands
+            .send(Call { head, body, target })
+            .await
+            .map_err(|_| anyhow!("the data endpoint is closed"))
     }
 }
 
@@ -498,15 +564,20 @@ async fn send_request(
                 value: u32::try_from(index + 1)?,
                 payload: payload.to_vec(),
             },
-        ).await?;
+        )
+        .await?;
     }
     if finish {
-        send(writer, Frame {
-            kind: Kind::Fin,
-            stream_id,
-            value: 0,
-            payload: Vec::new(),
-        }).await?;
+        send(
+            writer,
+            Frame {
+                kind: Kind::Fin,
+                stream_id,
+                value: 0,
+                payload: Vec::new(),
+            },
+        )
+        .await?;
     }
     Ok(())
 }
@@ -531,6 +602,45 @@ async fn send(writer: &mut AuthenticatedWriter, frame: Frame) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restarting_a_paged_read_discards_rows_and_allows_reusing_its_cursor() {
+        let mut requests = [
+            (None, Ok((vec![1], Some("next".into())))),
+            (Some("next"), Err("restart")),
+            (None, Ok((vec![2], Some("next".into())))),
+            (Some("next"), Ok((vec![3], None))),
+        ]
+        .into_iter();
+        let all = read_pages(
+            None,
+            true,
+            |cursor| {
+                let (expected, reply) = requests.next().unwrap();
+                assert_eq!(cursor.as_deref(), expected);
+                std::future::ready(reply)
+            },
+            |error| *error == "restart",
+            || "cycle",
+        )
+        .await
+        .unwrap();
+        assert_eq!(all, (vec![2, 3], None));
+        assert!(requests.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_pages_keep_their_cursor_but_full_reads_reject_a_cycle() {
+        let next = |_| std::future::ready(Ok((vec![1], Some("next".into()))));
+        assert_eq!(
+            read_pages(None, false, next, |_| false, || "cycle").await,
+            Ok((vec![1], Some("next".into())))
+        );
+        assert_eq!(
+            read_pages(None, true, next, |_| false, || "cycle").await,
+            Err("cycle")
+        );
+    }
 
     #[tokio::test]
     async fn a_full_chunk_queue_cannot_hide_its_terminal_error() {

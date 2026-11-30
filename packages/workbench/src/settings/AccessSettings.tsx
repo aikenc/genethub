@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   AccessItem,
   AccessOutcome,
@@ -6,6 +6,10 @@ import type {
   AccessState,
 } from "@genehub/proto";
 import type { Client } from "../protocol/client";
+import { refreshScopeCell, scopeCellValue, sourceScopeCache } from "../protocol/scope-cache";
+import { useSourceCache } from "../protocol/scopes";
+
+const reportKey = '["access","report"]';
 
 const STATE_LABEL: Record<AccessState, string> = {
   granted: "已允许",
@@ -46,35 +50,39 @@ const OUTCOME_TONE: Record<AccessOutcome["kind"], string> = {
  * it, so macOS, Windows and WSL share one screen.
  */
 export function AccessSettings({ client }: { client: Client }) {
-  const [report, setReport] = useState<AccessReport | null>(null);
+  const cache = sourceScopeCache(client);
+  const instance = client.identity?.daemonInstanceId;
+  const owner = useMemo(() => ({ active: false }), [client, instance]);
+  const report = useSourceCache(client, () => scopeCellValue<AccessReport>(cache, reportKey));
   const [outcomes, setOutcomes] = useState<AccessOutcome[]>([]);
   const [problem, setProblem] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
 
+  const reportError = useCallback((error: unknown) => setProblem(error instanceof Error ? error.message : String(error)), []);
+
   const refresh = useCallback(async () => {
     setProblem("");
-    try {
-      setReport(await client.readScope<AccessReport>("access"));
-    } catch (error) {
-      setProblem(error instanceof Error ? error.message : String(error));
-    }
-  }, [client]);
+    await refreshScopeCell(cache, reportKey, instance, () => client.readScope<AccessReport>("access"),
+      () => owner.active, reportError);
+  }, [cache, client, instance, owner, reportError]);
 
   useEffect(() => {
+    owner.active = true;
+    setOutcomes([]);
+    setBusy(null);
     void refresh();
-  }, [refresh]);
+    return () => { owner.active = false; };
+  }, [owner, refresh]);
 
   const ask = async (ids: string[] | null, label: string) => {
     setBusy(label);
     setProblem("");
     try {
-      const result = await client.act("access.request", ids ? { ids } : {});
-      setReport(result.report);
-      setOutcomes(result.outcomes);
-    } catch (error) {
-      setProblem(error instanceof Error ? error.message : String(error));
+      const result = await refreshScopeCell(cache, reportKey, instance, () => client.act("access.request", ids ? { ids } : {}),
+        () => owner.active, reportError, result => result.report);
+      if (result && owner.active) setOutcomes(result.outcomes);
     } finally {
-      setBusy(null);
+      if (owner.active) setBusy(null);
     }
   };
 

@@ -2,7 +2,7 @@ import type { ServicePreviewDescriptor, ServicePreviewMedia } from "@genehub/pro
 import type { Client } from "../protocol/client";
 import type { DataStream } from "../dataplane/endpoint";
 import { DataReset } from "../dataplane/frame";
-import { collectBody } from "../dataplane/exchange";
+import { collectBody, finishRequest } from "../dataplane/exchange";
 
 export const SERVICE_PACKET_LIMIT = 256 * 1024;
 
@@ -129,8 +129,7 @@ export class ServicePreviewClient {
       timeoutMs: 10_000,
     });
     try {
-      await stream.finish();
-      const head = await stream.responseHead;
+      const head = await finishRequest(stream);
       if (head.status === 404) return null;
       if (head.status !== 200 || head.error)
         throw new ServicePreviewQueryError(
@@ -168,8 +167,7 @@ export class ServicePreviewClient {
     });
     this.streams.add(stream);
     try {
-      await stream.finish();
-      const head = await stream.responseHead;
+      const head = await finishRequest(stream);
       if (head.status !== 200 || head.error)
         throw new Error("Channel ICE 或 TURN 凭证不可用");
       const value = JSON.parse(

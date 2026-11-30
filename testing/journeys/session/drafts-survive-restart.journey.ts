@@ -28,13 +28,22 @@ defineJourney(
     ];
     let confirmed: SessionDraftRow[] = [];
     const watchedDrafts = first.client.watchScope("session.drafts", { query: { sessionId } });
-    const latestRound = first.client.watchScope("round.latest", { query: { sessionId } });
+    const latestRound = first.client.watchScope("round.trunk.list", { query: { sessionId } });
     const stopDrafts = watchedDrafts.subscribe(() => {});
     const stopRound = latestRound.subscribe(() => {});
     try {
       await Promise.all([watchedDrafts.ready(), latestRound.ready()]);
       t.assertions.assert(watchedDrafts.snapshot()?.length === 0, "new session has a cached draft");
       t.assertions.assert(latestRound.snapshot() === null, "new session has a cached round");
+      const finite = first.client.watchScope("round.trunk.list", { query: { sessionId, roundId: "latest" } });
+      const stopFinite = finite.subscribe(() => {});
+      try {
+        const [result] = await Promise.allSettled([finite.ready()]);
+        t.assertions.assert(result?.status === "rejected" && result.reason?.detail?.code === "badRequest",
+          "a finite trunk page was admitted as a persistent watch");
+      } finally {
+        stopFinite();
+      }
       const saved = await Promise.all([first.client, peer].map((client, index) =>
         act(client, "session.drafts.edit", { sessionId, operation: "save", draft: drafts[index]!, nameSession: index === 0 }),
       ));

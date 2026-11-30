@@ -1,4 +1,6 @@
-import { cachedRecovery, identifyScopeCache, reconcileScopeObject, type ScopeCache } from "./scope-cache";
+import { cachedRecovery, clearSourceScopeCache, confirmScopeView, historyPrefix, identifySourceScopeCache, invalidateScopeReads, linkScopeCache, matchesScopeInstance, releaseQueryLocalView, retryScopeSource, scopeQueryCursor, scopeQueryKey, scopeReadFence, scopeView, selectScopeView, sourceScopeCache, type ScopeCache, type ScopeView } from "./scope-cache";
+import { confirmLiveHistory, confirmLiveUpdate, type TimelineExecution } from "./history-cache";
+import { accessDenied } from "./target";
 import type {
   BlobPayload,
   BlobRead,
@@ -27,6 +29,7 @@ import {
   WebSocketRecordCarrier,
   binaryMessage,
   collectBody,
+  finishRequest,
   readMessages,
   openRtcDataLink,
   decodePeerWelcome,
@@ -53,6 +56,8 @@ export const MAX_RPC_BODY_BYTES = 2_900_000;
 const MAX_SYNC_READ_BYTES = 64 * 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
+const scopeReadBody = (scope: string, query: unknown, watch?: Pick<SyncRead, "known" | "knownItems">) =>
+  encoder.encode(JSON.stringify({ scope, query, watch: watch !== undefined, known: null, ...watch } satisfies SyncRead));
 
 /** A carrier that dies before this point is flapping, not a healthy recovery. */
 const STABLE_AFTER_MS = 30_000;
@@ -224,16 +229,31 @@ type ScopeChange<T = unknown> = (value: T, initial: boolean, objects: ScopeCache
 type ScopeOptions = {
   query?: unknown;
   cache?: ScopeCache;
+  recoverObjects?: boolean;
   onUnavailable?(error?: unknown): void;
   onPublication?(part: SyncPart, initial: boolean, requestId: string): ClientDiagnosticDetail | void;
   operation?: string;
+  queryCursor?: { key: string; objectKey: string };
   onError?(problem: string): void;
 };
-type ScopeListener = { change: ScopeChange; error?: ScopeOptions["onError"] };
+type ScopeListener = {
+  change: ScopeChange;
+  error?: ScopeOptions["onError"];
+  unavailable?: ScopeOptions["onUnavailable"];
+};
+const scopePrivateKeys = (scope: string): string[] => [
+  "layout", "error", "catalog.revision",
+  ...(Object.hasOwn(registry.nativeKeys, scope)
+    ? [registry.nativeKeys[scope as keyof typeof registry.nativeKeys]] : []),
+];
+const directoryRow = (key: string) => key.startsWith('["session",') || key.startsWith('["workspace",');
+const directorySeed = (key: string) => directoryRow(key) || key === '["page"]' || key === '["errors"]';
 type ScopeWatch = {
+  key: string;
   listeners: Set<ScopeListener>;
   cache: ScopeCache;
-  value?: unknown;
+  view: ScopeView;
+  published?: boolean;
   confirmed?: boolean;
   watch?: SyncWatch;
 };
@@ -242,22 +262,23 @@ type SyncPart = { batch: SyncBatch; bytes: number; first: boolean; initial: bool
 type SyncBase = {
   version: string | null;
   recovering: boolean;
-  objects(initial: boolean): ScopeCache["objects"];
+  objects(initial: boolean): Iterable<readonly [string, unknown]>;
 };
 type SyncWatch = {
   ready: Promise<void>;
   refresh(): Promise<void>;
   stop(): void;
 };
+
 interface Subscription {
-  recovering: boolean;
-  needsResync: boolean;
-  initializing: boolean;
-  retry: ReturnType<typeof setTimeout> | null;
-  retryDelay: number;
-  streams?: { updates: DataStream; history: DataStream };
-  onEvent(event: TimelineUpdate): void;
-  onResync(snapshot: TimelineSnapshot): void;
+  owned(): boolean;
+  pendingRead?: "initial" | "recovery";
+  retry: ReturnType<typeof retryScopeSource>;
+  streams?: { updates: DataStream; history: DataStream; current(): boolean };
+  historyCache: ScopeCache;
+  onEvent(event: TimelineUpdate, before?: TimelineExecution): void;
+  executionModel?(): string | null;
+  onSnapshot?(snapshot: TimelineSnapshot, initial: boolean): void;
   stopViews?: () => void;
   query: TimelineStreamRequest["timeline"];
   stop(): void;
@@ -275,7 +296,7 @@ export type TimelineStreamRequest = {
   timeline: LiveOpen & { recentRounds?: number };
   signal?: AbortSignal;
   observeViews?(source: Client): () => void;
-} & Pick<Subscription, "onEvent" | "onResync">;
+} & Pick<Subscription, "onEvent" | "onSnapshot" | "executionModel">;
 
 type FiniteTransfer = Omit<ExchangeRequestHead, "version" | "bodyLength"> & { body: Uint8Array; response?: "json" };
 export type RegisteredAction = keyof RegisteredActionResults;
@@ -288,12 +309,9 @@ export type StreamObservation = {
 };
 
 interface PendingCall {
-  id: string;
-  operation: string;
   queuedAt: number;
-  context: ClientDiagnosticDetail;
+  context: ClientDiagnosticDetail & { operation: string; requestId: string; requestBytes: number };
   execute(endpoint: DataEndpoint, budget: number, id: string): Promise<unknown>;
-  bytes: number;
   resolve(value: unknown): void;
   reject(error: unknown): void;
   queueTimer: ReturnType<typeof setTimeout> | null;
@@ -331,8 +349,7 @@ export class Client {
   private readyAt: number | null = null;
   private revivedAt: number | null = null;
   private authorizationTimer: ReturnType<typeof setTimeout> | null = null;
-  private renewalAbort: AbortController | null = null;
-  private redialAbort: AbortController | null = null;
+  private routeAdmission: AbortController | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatInFlight = false;
   private lifecycleCleanup: (() => void) | null = null;
@@ -434,26 +451,40 @@ export class Client {
 
   /** Share the published objects and transport across all consumers of this query. */
   watchScope<Name extends string>(scope: Name, options?: ScopeOptions) {
-    const key = JSON.stringify([scope, options?.query ?? null]);
+    const key = scopeQueryKey(scope, options?.query);
     return {
-      snapshot: () => this.stopped ? undefined : this.scopes.get(key)?.value as ScopeData<Name> | undefined,
+      snapshot: () => this.stopped ? undefined : this.scopeSnapshot(scope, this.scopes.get(key)) as ScopeData<Name> | undefined,
+      confirmed: () => this.state === "ready" && this.scopes.get(key)?.confirmed === true,
       ready: () => this.scopes.get(key)?.watch?.ready ?? Promise.resolve(),
       refresh: () => this.scopes.get(key)?.watch?.refresh() ?? Promise.resolve(),
       subscribe: (change: ScopeChange<ScopeData<Name>>) => {
-        const listener: ScopeListener = { error: options?.onError, change: change as ScopeChange };
+        const listener: ScopeListener = {
+          error: options?.onError, change: change as ScopeChange, unavailable: options?.onUnavailable,
+        };
         const existing = this.scopes.get(key);
-        const entry: ScopeWatch = existing ?? { listeners: new Set(), cache: options?.cache ?? { objects: new Map() } };
+        const entry: ScopeWatch = existing ?? (() => {
+          // Directory rows have authoritative keys shared by list, page and
+          // detail. Other wire keys come from a single query, such as trunk 0.
+          const queryLocalRows = scope !== "directory";
+          const cache = linkScopeCache(this, queryLocalRows ? undefined : options?.cache);
+          const view = scopeView(cache, key, options?.cache, scopePrivateKeys(scope),
+            queryLocalRows, queryLocalRows ? undefined : directorySeed);
+          return { key, listeners: new Set(), cache, view };
+        })();
         entry.listeners.add(listener);
         if (!existing) {
           this.scopes.set(key, entry);
           entry.watch = this.runScope(scope, entry, options);
         } else if (entry.confirmed && this.state === "ready") {
-          this.notifyScope(listener, entry, true);
+          this.publishScope(scope, entry, true, [listener]);
         }
         return () => {
           if (!entry.listeners.delete(listener) || entry.listeners.size) return;
           this.scopes.delete(key);
           entry.watch?.stop();
+          if (!this.scopes.has(key)) {
+            releaseQueryLocalView(entry.cache, key, entry.view);
+          }
         };
       },
     };
@@ -465,43 +496,76 @@ export class Client {
   readScope<T>(scope: keyof typeof registry.nativeKeys, query?: unknown, options?: CallOptions): Promise<T>;
   readScope(scope: RegisteredRawScope, query?: unknown, options?: CallOptions): Promise<ReadonlyMap<string, unknown>>;
   async readScope(scope: string, query?: unknown, options?: CallOptions): Promise<unknown> {
-    const payload = encoder.encode(JSON.stringify({ scope, query, watch: false, known: null } satisfies SyncRead));
-    const objects = await this.exchange("sync", scope.replace("-", "."), payload, (stream, body) =>
-      this.readSnapshot(stream, body, scope), options ?? {}, objectContext(query));
-    return scopeValue(scope, objects);
+    const payload = scopeReadBody(scope, query);
+    let current = () => false;
+    const snapshot = await this.exchange("sync", scope.replace("-", "."), payload, (stream, body) => {
+      current = scopeReadFence(sourceScopeCache(this), "", this.identity?.daemonInstanceId, () => this.epoch ?? false);
+      return this.readSnapshot(stream, body, scope);
+    }, options ?? {}, objectContext(query));
+    if (!current()) throw new ConnectionOutcomeUnknownError(this.lastClose);
+    return snapshot.value;
   }
 
-  private notifyScope(listener: ScopeListener, entry: ScopeWatch, initial: boolean) {
-    this.callListener(() => {
-      const problem = entry.cache.objects.get("error") as ProtocolError | undefined;
-      if (problem) listener.error?.(problem.message);
-      else listener.change(entry.value, initial, entry.cache.objects);
-    });
+  private selectScopeView(scope: string, entry: ScopeWatch) {
+    return selectScopeView(entry.cache, entry.view,
+      objects => objects.has("error") ? undefined : scopeValue(scope, objects));
+  }
+
+  private scopeSnapshot(scope: string, entry?: ScopeWatch): unknown {
+    if (entry?.published && entry.view.version !== null) return this.selectScopeView(scope, entry).value();
+  }
+
+  private publishScope(
+    scope: string, entry: ScopeWatch, initial: boolean,
+    listeners: Iterable<ScopeListener> = entry.listeners,
+  ) {
+    const selection = this.selectScopeView(scope, entry);
+    const { rows } = selection, value = selection.value();
+    const problem = rows.get("error") as ProtocolError | undefined;
+    const version = entry.view.version;
+    const current = scopeReadFence(entry.cache, entry.key, undefined,
+      () => this.state === "ready" ? this.epoch ?? false : false);
+    entry.published = true;
+    for (const listener of [...listeners]) {
+      if (!current() || entry.view.version !== version) return;
+      if (entry.listeners.has(listener)) this.callListener(() => {
+        if (problem) listener.error?.(problem.message);
+        else listener.change(value, initial, rows);
+      });
+    }
   }
 
   private runScope(scope: string, entry: ScopeWatch, options?: ScopeOptions): SyncWatch {
     const operation = options?.operation ?? "sync.watch";
+    const retireContinuation = () => {
+      if (options?.queryCursor) invalidateScopeReads(entry.cache, options.queryCursor.key);
+    };
     const unavailable = (error?: unknown) => {
+      retireContinuation();
       entry.confirmed = false;
-      options?.onUnavailable?.(error);
+      let handled = false;
+      for (const { unavailable } of [...entry.listeners]) if (unavailable) {
+        handled = true;
+        this.callListener(() => unavailable(error));
+      }
       if (!error) return;
-      if (!options?.onUnavailable) this.report(error);
+      if (!handled) this.report(error);
       const problem = error instanceof Error ? error.message : String(error);
       for (const observer of entry.listeners) this.callListener(() => observer.error?.(problem));
     };
     let active: { stop(error: Error): void; pending: Promise<void> | null } | undefined;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    let delay = 250;
+    const retry = retryScopeSource(() => connect());
     const ready = deferred<void>();
     void ready.promise.catch(() => {});
     const disconnect = (error: Error) => {
-      clearTimeout(retry);
+      retry.cancel();
       const old = active;
       active = undefined;
       old?.stop(error);
     };
     const connect = () => {
       if (active || this.stopped || this.state !== "ready" || !this.identity) return;
+      retry.cancel();
       const requestId = diagnosticId(operation);
       const controller = new AbortController();
       const pending = deferred<void>();
@@ -523,14 +587,21 @@ export class Client {
       active = attempt;
       this.callListener(unavailable);
       if (active !== attempt) return;
+      const current = scopeReadFence(entry.cache, entry.key, undefined,
+        () => active === attempt ? this.epoch ?? false : false);
+      const admit = () => {
+        controller.signal.throwIfAborted();
+        if (!current()) throw new DataPlaneError("sync source invalidated");
+      };
       const run = async () => {
-        identifyScopeCache(entry.cache, this.identity?.daemonInstanceId);
-        const known = entry.cache.version ?? null;
-        const recovery = entry.cache.recoverObjects ? cachedRecovery(entry.cache.objects) : undefined;
-        const knownItems = recovery?.known, cached = recovery?.retained ?? entry.cache.objects;
-        const body = encoder.encode(JSON.stringify({
-          scope, watch: true, known: knownItems ? null : known, query: options?.query, knownItems,
-        } satisfies SyncRead));
+        const known = entry.view.version;
+        const cached = this.selectScopeView(scope, entry).rows;
+        // Recovery hints describe a query's source cache policy; they are not
+        // inherited by other views that share the canonical object map.
+        const directoryKey = scope === "directory" ? directoryRow : undefined;
+        const recovery = options?.recoverObjects ? cachedRecovery(cached, directoryKey) : undefined;
+        const knownItems = recovery?.known;
+        const body = scopeReadBody(scope, options?.query, { known: knownItems ? null : known, knownItems });
         if (body.byteLength > MAX_SYNC_MESSAGE_BYTES) throw new ClientRequestTooLargeError();
         const stream = this.requireReadyEndpoint().open({
           version: DATA_PLANE_VERSION, method: "sync", metadata: { watch: true }, bodyLength: body.byteLength,
@@ -538,7 +609,7 @@ export class Client {
         const cancel = () => stream.reset(DataReset.Cancelled);
         controller.signal.addEventListener("abort", cancel, { once: true });
         const base = { version: known, recovering: Boolean(knownItems), objects: (initial: boolean) =>
-          initial ? cached : entry.cache.objects };
+          initial ? recovery?.rows() ?? cached : this.selectScopeView(scope, entry).rows };
         const expire = (reason: string) => {
           const error = new ClientRequestTimeoutError(reason);
           controller.abort(error);
@@ -552,12 +623,15 @@ export class Client {
         progress();
         started = true;
         this.diagnostic("operation", { operation, requestId, phase: "start", requestBytes: body.byteLength });
+        let expectedCursor: string | null | undefined;
         try {
           for await (const part of this.readSync(stream, body, scope, base)) {
-            if (active !== attempt) return;
-            controller.signal.throwIfAborted();
+            admit();
             const { batch, bytes, confirmed, initial } = part;
             if (initial) progress();
+            if (part.first && options?.queryCursor) {
+              expectedCursor = scopeQueryCursor(entry.cache, options.queryCursor.key) ?? null;
+            }
             const trace = options?.onPublication?.(part, initial, requestId);
             if (trace) this.diagnostic("operation", trace);
             else if (operation === "sync.watch") this.diagnostic("operation", {
@@ -565,21 +639,23 @@ export class Client {
               baseVersion: batch.baseVersion ?? null, complete: batch.complete, responseBytes: bytes,
             });
             if (confirmed) {
-              for (const key of entry.cache.observed?.keys() ?? []) {
-                const value = reconcileScopeObject(entry.cache, key, Number(batch.version));
-                if (value !== undefined) confirmed.set(key, value);
-              }
-              entry.value = confirmed.has("error") ? undefined : scopeValue(scope, confirmed);
-              entry.cache.version = batch.version;
-              entry.cache.objects = confirmed;
+              const queryCursor = options?.queryCursor && {
+                ...options.queryCursor,
+                expectedCursor: part.first ? undefined : expectedCursor,
+              };
+              admit();
+              confirmScopeView(entry.cache, entry.view, confirmed, batch.version, queryCursor);
+              admit();
+              if (entry.view.version !== batch.version) throw new DataPlaneError("sync view reset during confirmation");
+              if (initial) retireContinuation();
               entry.confirmed = true;
-              for (const observer of entry.listeners) this.notifyScope(observer, entry, initial);
+              this.publishScope(scope, entry, initial);
             }
-            if (active !== attempt) return;
+            admit();
             if (initial && confirmed) {
               clearTimeout(idle);
               clearTimeout(total);
-              delay = 250;
+              retry.confirmed();
               attempt.pending = null;
               finish("ok");
               pending.resolve();
@@ -603,8 +679,7 @@ export class Client {
         const retryable = !(error instanceof ClientRequestTooLargeError) &&
           (!(error instanceof ProtocolError_) || error.detail.code === "internal");
         if (retryable && !this.stopped && !this.failure && this.state === "ready") {
-          retry = setTimeout(connect, delay);
-          delay = Math.min(5_000, delay * 2);
+          retry.schedule();
         } else {
           ready.reject(error);
         }
@@ -639,7 +714,7 @@ export class Client {
   }
 
   connect(): void {
-    if (this.stopped || this.epoch || this.redialAbort) return;
+    if (this.stopped || this.epoch || this.routeAdmission) return;
     this.attachLifecycle();
     this.clearRetryTimer();
     // `attempt` is reset after a healthy grace period, so it cannot tell an
@@ -652,15 +727,15 @@ export class Client {
     void this.redial();
   }
 
-  close(): void {
-    if (this.stopped && this.state === "closed") return;
+  close(reason?: "denied"): void {
+    const denied = reason === "denied" || accessDenied(this.failure);
+    if (this.stopped && this.state === "closed") {
+      if (reason === "denied") this.callListener(() => clearSourceScopeCache(this));
+      return;
+    }
     this.stopped = true;
-    this.bulkClient?.close();
+    this.bulkClient?.close(denied ? "denied" : undefined);
     this.bulkClient = null;
-    this.renewalAbort?.abort();
-    this.renewalAbort = null;
-    this.redialAbort?.abort();
-    this.redialAbort = null;
     this.clearTimers();
     this.clearHeartbeat();
     for (const subscription of this.subscriptions.values()) subscription.stop();
@@ -670,6 +745,7 @@ export class Client {
     this.discardLogicalPeer("client closed");
     if (!established) releaseCarrier?.(1000, "client closed");
     this.rejectQueued(new Error("the connection was closed"));
+    if (denied) this.callListener(() => clearSourceScopeCache(this));
     this.setState("closed");
   }
 
@@ -693,40 +769,27 @@ export class Client {
     prepare: () => (endpoint: DataEndpoint, budget: number, id: string) => Promise<T>,
   ): Promise<T> {
     if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) throw new Error("request deadline must be positive");
-    const id = diagnosticId("op");
+    const request = { operation, requestId: diagnosticId("op"), requestBytes: bytes };
     const queuedAt = this.now();
+    const refuse = (outcome: string, error: Error): never => {
+      this.diagnostic("operation", { ...request, phase: "rejected", outcome });
+      throw error;
+    };
     if (bytes > MAX_RPC_BODY_BYTES) {
-      this.diagnostic("operation", {
-        operation,
-        requestId: id,
-        phase: "rejected",
-        outcome: "too-large",
-        requestBytes: bytes,
-      });
-      throw new ClientRequestTooLargeError();
+      refuse("too-large", new ClientRequestTooLargeError());
     }
     if (
       this.queue.length + this.active.size >= (this.options.maxPendingRequests ?? 128) ||
       this.pendingBytes + bytes > (this.options.maxPendingBytes ?? 16 * 1024 * 1024) ||
       (!this.endpoint && this.queue.length >= (this.options.maxQueuedRequests ?? 128))
     ) {
-      this.diagnostic("operation", {
-        operation,
-        requestId: id,
-        phase: "rejected",
-        outcome: "queue-full",
-        requestBytes: bytes,
-      });
-      throw new ClientQueueFullError();
+      refuse("queue-full", new ClientQueueFullError());
     }
     return new Promise<T>((resolve, reject) => {
       const pending: PendingCall = {
-        id,
-        operation,
         queuedAt,
-        context,
+        context: { ...context, ...request },
         execute: prepare(),
-        bytes,
         resolve: value => resolve(value as T),
         reject,
         queueTimer: null,
@@ -744,12 +807,10 @@ export class Client {
           this.queue.splice(index, 1);
           this.release(pending);
           this.diagnostic("operation", {
-            operation,
-            requestId: id,
+            ...request,
             phase: "finish",
             outcome: "queue-timeout",
             queueMs: Math.round(this.now() - queuedAt),
-            requestBytes: bytes,
           });
           reject(new ClientRequestTimeoutError("the request waited too long for admission"));
         }, Math.min(options.timeoutMs ?? Infinity, this.options.maxQueueAgeMs ?? 30_000));
@@ -807,23 +868,28 @@ export class Client {
     }, { timeoutMs }, objectContext(frozen), frozen, encoder.encode(metadata).byteLength, true);
   }
 
-  private async followTimeline(request: TimelineStreamRequest): Promise<TimelineSnapshot> {
-    const { signal, timeline, onEvent, onResync, observeViews } = request;
+  private async followTimeline(request: TimelineStreamRequest, historyCache = sourceScopeCache(this)): Promise<TimelineSnapshot> {
+    const { signal, timeline, onEvent, onSnapshot, observeViews, executionModel } = request;
     const { sessionId } = timeline;
     signal?.throwIfAborted();
     const owner = this.subscriptions.has(sessionId) ? this : this.bulkClient?.subscriptions.has(sessionId)
       ? this.bulkClient : await this.prepareDataChannel();
-    if (owner !== this) return owner.followTimeline(request);
+    if (owner !== this) {
+      if (matchesScopeInstance(historyCache, owner.identity?.daemonInstanceId)) return owner.followTimeline(request, historyCache);
+      owner.subscriptions.get(sessionId)?.stop();
+    }
     signal?.throwIfAborted();
     this.subscriptions.get(sessionId)?.stop();
     const subscription: Subscription = {
-      onEvent, onResync,
-      recovering: false, needsResync: false, initializing: true, retry: null, retryDelay: 250,
-      query: timeline,
+      onEvent, onSnapshot, executionModel,
+      owned: () => this.subscriptions.get(sessionId) === subscription,
+      retry: retryScopeSource(() => void this.fillGap(subscription)),
+      query: timeline, historyCache,
       stop: () => {
+        if (!subscription.owned()) return;
         this.subscriptions.delete(sessionId);
         signal?.removeEventListener("abort", subscription.stop);
-        if (subscription.retry !== null) clearTimeout(subscription.retry);
+        subscription.retry.cancel();
         subscription.stopViews?.();
         this.closeLive(subscription);
         this.diagnostic("operation", { operation: "live", phase: "stop", sessionId });
@@ -831,29 +897,32 @@ export class Client {
     };
     this.subscriptions.set(sessionId, subscription);
     signal?.addEventListener("abort", subscription.stop, { once: true });
-    const connection = this.connectionEpoch;
     try {
-      const snapshot = await this.readTimeline(subscription);
-      if (this.subscriptions.get(sessionId) !== subscription || connection !== this.connectionEpoch) {
-        throw new DataPlaneError("live stream admission was superseded");
-      }
-      subscription.initializing = false;
-      if (subscription.needsResync) this.retrySubscription(subscription, 0);
+      const snapshot = await this.readTimeline(subscription, "initial");
+      if (!subscription.streams?.current()) subscription.retry.schedule(0);
       subscription.stopViews = observeViews?.(this);
       return snapshot;
     } catch (error) {
-      if (this.subscriptions.get(sessionId) === subscription) subscription.stop();
+      subscription.stop();
       throw error;
     }
   }
 
-  private readTimeline(subscription: Subscription): Promise<TimelineSnapshot> {
+  private readTimeline(subscription: Subscription, phase: NonNullable<Subscription["pendingRead"]>): Promise<TimelineSnapshot> {
     const { sessionId } = subscription.query;
+    const source = this.identity?.daemonInstanceId;
     const bytes = encoder.encode(JSON.stringify(subscription.query)).byteLength;
-    return this.submit("live", bytes, { sessionId }, {}, () => (endpoint, budget) => {
-      if (this.subscriptions.get(sessionId) !== subscription) throw new DOMException("Cancelled", "AbortError");
-      return this.openLive(endpoint, subscription, budget);
-    });
+    const current = scopeReadFence(subscription.historyCache, historyPrefix(sessionId), source,
+      () => subscription.owned() ? this.epoch ?? false : false);
+    subscription.pendingRead = phase;
+    return this.submit<TimelineSnapshot>("live", bytes, { sessionId }, {}, () => (endpoint, budget) => {
+      if (!subscription.owned()) throw new DOMException("Cancelled", "AbortError");
+      if (!current()) throw new DataPlaneError("live history invalidated during read");
+      return this.openLive(endpoint, subscription, budget, source, current);
+    }).then(snapshot => {
+      if (!current()) throw new DataPlaneError("live stream admission was superseded");
+      return snapshot;
+    }).finally(() => { subscription.pendingRead = undefined; });
   }
 
   /** Warm the advertised data lane. Admission is best effort and globally bounded. */
@@ -1080,6 +1149,7 @@ export class Client {
     const identity = verified ?? await this.identityOn(endpoint);
     if (!this.isCurrentEpoch(epoch) || this.endpoint !== endpoint) return;
     this.identity = identity;
+    identifySourceScopeCache(this, identity.daemonInstanceId);
     if (!this.bulkDial && identity.transport === "forwarded" && this.options.credential && identity.dataChannelUrl && this.options.separateDataChannel !== false) {
       this.bulkDial = { url: identity.dataChannelUrl };
     }
@@ -1143,13 +1213,7 @@ export class Client {
     pending.queueTimer = null;
     this.active.add(pending);
     const started = this.now();
-    const context = {
-      ...pending.context,
-      operation: pending.operation,
-      requestId: pending.id,
-      transport: this.transportFor(endpoint),
-      requestBytes: pending.bytes,
-    };
+    const context = { ...pending.context, transport: this.transportFor(endpoint) };
     this.diagnostic("operation", {
       ...context,
       phase: "start",
@@ -1157,16 +1221,16 @@ export class Client {
     });
     const budget = pending.deadline === undefined ? this.options.requestTimeoutMs ?? 60_000
       : Math.max(1, pending.deadline - started);
-    void (async () => pending.execute(endpoint, budget, pending.id))().then((reply) => {
-        const pages = pending.operation === "session.page" && reply instanceof Map
-          ? reply.get("pages") as import("@genehub/proto").SessionPageResult[] | undefined : undefined;
+    void (async () => pending.execute(endpoint, budget, context.requestId))().then((reply) => {
+        const pages = context.operation === "session.page"
+          ? asRecord(reply).value as import("@genehub/proto").SessionPageResult[] | undefined : undefined;
         this.diagnostic("operation", {
           ...context,
           phase: "finish",
           outcome: "ok",
           ...(Array.isArray(pages) ? {
-            summaryRows:pages.reduce((count,page) => count+page.rows.length,0),
-            unchangedPages:pages.filter(page => page.notModified).length,
+            summaryRows: pages.reduce((count, page) => count + page.rows.length, 0),
+            unchangedPages: pages.filter(page => page.notModified).length,
           } : {}),
           durationMs: Math.round(this.now() - started),
         });
@@ -1192,8 +1256,8 @@ export class Client {
         if (rejected instanceof ConnectionOutcomeUnknownError) {
           this.diagnostic("error", {
             errorName: errorName(rejected),
-            operation: pending.operation,
-            requestId: pending.id,
+            operation: context.operation,
+            requestId: context.requestId,
             closeCode: this.lastClose?.code ?? null,
             hasCloseReason: Boolean(this.lastClose?.reason),
           });
@@ -1207,15 +1271,14 @@ export class Client {
       });
   }
 
-  private async responseHead(stream: DataStream, body?: Uint8Array) {
-    if (body?.byteLength) await stream.write(body);
-    await stream.finish();
-    return stream.responseHead;
+  private async responseHead(stream: DataStream, body: Uint8Array) {
+    const head = await finishRequest(stream, body);
+    if (head.error) throw new ProtocolError_(head.error);
+    return head;
   }
 
   private async *readSync(stream: DataStream, body: Uint8Array, scope: string, base?: SyncBase): AsyncGenerator<SyncPart> {
     const head = await this.responseHead(stream, body);
-    if (head.error) throw new ProtocolError_(head.error);
     if (head.status !== 200 || asRecord(head.metadata).codec !== "json-u32be") {
       throw new DataPlaneError("invalid sync response");
     }
@@ -1250,9 +1313,13 @@ export class Client {
   }
 
   private async readSnapshot(stream: DataStream, body: Uint8Array, scope: string) {
-    let snapshot: ScopeCache["objects"] | undefined;
-    for await (const { confirmed } of this.readSync(stream, body, scope)) snapshot = confirmed;
-    return snapshot!;
+    let snapshot: SyncPart | undefined;
+    for await (const part of this.readSync(stream, body, scope)) {
+      if (part.confirmed) snapshot = part;
+    }
+    if (!snapshot?.confirmed) throw new DataPlaneError("sync snapshot is missing");
+    const objects = snapshot.confirmed;
+    return { objects, value: scopeValue(scope, objects) };
   }
 
   private exchange<T>(
@@ -1274,7 +1341,6 @@ export class Client {
 
   private async readExchangeBody(stream: DataStream, body: Uint8Array): Promise<Uint8Array> {
     const head = await this.responseHead(stream, body);
-    if (head.error) throw new ProtocolError_(head.error);
     if (head.status !== 200) throw new ProtocolError_({ code: "internal", message: `RPC failed (${head.status})` });
     if (typeof head.bodyLength === "number" && head.bodyLength > MAX_RPC_BODY_BYTES) {
       stream.reset(DataReset.TooLarge);
@@ -1292,7 +1358,7 @@ export class Client {
       timeoutMs,
     });
     const operation = (async () => {
-      const head = await this.responseHead(stream);
+      const head = await finishRequest(stream);
       if (head.status === 404) {
         throw new PeerAuthenticationError("目标 daemon 不支持当前业务协议，请升级后重连");
       }
@@ -1329,6 +1395,8 @@ export class Client {
     endpoint: DataEndpoint,
     subscription: Subscription,
     budget: number,
+    source: string | undefined,
+    sourceCurrent: () => boolean,
   ): Promise<TimelineSnapshot> {
     const query = subscription.query;
     const { sessionId } = query;
@@ -1341,57 +1409,63 @@ export class Client {
     });
     // Claim both slots before yielding. The sync body waits for live
     // admission so history cannot miss an update between the two opens.
-    const history = encoder.encode(JSON.stringify({ scope: "session.history", query, watch: false, known: null } satisfies SyncRead));
+    const history = scopeReadBody("session.history", query);
     const snapshotStream = endpoint.open({
       version: DATA_PLANE_VERSION, method: "sync", metadata: null, bodyLength: history.byteLength, timeoutMs: budget,
     });
-    subscription.streams = { updates: stream, history: snapshotStream };
-    const current = () => subscription.streams?.updates === stream && !this.stopped;
+    const ownsStream = () => !this.stopped && subscription.streams?.updates === stream;
+    const current = () => ownsStream() && sourceCurrent();
+    subscription.streams = { updates: stream, history: snapshotStream, current };
     const operation = async (): Promise<TimelineSnapshot> => {
       const head = await this.responseHead(stream, body);
-      if (head.error) throw new ProtocolError_(head.error);
       const { codec, sessionId: owner, baseRevision } = asRecord(head.metadata);
       if (head.status !== 200 || codec !== "json-u32be" || owner !== sessionId ||
           typeof baseRevision !== "number" || !Number.isSafeInteger(baseRevision) || baseRevision < 0) {
         throw new DataPlaneError("invalid live response");
       }
-      const objects = await this.readSnapshot(snapshotStream, history, "session.history");
-      if (!current()) throw new DataPlaneError("live stream replaced during history read");
-      const snapshot = scopeValue("session.history", objects) as SessionSnapshot;
-      if (!Number.isSafeInteger(snapshot.seq) || snapshot.seq < baseRevision) {
+      const { objects, value } = await this.readSnapshot(snapshotStream, history, "session.history");
+      if (!current()) throw new DataPlaneError("live history invalidated during read");
+      const snapshot = value as SessionSnapshot;
+      if (snapshot.summary?.id !== sessionId || !Number.isSafeInteger(snapshot.seq) || snapshot.seq < baseRevision) {
         throw new DataPlaneError("invalid live history revision");
       }
-      // Let the caller install the synchronized history before live updates.
-      setTimeout(() => {
-        if (current()) void this.consumeLive(subscription, stream, baseRevision, snapshot.seq);
-      }, 0);
-      return { ...snapshot, source: this.identity?.daemonInstanceId, observation: objects.get("catalog.revision") };
+      const confirmed = { ...snapshot, source, observation: objects.get("catalog.revision") };
+      confirmLiveHistory(subscription.historyCache, sessionId, confirmed);
+      if (!current()) throw new DataPlaneError("live history invalidated during confirmation");
+      this.callListener(() => subscription.onSnapshot?.(confirmed, subscription.pendingRead === "initial"));
+      if (!current()) throw new DataPlaneError("live history invalidated during publication");
+      const model = subscription.executionModel ?? (() => confirmed.summary.modelId ?? null);
+      void this.consumeLive(subscription, stream, baseRevision, snapshot.seq, current, ownsStream, model);
+      return confirmed;
     };
     try {
       return await withTimeout(operation(), budget, "live history timed out", () => stream.reset(DataReset.Timeout));
     } catch (error) {
-      if (subscription.streams?.updates === stream) this.closeLive(subscription);
+      if (ownsStream()) this.closeLive(subscription);
       throw error instanceof DataStreamResetError && error.code === DataReset.Refused ? full() : error;
     }
   }
 
   private async consumeLive(
     subscription: Subscription, stream: DataStream, revision: number, snapshotRevision: number,
+    current: () => boolean, ownsStream: () => boolean, model: () => string | null,
   ): Promise<void> {
     const { sessionId } = subscription.query;
-    const current = () => subscription.streams?.updates === stream && !this.stopped;
     try {
       for await (const bytes of readMessages(stream.body(), MAX_SYNC_MESSAGE_BYTES)) {
         if (!current()) return;
         const event = JSON.parse(decoder.decode(bytes)) as TimelineEvent;
         if (typeof event?.type !== "string") throw new DataPlaneError("invalid live update");
         const seq = ++revision;
-        if (seq > snapshotRevision) this.callListener(() => subscription.onEvent({ seq, sessionId, event }));
+        if (seq <= snapshotRevision) continue;
+        confirmLiveUpdate(subscription.historyCache, sessionId, event, model, before => {
+          if (current()) this.callListener(() => subscription.onEvent({ seq, sessionId, event }, before));
+        });
       }
     } catch (error) {
-      if (current()) this.report(error);
+      if (ownsStream()) this.report(error);
     } finally {
-      if (subscription.streams?.updates === stream) {
+      if (ownsStream()) {
         this.closeLive(subscription);
         if (this.state === "ready") void this.fillGap(subscription);
       }
@@ -1399,40 +1473,11 @@ export class Client {
   }
 
   private async fillGap(subscription: Subscription): Promise<void> {
-    const { sessionId } = subscription.query;
-    const current = () => !this.stopped && this.subscriptions.get(sessionId) === subscription;
-    if (!current()) return;
-    subscription.needsResync = true;
-    if (this.state !== "ready" || subscription.initializing || subscription.recovering) return;
-    if (subscription.retry !== null) clearTimeout(subscription.retry);
-    subscription.retry = null;
-    subscription.recovering = true;
-    try {
-      while (current() && subscription.needsResync) {
-        subscription.needsResync = false;
-        const connection = this.connectionEpoch;
-        const snapshot = await this.readTimeline(subscription).catch(() => undefined);
-        if (!current()) return;
-        if (!snapshot || connection !== this.connectionEpoch) {
-          subscription.needsResync = true;
-          return;
-        }
-        subscription.retryDelay = 250;
-        this.callListener(() => subscription.onResync(snapshot));
-      }
-    } finally {
-      subscription.recovering = false;
-      if (current() && this.state === "ready" && subscription.needsResync) this.retrySubscription(subscription);
-    }
-  }
-
-  private retrySubscription(subscription: Subscription, delay = subscription.retryDelay): void {
-    if (subscription.retry !== null) return;
-    subscription.retry = setTimeout(() => {
-      subscription.retry = null;
-      void this.fillGap(subscription);
-    }, delay);
-    subscription.retryDelay = Math.min(5_000, subscription.retryDelay * 2);
+    const needsRead = () => subscription.owned() && this.state === "ready" && !subscription.streams?.current();
+    if (!needsRead() || subscription.pendingRead) return;
+    subscription.retry.cancel();
+    if (await this.readTimeline(subscription, "recovery").catch(() => null)) subscription.retry.confirmed();
+    if (needsRead()) subscription.retry.schedule();
   }
 
   private flushQueue(epoch: symbol): void {
@@ -1445,8 +1490,6 @@ export class Client {
 
   private droppedTransport(epoch: symbol, close?: CloseReason): void {
     if (!this.isCurrentEpoch(epoch)) return;
-    this.renewalAbort?.abort();
-    this.renewalAbort = null;
     this.lastClose = close;
     // An invite is a one-use bootstrap opportunity, not a reconnectable
     // credential. Replaying the same URL after a timeout/close is both futile
@@ -1483,6 +1526,9 @@ export class Client {
   }
 
   private discardLogicalPeer(reason: string): void {
+    const admission = this.routeAdmission;
+    this.routeAdmission = null;
+    admission?.abort();
     this.endpointLifecycleCleanup?.();
     this.endpointLifecycleCleanup = null;
     const endpoint = this.endpoint;
@@ -1503,21 +1549,28 @@ export class Client {
     return dial;
   }
 
+  private beginRouteAdmission(reason?: Error) {
+    const controller = this.routeAdmission = new AbortController();
+    const timer = setTimeout(() => controller.abort(reason), this.options.redialTimeoutMs ?? 10_000);
+    const finish = () => {
+      clearTimeout(timer);
+      if (this.routeAdmission !== controller) return false;
+      this.routeAdmission = null;
+      return true;
+    };
+    return { signal: controller.signal, finish };
+  }
+
   private async redial(): Promise<void> {
     const redial = this.options.redial;
     if (!redial) return;
-    const controller = this.redialAbort = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), this.options.redialTimeoutMs ?? 10_000);
-    const result = await this.refreshRoute(redial, controller.signal).then(
+    const { signal, finish } = this.beginRouteAdmission();
+    const result = await this.refreshRoute(redial, signal).then(
       dial => ({ dial }), error => ({ error: error as unknown }),
     );
-    clearTimeout(deadline);
-    if (this.redialAbort !== controller || this.stopped) return;
-    this.redialAbort = null;
+    if (!finish() || this.stopped) return;
     if ("error" in result) {
-      const { error } = result;
-      const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
-      if (status === 401 || status === 403) this.failClosed("the control plane denied renewed access");
+      if (accessDenied(result.error)) this.failClosed("the control plane denied renewed access");
       else this.scheduleReconnect();
       return;
     }
@@ -1542,7 +1595,7 @@ export class Client {
       this.stopped ||
       this.epoch ||
       this.retryTimer !== null ||
-      this.redialAbort
+      this.routeAdmission
     ) return;
     if (!this.endpoint) this.setState("reconnecting");
     const now = this.now();
@@ -1767,7 +1820,7 @@ export class Client {
     this.rtcRetryTimer = setTimeout(() => {
       this.rtcRetryTimer = null;
       if (!this.rtcEnabled || this.stopped || this.state !== "ready" || !this.endpoint || !this.epoch) return;
-      if (this.renewalAbort || this.rtcNegotiating) {
+      if (this.routeAdmission || this.rtcNegotiating) {
         this.scheduleRtcRetry(); return;
       }
       if (this.endpoint.activePath === "rtc" && this.rtcLink?.endpoint.state === "open") return;
@@ -1787,9 +1840,10 @@ export class Client {
   }
 
   private release(pending: PendingCall): void {
-    if (pending.bytes === 0) return;
-    this.pendingBytes = Math.max(0, this.pendingBytes - pending.bytes);
-    pending.bytes = 0;
+    const { requestBytes } = pending.context;
+    if (requestBytes === 0) return;
+    this.pendingBytes = Math.max(0, this.pendingBytes - requestBytes);
+    pending.context.requestBytes = 0;
   }
 
   private rejectQueued(error: Error): void {
@@ -1826,23 +1880,19 @@ export class Client {
     const endpoint = this.endpoint, epoch = this.epoch, redial = this.options.redial;
     if (!endpoint || !epoch || !redial || this.stopped || this.state !== "ready") return;
     // Renew one physical connection at a time; do not race an RTC upgrade.
-    if (this.renewalAbort || this.redialAbort || this.rtcNegotiating) {
+    if (this.routeAdmission || this.rtcNegotiating) {
       this.scheduleAuthorizationRenewal(1000); return;
     }
-    const controller = new AbortController();
-    this.renewalAbort = controller;
-    const timer = setTimeout(() => controller.abort(new Error("authorization renewal timed out or was cancelled")),
-      this.options.redialTimeoutMs ?? 10_000);
-    const current = () => !this.stopped && this.epoch === epoch && this.endpoint === endpoint
-      && this.renewalAbort === controller && !controller.signal.aborted;
+    const { signal, finish } = this.beginRouteAdmission(new Error("authorization renewal timed out or was cancelled"));
+    const current = () => this.isCurrentEpoch(epoch) && this.endpoint === endpoint && !signal.aborted;
     try {
-      const dial = await this.refreshRoute(redial, controller.signal);
+      const dial = await this.refreshRoute(redial, signal);
       if (!current()) return;
       if (!dial?.channelCredential || !dial.fabricRouteTicket) {
         this.failClosed("the renewed Hosted route omitted valid admission"); return;
       }
       const link = await this.openFabric(
-        dial, { kind: "hosted", ...dial.channelCredential }, controller.signal,
+        dial, { kind: "hosted", ...dial.channelCredential }, signal,
       );
       if (!current()) { link.close(); return; }
       if (!await this.switchEndpoint(link.endpoint, endpoint, epoch)) {
@@ -1859,16 +1909,14 @@ export class Client {
       this.scheduleAuthorizationRenewal();
     } catch (error) {
       if (this.stopped || this.endpoint !== endpoint || this.epoch !== epoch) return;
-      const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
-      if (status === 401 || status === 403 || fatalConnectionError(error)) {
+      if (accessDenied(error) || fatalConnectionError(error)) {
         this.failClosed("the control plane denied renewed access"); return;
       }
       this.report(error);
       // The server still enforces the original lease while admission is unavailable.
       if (this.state === "ready") this.scheduleAuthorizationRenewal(2000);
     } finally {
-      clearTimeout(timer);
-      if (this.renewalAbort === controller) this.renewalAbort = null;
+      finish();
     }
   }
 
@@ -2016,8 +2064,10 @@ function nextBinaryMessage(socket: WebSocketLike, timeoutMs: number): Promise<Ui
 }
 
 /** Await admission without extending the lifetime of the connection. */
-export function waitForReady(client: Client, timeoutMs: number, timeout: string, closed: string): Promise<void> {
-  const closedError = () => new Error(client.failure?.message ?? closed);
+export function waitForReady(
+  client: Client, timeoutMs: number, timeout: string | (() => Error), closed: string | (() => Error),
+): Promise<void> {
+  const closedError = () => typeof closed === "string" ? new Error(client.failure?.message ?? closed) : closed();
   if (client.connectionState === "ready") return Promise.resolve();
   if (client.connectionState === "closed") return Promise.reject(closedError());
   let stop: () => void;
@@ -2027,7 +2077,7 @@ export function waitForReady(client: Client, timeoutMs: number, timeout: string,
       else if (state === "closed") reject(closedError());
     });
   });
-  return raceDeadline(ready, timeoutMs, () => new Error(timeout)).finally(() => stop());
+  return raceDeadline(ready, timeoutMs, () => typeof timeout === "string" ? new Error(timeout) : timeout()).finally(() => stop());
 }
 
 export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {

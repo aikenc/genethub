@@ -4,7 +4,9 @@ mod supervisor;
 mod worker;
 
 use anyhow::{bail, Context, Result};
-use genet_frontdoor::{channel, managed_update as records, version::ProductVersion, Paths};
+use genet_frontdoor::{
+    channel, envelope::envelope, managed_update as records, version::ProductVersion, Paths,
+};
 use records::{AppTarget, Progress, Request, RuntimeIdentity};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -49,10 +51,12 @@ pub async fn run(args: &[String]) -> i32 {
     let result = execute(args).await;
     match result {
         Ok(value) => {
-            println!(
-                "{}",
-                json!({"schema":"genet.cli/v1","type":if args.first().map(String::as_str)==Some("check"){"update.check"}else{"update.status"},"data":value})
-            );
+            let kind = if args.first().is_some_and(|arg| arg == "check") {
+                "update.check"
+            } else {
+                "update.status"
+            };
+            println!("{}", envelope(kind, value));
             crate::EXIT_OK
         }
         Err(error) => {
@@ -121,7 +125,7 @@ async fn execute(args: &[String]) -> Result<Value> {
     paths.ensure()?;
     let _submission = exclusive(&records::root(&paths.root).join("submission.lock"))?;
     if dir.exists() {
-        let old: Request = records::read(&dir.join("request.json"))?;
+        let old = records::read_request(&dir)?;
         anyhow::ensure!(
             old.kind == *verb
                 && old.channel == channel::CHANNEL
@@ -186,7 +190,7 @@ async fn execute(args: &[String]) -> Result<Value> {
         app,
         live,
     };
-    records::write(&dir.join("request.json"), &request)?;
+    records::write(&dir.join(records::REQUEST_FILE), &request)?;
     records::write(&dir.join("progress.json"), &Progress::accepted())?;
     let prepare: Result<()> = async {
         // Freeze both executables outside the install directory before handoff.
@@ -473,7 +477,7 @@ pub(crate) fn recover_before_daemon() -> Result<Option<PathBuf>> {
     let mut restored = false;
     for entry in entries.take(10000) {
         let dir = entry?.path();
-        let Ok(request) = records::read::<Request>(&dir.join("request.json")) else {
+        let Ok(request) = records::read_request(&dir) else {
             continue;
         };
         let Ok(mut progress) = records::read::<Progress>(&dir.join("progress.json")) else {

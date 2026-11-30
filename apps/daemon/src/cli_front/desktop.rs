@@ -43,7 +43,8 @@ async fn route(args: &[String]) -> i32 {
         Ok(value) => value,
         Err(_) if channel::CHANNEL == "local" => {
             return output::succeed(
-                "desktop.route", desktop_directive(web_url.to_owned(), true, None),
+                "desktop.route",
+                desktop_directive(web_url.to_owned(), true, None),
             );
         }
         Err(error) => return output::fail(CliFailure::invalid_args(error)),
@@ -53,7 +54,8 @@ async fn route(args: &[String]) -> i32 {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    let internal = |error: super::rpc::RpcError| CliFailure::business("internal", format!("{error:#}"), None);
+    let internal =
+        |error: super::rpc::RpcError| CliFailure::business("internal", format!("{error:#}"), None);
     let directive = async {
         let status = rpc.read_data("hub-status", None).await.map_err(internal)?;
         if let HubStatus::Paired { machine_id, .. } = status {
@@ -63,19 +65,29 @@ async fn route(args: &[String]) -> i32 {
             let navigate = claim_url_with_next(&result.claim.claim_url, &workbench)?;
             return Ok(desktop_directive(navigate, true, None));
         }
-        let pairing = if matches!(status, HubStatus::Pairing { .. }) {
-            status
-        } else {
-            rpc.pair_hub(&hub_url, None).await.map_err(internal)?
-        };
+        let pairing = super::hub::ensure_pairing(&rpc, status, &hub_url, None)
+            .await
+            .map_err(internal)?;
         match pairing {
-            HubStatus::Pairing { verification_uri_complete, pair_proof, .. } => {
-                Ok(desktop_pairing_directive(verification_uri_complete, pair_proof))
-            }
-            other => Err(CliFailure::business("internal", format!("unexpected reply for hub.pair: {other:?}"), None)),
+            HubStatus::Pairing {
+                verification_uri_complete,
+                pair_proof,
+                ..
+            } => Ok(desktop_pairing_directive(
+                verification_uri_complete,
+                pair_proof,
+            )),
+            other => Err(CliFailure::business(
+                "internal",
+                format!("unexpected reply for hub.pair: {other:?}"),
+                None,
+            )),
         }
-    }.await;
-    directive.map(|data| output::succeed("desktop.route", data)).unwrap_or_else(output::fail)
+    }
+    .await;
+    directive
+        .map(|data| output::succeed("desktop.route", data))
+        .unwrap_or_else(output::fail)
 }
 
 fn channel_web_url() -> Option<&'static str> {

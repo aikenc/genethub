@@ -113,6 +113,14 @@ defineSpecialty({
       catch (error) { refused = error instanceof ProtocolError_; }
       t.assertions.assert(refused, "invalid, deleted or unsupported conversation did not return a public protocol refusal");
     }
+    for (const scope of ["session.drafts", "session.previewAnnotations.get"] as const) {
+      for (const id of [future, deleted]) {
+        let refused = false;
+        try { await o.client.readScope(scope, { sessionId: id }); }
+        catch (error) { refused = error instanceof ProtocolError_; }
+        t.assertions.assert(refused, `${scope} exposed a deleted or unsupported conversation`);
+      }
+    }
     const catalog = await readAllSessions(o.client, null, true);
     t.assertions.assert(Array.isArray(catalog) && catalog.some(s => s.id === future && Boolean(s.unsupported)) && !catalog.some(s => s.id === deleted), "catalog lost future-format visibility or deletion fence");
     t.assertions.assert(Array.isArray(catalog) && catalog.find(row => row.id === target)?.workspaceId === opened.id && catalog.find(row => row.id === target)?.title === copy.title, "cold point lookup and catalog disagreed on copied conversation ownership");

@@ -50,6 +50,14 @@ daemonCase(
     await withWorkspace(t, async (opened) => {
       const observer = await t.flows.main.openSecondClient(opened, "rename-observer");
       try {
+        for (const rejected of [
+          { workspaceId: opened.workspaceId, name: "   " },
+          { workspaceId: "w_missing", name: "new-name" },
+        ]) {
+          const code = await act(opened.client, "workspace.rename", rejected)
+            .then(() => null, (error: { detail?: { code?: string } }) => error.detail?.code);
+          t.assertions.assert(code === "badRequest", `rename refusal should remain badRequest, got ${code}`);
+        }
         const renamed = await act(opened.client, "workspace.rename", { workspaceId: opened.workspaceId, name: "renamed-by-specialty" });
         t.assertions.assert(Boolean(renamed?.id), "no workspace identity in the action result");
         const listed = await observer.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");

@@ -6,9 +6,10 @@
 mod converse;
 mod desktop;
 mod file;
+pub(crate) use file::Registry as TransferRegistry;
 mod generic;
-mod hook;
 mod hosted;
+pub(crate) use hosted::Pool as HostedRoutes;
 mod hub;
 mod machine;
 mod machines;
@@ -107,7 +108,9 @@ pub(crate) fn caller_cwd() -> PathBuf {
 }
 
 pub(crate) fn caller_stdin() -> Vec<u8> {
-    COMMAND.try_with(|(invocation, _)| invocation.stdin.clone()).unwrap_or_default()
+    COMMAND
+        .try_with(|(invocation, _)| invocation.stdin.clone())
+        .unwrap_or_default()
 }
 
 /// Runs `future` past the end of the invocation that started it, keeping the
@@ -144,7 +147,9 @@ pub fn emit_stdout(line: impl AsRef<str>) {
     let line = line.as_ref();
     if COMMAND
         .try_with(|(_, sink)| {
-            let _ = sink.send(CliRecord::Stdout { line: line.to_owned() });
+            let _ = sink.send(CliRecord::Stdout {
+                line: line.to_owned(),
+            });
         })
         .is_err()
     {
@@ -156,7 +161,9 @@ pub fn emit_stderr(text: impl AsRef<str>) {
     let text = text.as_ref();
     if COMMAND
         .try_with(|(_, sink)| {
-            let _ = sink.send(CliRecord::Stderr { text: text.to_owned() });
+            let _ = sink.send(CliRecord::Stderr {
+                text: text.to_owned(),
+            });
         })
         .is_err()
     {
@@ -200,28 +207,20 @@ async fn dispatch(args: Vec<String>) -> i32 {
             return code;
         }
     }
-    let command = target::canonical(&args);
-    if let Err(error) = target::enforce(&selection, command.as_deref()) {
+    let invocation = target::invocation(&args);
+    if let Err(error) = target::enforce(
+        &selection,
+        invocation.as_ref().map(|(name, _)| name.as_str()),
+    ) {
         return output::fail(error);
     }
-    if let Some(command) = command.as_deref() {
+    if let Some((command, words)) = invocation {
         if command == "preview.feedback" && args.get(2).is_none_or(|verb| verb != "show") {
             return output::fail(output::CliFailure::invalid_args(
                 "genet preview feedback show <id> [--workspace <workspace-id>]",
             ));
         }
-        let arg_start = if command.starts_with("speech.runtime.") || command == "preview.feedback" {
-            3
-        } else {
-            2
-        };
-        if let Some(code) = generic::run_alias(
-            command,
-            args.get(arg_start..).unwrap_or_default(),
-            &selection,
-        )
-        .await
-        {
+        if let Some(code) = generic::run_alias(&command, words, &selection).await {
             return code;
         }
     }
@@ -229,18 +228,18 @@ async fn dispatch(args: Vec<String>) -> i32 {
         Some(verb @ ("sync" | "call" | "stream")) => {
             Box::pin(generic::run(verb, &args[1..], &selection)).await
         }
-        Some("schema" | "context" | "capabilities" | "workspace" | "file-access" | "access") => {
-            Box::pin(query::run(&args, &selection)).await
+        Some("workspace" | "file-access" | "access") => output::fail(query::unknown_arguments()),
+        Some("preview") => output::fail(preview::usage_error(
+            args.get(1).map(String::as_str),
+            selection.machine.is_some(),
+        )),
+        Some("session") if args.len() == 1 => output::fail(query::unknown_arguments()),
+        Some(head @ ("session" | "agent")) => {
+            Box::pin(converse::dispatch(head, &args[1..], &selection)).await
         }
-        Some("preview") => Box::pin(preview::preview(&args[1..], &selection)).await,
-        Some("session") if args.get(1).is_none_or(|verb| verb == "list") => {
-            Box::pin(query::run(&args, &selection)).await
-        }
-        Some("session") => Box::pin(converse::session(&args[1..], &selection)).await,
         Some("provider") => output::fail(output::CliFailure::invalid_args(
             "genet provider <list|configure|get|verify>",
         )),
-        Some("agent") => Box::pin(converse::agent(&args[1..], &selection)).await,
         Some("shell") => Box::pin(shell::shell(&args[1..], &selection)).await,
         Some("file") => Box::pin(file::file(&args[1..], &selection)).await,
         Some("client") => {
@@ -249,11 +248,32 @@ async fn dispatch(args: Vec<String>) -> i32 {
         Some("speech") => output::fail(output::CliFailure::invalid_args(
             "genet speech runtime <status|probe|register|unregister>",
         )),
-        Some("space") => Box::pin(space::space(&args[1..], &selection)).await,
+        Some("space") => output::fail(output::CliFailure::invalid_args(
+            if selection.machine.is_none() {
+                "usage: genet space open <dir>|inspect|children|component set|component remove|parent set|lifecycle set"
+            } else {
+                "space 命令只在当前根会话所在机器执行，不能使用 --machine"
+            },
+        )),
         Some("process") => output::fail(output::CliFailure::invalid_args(
             "genet process <list|kill|kill-all>",
         )),
-        Some("hook") => Box::pin(hook::hook(&args[1..], &selection)).await,
+        Some("hook") => {
+            if selection.machine.is_some() {
+                return output::fail(output::CliFailure::invalid_args(
+                    "hook 命令只在当前机器执行，不能使用 --machine",
+                ));
+            }
+            if let Some(verb) = args.get(1).filter(|verb| !verb.starts_with('-')) {
+                return output::fail(output::CliFailure::invalid_args(format!(
+                    "`hook {verb}` is not a command; the only one is list. Hooks are files in .genethub/hooks/: write or delete the file. usage: {}",
+                    generic::command_synopsis("hook.list"),
+                )));
+            }
+            Box::pin(generic::run_alias("hook.list", &args[1..], &selection))
+                .await
+                .expect("registered hook listing")
+        }
         Some("machine") => Box::pin(machine::machine(&args[1..])).await,
         Some("device") => output::fail(output::CliFailure::invalid_args(
             "genet device <list|invite|revoke>",
@@ -267,7 +287,7 @@ async fn dispatch(args: Vec<String>) -> i32 {
             EXIT_INVALID_ARGS,
         ),
         Some(head) if !head.starts_with('-') && args.len() > 1 => {
-            Box::pin(converse::sugar(head, &args[1..], &selection)).await
+            Box::pin(converse::dispatch(head, &args[1..], &selection)).await
         }
         _ => usage(),
     }

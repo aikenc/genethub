@@ -1,13 +1,17 @@
-import { useScope } from "../protocol/scopes";
+import { usePendingAction, useScope } from "../protocol/scopes";
 import type { ModelCapabilities, ProviderInfo, ProviderPreset } from "@genehub/proto";
 import { Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { useWorkbench, type ProviderInput } from "../session/store";
+import type { ActionArgs } from "../protocol/client";
+import { useWorkbench, useWorkbenchAction } from "../session/store";
 import { configuredProviders, DIALECT_LABEL, presetsToAdd } from "./providers";
 
 const FIELD =
   "rounded border border-line bg-bg px-2 py-1 text-xs outline-none focus:border-accent";
+
+type ProviderFields = Omit<Extract<ActionArgs<"settings.provider">, { operation: "set" }>, "operation">;
+type ProviderInput = Pick<ProviderFields, "providerId"> & Partial<ProviderFields>;
 
 /**
  * The model providers of the built-in Agent: the ones set up, and a way to add
@@ -21,8 +25,11 @@ const FIELD =
  */
 export function ProviderManager() {
   const { providers, presets: shipped } = useScope(useWorkbench(state => state.client), "settings") ?? {};
-  const setProvider = useWorkbench((state) => state.setProvider);
-  const forgetProvider = useWorkbench((state) => state.forgetProvider);
+  const updateProvider = useWorkbenchAction("settings.provider");
+  const setProvider = (input: ProviderInput) => {
+    const { apiKey = null, baseUrl = null, label = null, dialect = null, models = null } = input;
+    return updateProvider({ operation: "set", ...input, apiKey, baseUrl, label, dialect, models });
+  };
   const configured = configuredProviders(providers);
   const [adding, setAdding] = useState(false);
 
@@ -43,9 +50,9 @@ export function ProviderManager() {
               onSave={(input) => setProvider({ providerId: provider.id, ...input })}
               // A shipped provider is not deleted, only emptied: the daemon
               // keeps nothing of it that is worth showing.
-              onRemove={() =>
-                provider.custom ? forgetProvider(provider.id) : setProvider({ providerId: provider.id, apiKey: "" })
-              }
+              onRemove={() => provider.custom
+                ? updateProvider({ operation: "forget", providerId: provider.id })
+                : setProvider({ providerId: provider.id, apiKey: "" })}
             />
           ))}
         </ul>
@@ -84,7 +91,7 @@ function ProviderRow({
 }) {
   const [key, setKey] = useState("");
   const [url, setUrl] = useState(provider.baseUrl ?? "");
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
   const [confirming, setConfirming] = useState(false);
 
   useEffect(() => setUrl(provider.baseUrl ?? ""), [provider.baseUrl]);
@@ -122,15 +129,10 @@ function ProviderRow({
           data-testid={`save-${provider.id}`}
           className="min-h-9 rounded bg-accent px-3 py-1 text-xs text-white disabled:opacity-40"
           disabled={busy || (key.length === 0 && url === (provider.baseUrl ?? ""))}
-          onClick={async () => {
-            setBusy(true);
-            try {
-              await onSave({ apiKey: key, baseUrl: url });
-              setKey("");
-            } finally {
-              setBusy(false);
-            }
-          }}
+          onClick={() => void run(async () => {
+            await onSave({ apiKey: key, baseUrl: url });
+            setKey("");
+          })}
         >
           {busy ? "保存中…" : "保存"}
         </button>
@@ -147,15 +149,7 @@ function ProviderRow({
               aria-label={`确认移除 ${provider.label}`}
               className="min-h-9 rounded px-2 text-xs text-danger hover:underline disabled:opacity-40"
               disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  await onRemove();
-                } finally {
-                  setBusy(false);
-                  setConfirming(false);
-                }
-              }}
+              onClick={() => void run(() => onRemove().finally(() => setConfirming(false)))}
             >
               确认
             </button>
@@ -191,10 +185,7 @@ function ProviderRow({
                 model={model}
                 provider={provider}
                 busy={busy}
-                onSave={(user) => {
-                  setBusy(true);
-                  return onSave({ modelCapabilities: { [model]: user } }).finally(() => setBusy(false));
-                }}
+                onSave={user => run(() => onSave({ modelCapabilities: { [model]: user } }))}
               />
             ))}
           </div>
@@ -414,7 +405,7 @@ function AddProvider({
   const [apiKey, setApiKey] = useState("");
   const [dialect, setDialect] = useState("openai");
   const [models, setModels] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
 
   const pick = (next: string) => {
     setChoice(next);
@@ -512,27 +503,22 @@ function AddProvider({
           data-testid="add-provider"
           className="min-h-9 rounded bg-accent px-3 py-1 text-xs text-white disabled:opacity-40"
           disabled={busy || !ready}
-          onClick={async () => {
-            setBusy(true);
-            try {
-              await onAdd({
-                providerId: id.trim(),
-                apiKey,
-                baseUrl: baseUrl.trim(),
-                label: label.trim(),
-                dialect,
-                models: models
-                  .split(/[,，\n]/)
-                  .map((entry) => entry.trim())
-                  .filter((entry) => entry.length > 0),
-              });
-              pick(CUSTOM);
-              setApiKey("");
-              setModels("");
-            } finally {
-              setBusy(false);
-            }
-          }}
+          onClick={() => void run(async () => {
+            await onAdd({
+              providerId: id.trim(),
+              apiKey,
+              baseUrl: baseUrl.trim(),
+              label: label.trim(),
+              dialect,
+              models: models
+                .split(/[,，\n]/)
+                .map((entry) => entry.trim())
+                .filter((entry) => entry.length > 0),
+            });
+            pick(CUSTOM);
+            setApiKey("");
+            setModels("");
+          })}
         >
           {busy ? "保存中…" : "添加"}
         </button>

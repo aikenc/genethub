@@ -31,6 +31,15 @@ for (const hubEnabled of [false, true]) {
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     let stopped = false;
     try {
+      if (!hub) {
+        const claim = await command(opened, ["hub", "link"]);
+        const answer = parseJson(claim.stdout);
+        const error = answer.error as { code?: string; message?: string } | undefined;
+        const message = "这台机器还没有连到 Hub，没有可分享的身份；先在设置里连一个";
+        t.assertions.assert(claim.code === 4 && answer.schema === "genet.cli/v1" && answer.type === "error" &&
+          error?.code === "hub_unpaired" && error.message === message &&
+          claim.stderr.trimEnd() === `error: ${message}`, "hub link did not preserve the unpaired error contract");
+      }
       if (hub) {
         const owner = hub.browser();
         await hub.signInOwner(owner);

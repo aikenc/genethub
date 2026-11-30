@@ -13,7 +13,7 @@ for (const scenario of ["consultation", "two-questions", "history-restart", "ans
     expectedDurationMs: 15_000, timeoutMs: 100_000,
     resources: { environments: 1, cpu: 1, memoryMb: 512, io: 1, browser: 0, pool: "standard" },
     surfaces: ["daemon", "script-agent", "filesystem", "os-process", "workbench-client"],
-    productInterfaces: ["session.send", "session.get", "session.rounds", "session.respondPermission", "genet daemon start"],
+    productInterfaces: ["session.send", "session.get", "session.history", "session.respondPermission", "genet daemon start"],
   }, async t => {
     const marker = "boundary-" + randomBytes(8).toString("hex");
     const counting = scenario === "zero-usage" || scenario === "partial-usage" || scenario === "partial-cancel";

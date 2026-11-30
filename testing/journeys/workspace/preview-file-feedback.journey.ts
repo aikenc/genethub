@@ -66,6 +66,8 @@ defineJourney({
     t.assertions.assert(JSON.parse(new TextDecoder().decode(record.bytes)).id === id && JSON.parse(new TextDecoder().decode(manifest.bytes)).files.length === 1 && Buffer.from(evidence.bytes).equals(logs), "returned receipt or attachment link cannot be read by the real preview client");
     const restored = await call({ kind: "open", path: sourcePath, version: source.data.version, draftId: id });
     t.assertions.assert(restored.kind === "draft" && restored.data.receipt?.id === id && restored.data.bundles.length === 1, "reload lost receipt or duplicated logs");
+    const resumed = await call({ kind: "draft", id });
+    t.assertions.assert(JSON.stringify(resumed) === JSON.stringify(restored), "direct draft read and versioned reopen did not return the same confirmed draft");
     for (const operation of [{ kind: "upsert" as const, id, annotation: { ...annotation, comment: "Changed" }, expectedRevision: 1 }, { ...submit, description: "Changed" }, { kind: "open" as const, path: sourcePath, version: "other-version", draftId: id }]) {
       let denied = false;
       try { await call(operation); } catch { denied = true; }

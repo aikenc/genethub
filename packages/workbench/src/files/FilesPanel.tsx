@@ -5,6 +5,7 @@ import { warnOp } from "../session/op-log";
 import { currentWorkspace, useWorkbench } from "../session/store";
 import { fileTreeFromSync } from "../protocol/sync";
 import type { Client } from "../protocol/client";
+import { useAction, usePendingAction } from "../protocol/scopes";
 import { FileTree, fileTreeQuery, useFileTree } from "./FileTree";
 
 type Clipboard = {
@@ -22,11 +23,12 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const activeWorkspaceId = useWorkbench(state => workspaceId ?? currentWorkspace(state));
   const [viewError, setViewError] = useState<string | null>(null);
   const source = { client, workspaceId: activeWorkspaceId ?? "", report: setViewError };
-  const tree = useFileTree(source, null);
+  const { tree, refresh: refreshTree } = useFileTree(source, null);
+  const editFile = useAction(client, "file.edit");
   const [focusPath, setFocusPath] = useState<string | null>(null);
   const [focusIsDir, setFocusIsDir] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const { busy, run: runPending } = usePendingAction();
   const [error, setError] = useState<string | null>(null);
   const [savedClipboard, setClipboard] = useState<Clipboard | null>(null);
   const clipboard = savedClipboard?.client === client && savedClipboard.workspaceId === activeWorkspaceId
@@ -39,7 +41,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     if (!client || !activeWorkspaceId || refreshing) return;
     setRefreshing(true);
     try {
-      await client.watchScope("file-tree", { query: fileTreeQuery(activeWorkspaceId, null) }).refresh();
+      await refreshTree();
     } catch (cause) {
       setViewError(String(cause));
     } finally {
@@ -87,17 +89,10 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
   const targetDirectory = tree ? (focusPath && !focusIsDir ? parentPath(focusPath) : (focusPath || tree.path || null)) : null;
 
-  const run = async (op: string, action: () => Promise<void>) => {
+  const run = (op: string, action: () => Promise<void>) => {
     if (!client || !activeWorkspaceId) return;
-    setBusy(true);
     setError(null);
-    try {
-      await action();
-    } catch (failure) {
-      setError(warnOp(op, failure));
-    } finally {
-      setBusy(false);
-    }
+    return runPending(() => action().catch(failure => setError(warnOp(op, failure))));
   };
 
   const createFolder = async () => {
@@ -109,7 +104,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     }
     const path = joinPath(directory, name);
     await run("file.mkdir", async () => {
-      await client!.act("file.edit", { kind: "folder", workspaceId: activeWorkspaceId!, path });
+      await editFile({ kind: "folder", workspaceId: activeWorkspaceId!, path });
       setCreating(false);
       setNewFolderName("新建文件夹");
       setFocusPath(path);
@@ -141,7 +136,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
       let lastPath: string | null = null;
       for (const item of clipboard.items) {
         const to = uniqueChildPath(directory, item.name, taken);
-        await client!.act("file.edit", { kind: "transfer", workspaceId: activeWorkspaceId!, from: item.path, to, moveSource });
+        await editFile({ kind: "transfer", workspaceId: activeWorkspaceId!, from: item.path, to, moveSource });
         taken.add(baseName(to).toLowerCase());
         lastPath = to;
       }
@@ -176,7 +171,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
       paths.length === 1 ? `「${baseName(paths[0]!)}」` : `${paths.length} 个文件/文件夹`;
     if (!window.confirm(`确定删除${label}？此操作不可撤销。`)) return;
     await run("file.delete", async () => {
-      await client!.act("file.edit", { kind: "remove", workspaceId: activeWorkspaceId!, paths });
+      await editFile({ kind: "remove", workspaceId: activeWorkspaceId!, paths });
       if (clipboard?.items.some((item) => paths.includes(item.path))) {
         setClipboard(null);
       }

@@ -104,8 +104,39 @@ defineSpecialty({
     t.assertions.assert(totals(phase).catalog===29&&totals(phase).pageReads===0&&errors.length===0,`unavailable storage blocked the real workbench: ${errors.slice(0,3).join("; ")}`);
     phase="revoke";denyStorage=false;await browser.restart();await ready();
     await t.tools.waitUntil(async()=> (await cache()).some(r=>r.key.includes("cache-owner-b")&&r.sessions.length===29),15000);
+    const delayedTitle = "撤权前等待刷盘的会话";
+    // Delay the real digest of one newly confirmed directory, leaving the
+    // browser, IndexedDB, and daemon transport otherwise unchanged.
+    await browser.page.evaluate(title => {
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      const started = { value: false };
+      let release!: () => void;
+      let finish!: () => void;
+      const released = new Promise<void>(resolve => { release = resolve; });
+      const finished = new Promise<void>(resolve => { finish = resolve; });
+      Object.assign(window, { cacheWriteGate: { started, release, finished } });
+      crypto.subtle.digest = async (algorithm, bytes) => {
+        const text = new TextDecoder().decode(bytes);
+        if (!text.startsWith('{"objects":') || !text.includes(title)) return digest(algorithm, bytes);
+        crypto.subtle.digest = digest;
+        started.value = true;
+        await released;
+        try { return await digest(algorithm, bytes); }
+        finally { finish(); }
+      };
+    }, delayedTitle);
+    await act(o.client, "session.updateMeta", {sessionId:ids[0]!,title:delayedTitle});
+    await browser.page.waitForFunction(() => (window as unknown as { cacheWriteGate: { started: { value: boolean } } }).cacheWriteGate.started.value);
     await act(o.client, "device.revoke", {deviceId:paired.deviceId});
     await t.tools.waitUntil(async()=>!(await cache()).some(r=>r.key.includes("cache-owner-b")),15000);
+    await browser.page.evaluate(async () => {
+      const gate = (window as unknown as { cacheWriteGate: { release(): void; finished: Promise<void> } }).cacheWriteGate;
+      gate.release();
+      await gate.finished;
+      // The following read transaction must start after any stale put.
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    t.assertions.assert(!(await cache()).some(r=>r.key.includes("cache-owner-b")), "a delayed write restored revoked directory data");
     await t.tools.waitUntil(async()=>await browser!.page.getByRole("heading",{name:"缓存会话29",exact:true}).count()===0,15000);
     let rejected=false;try {const revoked=await t.flows.main.connectDevice(o.daemon,paired.credential);try{await revoked.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");}finally{revoked.close();}}catch{rejected=true;}
     t.assertions.assert(rejected,"revoked cached browser could still read the machine");

@@ -209,7 +209,7 @@ fn save<T: Serialize>(path: &Path, data: &T) -> Result<()> {
         path.parent()
             .ok_or_else(|| anyhow!("invalid preview storage"))?,
     )?;
-    crate::config::save_private(path, &serde_json::to_vec_pretty(data)?)
+    crate::config::save_private_confirmed(path, &serde_json::to_vec_pretty(data)?)
 }
 pub async fn source(state: &Shared, workspace: &str, path: &str) -> Result<PreviewSourceInfo> {
     let resolved = resolve_source(state, workspace, path).await?;
@@ -382,7 +382,7 @@ pub(crate) async fn resolve_evidence(
                 || bundle
                     .files
                     .iter()
-                    .any(|file| path == Path::new(&bundle.workspace_path).join(&file.name))
+                    .any(|stored| path == Path::new(&bundle.workspace_path).join(&stored.file.name))
         });
     if !published {
         bail!("not published feedback evidence");
@@ -448,12 +448,10 @@ fn writable(draft: &Draft) -> Result<()> {
     }
     Ok(())
 }
-fn storage(dir: &Path, _id: &str) -> ArtifactStorage {
-    ArtifactStorage {
-        root: dir.join("artifacts"),
-        workspace_prefix: crate::file_access::display(&dir.join("artifacts")),
-        owner_kind: "previewFeedback",
-    }
+fn storage(dir: &Path, id: &str) -> ArtifactStorage {
+    let root = dir.join("artifacts");
+    let prefix = crate::file_access::display(&root);
+    ArtifactStorage::new(root, prefix, "previewFeedback", id)
 }
 fn usage(dir: &Path) -> Result<u64> {
     if !dir.exists() {
@@ -925,10 +923,6 @@ pub(crate) async fn handle(
     )?;
     let independent = matches!(&request.operation, Op::ShareStatic { .. });
     match request.operation {
-        Op::Source { path } => {
-            authorize_asset(state, caller, workspace, &path).await?;
-            Ok(Out::Source(source(state, workspace, &path).await?))
-        }
         Op::Share {
             path,
             ttl_seconds,
@@ -1017,22 +1011,12 @@ pub(crate) async fn handle(
             tokio::spawn(async move { static_preview.revoke_share(&id).await }).await?;
             Ok(Out::Ack)
         }
-        Op::OpenStatic { .. } => {
-            unreachable!("independent preview is handled before feedback writes")
-        }
         Op::Open {
             path,
             version,
-            draft_id,
+            draft_id: None,
         } => {
             authorize_entry(state, caller, workspace, &path).await?;
-            if let Some(id) = draft_id {
-                let (_, draft) = load_draft(state, caller, workspace, &id, visitor).await?;
-                if draft.data.source.path != path || draft.data.source.version != version {
-                    bail!("preview feedback source mismatch");
-                }
-                return Ok(Out::Draft(Box::new(draft.data)));
-            }
             if share.is_some() && visitor.is_none() {
                 bail!("refresh this preview to open a browser-bound draft");
             }
@@ -1097,29 +1081,18 @@ pub(crate) async fn handle(
             save(&dir.join("draft.json"), &draft)?;
             Ok(Out::Draft(Box::new(draft.data)))
         }
-        Op::Read { id } => {
-            if share_id(caller).is_some() {
-                bail!("share permission does not include project feedback retrieval");
-            }
-            let (dir, _) = load_draft(state, caller, workspace, &id, visitor).await?;
-            Ok(Out::Receipt(Box::new(read(&dir.join("feedback.json"))?)))
-        }
         operation => {
             let id = match &operation {
-                Op::Draft { id }
-                | Op::Upsert { id, .. }
+                Op::Upsert { id, .. }
                 | Op::Remove { id, .. }
                 | Op::BeginArtifact { id, .. }
                 | Op::Chunk { id, .. }
                 | Op::FinishArtifact { id, .. }
                 | Op::AbortArtifact { id, .. }
                 | Op::Submit { id, .. } => id.clone(),
-                _ => unreachable!(),
+                _ => unreachable!("read-only preview feedback is handled before writes"),
             };
             let (dir, mut draft) = load_draft(state, caller, workspace, &id, visitor).await?;
-            if matches!(operation, Op::Draft { .. }) {
-                return Ok(Out::Draft(Box::new(draft.data)));
-            }
             if let Op::Submit {
                 description,
                 annotation_ids,
@@ -1207,7 +1180,7 @@ pub(crate) async fn handle(
                     }
                     let metadata = serde_json::json!({"source":draft.data.source,"capture":metadata,"trust":"Untrusted browser evidence"});
                     return Ok(Out::Upload(
-                        storage(&dir, &id).begin_artifact(&id, files, metadata)?,
+                        storage(&dir, &id).begin_artifact(files, metadata)?,
                     ));
                 }
                 Op::Chunk {
@@ -1224,22 +1197,25 @@ pub(crate) async fn handle(
                         bail!("preview feedback storage is full");
                     }
                     use base64::{engine::general_purpose::STANDARD, Engine as _};
-                    let maximum = (crate::session::artifacts::MAX_ARTIFACT_CHUNK_BYTES as usize).div_ceil(3) * 4 + 4;
+                    let maximum = (crate::session::artifacts::MAX_ARTIFACT_CHUNK_BYTES as usize)
+                        .div_ceil(3)
+                        * 4
+                        + 4;
                     if data_base64.len() > maximum {
-                        bail!("session artifact chunk exceeds {} bytes", crate::session::artifacts::MAX_ARTIFACT_CHUNK_BYTES);
+                        bail!(
+                            "session artifact chunk exceeds {} bytes",
+                            crate::session::artifacts::MAX_ARTIFACT_CHUNK_BYTES
+                        );
                     }
-                    let bytes = STANDARD.decode(&data_base64).context("invalid session artifact base64")?;
-                    storage(&dir, &id).write_artifact_chunk(
-                        &id,
-                        &upload_id,
-                        file_index,
-                        offset,
-                        &bytes,
-                    )?;
+                    let bytes = STANDARD
+                        .decode(&data_base64)
+                        .context("invalid session artifact base64")?;
+                    storage(&dir, &id)
+                        .write_artifact_chunk(&upload_id, file_index, offset, &bytes)?;
                     return Ok(Out::Ack);
                 }
                 Op::FinishArtifact { upload_id, .. } => {
-                    let bundle = storage(&dir, &id).finish_artifact(&id, &upload_id)?;
+                    let bundle = storage(&dir, &id).finish_artifact(&upload_id)?;
                     if !draft
                         .data
                         .bundles
@@ -1252,7 +1228,7 @@ pub(crate) async fn handle(
                     return Ok(Out::Artifact(bundle));
                 }
                 Op::AbortArtifact { upload_id, .. } => {
-                    storage(&dir, &id).abort_artifact(&id, &upload_id)?;
+                    storage(&dir, &id).abort_artifact(&upload_id)?;
                     return Ok(Out::Ack);
                 }
                 Op::Submit {

@@ -195,7 +195,7 @@ struct FeedbackEvidence {
 }
 
 type CapabilityCacheKey = (bool, Option<SpeechRuntimeConfig>);
-type CapabilityCache = Option<(CapabilityCacheKey, SpeechRuntimeCapabilities)>;
+type CapabilityCache = Option<(CapabilityCacheKey, Arc<SpeechRuntimeCapabilities>)>;
 
 impl RuntimeSession {
     async fn send(&self, command: RuntimeCommand) -> Result<(), SpeechFailure> {
@@ -242,13 +242,19 @@ impl SpeechBroker {
         (config.stub_enabled, config.runtime.clone())
     }
 
+    async fn probe_runtime(
+        &self,
+        config: &SpeechConfig,
+    ) -> Result<Arc<SpeechRuntimeCapabilities>, SpeechFailure> {
+        let capabilities = Arc::new(self.runtime(config).probe(config).await?);
+        *self.capability_cache.write().await =
+            Some((Self::cache_key(config), capabilities.clone()));
+        Ok(capabilities)
+    }
+
     pub async fn probe(&self, config: &SpeechConfig) -> SpeechRuntimeStatus {
-        match self.runtime(config).probe(config).await {
-            Ok(capabilities) => {
-                *self.capability_cache.write().await =
-                    Some((Self::cache_key(config), capabilities));
-                SpeechRuntimeStatus::Ready
-            }
+        match self.probe_runtime(config).await {
+            Ok(_) => SpeechRuntimeStatus::Ready,
             Err(error) => SpeechRuntimeStatus::Unavailable {
                 message: error.message,
             },
@@ -256,12 +262,8 @@ impl SpeechBroker {
     }
 
     pub async fn capabilities(&self, config: &SpeechConfig) -> SpeechCapabilities {
-        match self.runtime(config).probe(config).await {
-            Ok(runtime) => {
-                *self.capability_cache.write().await =
-                    Some((Self::cache_key(config), runtime.clone()));
-                capabilities_from_runtime(SpeechRuntimeStatus::Ready, runtime)
-            }
+        match self.probe_runtime(config).await {
+            Ok(runtime) => capabilities_from_runtime(SpeechRuntimeStatus::Ready, &runtime),
             Err(error) => unavailable_capabilities(config, error.message),
         }
     }
@@ -270,19 +272,20 @@ impl SpeechBroker {
         &self,
         command: String,
         args: Vec<String>,
-    ) -> Result<crate::config::SpeechRuntimeConfig> {
+    ) -> Result<(SpeechRuntimeConfig, SpeechCapabilities)> {
         let runtime = external::validate_registration(command, args)?;
         let candidate = SpeechConfig {
             runtime: Some(runtime.clone()),
             ..SpeechConfig::default()
         };
         let capabilities = self
-            .external_runtime
-            .probe(&candidate)
+            .probe_runtime(&candidate)
             .await
             .map_err(|error| anyhow::anyhow!(error.message))?;
-        *self.capability_cache.write().await = Some((Self::cache_key(&candidate), capabilities));
-        Ok(runtime)
+        Ok((
+            runtime,
+            capabilities_from_runtime(SpeechRuntimeStatus::Ready, &capabilities),
+        ))
     }
 
     async fn open(
@@ -299,12 +302,7 @@ impl SpeechBroker {
             .map(|(_, capabilities)| capabilities.clone());
         let capabilities = match cached {
             Some(capabilities) => capabilities,
-            None => {
-                let capabilities = self.runtime(config).probe(config).await?;
-                *self.capability_cache.write().await =
-                    Some((Self::cache_key(config), capabilities.clone()));
-                capabilities
-            }
+            None => self.probe_runtime(config).await?,
         };
         self.runtime(config)
             .open(config, start, &capabilities)
@@ -374,14 +372,35 @@ pub fn settings(config: &SpeechConfig) -> SpeechSettings {
 
 #[cfg(test)]
 fn mock_capabilities() -> SpeechCapabilities {
-    capabilities_from_runtime(SpeechRuntimeStatus::Ready, stub_runtime_capabilities())
+    capabilities_from_runtime(SpeechRuntimeStatus::Ready, &stub_runtime_capabilities())
 }
 
 fn stub_runtime_capabilities() -> SpeechRuntimeCapabilities {
+    runtime_capabilities(
+        stub_runtime_descriptor(),
+        SpeechNBestCapabilities {
+            max_candidates: MAX_SPEECH_CANDIDATES as u8,
+            score_kind: SpeechScoreKind::MockRelative,
+            calibrated: false,
+        },
+        SpeechSegmentationCapabilities {
+            max_segments: MAX_SPEECH_SEGMENTS as u8,
+            partial_results: true,
+            local_n_best: true,
+            uncertain_spans: true,
+        },
+    )
+}
+
+fn runtime_capabilities(
+    runtime: SpeechRuntimeDescriptor,
+    n_best: SpeechNBestCapabilities,
+    segmentation: SpeechSegmentationCapabilities,
+) -> SpeechRuntimeCapabilities {
     SpeechRuntimeCapabilities {
         schema: SPEECH_RUNTIME_CAPABILITIES_SCHEMA.to_string(),
         speech_protocol_version: SPEECH_PROTOCOL_VERSION,
-        runtime: stub_runtime_descriptor(),
+        runtime,
         audio: vec![SpeechAudioFormat::default()],
         languages: SUPPORTED_LANGUAGES
             .iter()
@@ -389,30 +408,21 @@ fn stub_runtime_capabilities() -> SpeechRuntimeCapabilities {
             .collect(),
         max_language_hints: MAX_LANGUAGE_HINTS as u8,
         max_duration_ms: MAX_SPEECH_DURATION_MS,
-        n_best: SpeechNBestCapabilities {
-            max_candidates: MAX_SPEECH_CANDIDATES as u8,
-            score_kind: SpeechScoreKind::MockRelative,
-            calibrated: false,
-        },
-        segmentation: SpeechSegmentationCapabilities {
-            max_segments: MAX_SPEECH_SEGMENTS as u8,
-            partial_results: true,
-            local_n_best: true,
-            uncertain_spans: true,
-        },
+        n_best,
+        segmentation,
     }
 }
 
 fn capabilities_from_runtime(
     runtime_status: SpeechRuntimeStatus,
-    runtime: SpeechRuntimeCapabilities,
+    runtime: &SpeechRuntimeCapabilities,
 ) -> SpeechCapabilities {
     SpeechCapabilities {
         protocol_version: SPEECH_PROTOCOL_VERSION,
         runtime_status,
-        runtime: runtime.runtime,
-        audio: runtime.audio,
-        languages: runtime.languages,
+        runtime: runtime.runtime.clone(),
+        audio: runtime.audio.clone(),
+        languages: runtime.languages.clone(),
         max_language_hints: runtime.max_language_hints,
         max_duration_ms: runtime.max_duration_ms,
         context: SpeechContextLimits {
@@ -421,41 +431,27 @@ fn capabilities_from_runtime(
             max_pinned_terms: MAX_PINNED_TERMS as u16,
             max_automatic_terms: MAX_AUTOMATIC_TERMS as u16,
         },
-        n_best: runtime.n_best,
-        segmentation: runtime.segmentation,
+        n_best: runtime.n_best.clone(),
+        segmentation: runtime.segmentation.clone(),
     }
 }
 
 fn unavailable_capabilities(config: &SpeechConfig, message: String) -> SpeechCapabilities {
-    SpeechCapabilities {
-        protocol_version: SPEECH_PROTOCOL_VERSION,
-        runtime_status: SpeechRuntimeStatus::Unavailable { message },
-        runtime: configured_descriptor(config),
-        audio: vec![SpeechAudioFormat::default()],
-        languages: SUPPORTED_LANGUAGES
-            .iter()
-            .map(|value| (*value).to_string())
-            .collect(),
-        max_language_hints: MAX_LANGUAGE_HINTS as u8,
-        max_duration_ms: MAX_SPEECH_DURATION_MS,
-        context: SpeechContextLimits {
-            max_bytes: MAX_SPEECH_CONTEXT_BYTES as u32,
-            max_prompt_chars: MAX_SPEECH_PROMPT_CHARS as u32,
-            max_pinned_terms: MAX_PINNED_TERMS as u16,
-            max_automatic_terms: MAX_AUTOMATIC_TERMS as u16,
-        },
-        n_best: SpeechNBestCapabilities {
+    let runtime = runtime_capabilities(
+        configured_descriptor(config),
+        SpeechNBestCapabilities {
             max_candidates: 1,
             score_kind: SpeechScoreKind::Unavailable,
             calibrated: false,
         },
-        segmentation: SpeechSegmentationCapabilities {
+        SpeechSegmentationCapabilities {
             max_segments: 0,
             partial_results: false,
             local_n_best: false,
             uncertain_spans: false,
         },
-    }
+    );
+    capabilities_from_runtime(SpeechRuntimeStatus::Unavailable { message }, &runtime)
 }
 
 fn configured_descriptor(config: &SpeechConfig) -> SpeechRuntimeDescriptor {
@@ -715,7 +711,6 @@ pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     if stream.head.body_length.is_some() {
         return crate::dataplane::endpoint::send_error(
             stream,
-            400,
             genehub_proto::ErrorCode::BadRequest,
             "speech.transcribe must be an open-ended duplex stream",
         )
@@ -734,7 +729,6 @@ pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                 if frame.kind != SpeechFrameKind::Start {
                     return crate::dataplane::endpoint::send_error(
                         stream,
-                        400,
                         genehub_proto::ErrorCode::BadRequest,
                         "Start must be the first speech message",
                     )
@@ -745,7 +739,6 @@ pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             StreamInput::Fin | StreamInput::Reset(_) => {
                 return crate::dataplane::endpoint::send_error(
                     stream,
-                    400,
                     genehub_proto::ErrorCode::BadRequest,
                     "speech stream ended before Start",
                 )
@@ -763,7 +756,6 @@ pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         );
         return crate::dataplane::endpoint::send_error(
             stream,
-            400,
             genehub_proto::ErrorCode::BadRequest,
             format!(
                 "speech request id is invalid（错误编号 {}）",
@@ -801,14 +793,15 @@ pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         diagnostics.log_failure("validate_start", &diagnostic_error);
         return crate::dataplane::endpoint::send_error(
             stream,
-            400,
             genehub_proto::ErrorCode::BadRequest,
             format!("{error:#}（错误编号 {}）", diagnostics.correlation_id),
         )
         .await;
     }
 
-    stream.respond_data(200, serde_json::json!({"codec": "genehub-speech-v2"}), None).await?;
+    stream
+        .respond_data(200, serde_json::json!({"codec": "genehub-speech-v2"}), None)
+        .await?;
 
     let Ok(_slot) = services.state.speech.slots.clone().try_acquire_owned() else {
         write_failure(
@@ -1184,10 +1177,11 @@ async fn validate_start(start: &SpeechStart, services: &PeerServices) -> Result<
     }
     services.state.workspaces.get(&start.workspace_id).await?;
     if let Some(session_id) = start.session_id.as_deref() {
-        let snapshot = services.state.sessions.snapshot(session_id).await?;
-        if snapshot.summary.workspace_id != start.workspace_id {
-            anyhow::bail!("session is not a member of this workspace");
-        }
+        services
+            .state
+            .sessions
+            .select_workspace_narrative(session_id, &start.workspace_id, |_| ())
+            .await?;
     }
     if start.audio != SpeechAudioFormat::default() {
         anyhow::bail!("speech audio must be mono 16 kHz PCM s16le");
@@ -1225,15 +1219,19 @@ fn validate_context(context: &SpeechContextPack) -> Result<()> {
 }
 
 fn validate_runtime_candidates(candidates: &[SpeechCandidate]) -> Result<&SpeechCandidate> {
-    validate_candidates(candidates, [
-        "candidate count is out of range",
-        "candidate identity, text, score or terms are invalid",
-        "candidate ranks must be contiguous from 1",
-    ])
+    validate_candidates(
+        candidates,
+        [
+            "candidate count is out of range",
+            "candidate identity, text, score or terms are invalid",
+            "candidate ranks must be contiguous from 1",
+        ],
+    )
 }
 
 fn validate_candidates<'a>(
-    candidates: &'a [SpeechCandidate], [count, row, ranks_error]: [&str; 3],
+    candidates: &'a [SpeechCandidate],
+    [count, row, ranks_error]: [&str; 3],
 ) -> Result<&'a SpeechCandidate> {
     if candidates.is_empty() || candidates.len() > MAX_SPEECH_CANDIDATES {
         anyhow::bail!("{count}");
@@ -1749,6 +1747,12 @@ mod tests {
             SpeechRuntimeStatus::Unavailable { .. }
         ));
         assert_eq!(external.runtime.implementation, "unconfigured");
+        assert_eq!(external.audio, stub.audio);
+        assert_eq!(external.languages, stub.languages);
+        assert_eq!(external.max_duration_ms, stub.max_duration_ms);
+        assert_eq!(external.n_best.score_kind, SpeechScoreKind::Unavailable);
+        assert_eq!(external.n_best.max_candidates, 1);
+        assert!(!external.segmentation.partial_results);
     }
 
     #[tokio::test]

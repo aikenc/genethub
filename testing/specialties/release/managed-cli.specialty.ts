@@ -123,8 +123,13 @@ defineSpecialty(meta(
 ), async t => {
   const f = await fixture(t);
   try {
-    const before = (await f.call(["update", "check"])).data.current;
-    const result = (await f.call(["update", "live", "--request-id", "native-live", "--wait"])).data;
+    const checked = await f.call(["update", "check"]);
+    const applied = await f.call(["update", "live", "--request-id", "native-live", "--wait"]);
+    t.assertions.assert(checked.schema === "genet.cli/v1" && checked.type === "update.check" &&
+      applied.schema === "genet.cli/v1" && applied.type === "update.status",
+      "one-shot checks and durable receipts lost their public output types");
+    const before = checked.data.current;
+    const result = applied.data;
     t.assertions.assert(result.updateState === "succeeded" && result.liveApplied, "Live did not complete");
     t.assertions.assert(result.running.instanceId !== before.instanceId && result.runningComponentVersion === "0.1.1" && result.running.componentSha256 === f.sha256, "running identity does not prove target activation");
     await f.call(["update", "live", "--request-id", "native-live"]);

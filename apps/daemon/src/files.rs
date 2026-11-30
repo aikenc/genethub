@@ -222,32 +222,22 @@ impl Seek for PreviewSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PreviewFailure {
+    #[error("preview source was not found")]
     NotFound,
+    #[error("preview path is outside its workspace")]
     Forbidden,
+    #[error("preview file type is unsupported")]
     Unsupported,
+    #[error(
+        "preview source is {source_bytes} bytes, above the {} byte limit",
+        genehub_proto::MAX_PREVIEW_SOURCE_BYTES
+    )]
     TooLarge { source_bytes: u64 },
+    #[error("preview source changed while it was read")]
     SourceChanged,
 }
-
-impl std::fmt::Display for PreviewFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound => formatter.write_str("preview source was not found"),
-            Self::Forbidden => formatter.write_str("preview path is outside its workspace"),
-            Self::Unsupported => formatter.write_str("preview file type is unsupported"),
-            Self::TooLarge { source_bytes } => write!(
-                formatter,
-                "preview source is {source_bytes} bytes, above the {} byte limit",
-                genehub_proto::MAX_PREVIEW_SOURCE_BYTES
-            ),
-            Self::SourceChanged => formatter.write_str("preview source changed while it was read"),
-        }
-    }
-}
-
-impl std::error::Error for PreviewFailure {}
 
 /// How much of the file one step of the read below takes. Small enough that no
 /// single step is long, large enough that a preview of a few megabytes is a
@@ -618,14 +608,22 @@ pub fn delete_path(root: &Path, path: &Path) -> Result<()> {
     }
 }
 
-/// Moves or renames a path inside the same workspace root.
-pub fn move_path(root: &Path, from: &Path, to: &Path) -> Result<()> {
+/// Copies or moves a path inside the same workspace root.
+pub(crate) fn transfer_path(root: &Path, from: &Path, to: &Path, move_source: bool) -> Result<()> {
     let directory = crate::fs_cap::open_workspace_root(root)?;
     let from_rel = workspace_relative(root, from)?;
     let to_rel = workspace_relative(root, to)?;
-    validate_transfer(&from_rel, &to_rel)?;
+    if from_rel.as_os_str().is_empty() || to_rel.as_os_str().is_empty() {
+        anyhow::bail!("cannot transfer the workspace root");
+    }
+    if to_rel == from_rel || to_rel.starts_with(&from_rel) {
+        anyhow::bail!("cannot place a path inside itself");
+    }
     if entry_exists(&directory, &to_rel)? {
         anyhow::bail!("{} already exists", to_rel.display());
+    }
+    if !move_source {
+        return copy_recursive(&directory, &from_rel, &to_rel);
     }
     if let Some(parent) = to_rel.parent() {
         if !parent.as_os_str().is_empty() {
@@ -635,28 +633,6 @@ pub fn move_path(root: &Path, from: &Path, to: &Path) -> Result<()> {
     directory
         .rename(&from_rel, &directory, &to_rel)
         .with_context(|| format!("moving {} → {}", from_rel.display(), to_rel.display()))
-}
-
-/// Copies a file or directory tree inside the same workspace root.
-pub fn copy_path(root: &Path, from: &Path, to: &Path) -> Result<()> {
-    let directory = crate::fs_cap::open_workspace_root(root)?;
-    let from_rel = workspace_relative(root, from)?;
-    let to_rel = workspace_relative(root, to)?;
-    validate_transfer(&from_rel, &to_rel)?;
-    if entry_exists(&directory, &to_rel)? {
-        anyhow::bail!("{} already exists", to_rel.display());
-    }
-    copy_recursive(&directory, &from_rel, &to_rel)
-}
-
-fn validate_transfer(from: &Path, to: &Path) -> Result<()> {
-    if from.as_os_str().is_empty() || to.as_os_str().is_empty() {
-        anyhow::bail!("cannot transfer the workspace root");
-    }
-    if to == from || to.starts_with(from) {
-        anyhow::bail!("cannot place a path inside itself");
-    }
-    Ok(())
 }
 
 fn entry_exists(directory: &Dir, relative: &Path) -> Result<bool> {
@@ -781,10 +757,11 @@ mod tests {
         mkdir(dir.path(), &dir.path().join("src/assets")).unwrap();
         std::fs::write(dir.path().join("src/assets/note.txt"), "keep").unwrap();
 
-        copy_path(
+        transfer_path(
             dir.path(),
             &dir.path().join("src/assets"),
             &dir.path().join("src/assets-copy"),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -792,10 +769,11 @@ mod tests {
             "keep"
         );
 
-        move_path(
+        transfer_path(
             dir.path(),
             &dir.path().join("src/assets-copy"),
             &dir.path().join("media"),
+            true,
         )
         .unwrap();
         assert!(!dir.path().join("src/assets-copy").exists());

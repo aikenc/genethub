@@ -218,17 +218,12 @@ pub struct ListedModel {
 const ANTHROPIC_PAGE_LIMIT: u32 = 1000;
 const MAX_MODEL_PAGES: usize = 10;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
 struct ProviderStatusError {
     status: u16,
     message: String,
 }
-impl std::fmt::Display for ProviderStatusError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-impl std::error::Error for ProviderStatusError {}
 
 /// Exercise an actual model, even for endpoints with a hand-written model list.
 /// Remote bodies and credentials never enter the operation receipt.

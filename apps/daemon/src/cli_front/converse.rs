@@ -12,12 +12,13 @@
 use std::time::Duration;
 
 use genehub_proto::{
-    PermissionOptionKind, PermissionOutcome, PermissionRequest, PermissionRequestKind,
-    SessionEvent, SessionMetaPatch, SessionSnapshot, SessionSummary, TurnError,
+    PermissionAnswerArgs, PermissionOptionKind, PermissionOutcome, PermissionRequest,
+    PermissionRequestKind, SessionEvent, SessionMetaPatch, SessionMetaUpdateArgs,
+    SessionRuntimeArgs, SessionRuntimeChange, SessionSnapshot, SessionSummary, TurnError,
 };
 use serde_json::{json, Value};
 
-use super::generic::command_arguments;
+use super::generic::{command_arguments, required_session_id};
 use super::output::{self, CliFailure};
 use super::query;
 use super::rpc::{JsonFrames, Rpc};
@@ -109,37 +110,32 @@ struct ModelArgs {
     media: Vec<String>,
 }
 
-/// `genet agent …` and the `genet <agentId> …` sugar.
-pub async fn agent(args: &[String], selection: &Selection) -> i32 {
-    match parse_agent(args, selection) {
-        Ok(command) => execute(command, selection).await,
-        Err(error) => output::fail(error),
-    }
-}
-
-/// The mutating `genet session …` verbs. Reading verbs stay in `query.rs`.
-pub async fn session(args: &[String], selection: &Selection) -> i32 {
-    match parse_session(args, selection) {
-        Ok(command) => execute(command, selection).await,
-        Err(error) => output::fail(error),
-    }
-}
-
-/// `genet <agentId> "<prompt>"`. The head token was already established as
-/// neither a reserved subcommand nor a flag.
-pub async fn sugar(agent_id: &str, args: &[String], selection: &Selection) -> i32 {
-    let mut run = match Run::parse(args, selection).and_then(|options| options.validate(None, true))
-    {
-        Ok(run) => run,
-        Err(error) => return output::fail(error),
+/// Execute an explicit conversation command or the bare Agent shortcut.
+pub async fn dispatch(head: &str, args: &[String], selection: &Selection) -> i32 {
+    let command = match head {
+        "agent" => parse_agent(args, selection),
+        "session" => parse_session(args, selection),
+        agent_id => parse_sugar(agent_id, args, selection),
     };
+    match command {
+        Ok(command) => execute(command, selection).await,
+        Err(error) => output::fail(error),
+    }
+}
+
+fn parse_sugar(
+    agent_id: &str,
+    args: &[String],
+    selection: &Selection,
+) -> Result<Command, CliFailure> {
+    let mut run = Run::parse(args, selection)?.validate(None, true)?;
     if !run.tags.is_empty() {
-        return output::fail(CliFailure::invalid_args(
+        return Err(CliFailure::invalid_args(
             "--tag lets routing choose the Agent: use genet agent run --tag, not genet <agentId>",
         ));
     }
     run.agent_id = Some(agent_id.to_string());
-    execute(Command::Run(Box::new(run)), selection).await
+    Ok(Command::Run(Box::new(run)))
 }
 
 fn parse_agent(args: &[String], selection: &Selection) -> Result<Command, CliFailure> {
@@ -204,7 +200,11 @@ pub(super) fn inventory_tags(args: Value) -> Result<Option<Vec<String>>, CliFail
         tags: Vec<String>,
         media: Vec<String>,
     }
-    let Filters { routes, tags, media } = serde_json::from_value(args)
+    let Filters {
+        routes,
+        tags,
+        media,
+    } = serde_json::from_value(args)
         .map_err(|error| CliFailure::invalid_args(error.to_string()))?;
     if !routes && tags.is_empty() && media.is_empty() {
         return Ok(None);
@@ -216,23 +216,19 @@ pub(super) fn inventory_tags(args: Value) -> Result<Option<Vec<String>>, CliFail
 
 fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliFailure> {
     let verb = args.first().map(String::as_str).unwrap_or_default();
-    let session_id = args
-        .get(1)
-        .filter(|id| !id.trim().is_empty() && !id.starts_with('-'))
-        .cloned()
-        .ok_or_else(|| {
-            CliFailure::invalid_args(format!("genet session {verb} needs a session id"))
-        })?;
+    let session_id = required_session_id(args.get(1), verb)?;
     match verb {
         "send" => {
             let mut run = Run::parse(&args[2..], selection)?.validate(None, false)?;
-            run.session_id = Some(session_id);
+            run.session_id = Some(session_id.to_owned());
             Ok(Command::Run(Box::new(run)))
         }
         "respond" => {
             let respond: RespondArgs = command_arguments("session.respond", &args[1..])?;
             if respond.option_id.is_some() == respond.text.is_some() {
-                return Err(CliFailure::invalid_args("give either --choose <optionId> or --text"));
+                return Err(CliFailure::invalid_args(
+                    "give either --choose <optionId> or --text",
+                ));
             }
             Ok(Command::Respond(respond))
         }
@@ -366,34 +362,21 @@ fn derived_message_id(parts: &[&str]) -> String {
 }
 
 async fn execute(command: Command, selection: &Selection) -> i32 {
-    let connected = match &command {
-        Command::Run(run) if run.awaits_turn() => {
-            query::connect_selected_dedicated(selection).await
-        }
-        _ => query::connect_selected(selection).await,
-    };
-    let rpc = match connected {
+    let dedicated = matches!(&command, Command::Run(run) if run.awaits_turn());
+    let rpc = match query::connect_target(selection, dedicated).await {
         Ok(rpc) => rpc,
         Err(error) => return output::fail(error),
     };
     let result = match command {
         Command::Run(run) => run_conversation(&rpc, *run, selection.machine.is_none()).await,
-        Command::Respond(args) => respond(&rpc, args).await
+        Command::Respond(args) => respond(&rpc, args)
+            .await
             .map(|data| output::succeed("session.respond", data)),
-        Command::Model(args) => set_model(&rpc, args).await
+        Command::Model(args) => set_model(&rpc, args)
+            .await
             .map(|data| output::succeed("session.model", data)),
     };
     result.unwrap_or_else(output::fail)
-}
-
-async fn update_meta(
-    rpc: &Rpc,
-    session_id: &str,
-    patch: SessionMetaPatch,
-) -> Result<SessionSummary, CliFailure> {
-    let mut args = json!(patch);
-    args["sessionId"] = json!(session_id);
-    rpc.action("session.updateMeta", args).await.map_err(query::rpc_error)
 }
 
 /// One line per route, in the shape the router uses, so an Agent can choose
@@ -425,11 +408,22 @@ pub(super) fn routes_of(agents: &[genehub_proto::AgentInfo], required: Vec<Strin
 /// Agent; a routed session is refused, because its model is decided again at
 /// every send and the pin would be undone by the next one.
 async fn set_model(rpc: &Rpc, args: ModelArgs) -> Result<Value, CliFailure> {
-    let ModelArgs { ref session_id, model_id, effort_id, tags, media: media_tags } = args;
+    let ModelArgs {
+        ref session_id,
+        model_id,
+        effort_id,
+        tags,
+        media: media_tags,
+    } = args;
     if !tags.is_empty() {
-        let summary = rpc.action("session.route", json!({
-            "sessionId": session_id, "tags": tags, "mediaTags": media_tags,
-        })).await.map_err(query::rpc_error)?;
+        let summary = rpc
+            .action(
+                "session.route",
+                json!({
+                    "sessionId": session_id, "tags": tags, "mediaTags": media_tags,
+                }),
+            )
+            .await?;
         return Ok(model_view(&summary));
     }
     let current = session_summary(rpc, session_id).await?;
@@ -443,33 +437,47 @@ async fn set_model(rpc: &Rpc, args: ModelArgs) -> Result<Value, CliFailure> {
             Some(json!({"sessionId": session_id, "routingTags": current.routing_tags})),
         ));
     }
-    if let Some(model_id) = model_id {
-        rpc.action::<Option<SessionSummary>>(
-            "session.configure", json!({"sessionId": session_id, "modelId": model_id}),
-        ).await.map_err(query::rpc_error)?;
+    let mut summary = current;
+    use SessionRuntimeChange::{Effort, Model};
+    for change in [
+        model_id.map(|model_id| Model { model_id }),
+        effort_id.map(|effort_id| Effort { effort_id }),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        summary = configure_runtime(rpc, session_id, change).await?;
     }
-    if let Some(effort_id) = effort_id {
-        set_effort(rpc, session_id, &effort_id).await?;
-    }
-    Ok(model_view(&session_summary(rpc, session_id).await?))
+    Ok(model_view(&summary))
 }
 
 async fn session_summary(rpc: &Rpc, session_id: &str) -> Result<SessionSummary, CliFailure> {
-    rpc.read_data("session.summary", Some(json!({"sessionId": session_id}))).await.map_err(query::rpc_error)
+    rpc.read_data("session.summary", Some(json!({"sessionId": session_id})))
+        .await
+        .map_err(CliFailure::from)
 }
 
-async fn session_snapshot(
+async fn session_snapshot(rpc: &Rpc, session_id: &str) -> Result<SessionSnapshot, CliFailure> {
+    rpc.read_data(
+        "session.history",
+        Some(json!({"sessionId": session_id, "recentRounds": 0})),
+    )
+    .await
+    .map_err(CliFailure::from)
+}
+
+async fn configure_runtime(
     rpc: &Rpc,
     session_id: &str,
-) -> Result<SessionSnapshot, CliFailure> {
-    rpc.read_data("session.history", Some(json!({"sessionId": session_id, "recentRounds": 0})))
-        .await.map_err(query::rpc_error)
-}
-
-async fn set_effort(rpc: &Rpc, session_id: &str, effort_id: &str) -> Result<(), CliFailure> {
-    rpc.action::<Option<SessionSummary>>(
-        "session.configure", json!({"sessionId": session_id, "effortId": effort_id}),
-    ).await.map(drop).map_err(query::rpc_error)
+    change: SessionRuntimeChange,
+) -> Result<SessionSummary, CliFailure> {
+    let args = SessionRuntimeArgs {
+        session_id: session_id.into(),
+        change,
+    };
+    rpc.action("session.configure", json!(args))
+        .await
+        .map_err(CliFailure::from)
 }
 
 fn model_view(summary: &SessionSummary) -> Value {
@@ -484,14 +492,30 @@ fn model_view(summary: &SessionSummary) -> Value {
 }
 
 async fn respond(rpc: &Rpc, args: RespondArgs) -> Result<Value, CliFailure> {
-    let RespondArgs { ref session_id, ref request_id, option_id, text, question_id } = args;
-    let (choose, text, question) = (option_id.as_deref(), text.as_deref(), question_id.as_deref());
+    let RespondArgs {
+        ref session_id,
+        ref request_id,
+        option_id,
+        text,
+        question_id,
+    } = args;
+    let (choose, text, question) = (
+        option_id.as_deref(),
+        text.as_deref(),
+        question_id.as_deref(),
+    );
     let outcome = match (choose, text) {
         (Some(option_id), None) => PermissionOutcome::Selected {
             option_id: option_id.to_string(),
         },
         (None, Some(text)) => {
-            let questions = pending_questions(rpc, session_id, request_id).await?;
+            let questions = session_snapshot(rpc, session_id)
+                .await?
+                .pending_permissions
+                .into_iter()
+                .find(|request| request.id == *request_id)
+                .and_then(|request| request.questions)
+                .unwrap_or_default();
             let ids = questions
                 .iter()
                 .map(|question| question.id.as_str())
@@ -533,8 +557,7 @@ async fn respond(rpc: &Rpc, args: RespondArgs) -> Result<Value, CliFailure> {
             ))
         }
     };
-    let args = json!({"sessionId": session_id, "requestId": request_id, "outcome": outcome});
-    rpc.action::<()>("session.respondPermission", args).await.map_err(query::rpc_error)?;
+    answer_permission(rpc, session_id, request_id, outcome).await?;
     Ok(json!({
         "sessionId": session_id,
         "requestId": request_id,
@@ -543,20 +566,20 @@ async fn respond(rpc: &Rpc, args: RespondArgs) -> Result<Value, CliFailure> {
     }))
 }
 
-/// The questions a pending request still offers, so `--text` can name the one
-/// it answers instead of guessing an id.
-async fn pending_questions(
+async fn answer_permission(
     rpc: &Rpc,
     session_id: &str,
     request_id: &str,
-) -> Result<Vec<genehub_proto::InteractionQuestion>, CliFailure> {
-    let snapshot = session_snapshot(rpc, session_id).await?;
-    Ok(snapshot
-        .pending_permissions
-        .into_iter()
-        .find(|request| request.id == request_id)
-        .and_then(|request| request.questions)
-        .unwrap_or_default())
+    outcome: PermissionOutcome,
+) -> Result<(), CliFailure> {
+    let args = PermissionAnswerArgs {
+        session_id: session_id.into(),
+        request_id: request_id.into(),
+        outcome,
+    };
+    rpc.action("session.respondPermission", json!(args))
+        .await
+        .map_err(CliFailure::from)
 }
 
 async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFailure> {
@@ -565,41 +588,49 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
         None => create(rpc, &run, here).await?,
     };
     if !run.labels.is_empty() || run.description.is_some() {
-        session = update_meta(
-            rpc,
-            &session.id,
-            SessionMetaPatch {
+        let args = SessionMetaUpdateArgs {
+            session_id: session.id,
+            change: SessionMetaPatch {
                 add: (!run.labels.is_empty()).then(|| run.labels.clone()),
                 text: run.description.clone(),
                 ..Default::default()
             },
-        )
-        .await?;
+        };
+        session = rpc.action("session.updateMeta", json!(args)).await?;
     }
 
     // Subscribing before sending is what makes the stream gap-free: a turn that
     // starts and finishes between the two calls would otherwise be invisible.
     let live = if run.awaits_turn() {
         let (base, frames) = rpc
-            .follow_live(genehub_proto::LiveOpen { session_id: session.id.clone() })
-            .await
-            .map_err(query::rpc_error)?;
+            .follow_live(genehub_proto::LiveOpen {
+                session_id: session.id.clone(),
+            })
+            .await?;
         let snapshot = session_snapshot(rpc, &session.id).await?;
         let seq = snapshot.seq;
         if seq < base {
-            return Err(CliFailure::business("connectionUnavailable", "invalid live history revision", None));
+            return Err(CliFailure::business(
+                "connectionUnavailable",
+                "invalid live history revision",
+                None,
+            ));
         }
         opened(&session, Some(&snapshot), run.session_id.is_some());
         if let Some(hint) = run.resume_hint {
             // There can be one running round. Find the latest settled
             // boundary so the recovered history never overlaps that round.
             let history: genehub_proto::SessionRoundPage = rpc
-                .read_data("session.rounds", Some(json!({"sessionId": session.id, "limit": 2})))
-                .await
-                .map_err(query::rpc_error)?;
-            let settled = history.rounds.iter().rev().find(|round| {
-                round.outcome != genehub_proto::RoundLayerOutcome::Running
-            });
+                .read_data(
+                    "session.history",
+                    Some(json!({"sessionId": session.id, "layer": "rounds", "limit": 2})),
+                )
+                .await?;
+            let settled = history
+                .rounds
+                .iter()
+                .rev()
+                .find(|round| round.outcome != genehub_proto::RoundLayerOutcome::Running);
             output::succeed(
                 "session.desync",
                 json!({
@@ -617,8 +648,8 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
         None
     };
 
-    if let Some(effort_id) = &run.effort_id {
-        set_effort(rpc, &session.id, effort_id).await?;
+    if let Some(effort_id) = run.effort_id {
+        configure_runtime(rpc, &session.id, SessionRuntimeChange::Effort { effort_id }).await?;
     }
 
     if run.prepare_only {
@@ -636,10 +667,14 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     } else {
         caller_origin()
     };
-    rpc.action::<()>("session.send", json!({
-        "messageId": run.message_id, "taskRunId": run.task_run_id,
-        "sessionId": session.id, "text": run.prompt, "origin": origin,
-    })).await.map_err(query::rpc_error)?;
+    rpc.action::<()>(
+        "session.send",
+        json!({
+            "messageId": run.message_id, "taskRunId": run.task_run_id,
+            "sessionId": session.id, "text": run.prompt, "origin": origin,
+        }),
+    )
+    .await?;
 
     let Some((mut frames, base, seq)) = live else {
         return Ok(output::succeed(
@@ -688,7 +723,14 @@ fn opened(session: &SessionSummary, snapshot: Option<&SessionSnapshot>, attached
         data["seq"] = json!(snapshot.seq);
         data["pendingPermissions"] = json!(snapshot.pending_permissions);
     }
-    output::succeed(if attached { "session.attached" } else { "session.created" }, data);
+    output::succeed(
+        if attached {
+            "session.attached"
+        } else {
+            "session.created"
+        },
+        data,
+    );
 }
 
 async fn attach(
@@ -731,9 +773,15 @@ async fn create(rpc: &Rpc, run: &Run, here: bool) -> Result<SessionSummary, CliF
     };
     let (workspace_id, cwd) = resolve_workspace(rpc, run, here).await?;
     let args = genehub_proto::SessionCreateArgs {
-        creation_id: run.creation_id.clone(), workspace_id, cwd, title: run.title.clone(), route,
+        creation_id: run.creation_id.clone(),
+        workspace_id,
+        cwd,
+        title: run.title.clone(),
+        route,
     };
-    rpc.action("session.create", json!(args)).await.map_err(query::rpc_error)
+    rpc.action("session.create", json!(args))
+        .await
+        .map_err(CliFailure::from)
 }
 
 /// Turns `--workspace` or `--cwd` into the pair the daemon wants.
@@ -764,12 +812,17 @@ async fn resolve_workspace(
             Some(json!({"cwd": uncovered.to_string_lossy()})),
         ));
     }
-    let workspace = query::open_workspace(
-        rpc,
-        &uncovered.to_string_lossy(),
-        "the daemon answered workspace.open with something other than a workspace",
+    let call = genehub_proto::Call::from_arguments(
+        "workspace.open",
+        json!({"root": uncovered.to_string_lossy()}),
     )
-    .await?;
+    .map_err(|error| CliFailure::invalid_args(error.to_string()))?;
+    let workspace: genehub_proto::WorkspaceInfo = rpc
+        .call_result(
+            &call,
+            Some("the daemon answered workspace.open with something other than a workspace"),
+        )
+        .await?;
     Ok((workspace.id, None))
 }
 
@@ -812,22 +865,22 @@ async fn pump(
         if revision <= snapshot_revision {
             continue;
         }
-        output::succeed("session.event", json!({"seq": revision, "sessionId": session_id, "event": event}));
+        output::succeed(
+            "session.event",
+            json!({"seq": revision, "sessionId": session_id, "event": event}),
+        );
         match event {
             SessionEvent::TurnCompleted { turn_id, .. } => return Outcome::Completed { turn_id },
-            SessionEvent::TurnFailed { turn_id, error } => return Outcome::Failed { turn_id, error },
+            SessionEvent::TurnFailed { turn_id, error } => {
+                return Outcome::Failed { turn_id, error }
+            }
             SessionEvent::TurnCanceled { turn_id } => return Outcome::Canceled { turn_id },
             SessionEvent::PermissionRequested { request } => {
                 let Some(option) = automatic_answer(&request, auto_approve) else {
                     return Outcome::Waiting(Box::new(request));
                 };
-                let _ = rpc.action::<()>(
-                    "session.respondPermission",
-                    json!({
-                        "sessionId": session_id, "requestId": request.id,
-                        "outcome": PermissionOutcome::Selected { option_id: option }
-                    }),
-                ).await;
+                let outcome = PermissionOutcome::Selected { option_id: option };
+                let _ = answer_permission(rpc, session_id, &request.id, outcome).await;
             }
             _ => {}
         }

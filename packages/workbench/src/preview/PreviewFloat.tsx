@@ -53,7 +53,7 @@ export function PreviewFloat({
     if (sameSource || !connections) return;
     const controller = new AbortController();
     let lease: MachineLease | undefined;
-    void connections.targets().then(targets => {
+    void connections.targets(controller.signal).then(targets => {
       const target = targets.find(target => target.deviceHandle === source.deviceHandle || target.id === source.deviceHandle);
       if (!target) throw new Error("资源所在机器未授权或已移除");
       return connections.acquire(target, { signal: controller.signal, foreground: true });

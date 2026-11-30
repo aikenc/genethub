@@ -145,6 +145,24 @@ describe("project rows", () => {
 });
 
 describe("session rows", () => {
+  it("keeps archived work visible while hiding inactive archives until requested", async () => {
+    const archived = { ...session("archived", root.id, "旧会话"), archived: true };
+    const pending = { ...session("pending", root.id, "需要关注"), archived: true, status: "waiting" as const };
+    const internal = { ...session("internal", root.id, "系统创建"), labels: ["系统发起"] };
+    renderList("sessions", [{ ...row, sessions: [...row.sessions, archived, pending, internal] }]);
+
+    expect(screen.getByRole("button", { name: "打开会话 地图试玩第一轮" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "打开会话 需要关注" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "打开会话 旧会话" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "打开会话 系统创建" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "打开会话 第三人称玩家控制器模块" })).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "列表选项" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "查看已归档" }));
+    expect(screen.getByRole("button", { name: "打开会话 旧会话" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "打开会话 地图试玩第一轮" })).toBeNull();
+  });
+
   it("has no per-row overflow menu and opens the session directly", async () => {
     renderList("sessions");
     expect(screen.queryByRole("button", {name: "会话操作"})).not.toBeInTheDocument();

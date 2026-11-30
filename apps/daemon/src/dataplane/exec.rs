@@ -21,9 +21,10 @@ use genehub_proto::{ErrorCode, ProtocolError, ShellFrame, ShellRunRequest};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use super::endpoint::{send_error, PeerServices, ServerStream};
+use super::endpoint::{send_error, send_protocol_error, PeerServices, ServerStream};
 use crate::authz::Principal;
 use crate::state::Shared;
+use genet_frontdoor::MAX_STDIN_BYTES;
 
 /// How much of one read is turned into one frame. Large enough that a chatty
 /// build does not become a frame per line, small enough that the first output
@@ -40,14 +41,6 @@ const FRAME_QUEUE: usize = 64;
 /// descendant that is still saying something keeps its turn; one that is
 /// merely holding the pipe open does not.
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// How much standard input a command may be given.
-///
-/// Generous for the things this is for — a patch, a document, a list of paths
-/// — and far short of the point where sending input through a request stops
-/// being the sensible way to hand a command its data. Past this, write a file
-/// and name it.
-pub(crate) const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
 pub(crate) struct Started {
     pub frames: mpsc::Receiver<ShellFrame>,
@@ -242,7 +235,6 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         Err(error) => {
             return send_error(
                 stream,
-                400,
                 ErrorCode::BadRequest,
                 format!("invalid shell.run metadata: {error}"),
             )
@@ -252,18 +244,10 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let caller = services.principal();
     let mut started = match start(&services.state, &caller, request, stdin).await {
         Ok(started) => started,
-        Err(error) => {
-            let status = match error.code {
-                ErrorCode::BadRequest => 400,
-                ErrorCode::Forbidden => 403,
-                ErrorCode::NotFound => 404,
-                _ => 500,
-            };
-            return send_error(stream, status, error.code, error.message).await;
-        }
+        Err(error) => return send_protocol_error(stream, error).await,
     };
 
-    stream.respond_data(200, serde_json::json!({"codec": "json-u32be"}), None).await?;
+    stream.respond_messages(serde_json::Value::Null).await?;
     while let Some(frame) = started.frames.recv().await {
         stream.write_message(&frame).await?;
     }

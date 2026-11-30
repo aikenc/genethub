@@ -1,13 +1,11 @@
 import type { GitChangeKind } from "@genehub/proto";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import { collectBody } from "../dataplane/exchange";
+import { collectBody, finishRequest } from "../dataplane/exchange";
 import { MAX_RPC_BODY_BYTES, ProtocolError_ } from "../protocol/client";
+import { useScopeHandle } from "../protocol/scopes";
 import { gitStatusFromSync } from "../protocol/sync";
 import { currentWorkspace, useWorkbench } from "../session/store";
-
-const noSnapshot = () => undefined;
-const noSubscription = () => () => {};
 
 /**
  * What the agent actually changed, and a way to commit it.
@@ -28,15 +26,13 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const status = useMemo(() => client && target
-    ? client.watchScope("git-status", { query: { workspaceId: target }, onError: setError })
-    : null, [client, target]);
-  const objects = useSyncExternalStore(status?.subscribe ?? noSubscription, status?.snapshot ?? noSnapshot, noSnapshot);
+  const { value: objects, refresh } = useScopeHandle(target ? client : null,
+    "git-status", { workspaceId: target }, setError);
   const git = objects ? gitStatusFromSync(objects) : null;
 
   useEffect(() => { setDiff(null); setSelected(null); setError(null); }, [client, target]);
   useEffect(() => { if (objects) setError(null); }, [objects]);
-  const refreshGit = () => void status?.refresh().catch(cause => setError(String(cause)));
+  const refreshGit = () => void refresh().catch(cause => setError(String(cause)));
 
   const loadDiff = async (path?: string) => {
     if (!client || !target) return;
@@ -45,8 +41,7 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
       const stream = client.stream({ method: "git.diff", metadata: { workspaceId: target, path: path ?? null },
         bodyLength: 0, timeoutMs: 60_000 }, "bulk");
       try {
-        await stream.finish();
-        const head = await stream.responseHead;
+        const head = await finishRequest(stream);
         if (head.error) throw new ProtocolError_(head.error);
         if (head.status !== 200) throw new Error("读取文件差异失败");
         const data = await collectBody(stream.body(), MAX_RPC_BODY_BYTES);

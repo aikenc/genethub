@@ -94,7 +94,7 @@ const client = new Client({...input, rtcEnabled:false, heartbeatMs:1000, heartbe
 }});
 const handlers = {
   onEvent(e) { events.push(e); document.querySelector('#events').textContent=events.map(e=>e.event.type).join(' '); },
-  onResync(snapshot) { repairs.push(snapshot); }
+  onSnapshot(snapshot, initial) { if (!initial) repairs.push(snapshot); }
 };
 client.onStateChange(state => states.push(state));
 const timelines = new Map();

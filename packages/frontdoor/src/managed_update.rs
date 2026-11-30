@@ -116,6 +116,12 @@ pub fn job(data: &Path, id: &str) -> Result<PathBuf> {
     valid_id(id)?;
     Ok(root(data).join("requests").join(id))
 }
+pub const REQUEST_FILE: &str = "request.json";
+
+pub fn read_request(dir: &Path) -> Result<Request> {
+    read(&dir.join(REQUEST_FILE))
+}
+
 pub fn session_file(data: &Path, id: &str) -> Result<PathBuf> {
     valid_id(id)?;
     Ok(root(data).join("sessions").join(format!("{id}.json")))
@@ -156,7 +162,7 @@ pub fn write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 pub fn receipt(data: &Path, id: &str) -> Result<Value> {
     let dir = job(data, id)?;
-    let request: Request = read(&dir.join("request.json"))?;
+    let request = read_request(&dir)?;
     let progress: Progress = read(&dir.join("progress.json"))?;
     let continuation = read::<Continuation>(&dir.join("continuation.json")).ok();
     Ok(

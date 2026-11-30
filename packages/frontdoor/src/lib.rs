@@ -39,3 +39,15 @@ pub mod selectors;
 pub mod version;
 
 pub use paths::Paths;
+
+/// Maximum piped input that can accompany a command.
+pub const MAX_STDIN_BYTES: usize = 1024 * 1024;
+
+pub fn stdin_limit_error(bytes: usize) -> Option<String> {
+    (bytes > MAX_STDIN_BYTES).then(|| {
+        format!(
+            "too much standard input: at most {MAX_STDIN_BYTES} bytes can be sent with a command, \
+         so write it to a file in the workspace and have the command read that"
+        )
+    })
+}

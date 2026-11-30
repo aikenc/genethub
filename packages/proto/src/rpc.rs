@@ -132,6 +132,16 @@ action_arguments! {
     SessionQuery {
         pub session_id: String,
     }
+    /// Observe the current round or read one explicitly selected round page.
+    RoundLayerQuery {
+        pub session_id: String,
+        #[ts(optional)]
+        pub round_id: Option<String>,
+        #[ts(optional)]
+        pub cursor: Option<String>,
+        #[ts(optional)]
+        pub limit: Option<u32>,
+    }
     SessionSwitchAgentArgs {
         pub session_id: String,
         pub target: SessionAgentTarget,
@@ -282,13 +292,12 @@ action_arguments! {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct FileMutationArgs {
-    pub workspace_id: String,
-    #[serde(flatten)]
-    pub edit: FileEdit,
+wire_types! {
+    pub struct FileMutationArgs {
+        pub workspace_id: String,
+        #[serde(flatten)]
+        pub edit: FileEdit,
+    }
 }
 
 /// The account recovery information is delivered once to the caller.
@@ -327,7 +336,7 @@ pub enum WorkspaceLifecycle {
     Resume,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionPagesQuery {
     pub requests: Vec<SessionPageRequest>,
@@ -335,7 +344,7 @@ pub struct SessionPagesQuery {
     pub include_archived: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionChangesQuery {
     pub workspace_ids: Vec<String>,
@@ -347,87 +356,69 @@ pub struct SessionChangesQuery {
     pub limit: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SessionPageRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub if_none_match: Option<String>,
-    /// Filter current work before applying the page limit, independently of history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub active_only: Option<bool>,
-    pub workspace_id: Option<String>,
-    pub limit: u32,
-    pub cursor: Option<String>,
-}
+wire_types! {
+    pub struct SessionPageRequest {
+        #[wire_optional]
+        pub if_none_match: Option<String>,
+        #[wire_optional]
+        /// Filter current work before applying the page limit, independently of history.
+        pub active_only: Option<bool>,
+        pub workspace_id: Option<String>,
+        pub limit: u32,
+        pub cursor: Option<String>,
+    }
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SessionPageResult {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub etag: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub not_modified: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number")]
-    pub catalog_revision: Option<u64>,
-    pub workspace_id: Option<String>,
-    pub rows: Vec<CatalogSessionRow>,
-    pub next_cursor: Option<String>,
-    pub error: Option<String>,
-}
+    #[derive(Default)]
+    pub struct SessionPageResult {
+        #[wire_optional]
+        pub etag: Option<String>,
+        #[wire_optional]
+        pub not_modified: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        pub catalog_revision: Option<u64>,
+        pub workspace_id: Option<String>,
+        pub rows: Vec<CatalogSessionRow>,
+        pub next_cursor: Option<String>,
+        pub error: Option<String>,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SessionChangesResult {
-    /// Current rows of the sessions that changed, oldest change first.
-    pub sessions: Vec<SessionSummary>,
-    /// Sessions that left the scope: deleted, moved, or archived when
-    /// archived sessions were not asked for. Empty when `reset`.
-    pub removed: Vec<CatalogSessionRef>,
-    /// Pass back as `since`. When `complete` is false, more changes follow.
-    pub cursor: String,
-    pub complete: bool,
-    /// `since` could not be continued (daemon restarted, or the cursor is too
-    /// old): `sessions` restarts the whole scope and replaces what the caller held.
-    pub reset: bool,
-}
+    pub struct SessionChangesResult {
+        /// Current rows of the sessions that changed, oldest change first.
+        pub sessions: Vec<SessionSummary>,
+        /// Sessions that left the scope: deleted, moved, or archived when
+        /// archived sessions were not asked for. Empty when `reset`.
+        pub removed: Vec<CatalogSessionRef>,
+        /// Pass back as `since`. When `complete` is false, more changes follow.
+        pub cursor: String,
+        pub complete: bool,
+        /// `since` could not be continued (daemon restarted, or the cursor is too
+        /// old): `sessions` restarts the whole scope and replaces what the caller held.
+        pub reset: bool,
+    }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct CatalogSessionRef {
-    pub workspace_id: String,
-    pub id: String,
-}
+    #[derive(Eq, Hash)]
+    pub struct CatalogSessionRef {
+        pub workspace_id: String,
+        pub id: String,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct CatalogSessionRow {
-    pub summary: SessionSummary,
-    pub version: String,
-    pub active: bool,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct CatalogWorkspaceRow {
-    pub workspace: WorkspaceInfo,
-    pub version: String,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct CatalogScopeError {
-    pub workspace_id: Option<String>,
-    pub message: String,
+    pub struct CatalogSessionRow {
+        pub summary: SessionSummary,
+        pub version: String,
+        pub active: bool,
+    }
+
+    pub struct CatalogWorkspaceRow {
+        pub workspace: WorkspaceInfo,
+        pub version: String,
+    }
+
+    #[derive(Eq)]
+    pub struct CatalogScopeError {
+        pub workspace_id: Option<String>,
+        pub message: String,
+    }
 }
 /// Explicit destinations and live tag resolution share the same fork pipeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -453,33 +444,36 @@ pub enum ForkSource {
     Transfer(Box<ForkTransfer>),
 }
 
-/// Inputs shared by session creation and its durable receipt lookup.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SessionCreateArgs {
-    #[ts(optional)]
-    pub creation_id: Option<String>,
-    pub workspace_id: String,
-    #[serde(flatten)]
-    pub route: SessionCreationRoute,
-    pub title: Option<String>,
-    /// Relative to the workspace root or an absolute path within its folders.
-    pub cwd: Option<String>,
-}
+wire_types! {
+    /// Inputs shared by session creation and its durable receipt lookup.
+    #[derive(Eq)]
+    pub struct SessionCreateArgs {
+        #[ts(optional)]
+        pub creation_id: Option<String>,
+        pub workspace_id: String,
+        #[serde(flatten)]
+        pub route: SessionCreationRoute,
+        pub title: Option<String>,
+        /// Relative to the workspace root or an absolute path within its folders.
+        pub cwd: Option<String>,
+    }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SessionCreationReceipt {
-    pub workspace_id: String,
-    pub session_id: String,
+    #[derive(Eq)]
+    pub struct SessionCreationReceipt {
+        pub workspace_id: String,
+        pub session_id: String,
+    }
 }
 
 /// Resolves an explicit configuration or tags against current machine settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
-#[ts(export, export_to = "index.ts", untagged, rename_all_fields = "camelCase")]
+#[ts(
+    export,
+    export_to = "index.ts",
+    untagged,
+    rename_all_fields = "camelCase"
+)]
 pub enum SessionCreationRoute {
     Concrete {
         agent_id: String,
@@ -503,24 +497,18 @@ pub enum SessionCreationRoute {
 /// acknowledge individual controls, so a single call changes one value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
-#[ts(export, export_to = "index.ts", untagged, rename_all_fields = "camelCase")]
+#[ts(
+    export,
+    export_to = "index.ts",
+    untagged,
+    rename_all_fields = "camelCase"
+)]
 pub enum SessionRuntimeChange {
-    Model {
-        model_id: String,
-    },
-    Mode {
-        mode_id: String,
-    },
-    Effort {
-        effort_id: String,
-    },
-    Fast {
-        fast: bool,
-    },
-    Axis {
-        axis_id: String,
-        value_id: String,
-    },
+    Model { model_id: String },
+    Mode { mode_id: String },
+    Effort { effort_id: String },
+    Fast { fast: bool },
+    Axis { axis_id: String, value_id: String },
 }
 
 /// Applies a typed change to an existing session.
@@ -537,27 +525,22 @@ pub type SessionPreviewEditArgs = SessionChange<PreviewAnnotationEdit>;
 pub type SessionDraftsArgs = SessionChange<crate::SessionDraftEdit>;
 pub type SessionMetaUpdateArgs = SessionChange<SessionMetaPatch>;
 
-/// Updates session metadata in one durable write. Label removals precede additions.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SessionMetaPatch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub archived: Option<bool>,
-    /// Empty text clears the description.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub add: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub remove: Option<Vec<String>>,
+wire_types! {
+    /// Updates session metadata in one durable write. Label removals precede additions.
+    #[derive(Default, Eq)]
+    pub struct SessionMetaPatch {
+        #[wire_optional]
+        pub title: Option<String>,
+        #[wire_optional]
+        pub archived: Option<bool>,
+        #[wire_optional]
+        /// Empty text clears the description.
+        pub text: Option<String>,
+        #[wire_optional]
+        pub add: Option<Vec<String>>,
+        #[wire_optional]
+        pub remove: Option<Vec<String>>,
+    }
 }
 
 /// One change to an AgentSpace's registration.
@@ -566,7 +549,11 @@ pub struct SessionMetaPatch {
 /// reviewable contract: the daemon can state exactly which invariants each
 /// operation must re-check instead of diffing arbitrary fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 #[ts(export, export_to = "index.ts")]
 pub enum AgentSpaceOperation {
     /// Mounts a component, or reconfigures one that is already mounted.
@@ -578,130 +565,112 @@ pub enum AgentSpaceOperation {
     },
     /// Unmounts a component. Its session-scope history stays on disk; only
     /// the registration goes away.
-    RemoveComponent { component_id: String },
+    RemoveComponent {
+        component_id: String,
+    },
     /// Moves the Space in the ownership tree, or detaches it into a project
     /// root when the parent is absent.
-    SetParent { parent_workspace_id: Option<String> },
-    SetLifecycle { lifecycle: String },
+    SetParent {
+        parent_workspace_id: Option<String>,
+    },
+    SetLifecycle {
+        lifecycle: String,
+    },
 }
 
-/// One file the browser intends to place in a session artifact bundle.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SessionArtifactFile {
-    pub name: String,
-    pub mime: String,
-    #[ts(type = "number")]
-    pub bytes: u64,
-}
+wire_types! {
+    /// One file the browser intends to place in a session artifact bundle.
+    #[derive(Eq)]
+    pub struct SessionArtifactFile {
+        pub name: String,
+        pub mime: String,
+        #[ts(type = "number")]
+        pub bytes: u64,
+    }
 
-/// Identifies an already staged file and the exact range being sent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SessionArtifactChunk {
-    pub session_id: String,
-    pub upload_id: String,
-    pub file_index: u32,
-    #[ts(type = "number")]
-    pub offset: u64,
-}
+    /// Identifies an already staged file and the exact range being sent.
+    #[derive(Eq)]
+    pub struct SessionArtifactChunk {
+        pub session_id: String,
+        pub upload_id: String,
+        pub file_index: u32,
+        #[ts(type = "number")]
+        pub offset: u64,
+    }
 
-/// Upload lease returned by `session.artifact.begin`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SessionArtifactUpload {
-    pub upload_id: String,
-    /// Relative to the physical session directory, e.g.
-    /// `artifacts/260813-221500-a3f1`.
-    pub relative_path: String,
-    /// Relative to the workspace, so a local Agent can open it directly.
-    pub workspace_path: String,
-    pub max_chunk_bytes: u32,
-}
+    /// Upload lease returned by `session.artifact.begin`.
+    #[derive(Eq)]
+    pub struct SessionArtifactUpload {
+        pub upload_id: String,
+        /// Relative to the physical session directory, e.g.
+        /// `artifacts/260813-221500-a3f1`.
+        pub relative_path: String,
+        /// Relative to the workspace, so a local Agent can open it directly.
+        pub workspace_path: String,
+        pub max_chunk_bytes: u32,
+    }
 
-/// Daemon-computed identity of one finalized file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SessionArtifactStoredFile {
-    pub name: String,
-    pub mime: String,
-    #[ts(type = "number")]
-    pub bytes: u64,
-    pub sha256: String,
-}
+    /// Daemon-computed identity of one finalized file.
+    #[derive(Eq)]
+    pub struct SessionArtifactStoredFile {
+        #[serde(flatten)]
+        pub file: SessionArtifactFile,
+        pub sha256: String,
+    }
 
-/// A complete daemon-owned artifact bundle. Chat needs only these locators and
-/// counts; the payload remains on the machine that owns the session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SessionArtifactBundle {
-    pub relative_path: String,
-    pub workspace_path: String,
-    pub manifest_path: String,
-    #[ts(type = "number")]
-    pub created_at_ms: i64,
-    #[ts(type = "number")]
-    pub total_bytes: u64,
-    pub files: Vec<SessionArtifactStoredFile>,
-}
+    /// A complete daemon-owned artifact bundle. Chat needs only these locators and
+    /// counts; the payload remains on the machine that owns the session.
+    #[derive(Eq)]
+    pub struct SessionArtifactBundle {
+        pub relative_path: String,
+        pub workspace_path: String,
+        pub manifest_path: String,
+        #[ts(type = "number")]
+        pub created_at_ms: i64,
+        #[ts(type = "number")]
+        pub total_bytes: u64,
+        pub files: Vec<SessionArtifactStoredFile>,
+    }
 
-/// Public preview capability attached to a running application. Contains no credentials.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct BackgroundService {
-    pub name: String,
-    pub run_id: String,
-    pub entry_path: String,
-    pub reachable: bool,
-    pub can_stop: bool,
-}
+    /// Public preview capability attached to a running application. Contains no credentials.
+    pub struct BackgroundService {
+        pub name: String,
+        pub run_id: String,
+        pub entry_path: String,
+        pub reachable: bool,
+        pub can_stop: bool,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct BackgroundProcess {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub workspace_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub service: Option<BackgroundService>,
-    /// The conversation whose agent is answerable for this.
-    pub session_id: String,
-    pub pid: u32,
-    pub parent_pid: u32,
-    /// The full command line, as the operating system reports it.
-    pub command: String,
-    #[ts(type = "number")]
-    pub running_for_seconds: u64,
-}
+    pub struct BackgroundProcess {
+        #[wire_optional]
+        pub workspace_id: Option<String>,
+        #[wire_optional]
+        pub service: Option<BackgroundService>,
+        /// The conversation whose agent is answerable for this.
+        pub session_id: String,
+        pub pid: u32,
+        pub parent_pid: u32,
+        /// The full command line, as the operating system reports it.
+        pub command: String,
+        #[ts(type = "number")]
+        pub running_for_seconds: u64,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct DirectoryListing {
-    pub path: String,
-    pub parent: Option<String>,
-    pub directories: Vec<DirectoryEntry>,
-    /// Openable VS Code workspace definitions in this directory.
-    pub workspace_files: Vec<DirectoryEntry>,
-    /// Machine roots view (Windows drives). Not a selectable project folder.
-    #[serde(default)]
-    pub roots: bool,
-}
+    pub struct DirectoryListing {
+        pub path: String,
+        pub parent: Option<String>,
+        pub directories: Vec<DirectoryEntry>,
+        /// Openable VS Code workspace definitions in this directory.
+        pub workspace_files: Vec<DirectoryEntry>,
+        /// Machine roots view (Windows drives). Not a selectable project folder.
+        #[serde(default)]
+        pub roots: bool,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct DirectoryEntry {
-    pub name: String,
-    pub path: String,
+    pub struct DirectoryEntry {
+        pub name: String,
+        pub path: String,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -722,28 +691,24 @@ pub enum ErrorCode {
     WebProtocol,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct ProtocolError {
-    pub code: ErrorCode,
-    pub message: String,
-}
+wire_types! {
+    pub struct ProtocolError {
+        pub code: ErrorCode,
+        pub message: String,
+    }
 
-/// A directory can have several registrations; removing one does not revoke others.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct FileAccessDirectory {
-    pub absolute_path: String,
-    pub workspace_ids: Vec<String>,
-    pub additional: bool,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct FileAccessInfo {
-    pub revision: String,
-    pub directories: Vec<FileAccessDirectory>,
-    pub additional_directories: Vec<String>,
+    /// A directory can have several registrations; removing one does not revoke others.
+    #[derive(Eq)]
+    pub struct FileAccessDirectory {
+        pub absolute_path: String,
+        pub workspace_ids: Vec<String>,
+        pub additional: bool,
+    }
+
+    #[derive(Eq)]
+    pub struct FileAccessInfo {
+        pub revision: String,
+        pub directories: Vec<FileAccessDirectory>,
+        pub additional_directories: Vec<String>,
+    }
 }

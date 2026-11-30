@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import type { BackgroundProcess } from "@genehub/proto";
-import { useAction } from "../protocol/scopes";
+import { useAction, usePendingAction } from "../protocol/scopes";
 import { useSessions, useWorkbench, useWorkspaces } from "../session/store";
+import { selectCatalogSession } from "../workspace/directory";
 import { useProcessObservation } from "./useProcessObservation";
 
 const keyOf = (p: BackgroundProcess) => `${p.workspaceId ?? ""}:${p.sessionId}:${p.pid}:${p.service?.runId ?? ""}`;
@@ -11,28 +12,28 @@ export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
   const { activeWorkspaceId, client, connection, openPreviewFloat } = useWorkbench();
   const sessions = useSessions();
   const workspaces = useWorkspaces();
-  const backgroundProcesses = useProcessObservation(client);
+  const { processes: backgroundProcesses, refresh } = useProcessObservation(client);
   const stop = useAction(client, "process.stop");
   const stopService = useAction(client, "process.serviceStop");
   const [selected, setSelected] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
   const [problem, setProblem] = useState("");
   const [servicesOnly, setServicesOnly] = useState(false);
   useEffect(() => {
     setSelected(null);
   }, [client, activeWorkspaceId]);
+  const sessionOf = (p: BackgroundProcess) => selectCatalogSession(sessions, p.sessionId, p.workspaceId);
   const processes = backgroundProcesses.filter(p =>
     (!sessionId || p.sessionId === sessionId) &&
-    (!activeWorkspaceId || (p.workspaceId ?? sessions.find(s => s.id === p.sessionId)?.workspaceId) === activeWorkspaceId));
+    (!activeWorkspaceId || (p.workspaceId ?? sessionOf(p)?.workspaceId) === activeWorkspaceId));
   const chosen = processes.find(p => keyOf(p) === selected);
-  const titleOf = (id: string) => sessions.find(s => s.id === id)?.title ?? (id || "外部程序登记");
+  const titleOf = (p: BackgroundProcess) => sessionOf(p)?.title ?? (p.sessionId || "外部程序登记");
   const workspaceName = workspaces.find(w => w.id === activeWorkspaceId)?.name ?? "此电脑";
-  const act = async (action: () => Promise<unknown>) => {
-    setBusy(true); setProblem("");
+  const act = (action: () => Promise<unknown>) => run(async () => {
+    setProblem("");
     try { await action(); setSelected(null); }
     catch (e) { setProblem(e instanceof Error ? e.message : "操作失败，请刷新后重试"); }
-    finally { setBusy(false); }
-  };
+  });
   const visible = servicesOnly ? processes.filter(p => p.service) : processes;
   // Only attach within the same workspace/session; a missing ancestor remains a root.
   const parentOf = (p: BackgroundProcess) => visible.find(other => other !== p &&
@@ -47,7 +48,7 @@ export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
       className="w-full rounded px-2 py-1 text-left text-xs hover:bg-raised aria-[current=true]:bg-raised"
       onClick={() => setSelected(key)}>
       <span className="block break-all">{p.service ? `${p.service.name} · 服务` : p.command}</span>
-      <span className="text-[10px] text-muted">PID {p.pid} · {p.service ? (p.service.reachable ? "服务可连接" : "服务不可达，请检查源程序") : titleOf(p.sessionId)}</span>
+      <span className="text-[10px] text-muted">PID {p.pid} · {p.service ? (p.service.reachable ? "服务可连接" : "服务不可达，请检查源程序") : titleOf(p)}</span>
     </button>;
     return <li key={key}>{children.length ? <details open><summary className="cursor-pointer text-xs">PID {p.pid} · {children.length} 个子进程</summary>{button}<ul className="ml-3 border-l border-line pl-1">{children.map(branch)}</ul></details> : button}</li>;
   };
@@ -58,7 +59,7 @@ export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
     <div className="flex max-h-64 shrink-0 flex-col border-b border-line md:max-h-none md:w-80 md:border-b-0 md:border-r">
       <div className="flex flex-wrap items-center gap-2 border-b border-line p-2 text-xs">
         <span>{workspaceName} · 后台运行</span>
-        <button type="button" onClick={() => void act(() => client!.watchScope("processes").refresh())} disabled={busy || connection !== "ready"}>刷新</button>
+        <button type="button" onClick={() => void act(refresh)} disabled={busy || connection !== "ready"}>刷新</button>
         <label><input type="checkbox" checked={servicesOnly} onChange={e => setServicesOnly(e.target.checked)} /> 仅服务</label>
       </div>
       {connection !== "ready" ? <p role="status" className="p-2 text-xs">源电脑未连接，运行状态待更新。</p> : null}
@@ -69,7 +70,7 @@ export function ProcessesPanel({ sessionId }: { sessionId?: string }) {
       {problem ? <p role="alert" className="mb-2 text-danger">{problem}</p> : null}
       {chosen ? <>
         <p className="mb-2 break-all">{chosen.service?.name || chosen.command}</p>
-        <p className="mb-2">来源：{titleOf(chosen.sessionId)} · PID {chosen.pid} · 父进程 {chosen.parentPid}</p>
+        <p className="mb-2">来源：{titleOf(chosen)} · PID {chosen.pid} · 父进程 {chosen.parentPid}</p>
         <div className="flex flex-wrap gap-2">
           {chosen.service && chosen.workspaceId ? <>
             <button type="button" className="rounded border border-line px-2 py-1" disabled={connection !== "ready"}

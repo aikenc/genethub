@@ -128,6 +128,46 @@ defineSpecialty({
     await page.reload();
     await page.getByRole("heading", { name: "Hosted B session", exact: true }).waitFor();
     t.assertions.assert(page.url().includes(b.client.identity!.machineId.slice(2,10)), "reload did not preserve the selected source URL");
+    phase="superseded history lookup";
+    const latest = await t.flows.main.createBuiltinSession(b.client, b.workspaceId);
+    await act(b.client, "session.updateMeta", { sessionId: latest, title: "Latest Hosted B session" });
+    const latestRow = list.getByRole("button", { name: /Latest Hosted B session/ });
+    await latestRow.waitFor();
+    const rosterRead = (request: import("playwright").Request) =>
+      new URL(request.url()).pathname === "/app/machines" && !request.headers().accept?.includes("text/event-stream");
+    let releaseLookup!: () => void;
+    let acknowledgeLookup!: () => void;
+    const held = new Promise<void>(resolve => { releaseLookup = resolve; });
+    const arrived = new Promise<void>(resolve => { acknowledgeLookup = resolve; });
+    const holdFirst = async (route: import("playwright").Route) => {
+      if (!rosterRead(route.request())) return route.fallback();
+      acknowledgeLookup();
+      await held;
+      await route.continue();
+    };
+    await page.route("**/app/machines", holdFirst);
+    try {
+      const lookup = page.waitForRequest(rosterRead);
+      await page.evaluate(path => {
+        history.pushState({}, "", path);
+        dispatchEvent(new PopStateEvent("popstate"));
+      }, `/d/${a.client.identity!.machineId}/w/${a.workspaceId}/s/${first}`);
+      const request = await lookup;
+      await arrived;
+      await latestRow.click();
+      await page.getByRole("heading", { name: "Latest Hosted B session", exact: true }).waitFor();
+      releaseLookup();
+      const response = await request.response();
+      t.assertions.assert(Boolean(response?.ok()), "the delayed directory lookup did not complete");
+      await response?.finished();
+      // Let the browser paint the result of the released lookup before reading the current selection.
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      t.assertions.assert(await page.getByRole("heading", { name: "Latest Hosted B session", exact: true }).isVisible(),
+        "the late browser history lookup replaced the user's newer selection");
+    } finally {
+      releaseLookup();
+      await page.unroute("**/app/machines", holdFirst);
+    }
     t.note(JSON.stringify({ signedInSources: 2, connectRequestsBeforeJump: beforeJump, connectRequestsAfterJump: beforeJump, remoteReload: true }));
   } catch (error) {
     if (browser) t.note(`Hosted ${phase} failure: ${await browser.page.locator("body").innerText().then(text=>text.slice(-5000)).catch(()=>"unavailable")}`);

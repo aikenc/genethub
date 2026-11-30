@@ -25,11 +25,14 @@ const MAX_JSON_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_CHANNEL_ADMISSION_BYTES: usize = 4 * 1024;
 const MAX_CONTROL_REDIRECTS: usize = 3;
 
-/// Existing handle/legacy-locator matching, shared by directory lookup and
-/// ticket routing. Callers must reject multiple matches before selecting one.
-pub(crate) fn machine_handle_matches(handle: &str, selector: &str) -> bool {
+/// A prefix must identify exactly one row before it can name a machine.
+pub(crate) fn unique_machine_handle<T>(
+    entries: impl IntoIterator<Item = T>,
+    selector: &str,
+    handle: impl Fn(&T) -> &str,
+) -> std::result::Result<Option<T>, ()> {
     if selector.starts_with("mch_") {
-        return false;
+        return Ok(None);
     }
     let clean = |value: &str| {
         value
@@ -39,8 +42,19 @@ pub(crate) fn machine_handle_matches(handle: &str, selector: &str) -> bool {
             .replace('-', "")
     };
     let wanted = clean(selector);
-    let handle = clean(handle);
-    !wanted.is_empty() && (handle == wanted || (wanted.len() >= 8 && handle.starts_with(&wanted)))
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let mut matches = entries.into_iter().filter(|entry| {
+        let candidate = clean(handle(entry));
+        candidate == wanted || (wanted.len() >= 8 && candidate.starts_with(&wanted))
+    });
+    let first = matches.next();
+    if matches.next().is_some() {
+        Err(())
+    } else {
+        Ok(first)
+    }
 }
 
 /// What the user has to type in, and where.
@@ -570,17 +584,13 @@ impl Client {
             return Ok(machine_id.to_string());
         }
         let directory = self.machines(enrollment).await?;
-        let matches: Vec<_> = directory
-            .iter()
-            .filter(|entry| machine_handle_matches(&entry.device_handle, machine_id))
-            .collect();
-        match matches.as_slice() {
-            [one] => Ok(one.id.clone()),
-            [] => Ok(machine_id.to_string()),
-            _ => Err(anyhow!(
-                "{machine_id} matches more than one machine in the Hub directory"
-            )),
-        }
+        Ok(
+            unique_machine_handle(directory, machine_id, |entry| &entry.device_handle)
+                .map_err(|()| {
+                    anyhow!("{machine_id} matches more than one machine in the Hub directory")
+                })?
+                .map_or_else(|| machine_id.to_owned(), |entry| entry.id),
+        )
     }
 
     /// A one-time address for reaching one of them through the forwarding layer.
@@ -742,7 +752,10 @@ fn validate_control_url(url: &crate::http::Url) -> Result<()> {
     }
 }
 
-fn require_success(response: crate::http::Response, refusal: &str) -> Result<crate::http::Response> {
+fn require_success(
+    response: crate::http::Response,
+    refusal: &str,
+) -> Result<crate::http::Response> {
     let status = response.status();
     anyhow::ensure!(status.is_success(), "{refusal}: {status}");
     Ok(response)
@@ -788,6 +801,16 @@ fn base64url(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_legacy_locator_must_resolve_to_exactly_one_machine() {
+        let directory = ["m_12345678-1", "m_12345678-2", "m_abcdef12-3"];
+        let find = |selector| unique_machine_handle(directory, selector, |entry| entry);
+        assert_eq!(find("m-12345678"), Err(()));
+        assert_eq!(find("m-abcdef12"), Ok(Some("m_abcdef12-3")));
+        assert_eq!(find("m-1234567"), Ok(None));
+        assert_eq!(find("mch_abcdef12"), Ok(None));
+    }
 
     #[test]
     fn the_verifier_matches_the_hub_side_construction() {

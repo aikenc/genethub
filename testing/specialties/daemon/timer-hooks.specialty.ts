@@ -332,7 +332,17 @@ hookCase("public-spec-validation", "hook validation is proved at the actual CLI 
     writeFileSync(path.join(hooksDir(root),"oversized.genet.json")," ".repeat(70000));
     const outside = path.join(root,"outside-hook.json"); writeFileSync(outside,JSON.stringify(base));
     symlinkSync(outside,path.join(hooksDir(root),"linked.genet.json"));
-    const rows = listed(t,cli(["hook","list","--workspace",opened.workspaceId]));
+    const explicit = cli(["hook", "list", "--workspace", opened.workspaceId]);
+    const rows = listed(t, explicit);
+    const defaultVerb = cli(["hook", "--workspace", opened.workspaceId]);
+    t.assertions.assert(defaultVerb.code === explicit.code && defaultVerb.stdout === explicit.stdout,
+      "the default hook command and explicit list returned different results");
+    const inline = cli(["hook", "list", `--workspace=${opened.workspaceId}`]);
+    t.assertions.assert(inline.code === 2 && inline.envelope?.error?.code === "invalidArgs",
+      "hook list no longer enforces the published separated flag form");
+    const remote = cli(["hook", "list", "--machine", "m_remote"]);
+    t.assertions.assert(remote.code === 2 && remote.envelope?.error?.code === "commandNotRoutable",
+      "a local hook listing reached remote selection");
     for(const id of [...invalid.map((_,i)=>`bad-${i}`),"oversized","linked"]) {
       const row=rows.find(row=>row.id===id); t.assertions.assert(row && !row.valid && Boolean(row.problem),`invalid file accepted or hidden: ${id}`);
     }

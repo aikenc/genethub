@@ -16,6 +16,7 @@ use tokio::sync::RwLock;
 use crate::config::{
     AgentSpaceEntry, AgentSpaceReceipt, Config, WorkspaceEntry, WorkspaceFolderEntry,
 };
+use crate::dataplane::sync::{ReconcileSnapshot, Snapshot};
 use crate::session::WorkspaceHomes;
 use crate::space_descriptor::{DescriptorCache, DISCOVERY_CADENCE};
 
@@ -82,6 +83,20 @@ pub struct WorkspaceCatalog {
     pub workspaces: Vec<CatalogWorkspace>,
 }
 
+pub(crate) type CatalogVersion = (String, u64);
+const SUMMARY_SCOPE: &str = "directory.workspaces";
+
+struct WorkspaceSummary {
+    workspaces: Vec<WorkspaceInfo>,
+    directory: tokio::sync::OnceCell<Arc<Snapshot>>,
+}
+
+impl PartialEq for WorkspaceSummary {
+    fn eq(&self, other: &Self) -> bool {
+        self.workspaces == other.workspaces
+    }
+}
+
 pub struct Workspaces {
     config_path: PathBuf,
     /// The committed project records and their root handles share this owner.
@@ -96,9 +111,9 @@ pub struct Workspaces {
     descriptors: std::sync::Mutex<DescriptorCache>,
     /// The termination markers of registered roots, as the discovery owner
     /// last read them, for listing. Gates read the markers themselves.
-    terminations: std::sync::Mutex<HashMap<PathBuf, i64>>,
+    terminations: Arc<std::sync::Mutex<Arc<HashMap<PathBuf, i64>>>>,
     pub(crate) projection: crate::dataplane::sync::Projection,
-    pub(crate) views: Arc<crate::dataplane::workspace_views::WorkspaceViews>,
+    pub(crate) views: crate::dataplane::workspace_views::WorkspaceViews,
 }
 
 #[derive(Default)]
@@ -322,14 +337,24 @@ struct CodeWorkspaceFolder {
 
 impl Workspaces {
     pub fn new(config: Arc<RwLock<Config>>, config_path: PathBuf, homes: WorkspaceHomes) -> Self {
+        Self::new_with_projection(config, config_path, homes, Default::default())
+    }
+
+    pub(crate) fn new_with_projection(
+        config: Arc<RwLock<Config>>,
+        config_path: PathBuf,
+        homes: WorkspaceHomes,
+        projection: crate::dataplane::sync::Projection,
+    ) -> Self {
+        let terminations = projection.source_entry("workspace.terminations", Default::default);
         Workspaces {
             config_path,
             config,
             homes,
             descriptors: Default::default(),
-            terminations: Default::default(),
+            terminations,
             discovery: Default::default(),
-            projection: Default::default(),
+            projection,
             views: Default::default(),
         }
     }
@@ -346,7 +371,11 @@ impl Workspaces {
         let Ok(mut discovered) = self.discovery.try_lock() else {
             return ScanReport::default();
         };
-        if !force && discovered.scanned_at.is_some_and(|last| last.elapsed() < SCAN_EVERY) {
+        if !force
+            && discovered
+                .scanned_at
+                .is_some_and(|last| last.elapsed() < SCAN_EVERY)
+        {
             return ScanReport::default();
         }
         let started = std::time::Instant::now();
@@ -368,7 +397,9 @@ impl Workspaces {
             for problem in &discovery.problems {
                 tracing::warn!(%problem, "a Space descriptor cannot be used");
             }
-            clean = self.register_forest(&discovery.roots, None, &mut report).await;
+            clean = self
+                .register_forest(&discovery.roots, None, &mut report)
+                .await;
         }
         // A registered Space under the root can vanish without changing what
         // discovery finds, so retiring also runs on the cold cadence.
@@ -388,18 +419,22 @@ impl Workspaces {
             // on the next pass rather than remembered as done.
             discovered.last = clean.then_some((discovery.roots, discovery.problems));
         }
-        let projects: Vec<_> = self
-            .config
-            .read()
-            .await
-            .registered_workspaces()
-            .map(|entry| {
-                let dir = Self::workspace_descriptor_dir(&entry.root, entry.workspace_file.as_deref());
-                (entry.id.clone(), entry.root.clone(), dir.to_owned())
-            })
-            .collect();
+        let (marker_revision, projects) = {
+            let config = self.config.read().await;
+            let revision = self.projection.revision();
+            let projects: Vec<_> = config
+                .registered_workspaces()
+                .map(|entry| {
+                    let dir = Self::workspace_descriptor_dir(
+                        &entry.root,
+                        entry.workspace_file.as_deref(),
+                    );
+                    (entry.id.clone(), entry.root.clone(), dir.to_owned())
+                })
+                .collect();
+            (revision, projects)
+        };
         let mut directories = discovery.observed_descriptors;
-        let marker_revision = self.projection.revision();
         let mut terminations = HashMap::new();
         let now = std::time::Instant::now();
         for (_, root, dir) in &projects {
@@ -407,7 +442,11 @@ impl Workspaces {
             if directories.insert(dir.clone()) {
                 crate::space_descriptor::observe_descriptor(
                     &mut self.descriptors.lock().expect("never poisoned"),
-                    dir, now, force, false, None,
+                    dir,
+                    now,
+                    force,
+                    false,
+                    None,
                 );
             }
             if let Some(at) = read_termination(root) {
@@ -440,14 +479,27 @@ impl Workspaces {
         report
     }
 
-    fn confirm_termination_scan(&self, revision: u64, observed: HashMap<PathBuf, i64>) -> HashSet<PathBuf> {
+    fn confirm_termination_scan(
+        &self,
+        revision: u64,
+        observed: HashMap<PathBuf, i64>,
+    ) -> HashSet<PathBuf> {
         let mut known = self.terminations.lock().expect("never poisoned");
-        if self.projection.revision() != revision {
-            return HashSet::new();
-        }
-        let fresh = observed.keys().filter(|root| !known.contains_key(*root)).cloned().collect();
-        *known = observed;
-        fresh
+        self.projection
+            .commit_at(revision, || {
+                if **known == observed {
+                    return Ok::<_, std::convert::Infallible>((HashSet::new(), false));
+                }
+                let fresh = observed
+                    .keys()
+                    .filter(|root| !known.contains_key(*root))
+                    .cloned()
+                    .collect();
+                *known = Arc::new(observed);
+                Ok((fresh, true))
+            })
+            .expect("updating observed termination markers is infallible")
+            .unwrap_or_default()
     }
 
     /// Retires Spaces under `spaces_root` whose directory has been removed
@@ -543,7 +595,8 @@ impl Workspaces {
                     name,
                 )
             };
-            let Some((entry, updated)) = stage_candidate(&mut next, candidate, name, restore_removed)
+            let Some((entry, updated)) =
+                stage_candidate(&mut next, candidate, name, restore_removed)
             else {
                 continue;
             };
@@ -575,12 +628,6 @@ impl Workspaces {
             return clean;
         }
         // Keep any unrelated settings that changed while the filesystem was read.
-        let homes: Vec<_> = next
-            .workspaces
-            .iter()
-            .filter(|entry| changed.contains(&entry.id))
-            .cloned()
-            .collect();
         let committed = Config {
             workspaces: next.workspaces,
             workspace_roots: next.workspace_roots,
@@ -588,7 +635,7 @@ impl Workspaces {
             workspace_catalog_revision: next.workspace_catalog_revision,
             ..config.clone()
         };
-        if let Err(error) = self.confirm_projects(&mut config, committed, &homes) {
+        if let Err(error) = self.confirm_changes(&mut config, committed, None) {
             tracing::warn!(%error, "registering scanned Spaces failed");
             return false;
         }
@@ -605,7 +652,8 @@ impl Workspaces {
         };
         let config = self.config.read().await;
         let candidate = folder_workspace(source, None);
-        existing_project(&config.workspaces, project_directory(&candidate)).is_some_and(|entry| entry.removed)
+        existing_project(&config.workspaces, project_directory(&candidate))
+            .is_some_and(|entry| entry.removed)
     }
 
     /// Where a session in this project starts when nothing says otherwise: the
@@ -620,7 +668,9 @@ impl Workspaces {
         let mut ids = HashSet::new();
         // Preserve the last saved registration if an old file repeats an ID.
         config.workspaces.reverse();
-        config.workspaces.retain(|entry| ids.insert(entry.id.clone()));
+        config
+            .workspaces
+            .retain(|entry| ids.insert(entry.id.clone()));
         config.workspaces.reverse();
         for entry in &config.workspaces {
             debug_assert!(!entry.folders.is_empty());
@@ -629,10 +679,9 @@ impl Workspaces {
                     mapping.handle == folder.root_handle && mapping.root == folder.root
                 })
             }));
-            if !entry.removed {
-                attach_project_home(&self.homes, entry);
-            }
         }
+        self.homes
+            .update_registration(config.registered_workspaces().map(session_home), []);
         self.collapse_same_directory_projects(&mut config);
     }
 
@@ -659,41 +708,79 @@ impl Workspaces {
         self.open(root, None).await
     }
 
-    pub async fn list(&self) -> Vec<WorkspaceInfo> {
-        let config = self.config.read().await;
-        let terminations = self.terminations.lock().expect("never poisoned").clone();
-        let mut out: Vec<WorkspaceInfo> = config.registered_workspaces()
-            .map(|entry| self.project_workspace(entry, &config, Some(&terminations)))
-            .collect();
-        drop(config);
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        out
+    async fn observe_summary(
+        &self,
+        mode: ReconcileSnapshot,
+    ) -> Result<Option<Arc<WorkspaceSummary>>> {
+        self.projection
+            .reconcile_snapshot(SUMMARY_SCOPE, mode, None::<&()>, None, |_| async {
+                let config = self.config.read().await;
+                let terminations = self.termination_markers();
+                let mut workspaces: Vec<_> = config
+                    .registered_workspaces()
+                    .map(|entry| self.project_workspace(entry, &config, &terminations))
+                    .collect();
+                drop(config);
+                workspaces.sort_by(|a, b| a.name.cmp(&b.name));
+                Ok(WorkspaceSummary {
+                    workspaces,
+                    directory: Default::default(),
+                })
+            })
+            .await
     }
 
-    /// The same visible workspace facts used by workspace-list.
-    pub(crate) async fn summary_objects(
-        &self, cache: &crate::dataplane::sync::ObjectStore,
-    ) -> Result<Arc<crate::dataplane::sync::Snapshot>> {
-        cache.snapshot(Some((&self.projection, "directory.workspaces")), async {
-            let mut snapshot = crate::dataplane::sync::Snapshot::indexed(None);
-            for workspace in self.list().await {
-                let key = serde_json::to_string(&["workspace", &workspace.id])?;
-                let version = crate::dataplane::object_versions::object_version(&workspace)?;
-                snapshot.put(key, CatalogWorkspaceRow { workspace, version: version.clone() }, version)?;
-            }
-            Ok(snapshot)
-        }).await
+    /// Encode the directory rows once per confirmed workspace summary.
+    pub(crate) async fn summary_objects(&self) -> Result<Arc<Snapshot>> {
+        let summary = self
+            .observe_summary(ReconcileSnapshot::Cached)
+            .await?
+            .expect("cached workspace observation loads a missing summary");
+        summary
+            .directory
+            .get_or_try_init(|| async {
+                let mut snapshot = Snapshot::indexed(None);
+                for workspace in &summary.workspaces {
+                    let key = serde_json::to_string(&["workspace", &workspace.id])?;
+                    let version = crate::dataplane::object_versions::object_version(workspace)?;
+                    snapshot.put(
+                        key,
+                        CatalogWorkspaceRow {
+                            workspace: workspace.clone(),
+                            version: version.clone(),
+                        },
+                        version,
+                    )?;
+                }
+                Ok(Arc::new(snapshot))
+            })
+            .await
+            .cloned()
+    }
+
+    pub(crate) async fn confirmed_list(&self) -> Result<Vec<WorkspaceInfo>> {
+        let summary = self
+            .observe_summary(ReconcileSnapshot::Refresh)
+            .await?
+            .expect("explicit workspace observation always reads");
+        Ok(summary.workspaces.clone())
+    }
+
+    /// Publish externally observed descriptors, markers, and preview entries
+    /// only when the presentation derived from them changed.
+    pub(crate) async fn reconcile_visible_summary(&self) -> Result<()> {
+        self.observe_summary(ReconcileSnapshot::Background)
+            .await
+            .map(drop)
     }
 
     /// The timer only needs identity and whether the project may run.
     pub(crate) async fn hook_roster(&self) -> Vec<(String, PathBuf)> {
         let config = self.config.read().await;
-        let terminations = self.terminations.lock().expect("never poisoned");
-        config.registered_workspaces()
-            .filter(|entry| {
-                terminations.is_empty()
-                    || !lineage(&config, &entry.id).any(|entry| terminations.contains_key(&entry.root))
-            })
+        let terminations = self.termination_markers();
+        config
+            .registered_workspaces()
+            .filter(|entry| observed_termination(&config, &entry.id, &terminations).is_none())
             .map(|entry| (entry.id.clone(), entry.root.clone()))
             .collect()
     }
@@ -741,34 +828,40 @@ impl Workspaces {
         }
     }
 
-    /// A stable, path-free snapshot suitable for account-wide discovery.
-    pub async fn catalog(&self) -> WorkspaceCatalog {
-        self.catalog_after(None).await.expect("no previous catalog")
-    }
-
-    pub(crate) async fn catalog_after(&self, known: Option<(&str, u64)>) -> Option<WorkspaceCatalog> {
+    pub(crate) async fn catalog_after(
+        &self,
+        known: Option<(&str, u64)>,
+    ) -> Result<Option<WorkspaceCatalog>> {
+        // Config is installed under its write lock only after persistence.
+        // Hub sees the registry fields and their durable version in that read.
         let config = self.config.read().await;
-        if known == Some((config.workspace_catalog_generation.as_str(), config.workspace_catalog_revision)) {
-            return None;
+        let generation = config.workspace_catalog_generation.clone();
+        let revision = config.workspace_catalog_revision;
+        if known == Some((generation.as_str(), revision)) {
+            return Ok(None);
         }
-        let mut workspaces: Vec<CatalogWorkspace> = config.registered_workspaces()
-            .map(|entry| CatalogWorkspace {
-                local_workspace_id: entry.id.clone(),
-                reported_name: safe_catalog_name(&entry.name, &entry.id),
-                is_git_repo: entry.is_git_repo,
+        let mut workspaces: Vec<_> = config
+            .registered_workspaces()
+            .map(|workspace| CatalogWorkspace {
+                local_workspace_id: workspace.id.clone(),
+                reported_name: safe_catalog_name(&workspace.name, &workspace.id),
+                is_git_repo: workspace.is_git_repo,
             })
             .collect();
         workspaces.sort_by(|a, b| a.local_workspace_id.cmp(&b.local_workspace_id));
-        Some(WorkspaceCatalog {
-            generation: config.workspace_catalog_generation.clone(),
-            revision: config.workspace_catalog_revision,
+        Ok(Some(WorkspaceCatalog {
+            generation,
+            revision,
             workspaces,
-        })
+        }))
     }
 
     pub async fn get(&self, id: &str) -> Result<WorkspaceEntry> {
         let config = self.config.read().await;
-        hydrate_entry(registered_entry(&config, id)?.clone(), &config.workspace_roots)
+        hydrate_entry(
+            registered_entry(&config, id)?.clone(),
+            &config.workspace_roots,
+        )
     }
 
     /// The current registration, or a revision-zero placeholder for a folder
@@ -838,26 +931,32 @@ impl Workspaces {
                 next.agent_space_receipts.pop_front();
             }
         }
-        config.commit(&self.config_path, next, &self.projection, || {})?;
+        self.confirm_changes(&mut config, next, None)?;
         Ok(workspace)
     }
 
     fn describe_with_space(&self, entry: &WorkspaceEntry, config: &Config) -> WorkspaceInfo {
-        self.project_workspace(entry, config, None)
+        self.project_workspace(entry, config, &self.termination_markers())
+    }
+
+    fn termination_markers(&self) -> Arc<HashMap<PathBuf, i64>> {
+        self.terminations.lock().expect("never poisoned").clone()
     }
 
     fn project_workspace(
-        &self, entry: &WorkspaceEntry, config: &Config, terminations: Option<&HashMap<PathBuf, i64>>,
+        &self,
+        entry: &WorkspaceEntry,
+        config: &Config,
+        terminations: &HashMap<PathBuf, i64>,
     ) -> WorkspaceInfo {
         let mut info = describe(entry);
-        info.builtin = self.config_path.parent()
+        info.builtin = self
+            .config_path
+            .parent()
             .filter(|root| root.join("spaces").join("admin") == entry.root)
             .map(|_| true);
         apply_agent_space(&mut info, config);
-        match terminations {
-            Some(markers) => apply_termination(&mut info, config, markers),
-            None => apply_termination(&mut info, config, &self.terminations.lock().expect("never poisoned")),
-        }
+        info.terminated_at_ms = observed_termination(config, &entry.id, terminations);
         let preview_entries = read_preview_entries(entry);
         info.preview_entries = (!preview_entries.is_empty()).then_some(preview_entries);
         Self::apply_descriptor(&mut info, &self.descriptors.lock().expect("never poisoned"));
@@ -885,13 +984,14 @@ impl Workspaces {
         ) {
             anyhow::bail!("this AgentSpace does not mount an enabled executor component");
         }
-        let terminations = self.terminations.lock().expect("never poisoned").clone();
+        let terminations = self.termination_markers();
         Ok(
             crate::agent_space::schedulable_children(&config.agent_spaces, executor_workspace_id)
                 .into_iter()
                 .filter_map(|space| {
-                    registered_entry(&config, &space.workspace_id).ok()
-                        .map(|entry| self.project_workspace(entry, &config, Some(&terminations)))
+                    registered_entry(&config, &space.workspace_id)
+                        .ok()
+                        .map(|entry| self.project_workspace(entry, &config, &terminations))
                 })
                 .collect(),
         )
@@ -933,9 +1033,16 @@ impl Workspaces {
                     .ok_or_else(|| anyhow!("workspace has no folders"))?;
                 return root_tree(folder, depth);
             }
-            let children = depth.checked_sub(1).map(|depth| {
-                entry.folders.iter().map(|folder| root_tree(folder, depth)).collect::<Result<Vec<_>>>()
-            }).transpose()?;
+            let children = depth
+                .checked_sub(1)
+                .map(|depth| {
+                    entry
+                        .folders
+                        .iter()
+                        .map(|folder| root_tree(folder, depth))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?;
             return Ok(FileNode {
                 name: entry.name,
                 path: String::new(),
@@ -975,21 +1082,31 @@ impl Workspaces {
         self.open_project(root, name, false).await
     }
 
-    async fn open_project(&self, root: &Path, name: Option<String>, with_children: bool) -> Result<WorkspaceInfo> {
+    async fn open_project(
+        &self,
+        root: &Path,
+        name: Option<String>,
+        with_children: bool,
+    ) -> Result<WorkspaceInfo> {
         let (candidate, name) = self.open_candidate(root, name).await?;
         let entry = {
             let mut config = self.config.write().await;
             let mut next = config.clone();
             let (entry, changed) = stage_candidate(&mut next, candidate, name, true)
                 .expect("explicitly opening a project restores it");
-            if changed { self.confirm_projects(&mut config, next, [&entry])?; }
+            if changed {
+                self.confirm_changes(&mut config, next, None)?;
+            }
             entry
         };
         if with_children {
-            let directory = Self::workspace_descriptor_dir(&entry.root, entry.workspace_file.as_deref());
-            let children = crate::space_descriptor::discover_children(directory, &self.descriptors).await;
+            let directory =
+                Self::workspace_descriptor_dir(&entry.root, entry.workspace_file.as_deref());
+            let children =
+                crate::space_descriptor::discover_children(directory, &self.descriptors).await;
             if !children.is_empty() {
-                self.register_forest(&children, Some(&entry.id), &mut ScanReport::default()).await;
+                self.register_forest(&children, Some(&entry.id), &mut ScanReport::default())
+                    .await;
             }
         }
         let config = self.config.read().await;
@@ -1052,7 +1169,11 @@ impl Workspaces {
         let candidate = code_workspace(&source)?;
         crate::space_descriptor::observe_descriptor(
             &mut self.descriptors.lock().expect("never poisoned"),
-            &candidate.root, std::time::Instant::now(), true, false, None,
+            &candidate.root,
+            std::time::Instant::now(),
+            true,
+            false,
+            None,
         );
         Ok((candidate, None))
     }
@@ -1063,24 +1184,57 @@ impl Workspaces {
         mut next: Config,
         entry: WorkspaceEntry,
         catalog_changed: bool,
+        definition: Option<(&Path, &str, &str)>,
     ) -> Result<WorkspaceInfo> {
         stage_project(&mut next, &entry, catalog_changed);
-        self.confirm_projects(config, next, [&entry])?;
+        self.confirm_changes(config, next, definition)?;
         Ok(self.describe_with_space(&entry, config))
     }
 
-    fn confirm_projects<'a>(
+    /// The single durable confirmation boundary for workspace registration
+    /// changes. Caller-specific validation builds `next`; this method installs
+    /// it only after the config file is confirmed, then publishes every view
+    /// invalidation from that same committed state.
+    fn confirm_changes(
         &self,
         config: &mut Config,
         next: Config,
-        entries: impl IntoIterator<Item = &'a WorkspaceEntry>,
+        definition: Option<(&Path, &str, &str)>,
     ) -> Result<()> {
-        config.commit(&self.config_path, next, &self.projection, || {
-            for entry in entries {
-                attach_project_home(&self.homes, entry);
-                self.views.changed(&entry.id, true);
-            }
-        })
+        let mut prior: HashMap<_, _> = config
+            .registered_workspaces()
+            .map(|entry| (entry.id.as_str(), entry))
+            .collect();
+        let rebound: Vec<_> = next
+            .registered_workspaces()
+            .filter(|entry| {
+                prior.remove(entry.id.as_str()).is_none_or(|previous| {
+                    previous.root != entry.root
+                        || previous.folders != entry.folders
+                        || previous.workspace_file != entry.workspace_file
+                })
+            })
+            .cloned()
+            .collect();
+        let detached: Vec<_> = prior.into_keys().map(str::to_owned).collect();
+        config.commit(
+            &self.config_path,
+            next,
+            &[&self.projection],
+            definition,
+            || {
+                self.homes.update_registration(
+                    rebound.iter().map(|entry| session_home(entry)),
+                    detached.iter().map(String::as_str),
+                );
+                if !rebound.is_empty() || !detached.is_empty() {
+                    self.views.registration_changed(|id| {
+                        rebound.iter().any(|entry| entry.id == id)
+                            || detached.iter().any(|removed| removed == id)
+                    });
+                }
+            },
+        )
     }
 
     /// The saved workspace file is the source of folder membership. Serialize
@@ -1104,7 +1258,10 @@ impl Workspaces {
         let body = if updated.folders.iter().any(|folder| folder.root == root) {
             None
         } else {
-            anyhow::ensure!(updated.folders.len() < MAX_WORKSPACE_FOLDERS, "workspace folder limit reached");
+            anyhow::ensure!(
+                updated.folders.len() < MAX_WORKSPACE_FOLDERS,
+                "workspace folder limit reached"
+            );
             // The wire uses guest paths, but VS Code must also understand this
             // saved file on a Windows host. Convert mounted volumes at this
             // file-format boundary only; protocol paths stay unchanged.
@@ -1117,15 +1274,24 @@ impl Workspaces {
                 })
                 .unwrap_or_else(|| root.to_string_lossy().into_owned());
             let portable = crate::guest_paths::guest_path(Path::new(&absolute.replace('\\', "/")));
-            anyhow::ensure!(portable.canonicalize()? == root, "workspace root cannot be represented in its saved definition");
+            anyhow::ensure!(
+                portable.canonicalize()? == root,
+                "workspace root cannot be represented in its saved definition"
+            );
             let mut document: serde_json::Value = json5::from_str(&original)?;
-            document.get_mut("folders").and_then(serde_json::Value::as_array_mut)
+            document
+                .get_mut("folders")
+                .and_then(serde_json::Value::as_array_mut)
                 .ok_or_else(|| anyhow!("workspace folders must be an array"))?
                 .push(serde_json::json!({"path": absolute}));
             let body = format!("{}\n", serde_json::to_string_pretty(&document)?);
-            anyhow::ensure!(body.len() as u64 <= MAX_WORKSPACE_FILE_BYTES, "workspace file exceeds size limit");
-            updated.folders.push(folder_entry(workspace_folder_name(None, &root)?, root));
-            crate::config::replace_workspace_file(path, &original, &body)?;
+            anyhow::ensure!(
+                body.len() as u64 <= MAX_WORKSPACE_FILE_BYTES,
+                "workspace file exceeds size limit"
+            );
+            updated
+                .folders
+                .push(folder_entry(workspace_folder_name(None, &root)?, root));
             Some(body)
         };
         updated.id = existing.id.clone();
@@ -1138,12 +1304,10 @@ impl Workspaces {
         if body.is_none() && !catalog_changed {
             return Ok(self.describe_with_space(&existing, &config));
         }
-        let committed = self.commit_project(&mut config, next, updated, catalog_changed);
-        if let (Err(_), Some(body)) = (&committed, body) {
-            crate::config::replace_workspace_file(path, &body, &original)
-                .context("registry save failed; workspace file rollback also failed")?;
-        }
-        committed
+        let definition = body
+            .as_deref()
+            .map(|body| (path.as_path(), original.as_str(), body));
+        self.commit_project(&mut config, next, updated, catalog_changed, definition)
     }
 
     /// Snapshot the active registration subtree before checking session activity.
@@ -1158,7 +1322,9 @@ impl Workspaces {
     pub async fn remove_planned(&self, id: &str, checked: &[String]) -> Result<Vec<String>> {
         let mut config = self.config.write().await;
         let planned = removal_ids(&config, id, true)?;
-        if planned.iter().any(|id| registered_entry(&config, id).is_ok())
+        if planned
+            .iter()
+            .any(|id| registered_entry(&config, id).is_ok())
         {
             if planned != checked {
                 anyhow::bail!("project membership changed; refresh and retry removal");
@@ -1184,26 +1350,26 @@ impl Workspaces {
             saved.removed = true;
         }
         if discard_registrations {
-            next.agent_spaces.retain(|space| !removed.contains(&space.workspace_id));
+            next.agent_spaces
+                .retain(|space| !removed.contains(&space.workspace_id));
         }
         next.workspace_catalog_revision = next.workspace_catalog_revision.saturating_add(1);
-        config.commit(&self.config_path, next, &self.projection, || {
-            for id in removed {
-                self.homes.detach(id);
-                self.views.changed(id, true);
-            }
-        })
+        self.confirm_changes(config, next, None)
     }
 
     /// Records, durably and before anything is stopped, that the user
     /// terminated (or resumed) this project; its members follow through
     /// [`lineage`]. Returns the registered subtree it covers.
     pub async fn set_terminated(&self, id: &str, terminated: bool) -> Result<Vec<String>> {
+        let config = self.config.read().await;
         let (planned, root) = {
-            let config = self.config.read().await;
             let planned = removal_ids(&config, id, false)?;
             let mut ancestors = lineage(&config, id);
-            let root = ancestors.next().expect("registered by removal_ids").root.clone();
+            let root = ancestors
+                .next()
+                .expect("registered by removal_ids")
+                .root
+                .clone();
             if !terminated {
                 if let Some((by, _)) = terminated_by(ancestors, read_termination) {
                     let (by, name) = (&by.id, &by.name);
@@ -1226,18 +1392,22 @@ impl Workspaces {
             }
         }
         let mut terminations = self.terminations.lock().expect("never poisoned");
-        self.projection.commit_confirmed(|| {
+        self.projection.confirm_change(|| {
             let marked = read_termination(&root);
             let at = terminated.then(|| marked.unwrap_or_else(crate::session::store::now_ms));
-            if marked != at { write_termination(&root, at)?; }
-            Ok(at)
-        }, |at| {
-            match at {
-                Some(at) => terminations.insert(root.clone(), at),
-                None => terminations.remove(&root),
-            };
-        })?;
-        Ok(planned)
+            if marked != at || at.is_none() {
+                // A retry must also confirm an unlink whose directory flush failed.
+                write_termination(&root, at)?;
+            }
+            let previous = terminations.get(&root).copied();
+            if previous != at {
+                match at {
+                    Some(at) => Arc::make_mut(&mut terminations).insert(root, at),
+                    None => Arc::make_mut(&mut terminations).remove(&root),
+                };
+            }
+            Ok((planned, marked != at || previous != at))
+        })
     }
 
     /// The project whose termination covers `id`, read from the markers.
@@ -1262,7 +1432,7 @@ impl Workspaces {
         updated.name = name;
 
         let next = config.clone();
-        self.commit_project(&mut config, next, updated, true)
+        self.commit_project(&mut config, next, updated, true, None)
     }
 
     /// One directory is one project. A leftover folder entry and a
@@ -1300,19 +1470,20 @@ fn workspace_entry<'a>(config: &'a Config, id: &str) -> Option<&'a WorkspaceEntr
 }
 
 fn registered_entry<'a>(config: &'a Config, id: &str) -> Result<&'a WorkspaceEntry> {
-    workspace_entry(config, id).filter(|entry| !entry.removed)
+    workspace_entry(config, id)
+        .filter(|entry| !entry.removed)
         .ok_or_else(|| anyhow!("no such workspace: {id}"))
 }
 
-fn removal_ids(
-    config: &Config,
-    id: &str,
-    include_removed: bool,
-) -> Result<Vec<String>> {
+fn removal_ids(config: &Config, id: &str, include_removed: bool) -> Result<Vec<String>> {
     let root = workspace_entry(config, id).ok_or_else(|| anyhow!("no such workspace: {id}"))?;
     let mut ids = BTreeSet::from([id.to_owned()]);
     if !root.removed || include_removed {
-        let retired: HashMap<_, _> = config.workspaces.iter().map(|entry| (entry.id.as_str(), entry.removed)).collect();
+        let retired: HashMap<_, _> = config
+            .workspaces
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.removed))
+            .collect();
         loop {
             let previous = ids.len();
             for space in &config.agent_spaces {
@@ -1336,9 +1507,13 @@ fn removal_ids(
 /// `id` and its registered ancestors, nearest first: the Spaces whose
 /// termination covers it, so members added after a termination are covered
 /// too. A removed ancestor no longer covers anything.
-pub(crate) fn lineage<'a>(config: &'a Config, id: &'a str) -> impl Iterator<Item = &'a WorkspaceEntry> {
+pub(crate) fn lineage<'a>(
+    config: &'a Config,
+    id: &'a str,
+) -> impl Iterator<Item = &'a WorkspaceEntry> {
     crate::agent_space::ancestors(&config.agent_spaces, id)
-        .take(config.agent_spaces.len() + 1).enumerate()
+        .take(config.agent_spaces.len() + 1)
+        .enumerate()
         .map_while(|(index, (id, _))| {
             let entry = workspace_entry(config, id)?;
             (index == 0 || !entry.removed).then_some(entry)
@@ -1387,38 +1562,34 @@ fn write_termination(root: &Path, at: Option<i64>) -> Result<()> {
             if !ignore.exists() {
                 std::fs::write(&ignore, "*\n")?;
             }
-            crate::config::save_private(
+            crate::config::save_private_confirmed(
                 &marker,
                 serde_json::json!({ "terminatedAtMs": at })
                     .to_string()
                     .as_bytes(),
             )
         }
-        None => match std::fs::remove_file(&marker) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        },
+        None => crate::config::remove_file_confirmed(&marker),
     }
 }
 
-fn apply_termination(
-    info: &mut WorkspaceInfo,
+fn observed_termination(
     config: &Config,
+    id: &str,
     terminations: &HashMap<PathBuf, i64>,
-) {
+) -> Option<i64> {
     if terminations.is_empty() {
-        return;
+        return None;
     }
-    info.terminated_at_ms = terminated_by(lineage(config, &info.id), |root| {
-        terminations.get(root).copied()
-    })
-    .map(|(_, at)| at);
+    terminated_by(lineage(config, id), |root| terminations.get(root).copied()).map(|(_, at)| at)
 }
 
 /// Describe the current registration and its tree health from the same lookup.
 fn apply_agent_space(info: &mut WorkspaceInfo, config: &Config) {
     let mut chain = crate::agent_space::ancestors(&config.agent_spaces, &info.id);
-    let Some((mut root_id, Some(space))) = chain.next() else { return; };
+    let Some((mut root_id, Some(space))) = chain.next() else {
+        return;
+    };
     let mut reasons = Vec::new();
     let mut seen = HashSet::from([root_id]);
     for (id, parent) in chain {
@@ -1432,12 +1603,21 @@ fn apply_agent_space(info: &mut WorkspaceInfo, config: &Config) {
             break;
         }
     }
-    if !config.workspaces.iter().any(|workspace| workspace.id == root_id && !workspace.removed) {
+    if !config
+        .workspaces
+        .iter()
+        .any(|workspace| workspace.id == root_id && !workspace.removed)
+    {
         reasons.push(format!("missingProjectRoot: {root_id}"));
     }
     let mut registration = crate::agent_space::describe(space);
     registration.health = Some(AgentSpaceHealth {
-        status: if reasons.is_empty() { "healthy" } else { "unhealthy" }.into(),
+        status: if reasons.is_empty() {
+            "healthy"
+        } else {
+            "unhealthy"
+        }
+        .into(),
         reasons,
     });
     info.agent_space = Some(registration);
@@ -1521,7 +1701,9 @@ fn stage_project(config: &mut Config, entry: &WorkspaceEntry, catalog_changed: b
 }
 
 fn record_agent_space(config: &mut Config, proposed: AgentSpaceEntry) {
-    if let Some(existing) = config.agent_spaces.iter_mut()
+    if let Some(existing) = config
+        .agent_spaces
+        .iter_mut()
         .find(|space| space.workspace_id == proposed.workspace_id)
     {
         *existing = proposed;
@@ -1660,7 +1842,10 @@ async fn descriptor_workspace(
         if parsed.uri.is_some() {
             return None;
         }
-        folders.push(folder_entry(workspace_folder_name(parsed.name.as_deref(), &root).ok()?, root));
+        folders.push(folder_entry(
+            workspace_folder_name(parsed.name.as_deref(), &root).ok()?,
+            root,
+        ));
         if folders.len() == MAX_WORKSPACE_FOLDERS {
             break;
         }
@@ -1761,7 +1946,10 @@ fn parse_code_workspace(path: &Path, source: &str) -> Result<WorkspaceEntry> {
         if !roots.insert(root.clone()) {
             anyhow::bail!("workspace file contains the same folder more than once");
         }
-        folders.push(folder_entry(workspace_folder_name(folder.name.as_deref(), &root)?, root));
+        folders.push(folder_entry(
+            workspace_folder_name(folder.name.as_deref(), &root)?,
+            root,
+        ));
     }
 
     let name = path
@@ -1769,7 +1957,12 @@ fn parse_code_workspace(path: &Path, source: &str) -> Result<WorkspaceEntry> {
         .map(|name| name.to_string_lossy().to_string())
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| folders[0].name.clone());
-    Ok(project_candidate(name, folders, Some(path.to_owned()), None))
+    Ok(project_candidate(
+        name,
+        folders,
+        Some(path.to_owned()),
+        None,
+    ))
 }
 
 fn project_candidate(
@@ -1794,11 +1987,18 @@ fn project_candidate(
 }
 
 fn path_label(path: &Path) -> String {
-    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn folder_entry(name: String, root: PathBuf) -> WorkspaceFolderEntry {
-    WorkspaceFolderEntry { name, root, root_handle: String::new() }
+    WorkspaceFolderEntry {
+        name,
+        root,
+        root_handle: String::new(),
+    }
 }
 
 fn workspace_folder_name(configured: Option<&str>, root: &Path) -> Result<String> {
@@ -1886,20 +2086,24 @@ fn hydrate_entry(
     Ok(entry)
 }
 
-fn attach_project_home(homes: &WorkspaceHomes, entry: &WorkspaceEntry) {
-    homes.attach_project_aliased(
+fn session_home(entry: &WorkspaceEntry) -> (&str, crate::session::store::WorkspaceHome) {
+    (
         &entry.id,
-        &session_project_key(entry),
-        &legacy_project_keys(entry),
-        &entry.root,
-    );
+        crate::session::store::WorkspaceHome {
+            root: entry.root.clone(),
+            project_key: session_project_key(entry),
+            aliases: legacy_project_keys(entry),
+        },
+    )
 }
 
 fn existing_project<'a>(
     entries: &'a [WorkspaceEntry],
     directory: &Path,
 ) -> Option<&'a WorkspaceEntry> {
-    entries.iter().filter(|entry| project_directory(entry) == directory)
+    entries
+        .iter()
+        .filter(|entry| project_directory(entry) == directory)
         .min_by_key(|entry| workspace_priority(entry))
 }
 
@@ -1910,6 +2114,17 @@ fn workspace_priority(entry: &WorkspaceEntry) -> (bool, bool, &str) {
 pub(crate) const PREVIEW_ENTRIES_FILE: &str = ".genethub/preview-entries.json";
 const MAX_PREVIEW_ENTRIES_FILE_BYTES: u64 = 64 * 1024;
 const MAX_PREVIEW_ENTRIES: usize = 32;
+
+pub(crate) fn read_preview_manifest<T: serde::de::DeserializeOwned, E>(
+    path: &Path,
+    read_error: impl FnOnce(std::io::Error) -> E,
+    json_error: impl FnOnce(serde_json::Error) -> E,
+) -> Result<Option<T>, E> {
+    crate::config::ignore_not_found(std::fs::read_to_string(path))
+        .map_err(read_error)?
+        .map(|body| serde_json::from_str(&body).map_err(json_error))
+        .transpose()
+}
 
 #[derive(Deserialize)]
 struct PreviewEntriesFile {
@@ -1962,10 +2177,9 @@ fn read_preview_entries(entry: &WorkspaceEntry) -> Vec<PreviewEntryInfo> {
     {
         return Vec::new();
     }
-    let Ok(body) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(file) = serde_json::from_str::<PreviewEntriesFile>(&body) else {
+    let Ok(Some(file)) =
+        read_preview_manifest::<PreviewEntriesFile, anyhow::Error>(&path, Into::into, Into::into)
+    else {
         return Vec::new();
     };
     let Some(folder) = entry.folders.first() else {
@@ -2013,7 +2227,11 @@ fn read_preview_entries(entry: &WorkspaceEntry) -> Vec<PreviewEntryInfo> {
 /// A folder open is that folder. A `.code-workspace` file is the directory
 /// that contains the file, not the first root and not the file path.
 fn project_directory(entry: &WorkspaceEntry) -> &Path {
-    entry.workspace_file.as_deref().and_then(Path::parent).unwrap_or(&entry.root)
+    owning_project_dir(&entry.root, entry.workspace_file.as_deref())
+}
+
+pub(crate) fn owning_project_dir<'a>(root: &'a Path, workspace_file: Option<&'a Path>) -> &'a Path {
+    workspace_file.and_then(Path::parent).unwrap_or(root)
 }
 
 fn session_project_key(entry: &WorkspaceEntry) -> String {
@@ -2143,14 +2361,18 @@ mod tests {
         write_verified_pipe_space(dir.path(), &spaces.join("beta"));
         {
             let mut pending = workspaces.discovery.lock().await;
-            assert_eq!(workspaces.scan_spaces(&spaces, true).await, ScanReport::default());
-            assert_eq!(workspaces.list().await.len(), 1);
+            assert_eq!(
+                workspaces.scan_spaces(&spaces, true).await,
+                ScanReport::default()
+            );
+            assert_eq!(workspaces.confirmed_list().await.unwrap().len(), 1);
             pending.scanned_at = None;
         }
         assert_eq!(workspaces.scan_spaces(&spaces, false).await.opened, 1);
         let names: Vec<_> = workspaces
-            .list()
+            .confirmed_list()
             .await
+            .unwrap()
             .into_iter()
             .map(|w| w.name)
             .collect();
@@ -2160,8 +2382,9 @@ mod tests {
         workspaces.discovery.lock().await.scanned_at = None;
         workspaces.scan_spaces(&spaces, false).await;
         let names: Vec<_> = workspaces
-            .list()
+            .confirmed_list()
             .await
+            .unwrap()
             .into_iter()
             .map(|w| w.name)
             .collect();
@@ -2191,10 +2414,14 @@ mod tests {
 
         write_termination(&code, Some(17)).unwrap();
         let parent = spaces.open_with_children(&descriptor).await.unwrap();
-        assert_eq!(parent.terminated_at_ms, Some(17), "opening the child forest hid the external marker");
+        assert_eq!(
+            parent.terminated_at_ms,
+            Some(17),
+            "opening the child forest hid the external marker"
+        );
         assert_eq!(parent.name, "parent");
         assert_eq!(PathBuf::from(&parent.root), code.canonicalize().unwrap());
-        let all = spaces.list().await;
+        let all = spaces.confirmed_list().await.unwrap();
         let member = all
             .iter()
             .find(|workspace| workspace.name == "member")
@@ -2243,7 +2470,7 @@ mod tests {
         assert_eq!(spaces.projection.revision(), revision);
         assert!(!changes.has_changed().unwrap());
         assert_eq!(spaces.config.read().await.agent_spaces[0].revision, 0);
-        assert_eq!(spaces.list().await.len(), 2);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 2);
         assert_eq!(
             Config::load(&spaces.config_path).unwrap().workspaces.len(),
             2
@@ -2292,7 +2519,10 @@ mod tests {
 
         let info = spaces.open(&root, None).await.unwrap();
         assert_eq!(info.folders.len(), 1);
-        assert_eq!(Path::new(&info.folders[0].root), nested.canonicalize().unwrap());
+        assert_eq!(
+            Path::new(&info.folders[0].root),
+            nested.canonicalize().unwrap()
+        );
         let descriptors = spaces.descriptors.lock().unwrap();
         assert!(descriptors[&root.canonicalize().unwrap()].parsed.is_err());
     }
@@ -2308,7 +2538,12 @@ mod tests {
         let file = root.join(crate::space_descriptor::FILE);
         let observe = |now| {
             crate::space_descriptor::observe_descriptor(
-                &mut spaces.descriptors.lock().unwrap(), &root, now, false, false, None,
+                &mut spaces.descriptors.lock().unwrap(),
+                &root,
+                now,
+                false,
+                false,
+                None,
             );
         };
         let now = std::time::Instant::now() + DISCOVERY_CADENCE.cold;
@@ -2354,7 +2589,7 @@ mod tests {
         }
         spaces.open(&outside, None).await.unwrap();
         spaces.scan_spaces(&root, true).await;
-        let projects = spaces.list().await;
+        let projects = spaces.confirmed_list().await.unwrap();
         for name in ["automatic", "manual"] {
             let project = projects
                 .iter()
@@ -2377,21 +2612,60 @@ mod tests {
         let spaces = workspaces(setup.path()).await;
         let project = setup.path().join("local");
         std::fs::create_dir(&project).unwrap();
-        std::fs::write(project.join(crate::space_descriptor::FILE),
-            r#"{"name":"local","members":[{"machineId":"peer","workspaceId":"remote"}]}"#).unwrap();
+        std::fs::write(
+            project.join(crate::space_descriptor::FILE),
+            r#"{"name":"local","members":[{"machineId":"peer","workspaceId":"remote"}]}"#,
+        )
+        .unwrap();
         let opened = spaces.open(&project, None).await.unwrap();
         let expected = opened.agent_space.as_ref().unwrap().revision;
-        let operation = AgentSpaceOperation::SetLifecycle { lifecycle: "ephemeral".into() };
-        let action = || AgentSpaceAction::new("descriptor-receipt".into(), expected, &operation, None).unwrap();
-        let confirmed = spaces.configure_agent_space(
-            &opened.id, expected, &operation, Some(action()), std::future::ready(Ok(())),
-        ).await.unwrap();
-        let listed = spaces.list().await.into_iter().find(|project| project.id == opened.id).unwrap();
+        let operation = AgentSpaceOperation::SetLifecycle {
+            lifecycle: "ephemeral".into(),
+        };
+        let action = || {
+            AgentSpaceAction::new("descriptor-receipt".into(), expected, &operation, None).unwrap()
+        };
+        let confirmed = spaces
+            .configure_agent_space(
+                &opened.id,
+                expected,
+                &operation,
+                Some(action()),
+                std::future::ready(Ok(())),
+            )
+            .await
+            .unwrap();
+        let listed = spaces
+            .confirmed_list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|project| project.id == opened.id)
+            .unwrap();
         assert_eq!(confirmed.agent_space, listed.agent_space);
-        assert_eq!(confirmed.agent_space.as_ref().unwrap().members.as_ref().unwrap()[0].workspace_id, "remote");
-        let replay = spaces.configure_agent_space(
-            &opened.id, expected, &operation, Some(action()), std::future::ready(Err(anyhow!("should return the receipt before revalidating"))),
-        ).await.unwrap();
+        assert_eq!(
+            confirmed
+                .agent_space
+                .as_ref()
+                .unwrap()
+                .members
+                .as_ref()
+                .unwrap()[0]
+                .workspace_id,
+            "remote"
+        );
+        let replay = spaces
+            .configure_agent_space(
+                &opened.id,
+                expected,
+                &operation,
+                Some(action()),
+                std::future::ready(Err(anyhow!(
+                    "should return the receipt before revalidating"
+                ))),
+            )
+            .await
+            .unwrap();
         assert_eq!(replay.agent_space, confirmed.agent_space);
     }
 
@@ -2406,7 +2680,7 @@ mod tests {
         let second = spaces.open(&project, None).await.unwrap();
         assert_eq!(first.id, second.id, "the same folder is one workspace");
         assert_eq!(first.name, "project");
-        assert_eq!(spaces.list().await.len(), 1);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 1);
         assert_eq!(spaces.project_root(&first.id).await.unwrap(), first.id);
     }
 
@@ -2443,8 +2717,11 @@ mod tests {
         let (first, second) =
             tokio::join!(spaces.open(&project, None), spaces.open(&project, None));
         assert_eq!(first.unwrap().id, second.unwrap().id);
-        assert_eq!(spaces.list().await.len(), 1);
-        assert_eq!(spaces.catalog().await.revision, 1);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 1);
+        assert_eq!(
+            spaces.catalog_after(None).await.unwrap().unwrap().revision,
+            1
+        );
     }
 
     #[tokio::test]
@@ -2458,22 +2735,49 @@ mod tests {
         let spaces = Workspaces::new(config.clone(), config_path, WorkspaceHomes::default());
 
         assert!(spaces.open(&project, None).await.is_err());
-        assert!(spaces.list().await.is_empty());
+        assert!(spaces.confirmed_list().await.unwrap().is_empty());
         assert!(config.read().await.workspaces.is_empty());
-        assert_eq!(spaces.catalog().await.revision, 0);
+        assert_eq!(
+            spaces.catalog_after(None).await.unwrap().unwrap().revision,
+            0
+        );
 
         let observer = Workspaces::new(config, spaces.config_path.clone(), spaces.homes.clone());
         let opened = spaces.open(&project, Some("saved".into())).await.unwrap();
-        assert_eq!(observer.catalog().await.revision, 1);
+        assert_eq!(
+            observer
+                .catalog_after(None)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            1
+        );
         assert_eq!(observer.get(&opened.id).await.unwrap().name, "saved");
 
         crate::config::fail_next_private_save(&spaces.config_path);
         assert!(spaces.rename(&opened.id, "unsaved").await.is_err());
-        assert_eq!(observer.catalog().await.revision, 1);
-        assert_eq!(observer.list().await[0].name, "saved");
+        assert_eq!(
+            observer
+                .catalog_after(None)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            1
+        );
+        assert_eq!(observer.confirmed_list().await.unwrap()[0].name, "saved");
 
         spaces.rename(&opened.id, "confirmed").await.unwrap();
-        assert_eq!(observer.catalog().await.revision, 2);
+        assert_eq!(
+            observer
+                .catalog_after(None)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            2
+        );
         assert_eq!(observer.get(&opened.id).await.unwrap().name, "confirmed");
     }
 
@@ -2495,7 +2799,10 @@ mod tests {
         assert!(spaces.rename(&opened.id, "not-persisted").await.is_err());
         assert_eq!(spaces.get(&opened.id).await.unwrap().name, "project");
         assert_eq!(config.read().await.workspace_catalog_revision, 1);
-        assert_eq!(spaces.catalog().await.revision, 1);
+        assert_eq!(
+            spaces.catalog_after(None).await.unwrap().unwrap().revision,
+            1
+        );
     }
 
     #[tokio::test]
@@ -2510,13 +2817,32 @@ mod tests {
         std::fs::remove_dir_all(&project).unwrap();
 
         crate::config::fail_next_private_save(&spaces.config_path);
-        assert!(spaces.retire_missing_scanned_children(&projects).await.is_err());
-        assert!(spaces.list().await.iter().any(|row| row.id == opened.id));
+        assert!(spaces
+            .retire_missing_scanned_children(&projects)
+            .await
+            .is_err());
+        assert!(spaces
+            .confirmed_list()
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.id == opened.id));
         assert!(spaces.homes.root(&opened.id).is_ok());
         assert!(!changes.has_changed().unwrap());
 
-        assert_eq!(spaces.retire_missing_scanned_children(&projects).await.unwrap(), 1);
-        assert!(spaces.list().await.iter().all(|row| row.id != opened.id));
+        assert_eq!(
+            spaces
+                .retire_missing_scanned_children(&projects)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(spaces
+            .confirmed_list()
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.id != opened.id));
         assert!(spaces.homes.root(&opened.id).is_err());
         assert!(changes.has_changed().unwrap());
     }
@@ -2540,7 +2866,10 @@ mod tests {
         assert!(spaces.remove_planned(&opened.id, &planned).await.is_err());
         assert_eq!(spaces.get(&opened.id).await.unwrap().id, opened.id);
         assert!(!config.read().await.workspaces[0].removed);
-        assert_eq!(spaces.catalog().await.revision, 1);
+        assert_eq!(
+            spaces.catalog_after(None).await.unwrap().unwrap().revision,
+            1
+        );
     }
 
     #[tokio::test]
@@ -2678,7 +3007,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
         }
         let confirmed = std::fs::read_to_string(&file).unwrap();
         let repeated = spaces.add_root(&opened.id, &extra).await.unwrap();
@@ -2689,7 +3021,8 @@ mod tests {
         assert_eq!(document["settings"]["editor.tabSize"], 3);
 
         std::fs::create_dir(dir.path().join("external")).unwrap();
-        let external = "{ folders: [{ path: 'primary' }, { path: 'extra' }, { path: 'external' }] }";
+        let external =
+            "{ folders: [{ path: 'primary' }, { path: 'extra' }, { path: 'external' }] }";
         std::fs::write(&file, external).unwrap();
         let reconciled = spaces.add_root(&opened.id, &extra).await.unwrap();
         assert_eq!(reconciled.folders.len(), 3);
@@ -2805,7 +3138,7 @@ mod tests {
 
         let reopened = spaces.open(&definition, None).await.unwrap();
         assert_eq!(reopened.id, opened.id);
-        assert_eq!(spaces.list().await.len(), 1);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -2844,7 +3177,7 @@ mod tests {
             multi_root.folders[0].root_handle, folder.folders[0].root_handle,
             "one physical root keeps one device-wide handle"
         );
-        assert_eq!(spaces.list().await.len(), 2);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 2);
 
         let plain_again = spaces.open(&product, None).await.unwrap();
         assert_eq!(plain_again.id, folder.id);
@@ -2877,7 +3210,10 @@ mod tests {
 
         assert_eq!(refreshed.id, first.id);
         assert_eq!(refreshed.folders[1].name, "tests");
-        assert_eq!(spaces.catalog().await.revision, 1);
+        assert_eq!(
+            spaces.catalog_after(None).await.unwrap().unwrap().revision,
+            1
+        );
     }
 
     #[tokio::test]
@@ -2893,7 +3229,7 @@ mod tests {
 
         assert_eq!(from_file.id, folder.id);
         assert_eq!(from_file.name, "Release");
-        assert_eq!(spaces.list().await.len(), 1);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -2920,7 +3256,7 @@ mod tests {
                 .display()
                 .to_string()
         );
-        assert_eq!(spaces.list().await.len(), 1);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -2966,11 +3302,15 @@ mod tests {
             ..Config::default()
         }));
         let config_path = dir.path().join("config.json");
-        let spaces = Workspaces::new(config.clone(), config_path.clone(), WorkspaceHomes::default());
+        let spaces = Workspaces::new(
+            config.clone(),
+            config_path.clone(),
+            WorkspaceHomes::default(),
+        );
         let changes = spaces.projection.subscribe();
         crate::config::fail_next_private_save(&config_path);
         spaces.load().await;
-        assert_eq!(spaces.list().await.len(), 2);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 2);
         assert!(spaces.homes.root("w_folderaaaaaaaa").is_ok());
         assert_eq!(config.read().await.workspace_catalog_revision, 0);
         assert!(!changes.has_changed().unwrap());
@@ -2978,7 +3318,7 @@ mod tests {
         spaces.load().await;
         assert!(spaces.homes.root("w_folderaaaaaaaa").is_err());
         assert!(changes.has_changed().unwrap());
-        let listed = spaces.list().await;
+        let listed = spaces.confirmed_list().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "w_filebbbbbbbbbb");
     }
@@ -2996,7 +3336,7 @@ mod tests {
 
         let error = spaces.open(&definition, None).await.unwrap_err();
         assert!(error.to_string().contains("local path entries only"));
-        assert!(spaces.list().await.is_empty());
+        assert!(spaces.confirmed_list().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3080,7 +3420,7 @@ mod tests {
 
         let error = spaces.open(&definition, None).await.unwrap_err();
         assert!(error.to_string().contains("above the 32 folder limit"));
-        assert!(spaces.list().await.is_empty());
+        assert!(spaces.confirmed_list().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3092,12 +3432,12 @@ mod tests {
         let created = spaces.ensure_default(&root).await.unwrap();
         assert!(root.is_dir(), "the folder is made, not just named");
         assert_eq!(created.name, "GeneHub");
-        assert_eq!(spaces.list().await.len(), 1);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 1);
 
         // Restarting must not add a second one.
         let again = spaces.ensure_default(&root).await.unwrap();
         assert_eq!(again.id, created.id);
-        assert_eq!(spaces.list().await.len(), 1);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -3111,7 +3451,7 @@ mod tests {
         let root = dir.path().join("GeneHub");
         assert_eq!(spaces.ensure_default(&root).await.unwrap().id, mine.id);
         assert!(!root.exists(), "nothing is created behind the user's back");
-        assert_eq!(spaces.list().await.len(), 1);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -3137,7 +3477,7 @@ mod tests {
         let renamed = spaces.rename(&opened.id, "  我的项目  ").await.unwrap();
 
         assert_eq!(renamed.name, "我的项目");
-        assert_eq!(spaces.list().await[0].name, "我的项目");
+        assert_eq!(spaces.confirmed_list().await.unwrap()[0].name, "我的项目");
         assert_eq!(config.read().await.workspaces[0].name, "我的项目");
         let saved = Config::load(&dir.path().join("config.json")).unwrap();
         assert_eq!(saved.workspaces[0].name, "我的项目");
@@ -3150,7 +3490,7 @@ mod tests {
         let opened = spaces.open(dir.path(), None).await.unwrap();
 
         assert!(spaces.rename(&opened.id, "   ").await.is_err());
-        assert_eq!(spaces.list().await[0].name, opened.name);
+        assert_eq!(spaces.confirmed_list().await.unwrap()[0].name, opened.name);
     }
 
     #[tokio::test]
@@ -3169,9 +3509,18 @@ mod tests {
         );
         let opened = spaces.open(&project, None).await.unwrap();
 
-        spaces.remove_planned(&opened.id, &spaces.removal_plan(&opened.id).await.unwrap()).await.unwrap();
-        assert!(spaces.list().await.is_empty());
-        assert!(spaces.catalog().await.workspaces.is_empty());
+        spaces
+            .remove_planned(&opened.id, &spaces.removal_plan(&opened.id).await.unwrap())
+            .await
+            .unwrap();
+        assert!(spaces.confirmed_list().await.unwrap().is_empty());
+        assert!(spaces
+            .catalog_after(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .workspaces
+            .is_empty());
         assert!(spaces.get(&opened.id).await.is_err());
         assert_eq!(
             std::fs::read_to_string(&session).unwrap(),
@@ -3181,7 +3530,7 @@ mod tests {
 
         let reopened = spaces.open(&project, None).await.unwrap();
         assert_eq!(reopened.id, opened.id);
-        assert_eq!(spaces.list().await.len(), 1);
+        assert_eq!(spaces.confirmed_list().await.unwrap().len(), 1);
         assert!(!config.read().await.workspaces[0].removed);
     }
 
@@ -3201,7 +3550,7 @@ mod tests {
         let retained = spaces.ensure_default(&default).await.unwrap();
         assert_eq!(retained.id, opened.id);
         assert!(!default.exists());
-        assert!(spaces.list().await.is_empty());
+        assert!(spaces.confirmed_list().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3223,7 +3572,7 @@ mod tests {
         spaces.open(&second, Some("Second".into())).await.unwrap();
         spaces.open(&first, Some("First".into())).await.unwrap();
 
-        let catalog = spaces.catalog().await;
+        let catalog = spaces.catalog_after(None).await.unwrap().unwrap();
         assert_eq!(catalog.generation, "wcg_test");
         assert_eq!(catalog.revision, 2);
         assert_eq!(catalog.workspaces.len(), 2);
@@ -3269,7 +3618,7 @@ mod tests {
         );
         spaces.load().await;
 
-        let catalog = spaces.catalog().await;
+        let catalog = spaces.catalog_after(None).await.unwrap().unwrap();
         assert_eq!(catalog.workspaces[0].reported_name, "Workspace · 12345678");
         assert!(!catalog.workspaces[0]
             .reported_name
@@ -3283,18 +3632,96 @@ mod tests {
         let project = dir.path().join("project");
         std::fs::create_dir(&project).unwrap();
         let spaces = workspaces(dir.path()).await;
-
         let opened = spaces.open(&project, None).await.unwrap();
-        assert_eq!(spaces.catalog().await.revision, 1);
+        let first = spaces.catalog_after(None).await.unwrap().unwrap();
+        assert_eq!(first.revision, 1);
+        assert_eq!(spaces.confirmed_list().await.unwrap()[0].name, "project");
         spaces.open(&project, None).await.unwrap();
-        assert_eq!(spaces.catalog().await.revision, 1);
+        assert_eq!(
+            spaces.catalog_after(None).await.unwrap().unwrap().revision,
+            1
+        );
         spaces.rename(&opened.id, "project").await.unwrap();
-        assert_eq!(spaces.catalog().await.revision, 1);
+        assert_eq!(
+            spaces.catalog_after(None).await.unwrap().unwrap().revision,
+            1
+        );
         spaces.rename(&opened.id, "renamed").await.unwrap();
-        assert_eq!(spaces.catalog().await.revision, 2);
-        let current = spaces.catalog().await;
-        assert!(spaces.catalog_after(Some((&current.generation, current.revision))).await.is_none());
-        assert!(spaces.catalog_after(Some(("other-generation", current.revision))).await.is_some());
+        let current = spaces.catalog_after(None).await.unwrap().unwrap();
+        assert_eq!(current.revision, 2);
+        assert_eq!(current.workspaces[0].reported_name, "renamed");
+        assert_eq!(spaces.confirmed_list().await.unwrap()[0].name, "renamed");
+        assert!(spaces
+            .catalog_after(Some((&current.generation, current.revision)))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(spaces
+            .catalog_after(Some(("other-generation", current.revision)))
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn external_preview_facts_publish_once_without_changing_hub_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let spaces = workspaces(dir.path()).await;
+        let opened = spaces.open(&project, None).await.unwrap();
+        let key = serde_json::to_string(&["workspace", &opened.id]).unwrap();
+        let opening = spaces.summary_objects().await.unwrap();
+        let hub = spaces.catalog_after(None).await.unwrap().unwrap();
+        let revision = spaces.projection.revision();
+        let mut changes = spaces.projection.subscribe();
+        assert_eq!(spaces.confirmed_list().await.unwrap()[0].id, opened.id);
+        spaces.reconcile_visible_summary().await.unwrap();
+        assert!(!changes.has_changed().unwrap());
+        assert!(Arc::ptr_eq(
+            &opening,
+            &spaces.summary_objects().await.unwrap()
+        ));
+
+        let entries = project.join(PREVIEW_ENTRIES_FILE);
+        std::fs::create_dir_all(entries.parent().unwrap()).unwrap();
+        std::fs::write(
+            &entries,
+            r#"{"entries":[{"id":"doc","title":"Doc","entry":"doc.md"}]}"#,
+        )
+        .unwrap();
+        spaces.reconcile_visible_summary().await.unwrap();
+        assert!(
+            !changes.has_changed().unwrap(),
+            "pin target is still absent"
+        );
+        std::fs::write(project.join("doc.md"), "preview target").unwrap();
+        let listed = spaces.confirmed_list().await.unwrap();
+        assert_eq!(listed[0].preview_entries.as_ref().unwrap()[0].id, "doc");
+        assert_eq!(*changes.borrow_and_update(), revision + 1);
+        let snapshot = spaces.summary_objects().await.unwrap();
+        let row = snapshot
+            .value::<CatalogWorkspaceRow>(&key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.workspace.preview_entries.unwrap()[0].id, "doc");
+        assert!(spaces
+            .catalog_after(Some((&hub.generation, hub.revision)))
+            .await
+            .unwrap()
+            .is_none());
+
+        spaces.reconcile_visible_summary().await.unwrap();
+        assert!(!changes.has_changed().unwrap());
+        std::fs::remove_file(project.join("doc.md")).unwrap();
+        spaces.reconcile_visible_summary().await.unwrap();
+        assert_eq!(*changes.borrow_and_update(), revision + 2);
+        let snapshot = spaces.summary_objects().await.unwrap();
+        let row = snapshot
+            .value::<CatalogWorkspaceRow>(&key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.workspace.preview_entries, None);
     }
 
     /// Opens the named directories as verified AgentSpaces and returns their
@@ -3408,7 +3835,7 @@ mod tests {
         .unwrap();
         set_lifecycle(&spaces, &executor, "pooled").await.unwrap();
 
-        let listed = spaces.list().await;
+        let listed = spaces.confirmed_list().await.unwrap();
         let find = |id: &str| {
             listed
                 .iter()
@@ -3517,7 +3944,7 @@ mod tests {
             "termination rewrote the registry"
         );
         attach(&spaces, &late, &project).await.unwrap();
-        let listed = spaces.list().await;
+        let listed = spaces.confirmed_list().await.unwrap();
         let at = |id: &str| listed.iter().find(|w| w.id == id).unwrap().terminated_at_ms;
         assert!(at(&project).is_some() && at(&member).is_some() && at(&late).is_some());
         assert!(at(&bystander).is_none());
@@ -3541,7 +3968,7 @@ mod tests {
             .await
             .terminated
             .is_empty());
-        let listed = channel.list().await;
+        let listed = channel.confirmed_list().await.unwrap();
         assert!(listed
             .iter()
             .any(|w| w.id == seen.id && w.terminated_at_ms.is_some()));
@@ -3597,6 +4024,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_old_marker_scan_cannot_undo_a_confirmed_termination_or_resume() {
+        use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
+
         let data = tempfile::tempdir().unwrap();
         let root = data.path().join("project");
         std::fs::create_dir(&root).unwrap();
@@ -3604,14 +4033,69 @@ mod tests {
         let project = workspaces.open(&root, None).await.unwrap();
 
         let before_stop = workspaces.projection.revision();
+        let running = workspaces.termination_markers();
+        let marker = termination_marker(&root);
+        fail_next_file_replace_at(&marker, Step::BeforeReplace);
+        assert!(workspaces.set_terminated(&project.id, true).await.is_err());
+        assert_eq!(read_termination(&root), None);
+        assert_eq!(workspaces.projection.revision(), before_stop);
+        assert!(Arc::ptr_eq(&workspaces.termination_markers(), &running));
+
+        fail_next_file_replace_at(&marker, Step::Replaced);
         workspaces.set_terminated(&project.id, true).await.unwrap();
-        assert!(workspaces.confirm_termination_scan(before_stop, HashMap::new()).is_empty());
-        let at = workspaces.list().await[0].terminated_at_ms.unwrap();
+        assert_eq!(workspaces.projection.revision(), before_stop + 1);
+        let stopped = workspaces.termination_markers();
+        workspaces.set_terminated(&project.id, true).await.unwrap();
+        assert_eq!(workspaces.projection.revision(), before_stop + 1);
+        assert!(Arc::ptr_eq(&workspaces.termination_markers(), &stopped));
+        assert!(workspaces
+            .confirm_termination_scan(before_stop, HashMap::new())
+            .is_empty());
+        let at = workspaces.confirmed_list().await.unwrap()[0]
+            .terminated_at_ms
+            .unwrap();
 
         let before_resume = workspaces.projection.revision();
+        fail_next_file_replace_at(&marker, Step::BeforeReplace);
+        assert!(workspaces.set_terminated(&project.id, false).await.is_err());
+        assert_eq!(read_termination(&root), Some(at));
+        assert_eq!(workspaces.projection.revision(), before_resume);
+        assert!(Arc::ptr_eq(&workspaces.termination_markers(), &stopped));
+        assert!(workspaces.hook_roster().await.is_empty());
+
+        fail_next_file_replace_at(&marker, Step::Replaced);
         workspaces.set_terminated(&project.id, false).await.unwrap();
-        assert!(workspaces.confirm_termination_scan(before_resume, HashMap::from([(root, at)])).is_empty());
-        assert_eq!(workspaces.list().await[0].terminated_at_ms, None);
+        workspaces.set_terminated(&project.id, false).await.unwrap();
+        assert_eq!(read_termination(&root), None);
+        assert_eq!(workspaces.hook_roster().await.len(), 1);
+        assert_eq!(workspaces.projection.revision(), before_resume + 1);
+        assert!(running.is_empty() && workspaces.termination_markers().is_empty());
+        assert_eq!(stopped.get(&root), Some(&at));
+        assert!(workspaces
+            .confirm_termination_scan(before_resume, HashMap::from([(root.clone(), at)]))
+            .is_empty());
+        assert_eq!(
+            workspaces.confirmed_list().await.unwrap()[0].terminated_at_ms,
+            None
+        );
+
+        let before_external_stop = workspaces.projection.revision();
+        write_termination(&root, Some(at)).unwrap();
+        let observed = HashMap::from([(root.clone(), at)]);
+        assert_eq!(
+            workspaces.confirm_termination_scan(before_external_stop, observed.clone()),
+            HashSet::from([root])
+        );
+        let confirmed = workspaces.projection.revision();
+        assert_eq!(confirmed, before_external_stop + 1);
+        assert_eq!(
+            workspaces.confirmed_list().await.unwrap()[0].terminated_at_ms,
+            Some(at)
+        );
+        assert!(workspaces
+            .confirm_termination_scan(confirmed, observed)
+            .is_empty());
+        assert_eq!(workspaces.projection.revision(), confirmed);
     }
 
     #[tokio::test]

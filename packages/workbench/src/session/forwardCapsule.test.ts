@@ -11,7 +11,6 @@ import {
   attributeRounds,
   buildForwardCapsule,
   estimateTokens,
-  forwardedSessionTitle,
   splitForwardMessage,
   MAX_FORWARD_BUDGET,
   type CapsuleData,
@@ -83,7 +82,11 @@ function blob(id: string, body: string): BlobPayload {
   return { id, value: body };
 }
 
-const emptyData: CapsuleData = { layers: {}, trunks: {}, blobs: {} };
+function trunkDetails(details: Record<string, RoundTrunk> = {}) {
+  return { trunks: Object.values(details), trunk: (key: string) => details[key] };
+}
+
+const emptyData: CapsuleData = { layers: {}, ...trunkDetails(), blob: () => undefined };
 
 describe("buildForwardCapsule 基础组装", () => {
   const messages = [
@@ -92,9 +95,9 @@ describe("buildForwardCapsule 基础组装", () => {
   ];
   const rounds = [round("r-001", "u1", local(14, 0))];
   const data: CapsuleData = {
-    layers: { "r-001": [trunkSummary(0, "摸清现状"), trunkSummary(1, "动手拆分")] },
-    trunks: {},
-    blobs: {},
+    layers: { "r-001": { trunks: [trunkSummary(0, "摸清现状"), trunkSummary(1, "动手拆分")] } },
+    ...trunkDetails(),
+    blob: () => undefined,
   };
 
   it("渲染信封、来源身份、选中消息与 work-log 标题", () => {
@@ -161,19 +164,19 @@ describe("buildForwardCapsule 填充方向（预算富余填细节）", () => {
   ];
   const rounds = [round("r-001", "u1", 1000), round("r-002", "u2", 2000)];
   const layers = {
-    "r-001": [trunkSummary(0, "旧阶段A"), trunkSummary(1, "旧阶段B")],
-    "r-002": [trunkSummary(0, "新阶段A")],
+    "r-001": { trunks: [trunkSummary(0, "旧阶段A"), trunkSummary(1, "旧阶段B")] },
+    "r-002": { trunks: [trunkSummary(0, "新阶段A")] },
   };
 
   it("预算富余时按时间近者优先填充 trunk 明细", () => {
     const data: CapsuleData = {
       layers,
-      trunks: {
+      ...trunkDetails({
         "r-001:0": trunk(0, "旧阶段A"),
         "r-001:1": trunk(1, "旧阶段B"),
         "r-002:0": trunk(0, "新阶段A"),
-      },
-      blobs: {},
+      }),
+      blob: () => undefined,
     };
     const built = buildForwardCapsule(source, messages, rounds, data, {
       ...baseOptions,
@@ -215,8 +218,8 @@ describe("buildForwardCapsule 填充方向（预算富余填细节）", () => {
     };
     const data: CapsuleData = {
       layers,
-      trunks: { "r-002:0": detailed },
-      blobs: {},
+      ...trunkDetails({ "r-002:0": detailed }),
+      blob: () => undefined,
     };
     const built = buildForwardCapsule(source, messages, rounds, data, {
       ...baseOptions,
@@ -232,8 +235,8 @@ describe("buildForwardCapsule 填充方向（预算富余填细节）", () => {
   it("blob 正文默认不填，显式开启后按预算填充", () => {
     const data: CapsuleData = {
       layers,
-      trunks: { "r-002:0": trunk(0, "新阶段A") },
-      blobs: { "blob-0": blob("blob-0", "完整的工具输出正文") },
+      ...trunkDetails({ "r-002:0": trunk(0, "新阶段A") }),
+      blob: id => id === "blob-0" ? blob(id, "完整的工具输出正文") : undefined,
     };
     const off = buildForwardCapsule(source, messages, rounds, data, {
       ...baseOptions,
@@ -255,8 +258,8 @@ describe("buildForwardCapsule 填充方向（预算富余填细节）", () => {
   it("L5 未拉取的 blob 进入 wanted.blobs", () => {
     const data: CapsuleData = {
       layers,
-      trunks: { "r-002:0": trunk(0, "新阶段A") },
-      blobs: {},
+      ...trunkDetails({ "r-002:0": trunk(0, "新阶段A") }),
+      blob: () => undefined,
     };
     const built = buildForwardCapsule(source, messages, rounds, data, {
       ...baseOptions,
@@ -268,8 +271,8 @@ describe("buildForwardCapsule 填充方向（预算富余填细节）", () => {
   it("默认只保留独白和 toolcall 次数", () => {
     const data: CapsuleData = {
       layers,
-      trunks: { "r-002:0": trunk(0, "新阶段A") },
-      blobs: {},
+      ...trunkDetails({ "r-002:0": trunk(0, "新阶段A") }),
+      blob: () => undefined,
     };
     const built = buildForwardCapsule(source, messages, rounds, data, baseOptions);
     expect(built.text).not.toContain("[tool-overview");
@@ -304,9 +307,9 @@ describe("buildForwardCapsule 填充方向（预算富余填细节）", () => {
     const older = detailed("旧阶段");
     const newer = detailed("新阶段");
     const data: CapsuleData = {
-      layers: { "r-001": [older.summary], "r-002": [newer.summary] },
-      trunks: { "r-001:0": older, "r-002:0": newer },
-      blobs: {},
+      layers: { "r-001": { trunks: [older.summary] }, "r-002": { trunks: [newer.summary] } },
+      ...trunkDetails({ "r-001:0": older, "r-002:0": newer }),
+      blob: () => undefined,
     };
     const compact = buildForwardCapsule(source, messages, rounds, data, {
       ...baseOptions,
@@ -334,8 +337,8 @@ describe("buildForwardCapsule 裁剪方向（超预算裁摘要）", () => {
   ];
   const rounds = [round("r-001", "u1", 1000), round("r-002", "u2", 2000)];
   const layers = {
-    "r-001": [trunkSummary(0, "最早阶段"), trunkSummary(1, "次早阶段")],
-    "r-002": [trunkSummary(0, "最近阶段")],
+    "r-001": { trunks: [trunkSummary(0, "最早阶段"), trunkSummary(1, "次早阶段")] },
+    "r-002": { trunks: [trunkSummary(0, "最近阶段")] },
   };
   const data: CapsuleData = { ...emptyData, layers };
 
@@ -430,7 +433,7 @@ describe("buildForwardCapsule 内联图片", () => {
       source,
       messages,
       rounds,
-      { layers: { "r-001": [imageTrunk.summary] }, trunks: { "r-001:0": imageTrunk }, blobs: {} },
+      { layers: { "r-001": { trunks: [imageTrunk.summary] } }, ...trunkDetails({ "r-001:0": imageTrunk }), blob: () => undefined },
       baseOptions,
     );
     expect(built.text).toContain("![山](data:image/jpeg;base64,dGh1bWI=)");
@@ -481,7 +484,7 @@ describe("splitForwardMessage", () => {
     expect(parts[2]).toMatchObject({ text: "请一起看" });
   });
 
-  it("names the session after every source, not the envelope tag or the user's own line", () => {
+  it("keeps titled and untitled source cards separate from the user's question", () => {
     const text = [
       "<genehub-chat-history>",
       "Source session: s-1",
@@ -494,8 +497,13 @@ describe("splitForwardMessage", () => {
       "",
       "说的啥？",
     ].join("\n");
-    expect(forwardedSessionTitle(text)).toBe("转发自「坦克复盘」、「s-2」");
-    expect(forwardedSessionTitle("说的啥？")).toBeNull();
+    const parts = splitForwardMessage(text);
+    expect(parts).toMatchObject([
+      { kind: "forward", capsule: expect.stringContaining("Source title: 坦克复盘"), info: { sourceSessionId: "s-1" } },
+      { kind: "forward", info: { sourceSessionId: "s-2" } },
+      { kind: "text", text: "说的啥？" },
+    ]);
+    expect(splitForwardMessage("说的啥？")).toEqual([{ kind: "text", text: "说的啥？" }]);
   });
 });
 

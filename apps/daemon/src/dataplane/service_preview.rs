@@ -139,7 +139,9 @@ async fn load_entry(
     let resolved = crate::file_access::resolve_source(state, workspace_id, entry_path).await?;
     let entry = std::fs::canonicalize(resolved.absolute)?;
     let identity = registration_identity(&entry);
-    let Some(directory) = registration_directory(state)? else { return Ok(None) };
+    let Some(directory) = registration_directory(state)? else {
+        return Ok(None);
+    };
     let key = hex(&Sha256::digest(identity.as_bytes()));
     let path = directory.join(format!("{key}.json"));
     let metadata = match crate::config::sensitive_metadata(&path) {
@@ -174,7 +176,10 @@ fn registration_identity(entry: &std::path::Path) -> String {
     let path = entry.to_string_lossy();
     let native = crate::guest_paths::host_form(&path);
     if crate::guest_paths::windows_host() {
-        native.strip_prefix(r"\\?\").unwrap_or(&native).replace('\\', "/")
+        native
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&native)
+            .replace('\\', "/")
     } else {
         native.into_owned()
     }
@@ -363,9 +368,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         .clone()
         .try_acquire_owned()?;
     let mut socket = tokio::time::timeout(Duration::from_secs(5), connect(&run)).await??;
-    stream
-        .respond_data(200, Value::Null, None)
-        .await?;
+    stream.respond_data(200, Value::Null, None).await?;
     let mut pending = Vec::new();
     let lifetime = tokio::time::sleep(Duration::from_secs(3600));
     tokio::pin!(lifetime);
@@ -405,41 +408,26 @@ pub(crate) async fn process_snapshot(
     caller: &crate::authz::Principal,
     workspace: Option<&str>,
 ) -> Result<Vec<genehub_proto::BackgroundProcess>> {
-    anyhow::ensure!(caller.is_full(), "this connection does not permit process inventory");
+    anyhow::ensure!(
+        caller.is_full(),
+        "this connection does not permit process inventory"
+    );
     if let Some(id) = workspace {
         state.workspaces.get(id).await?;
     }
-    crate::blocking::coalesce(
-        &state.processes.snapshot_reads,
-        workspace.map(str::to_owned),
-        || read_process_snapshot(state, workspace),
-    )
-    .await
-}
-
-async fn read_process_snapshot(
-    state: &crate::state::Shared,
-    workspace: Option<&str>,
-) -> Result<Vec<genehub_proto::BackgroundProcess>> {
+    // Persistent views are cached and published by the sync route. Direct
+    // action checks use this as a one-shot observation without creating a
+    // second projection cache.
     let started = std::time::Instant::now();
     let completed = observed_services(state, workspace).await?;
-    let roots = completed.iter().filter(|row| row.3).map(|row| row.2.pid).collect();
+    let roots = completed
+        .iter()
+        .filter(|row| row.3)
+        .map(|row| row.2.pid)
+        .collect();
     let census_started = std::time::Instant::now();
-    let (mut rows, trees) = state.processes.inventory(&roots).await;
+    let (mut rows, trees) = state.processes.inventory(&roots, workspace).await;
     let census_ms = census_started.elapsed().as_millis() as u64;
-    let ownership_started = std::time::Instant::now();
-    let mut owners = std::collections::HashMap::new();
-    for row in &mut rows {
-        if !owners.contains_key(&row.session_id) {
-            owners.insert(
-                row.session_id.clone(),
-                state.sessions.workspace_of(&row.session_id).await?,
-            );
-        }
-        row.workspace_id = owners.get(&row.session_id).cloned().flatten();
-    }
-    rows.retain(|r| workspace.is_none_or(|w| r.workspace_id.as_deref() == Some(w)));
-    let ownership_ms = ownership_started.elapsed().as_millis() as u64;
     for (workspace_id, entry_path, run, reachable) in completed {
         if reachable {
             for process in trees.get(&run.pid).into_iter().flatten() {
@@ -484,10 +472,8 @@ async fn read_process_snapshot(
             scoped = workspace.is_some(),
             full = true,
             census_ms,
-            ownership_ms,
-            preview_ms = total_ms.saturating_sub(census_ms + ownership_ms),
+            preview_ms = total_ms.saturating_sub(census_ms),
             total_ms,
-            unique_owners = owners.len(),
             processes = rows.len(),
             "process inventory exceeded one second"
         );
@@ -499,7 +485,9 @@ async fn observed_services(
     state: &crate::state::Shared,
     workspace: Option<&str>,
 ) -> Result<Vec<(String, String, Run, bool)>> {
-    let Some(directory) = registration_directory(state)? else { return Ok(Vec::new()) };
+    let Some(directory) = registration_directory(state)? else {
+        return Ok(Vec::new());
+    };
     let mut registrations = Vec::new();
     for item in std::fs::read_dir(&directory)?.take(128) {
         // WASI may stat a directory entry while advancing the iterator. A
@@ -528,10 +516,13 @@ async fn observed_services(
         };
         let Ok(absolute) = std::fs::canonicalize(crate::guest_paths::guest_path(
             std::path::Path::new(&run.entry),
-        )) else { continue };
+        )) else {
+            continue;
+        };
         let identity = registration_identity(&absolute);
         let key = hex(&Sha256::digest(identity.as_bytes()));
-        if run.pid > 0 && path.file_stem().is_some_and(|stem| stem == key.as_str())
+        if run.pid > 0
+            && path.file_stem().is_some_and(|stem| stem == key.as_str())
             && validate_registration(&run, &identity).is_ok()
         {
             registrations.push((absolute, run, Vec::new()));
@@ -543,8 +534,13 @@ async fn observed_services(
     let mut budget = crate::blocking::WorkBudget::new();
     let projects = match workspace {
         Some(id) => vec![id.to_owned()],
-        None => state.workspaces.catalog().await.workspaces.into_iter()
-            .map(|project| project.local_workspace_id).collect(),
+        None => state
+            .config
+            .read()
+            .await
+            .registered_workspaces()
+            .map(|workspace| workspace.id.clone())
+            .collect(),
     };
     for id in projects {
         // Registry size is user-controlled; a global process observer must
@@ -574,27 +570,29 @@ async fn observed_services(
                 // Each project authorizes the path. Aliases share the same
                 // verified registration and health probe from this cut.
                 let resolved = crate::file_access::resolve_source(state, &id, &path).await;
-                if resolved.is_ok_and(|resolved|
-                    std::fs::canonicalize(resolved.absolute).is_ok_and(|entry| entry == *absolute))
-                {
+                if resolved.is_ok_and(|resolved| {
+                    std::fs::canonicalize(resolved.absolute).is_ok_and(|entry| entry == *absolute)
+                }) {
                     aliases.push((id.clone(), path));
                 }
                 break;
             }
         }
     }
-    let candidates = registrations.into_iter().filter(|(_, _, aliases)| !aliases.is_empty());
+    let candidates = registrations
+        .into_iter()
+        .filter(|(_, _, aliases)| !aliases.is_empty());
     let mut probes = futures_util::stream::iter(candidates.map(|(_, run, aliases)| async move {
-            let reachable = tokio::time::timeout(Duration::from_secs(1), async {
-                let mut socket = connect(&run).await?;
-                socket.close(None).await?;
-                anyhow::Ok(())
-            })
-            .await
-            .is_ok_and(|r| r.is_ok());
-            (run, aliases, reachable)
-        }))
-        .buffer_unordered(8);
+        let reachable = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut socket = connect(&run).await?;
+            socket.close(None).await?;
+            anyhow::Ok(())
+        })
+        .await
+        .is_ok_and(|r| r.is_ok());
+        (run, aliases, reachable)
+    }))
+    .buffer_unordered(8);
     let mut completed = Vec::new();
     while let Some((run, aliases, reachable)) = probes.next().await {
         completed.extend(

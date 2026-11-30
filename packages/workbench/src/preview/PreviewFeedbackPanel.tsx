@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PreviewFeedbackRecord } from "@genehub/proto";
+import { usePendingAction } from "../protocol/scopes";
 import { feedbackReceiptText, type useFileFeedback } from "./fileFeedback";
 import { previewTextButton, PreviewToolbarPortal } from "./PreviewToolbar";
 export function PreviewFeedbackPanel({ feedback, bindOpen, showToolbarButton = false }: {
@@ -9,7 +10,7 @@ export function PreviewFeedbackPanel({ feedback, bindOpen, showToolbarButton = f
     showToolbarButton?: boolean;
 }) {
     const [open, setOpen] = useState(false);
-    const [busy, setBusy] = useState(false);
+    const { busy, run } = usePendingAction();
     const [problem, setProblem] = useState("");
     const [description, setDescription] = useState("");
     const [descriptionKey, setDescriptionKey] = useState("");
@@ -18,22 +19,20 @@ export function PreviewFeedbackPanel({ feedback, bindOpen, showToolbarButton = f
     const [bundles, setBundles] = useState<string[]>([]);
     const [receipt, setReceipt] = useState<PreviewFeedbackRecord | null>(null);
     const [copied, setCopied] = useState(false);
-    const show = useCallback(async () => { setOpen(true); setCopied(false); setBusy(true); setProblem(""); try {
-        const draft = await feedback.ensure();
-        setReceipt(draft.receipt);
-        const key = `genehub:preview-feedback:description:${draft.id}`;
-        setDescriptionKey(key);
-        setDescription(draft.receipt?.description ?? readDescription(key));
-        setDraftStatus("");
-        setNotes(draft.review.annotations.map(n => n.id));
-        setBundles(draft.bundles.map(b => b.workspacePath));
-    }
-    catch (e) {
-        setProblem(String(e));
-    }
-    finally {
-        setBusy(false);
-    } }, [feedback]);
+    const failed = (error: unknown) => setProblem(String(error));
+    const show = () => {
+        setOpen(true); setCopied(false); setProblem("");
+        return run(async () => {
+            const draft = await feedback.ensure();
+            setReceipt(draft.receipt);
+            const key = `genehub:preview-feedback:description:${draft.id}`;
+            setDescriptionKey(key);
+            setDescription(draft.receipt?.description ?? readDescription(key));
+            setDraftStatus("");
+            setNotes(draft.review.annotations.map(n => n.id));
+            setBundles(draft.bundles.map(b => b.workspacePath));
+        }).catch(failed);
+    };
     const showRef = useRef(show);
     showRef.current = show;
     useEffect(() => {
@@ -41,22 +40,19 @@ export function PreviewFeedbackPanel({ feedback, bindOpen, showToolbarButton = f
         bindOpen(() => { void showRef.current(); });
         return () => bindOpen(null);
     }, [bindOpen]);
-    const submit = async () => { setBusy(true); setProblem(""); try {
-        const d = await feedback.ensure();
-        const result = await feedback.operation({ kind: "submit", id: d.id, description, annotationIds: notes, bundlePaths: bundles });
-        if (result.kind !== "receipt")
-            throw new Error("设备未确认反馈提交");
-        setReceipt(result.data);
-        if (descriptionKey) {
-          try { localStorage.removeItem(descriptionKey); } catch { /* Draft storage may be unavailable. */ }
-        }
-    }
-    catch (e) {
-        setProblem(String(e));
-    }
-    finally {
-        setBusy(false);
-    } };
+    const submit = () => {
+        setProblem("");
+        return run(async () => {
+            const d = await feedback.ensure();
+            const result = await feedback.operation({ kind: "submit", id: d.id, description, annotationIds: notes, bundlePaths: bundles });
+            if (result.kind !== "receipt")
+                throw new Error("设备未确认反馈提交");
+            setReceipt(result.data);
+            if (descriptionKey) {
+              try { localStorage.removeItem(descriptionKey); } catch { /* Draft storage may be unavailable. */ }
+            }
+        }).catch(failed);
+    };
     const changeDescription = (value: string) => {
         setDescription(value);
         if (!descriptionKey) return;

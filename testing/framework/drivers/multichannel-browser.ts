@@ -119,7 +119,10 @@ mc.openTimeline = async (sessionId, handlers, options) => {
   timelines.get(sessionId)?.abort();
   const controller = new AbortController();
   timelines.set(sessionId, controller);
-  const snapshot = await client.stream({method:"live",timeline:{sessionId,...options},signal:controller.signal,...handlers});
+  const snapshot = await client.stream({
+    method:"live",timeline:{sessionId,...options},signal:controller.signal,
+    onEvent:handlers.onEvent,onSnapshot(snapshot,initial){if(!initial)handlers.onResync(snapshot);}
+  });
   return {snapshot};
 };
 mc.closeTimeline = sessionId => { timelines.get(sessionId)?.abort(); timelines.delete(sessionId); };

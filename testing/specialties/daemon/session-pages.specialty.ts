@@ -169,6 +169,14 @@ defineSpecialty({ ...shared,
     const opened = await act(o.client, "workspace.open", { root });
     if (!opened) throw Error("other project missing");
     const other = await t.flows.main.createBuiltinSession(o.client, opened.id);
+    const [primaryPage, otherPage] = await request([
+      { workspaceId: o.workspaceId, limit: 10, cursor: null },
+      { workspaceId: opened.id, limit: 10, cursor: null },
+    ]);
+    t.assertions.assert(primaryPage?.catalogRevision !== undefined && primaryPage.catalogRevision === otherPage?.catalogRevision
+      && primaryPage?.sessions.some(s => s.id === external)
+      && otherPage?.sessions.some(s => s.id === other),
+      "one batch did not return both workspaces from the same confirmed revision");
     await request([{ workspaceId: null, limit: 100, cursor: null }]);
     await act(o.client, "workspace.lifecycle", { operation: "remove", workspaceId: opened.id });
     const [removed] = await request([{ workspaceId: opened.id, limit: 10, cursor: null }]);

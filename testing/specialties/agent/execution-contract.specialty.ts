@@ -156,7 +156,8 @@ contractCase(
 );
 
 async function rounds(session: Session) {
-  const reply = await session.client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", {
+  const reply = await session.client.readScope<import("@genehub/proto").SessionRoundPage>("session.history", {
+    layer: "rounds",
     sessionId: session.sessionId, throughRoundId: null, cursor: null, limit: 10,
   });
   if (!Array.isArray(reply?.rounds)) throw new Error(`session.rounds returned ${typeof reply}`);

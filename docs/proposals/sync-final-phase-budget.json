@@ -5,8 +5,8 @@
     {
       "id": "D1",
       "name": "会话持久与目录",
-      "baseline": 3973,
-      "target": 2773,
+      "baseline": 4039,
+      "target": 2839,
       "items": [
         450,
         450,
@@ -19,8 +19,8 @@
     {
       "id": "D2",
       "name": "会话应用状态",
-      "baseline": 9969,
-      "target": 8919,
+      "baseline": 10246,
+      "target": 9196,
       "items": [
         380,
         420,
@@ -37,8 +37,8 @@
     {
       "id": "D3",
       "name": "同步内核",
-      "baseline": 1322,
-      "target": 972,
+      "baseline": 1420,
+      "target": 1070,
       "items": [
         170,
         100,
@@ -55,8 +55,8 @@
     {
       "id": "D4",
       "name": "工作区和配置",
-      "baseline": 6280,
-      "target": 5480,
+      "baseline": 6304,
+      "target": 5504,
       "items": [
         350,
         280,
@@ -74,8 +74,8 @@
     {
       "id": "D5",
       "name": "基础状态源",
-      "baseline": 4231,
-      "target": 3531,
+      "baseline": 4238,
+      "target": 3538,
       "items": [
         240,
         230,
@@ -165,8 +165,8 @@
     {
       "id": "C1",
       "name": "命令与连接",
-      "baseline": 3597,
-      "target": 2947,
+      "baseline": 3623,
+      "target": 2973,
       "items": [
         200,
         230,
@@ -184,8 +184,8 @@
     {
       "id": "C2",
       "name": "对话、Shell 和下载",
-      "baseline": 2200,
-      "target": 1750,
+      "baseline": 2242,
+      "target": 1792,
       "items": [
         230,
         220
@@ -199,8 +199,8 @@
     {
       "id": "C3",
       "name": "业务命令",
-      "baseline": 1926,
-      "target": 1526,
+      "baseline": 1954,
+      "target": 1554,
       "items": [
         160,
         140,
@@ -224,8 +224,8 @@
     {
       "id": "P1",
       "name": "对象、查询和动作",
-      "baseline": 3434,
-      "target": 3074,
+      "baseline": 3433,
+      "target": 3073,
       "items": [
         190,
         170
@@ -239,8 +239,8 @@
     {
       "id": "P2",
       "name": "同步载荷与实时",
-      "baseline": 1560,
-      "target": 1359,
+      "baseline": 1558,
+      "target": 1357,
       "items": [
         110,
         91

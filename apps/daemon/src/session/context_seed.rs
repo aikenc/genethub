@@ -223,6 +223,7 @@ pub(super) fn build_context_seed(
     BuiltContextSeed {
         seed: ContextSeed {
             state: ContextSeedState::Pending,
+            generation: None,
             text,
             target_agent_id: None,
             target_model_id: None,

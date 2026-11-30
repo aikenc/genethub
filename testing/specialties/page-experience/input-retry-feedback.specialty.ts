@@ -8,7 +8,7 @@ defineSpecialty({
   tags: ["page-experience", "input-recovery"], runner: "playwright", llm: { default: "mock" },
   expectedDurationMs: 20_000, timeoutMs: 100_000,
   resources: { environments: 1, cpu: 2, memoryMb: 1536, browser: 1, pool: "browser" },
-  surfaces: ["workbench-ui", "daemon", "agent"], productInterfaces: ["@genehub/workbench", "session.narrative", "session.send"],
+  surfaces: ["workbench-ui", "daemon", "agent"], productInterfaces: ["@genehub/workbench", "session.history", "session.send"],
 }, async t => {
   const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   let browser: Awaited<ReturnType<typeof openWorkbenchPage>> | undefined;
@@ -35,7 +35,7 @@ defineSpecialty({
     // The reply can also become a sidebar title; require its message body.
     const delivered = page.getByTestId("markdown").getByText("RETRY_FEEDBACK_DELIVERED", { exact: true });
     await delivered.waitFor();
-    const narrative = await opened.client.readScope<import("@genehub/proto").SessionNarrativePage>("session.narrative", { sessionId: session, itemId: "u_feedback_missing", throughRoundId: null, cursor: null, limit: null });
+    const narrative = await opened.client.readScope<import("@genehub/proto").SessionNarrativePage>("session.history", { layer: "narrative", sessionId: session, itemId: "u_feedback_missing", throughRoundId: null, cursor: null, limit: null });
     t.assertions.assert(Array.isArray(narrative?.items) && narrative.items.filter(item => item.id === "u_feedback_missing").length === 1, "retry did not retain the original ID");
     t.assertions.assert(calls === 1, "retry executed more than once");
     await restore("u_feedback_missing");

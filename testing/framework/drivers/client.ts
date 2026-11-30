@@ -12,6 +12,7 @@ import {
   type LocalServerProof,
   type ProtocolDial,
   type WebSocketLike,
+  type TimelineSnapshot,
   type TimelineStreamRequest,
 } from "@genehub/workbench/client";
 
@@ -29,7 +30,9 @@ export function actUnchecked(client: Client, name: string, args?: unknown) {
 const timelineControllers = new WeakMap<Client, Map<string, AbortController>>();
 
 export async function openTimeline(
-  client: Client, sessionId: string, handlers: Pick<TimelineStreamRequest, "onEvent" | "onResync">,
+  client: Client, sessionId: string, handlers: Pick<TimelineStreamRequest, "onEvent"> & {
+    onResync(snapshot: TimelineSnapshot): void;
+  },
   options?: Omit<TimelineStreamRequest["timeline"], "sessionId">,
 ) {
   let active = timelineControllers.get(client);
@@ -39,7 +42,9 @@ export async function openTimeline(
   active.set(sessionId, controller);
   try {
     const snapshot = await client.stream({
-      method: "live", timeline: { sessionId, ...options }, signal: controller.signal, ...handlers,
+      method: "live", timeline: { sessionId, ...options }, signal: controller.signal,
+      onEvent: handlers.onEvent,
+      onSnapshot: (snapshot, initial) => { if (!initial) handlers.onResync(snapshot); },
     });
     return { snapshot };
   } catch (error) {
@@ -94,12 +99,13 @@ type SyncPart = Parameters<NonNullable<WatchOptions["onPublication"]>>[0];
 export type ScopePublication = SyncPart & { initial: boolean };
 
 export function knownScopeObjects(versions: Record<string, string> = {}) {
-  return { objects: new Map(Object.entries(versions).map(([key, version]) => [key, { version }])), recoverObjects: true };
+  return { objects: new Map(Object.entries(versions).map(([key, version]) => [key, { version }])) };
 }
 
 /** Capture public sync publications while using the shared Workbench reader. */
 export function observeScope(
-  client: Client, scope: string, options: Pick<WatchOptions, "cache" | "onUnavailable">,
+  client: Client, scope: string,
+  options: Pick<WatchOptions, "cache" | "onUnavailable" | "recoverObjects">,
   receive: (publication: ScopePublication) => void,
 ) {
   const watch = client.watchScope(scope, { ...options, onPublication: (part, initial) => receive({ ...part, initial }) });

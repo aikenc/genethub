@@ -1,9 +1,9 @@
-use genehub_proto::{Call, SyncRead, SYNC_METHOD};
+use genehub_proto::{Call, SYNC_METHOD};
 use serde_json::{json, Map, Value};
 
 use super::{
     output, query,
-    rpc::Rpc,
+    rpc::{initial_scope, OpenStream, Rpc, RpcError},
     target::{Routing, Selection},
     EXIT_OK,
 };
@@ -42,28 +42,14 @@ async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i
             ))
         }
     };
-    let rpc = if watch || verb == "stream" {
-        query::connect_selected_dedicated(selection).await?
-    } else {
-        query::connect_selected(selection).await?
-    };
+    let rpc = query::connect_target(selection, watch || verb == "stream").await?;
     match verb {
         "call" => execute_call(&rpc, name, payload, if_token, op_id).await,
+        "sync" if watch => frames(SYNC_METHOD, rpc.watch_scope(name, payload).await).await,
         "sync" => {
-            let read = SyncRead {
-                scope: name.clone(),
-                query: payload,
-                watch,
-                known: None,
-                known_items: None,
-            };
-            if watch {
-                let body = serde_json::to_vec(&read).map_err(invalid_json)?;
-                frames(&rpc, SYNC_METHOD, Value::Null, body).await
-            } else {
-                let objects = rpc.read_scope(&read).await.map_err(query::rpc_error)?;
-                Ok(output::succeed("sync", json!(objects)))
-            }
+            let read = initial_scope(name, payload, false);
+            let objects = rpc.read_scope(&read).await?;
+            Ok(output::succeed("sync", json!(objects)))
         }
         _ => {
             let (meta, body) = match name.as_str() {
@@ -74,13 +60,11 @@ async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i
                 "shell.run" => (payload.unwrap_or(Value::Null), super::caller_stdin()),
                 "pty" => (payload.unwrap_or(Value::Null), terminal_input()?),
                 "file.read" => (payload.unwrap_or(Value::Null), Vec::new()),
-                _ => {
-                    return Err(CliFailure::invalid_args(
-                        "stream needs live, shell.run, file.read, pty, blob.read or session.forkExport",
-                    ))
-                }
+                _ => return Err(CliFailure::invalid_args(
+                    "stream needs live, shell.run, file.read, pty, blob.read or session.forkExport",
+                )),
             };
-            frames(&rpc, name, meta, body).await
+            frames(name, rpc.open_exchange(name, meta, body).await).await
         }
     }
 }
@@ -105,7 +89,7 @@ async fn execute_call(
     let call = Call::new(name.into(), args, if_token, op_id);
     let retry = call.op_id.clone();
     let reply = rpc.call_envelope(&call).await.map_err(|error| {
-        let mut failure = query::rpc_error(error);
+        let mut failure = CliFailure::from(error);
         if failure.exit == super::EXIT_UNREACHABLE {
             if let Some(id) = retry {
                 failure.message.push_str(&format!(
@@ -164,35 +148,29 @@ fn parse_flags(
 }
 
 fn terminal_input() -> Result<Vec<u8>, CliFailure> {
+    use crate::dataplane::frame::{encode_message, MESSAGE_PREFIX_BYTES};
+
     let input = super::caller_stdin();
     let messages =
         serde_json::Deserializer::from_slice(&input).into_iter::<genehub_proto::PtyInput>();
     let mut body = Vec::new();
     for message in messages {
-        let message = serde_json::to_vec(&message.map_err(invalid_json)?).map_err(invalid_json)?;
-        if message.len() > genehub_proto::MAX_PTY_MESSAGE_BYTES {
+        let message = encode_message(&message.map_err(invalid_json)?)
+            .map_err(|error| CliFailure::invalid_args(error.to_string()))?;
+        if message.len() > genehub_proto::MAX_PTY_MESSAGE_BYTES + MESSAGE_PREFIX_BYTES {
             return Err(CliFailure::invalid_args(
                 "terminal control frame is too large",
             ));
         }
-        body.extend_from_slice(&(message.len() as u32).to_be_bytes());
         body.extend(message);
     }
     Ok(body)
 }
 
-async fn frames(
-    rpc: &Rpc,
-    method: &str,
-    metadata: Value,
-    body: Vec<u8>,
-) -> Result<i32, CliFailure> {
+async fn frames(method: &str, opened: Result<OpenStream, RpcError>) -> Result<i32, CliFailure> {
     use base64::Engine;
 
-    let (head, stream) = rpc
-        .open_exchange(method, metadata, body)
-        .await
-        .map_err(query::rpc_error)?;
+    let (head, stream) = opened?;
     let mut stream = super::rpc::JsonFrames::new(stream);
     let framed = head.metadata["codec"] == "json-u32be";
     let sink = super::flow_output()?;
@@ -263,6 +241,13 @@ impl CommandMetadata {
         )
     }
 
+    pub(super) fn envelope_kind<'a>(&self, name: &'a str) -> &'a str {
+        match self.alias {
+            Some(Alias::Call(action @ "client.debug", _)) => action,
+            _ => name,
+        }
+    }
+
     pub(super) fn input_schema(&self) -> Value {
         let properties = self
             .fields
@@ -273,8 +258,7 @@ impl CommandMetadata {
             .documented
             .iter()
             .map(|name| {
-                self
-                    .fields
+                self.fields
                     .iter()
                     .find(|field| field.name == *name)
                     .map_or(*name, |field| field.published)
@@ -350,22 +334,35 @@ impl Argument {
 
 #[derive(Clone, Copy)]
 enum Alias {
+    Discovery(query::Discovery),
     Call(&'static str, AliasResult),
-    Read(&'static str, &'static str),
-    Content(&'static str, &'static str),
+    Read(&'static str, &'static str, ReadProjection),
+    Change(&'static str, &'static str, super::space::Change),
+    LocalWorkspace(fn(&genehub_proto::WorkspaceInfo, Value) -> Result<Value, CliFailure>),
+}
+
+#[derive(Clone, Copy)]
+enum ReadProjection {
+    Data,
+    SelectedWorkspace,
+    Agent,
+    Echo(&'static str),
+    Trunk,
+    Blob,
+    SessionList,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AliasResult {
     Data(&'static str),
     Echo,
-    WorkspaceStatus(&'static str, bool),
+    EchoFlag(&'static [&'static str], &'static str, bool),
     Agent,
     AgentTest,
-    Accepted,
     Invite,
     PreviewReceipt,
-    Revoked,
+    OpenSpace,
+    SpaceConfigured,
 }
 
 fn call_arguments(
@@ -391,11 +388,6 @@ fn call_arguments(
                 "workspaceId": args.get("workspaceId").and_then(Value::as_str).unwrap_or_default(),
                 "operation": {"kind": "read", "id": args["id"]},
             }))
-        }
-        (_, "session.blob") => {
-            let reference = args.remove("ref").expect("required blob reference");
-            let blob = query::decode_blob_ref(reference.as_str().expect("blob reference text"))?;
-            args.insert("blobs".into(), json!([blob]));
         }
         ("session.ask", _) => {
             let choices = args
@@ -453,24 +445,40 @@ async fn call_alias(
     args: Value,
 ) -> Result<Value, CliFailure> {
     let call = Call::from_arguments(name, args.clone()).map_err(invalid_json)?;
-    let mut data: Value = rpc.call_result(&call).await.map_err(query::rpc_error)?;
+    let wrong_reply =
+        (result == AliasResult::OpenSpace).then_some("workspace.open returned the wrong reply");
+    let mut data: Value = rpc.call_result(&call, wrong_reply).await?;
     match result {
         AliasResult::Data(field) => Ok(project_data(field, data)),
         AliasResult::Echo => Ok(args),
-        AliasResult::Accepted => Ok(json!({
-            "sessionId": args["sessionId"], "requestId": args["requestId"], "accepted": true,
-        })),
+        AliasResult::OpenSpace | AliasResult::SpaceConfigured => {
+            let space: genehub_proto::WorkspaceInfo = serde_json::from_value(data)
+                .map_err(|error| CliFailure::protocol(error.to_string()))?;
+            Ok(if result == AliasResult::OpenSpace {
+                project_data("workspace", json!(space))
+            } else {
+                json!({"workspaceId": space.id, "agentSpace": space.agent_space})
+            })
+        }
+        AliasResult::EchoFlag(fields, flag, value) => {
+            let mut output = Map::from_iter(
+                fields
+                    .iter()
+                    .map(|&field| (field.into(), args[field].clone())),
+            );
+            output.insert(flag.into(), Value::Bool(value));
+            Ok(output.into())
+        }
         AliasResult::PreviewReceipt if data["kind"] == "receipt" => {
             Ok(json!({"feedback": data["data"].take()}))
         }
-        AliasResult::PreviewReceipt => Err(CliFailure::protocol("the daemon returned action, expected preview feedback receipt")),
-        AliasResult::Revoked => Ok(json!({"deviceId": args["deviceId"], "revoked": true})),
-        AliasResult::WorkspaceStatus(field, value) => {
-            Ok(json!({"workspaceId": args["workspaceId"], field: value}))
-        }
+        AliasResult::PreviewReceipt => Err(CliFailure::protocol(
+            "the daemon returned action, expected preview feedback receipt",
+        )),
         AliasResult::Agent => {
             let mut output = args;
-            output["agent"] = agent_row(rpc, &output["agentId"]).await?;
+            let id = output["agentId"].as_str().expect("required Agent id");
+            output["agent"] = json!(agent_row(rpc, id).await?);
             if output.get("actionId").is_some() {
                 output["note"] = json!("如果这个动作需要人确认或输入，请在 GeneHub 工作台里完成");
             }
@@ -486,86 +494,99 @@ async fn call_alias(
                     "on the other machine: genet machine pair {} --endpoint {url}",
                     data["code"].as_str().unwrap_or_default()
                 )).unwrap_or_else(|| "this machine is not reachable from outside yet; run `genet hub …` or attach it to a relay before pairing".into());
-            Ok(json!({"code": data["code"], "expiresAt": data["expiresAt"], "endpoint": data["rendezvousUrl"], "next": next}))
+            Ok(
+                json!({"code": data["code"], "expiresAt": data["expiresAt"], "endpoint": data["rendezvousUrl"], "next": next}),
+            )
         }
     }
 }
 
 async fn cli_agent_inventory(
-    rpc: &Rpc, scope: &str,
+    rpc: &Rpc,
+    scope: &str,
 ) -> Result<Vec<genehub_proto::AgentInfo>, CliFailure> {
-    let mut agents: Vec<genehub_proto::AgentInfo> = rpc
-        .read_data(scope, None)
-        .await
-        .map_err(query::rpc_error)?;
+    let mut agents: Vec<genehub_proto::AgentInfo> = rpc.read_data(scope, None).await?;
     for agent in &mut agents {
         agent.icon = None;
     }
     Ok(agents)
 }
 
-async fn agent_row(rpc: &Rpc, id: &Value) -> Result<Value, CliFailure> {
-    let agent = cli_agent_inventory(rpc, "agents")
+async fn agent_row(rpc: &Rpc, id: &str) -> Result<Option<genehub_proto::AgentInfo>, CliFailure> {
+    Ok(cli_agent_inventory(rpc, "agents")
         .await?
         .into_iter()
-        .find(|agent| Some(agent.id.as_str()) == id.as_str());
-    serde_json::to_value(agent).map_err(invalid_json)
+        .find(|agent| agent.id == id))
 }
 
 async fn read_alias(
     rpc: &Rpc,
-    command: &str,
     scope: &str,
     field: &str,
+    projection: ReadProjection,
     args: Value,
 ) -> Result<Value, CliFailure> {
-    if command == "workspace.show" {
-        let workspace = query::require_workspace(rpc, args["workspaceId"].as_str().expect("required workspace id")).await?;
-        return Ok(json!({"workspace": workspace}));
-    }
-    if command == "agent.show" {
-        let id = &args["agentId"];
-        let agent = agent_row(rpc, id).await?;
-        if agent.is_null() {
-            let id = id.as_str().expect("required Agent id");
-            return Err(CliFailure::business(
-                "targetNotFound",
-                format!("没有名为 {id} 的 Agent"),
-                None,
-            ));
+    match projection {
+        ReadProjection::SelectedWorkspace => {
+            let id = args["workspaceId"].as_str().or(args["workspace"].as_str());
+            let workspace = super::project::resolve_workspace(rpc, id).await?;
+            if field == "workspace" {
+                return Ok(project_data(field, json!(workspace)));
+            }
+            let summary = |space: &genehub_proto::WorkspaceInfo| {
+                json!({
+                    "workspaceId": space.id, "name": space.name, "agentSpace": space.agent_space,
+                })
+            };
+            if field.is_empty() {
+                return Ok(summary(&workspace));
+            }
+            let children: Vec<genehub_proto::WorkspaceInfo> = rpc
+                .read_data(scope, Some(json!({"workspaceId": workspace.id})))
+                .await?;
+            return Ok(
+                json!({"workspaceId": workspace.id, field: children.iter().map(summary).collect::<Vec<_>>()}),
+            );
         }
-        return Ok(json!({"agent": agent}));
+        ReadProjection::Agent => {
+            if let Some(id) = args["agentId"].as_str() {
+                let agent = agent_row(rpc, id).await?.ok_or_else(|| {
+                    CliFailure::business("targetNotFound", format!("没有名为 {id} 的 Agent"), None)
+                })?;
+                return Ok(project_data(field, json!(agent)));
+            }
+            let agents = cli_agent_inventory(rpc, scope).await?;
+            let tags = serde_json::from_value::<Option<Vec<String>>>(args["routeTags"].clone())
+                .map_err(invalid_json)?;
+            return Ok(match tags {
+                Some(tags) => super::converse::routes_of(&agents, tags),
+                None => project_data(field, json!(agents)),
+            });
+        }
+        ReadProjection::Blob => {
+            let item = first_result(rpc.read_content(scope, args).await?.into_iter().next())?;
+            return Ok(project_data(field, item));
+        }
+        ReadProjection::Trunk => {
+            let args = json!({
+                "sessionId": args["sessionId"],
+                "refs": [{"roundId": args["roundId"], "trunkIndex": args["trunkIndex"]}],
+            });
+            let mut rows = rpc.read_object(scope, Some(args)).await?;
+            let row = first_result(rows.get_mut(0).map(Value::take))?;
+            let trunk = serde::Deserialize::deserialize(&row).map_err(invalid_json)?;
+            let mut result = project_data(field, row);
+            result["blobRefs"] = json!(query::encoded_blob_refs(&trunk));
+            return Ok(result);
+        }
+        _ => {}
     }
-    let echo = match command {
-        "session.components" => Some("sessionId"),
-        "agent.logs" => Some("agentId"),
+    let echo = match projection {
+        ReadProjection::Echo(field) => Some((field, args[field].clone())),
         _ => None,
-    }
-    .map(|field| (field, args[field].clone()));
-    let trunk = command == "session.trunk";
-    let args = if trunk {
-        Some(json!({
-            "sessionId": args["sessionId"],
-            "refs": [{"roundId": args["roundId"], "trunkIndex": args["trunkIndex"]}],
-        }))
-    } else {
-        nonempty(args)
     };
-    let mut data = rpc.read_object(scope, args).await.map_err(query::rpc_error)?;
-    let refs = if trunk {
-        data = data
-            .get_mut(0)
-            .ok_or_else(|| CliFailure::protocol("the daemon returned an empty result"))?
-            .take();
-        let trunk = serde_json::from_value(data.clone()).map_err(invalid_json)?;
-        Some(query::encoded_blob_refs(&trunk))
-    } else {
-        None
-    };
+    let data = rpc.read_object(scope, nonempty(args)).await?;
     let mut output = project_data(field, data);
-    if let Some(refs) = refs {
-        output["blobRefs"] = json!(refs);
-    }
     if let Some((field, value)) = echo {
         output[field] = value;
     }
@@ -603,34 +624,72 @@ fn project_data(field: &str, data: Value) -> Value {
     }
 }
 
+fn first_result(row: Option<Value>) -> Result<Value, CliFailure> {
+    row.ok_or_else(|| CliFailure::protocol("the daemon returned an empty result"))
+}
+
 fn nonempty(args: Value) -> Option<Value> {
     (!args.as_object().is_some_and(Map::is_empty)).then_some(args)
 }
 
 impl CommandMetadata {
     pub(super) fn parse_alias(&self, name: &str, words: &[String]) -> Result<Value, CliFailure> {
-        if name == "workspace.show" {
-            // This verb historically consumes one literal ID, including flag-shaped IDs.
+        if name == "hook.list" {
+            // The original hook command accepts only this spelling.
             return match words {
-                [id] if !id.trim().is_empty() => Ok(json!({"workspaceId": id})),
-                _ => Err(CliFailure::invalid_args("use genet schema to find the command and accepted arguments")),
+                [] => Ok(json!({})),
+                [flag, id]
+                    if Some(flag.as_str()) == self.fields[0].flag && !id.trim().is_empty() =>
+                {
+                    Ok(json!({"workspaceId": id}))
+                }
+                _ => Err(CliFailure::invalid_args(format!(
+                    "usage: {}",
+                    self.synopsis
+                ))),
             };
         }
-        if name == "session.ask"
-            && words
-                .first()
-                .is_none_or(|id| id.trim().is_empty() || id.starts_with('-'))
-        {
-            return Err(CliFailure::invalid_args(
-                "genet session ask needs a session id",
-            ));
+        if name == "workspace.show" {
+            return match words {
+                [id] if !id.is_empty() => Ok(json!({"workspaceId": id})),
+                _ => Err(query::unknown_arguments()),
+            };
+        }
+        if let Some(Alias::Call(_, AliasResult::OpenSpace)) = self.alias {
+            let [root] = words else {
+                return Err(CliFailure::invalid_args(
+                    "usage: genet space open <absolute-directory-or-code-workspace>",
+                ));
+            };
+            let root = crate::guest_paths::inbound_absolute(root).ok_or_else(|| {
+                CliFailure::invalid_args(
+                    "space open requires an absolute directory or code-workspace path",
+                )
+            })?;
+            return Ok(json!({"root": root.to_string_lossy()}));
+        }
+        if name == "session.ask" {
+            required_session_id(words.first(), "ask")?;
         }
         let mut args = alias_args(self, words)?;
         match self.alias {
-            Some(Alias::Call(action, _) | Alias::Content(action, _)) => call_arguments(name, action, args, self.required),
-            Some(Alias::Read(scope, _)) => {
+            Some(Alias::Call(action, _)) => call_arguments(name, action, args, self.required),
+            Some(Alias::Read(_, _, ReadProjection::Blob)) => {
+                let reference = args.remove("ref").expect("required blob reference");
+                let blob =
+                    query::decode_blob_ref(reference.as_str().expect("blob reference text"))?;
+                args.insert("blobs".into(), json!([blob]));
+                Ok(args.into())
+            }
+            Some(Alias::Read(_, _, ReadProjection::Agent)) if !args.contains_key("agentId") => {
+                Ok(json!({"routeTags": super::converse::inventory_tags(args.into())?}))
+            }
+            Some(Alias::Read(scope, _, _)) => {
                 if scope == "session.summary" {
                     args.remove("summaryOnly");
+                }
+                if scope == "session.history" {
+                    args.insert("layer".into(), json!(name.strip_prefix("session.")));
                 }
                 if args.contains_key("itemId") && args.contains_key("cursor") {
                     return Err(CliFailure::invalid_args(
@@ -639,14 +698,22 @@ impl CommandMetadata {
                 }
                 Ok(args.into())
             }
-            None => Ok(args.into()),
+            Some(Alias::Change(_, _, change)) => change.arguments(args),
+            Some(Alias::LocalWorkspace(_)) if name == "preview.add" => {
+                super::preview::normalize_add_arguments(&mut args)?;
+                Ok(args.into())
+            }
+            Some(Alias::Discovery(_) | Alias::LocalWorkspace(_)) | None => Ok(args.into()),
         }
     }
 
     #[cfg(test)]
     pub(super) fn alias_target(&self) -> Option<&'static str> {
-        self.alias.map(|alias| match alias {
-            Alias::Call(name, _) | Alias::Read(name, _) | Alias::Content(name, _) => name,
+        self.alias.and_then(|alias| match alias {
+            Alias::Call(name, _) | Alias::Read(name, _, _) | Alias::Change(_, name, _) => {
+                Some(name)
+            }
+            Alias::Discovery(_) | Alias::LocalWorkspace(_) => None,
         })
     }
 }
@@ -654,41 +721,61 @@ impl CommandMetadata {
 pub(super) async fn run_alias(name: &str, words: &[String], selection: &Selection) -> Option<i32> {
     let command = command_metadata(name)?;
     let alias = command.alias?;
+    let mut kind = command.envelope_kind(name);
     let result = async {
+        if let Alias::Discovery(discovery) = alias {
+            return query::discover(discovery, words, selection).await;
+        }
         let mut args = command.parse_alias(name, words)?;
-        let inventory = if name == "agent.list" {
-            Some(super::converse::inventory_tags(args.take())?)
-        } else {
-            None
-        };
+        if let Alias::Read(scope, _, ReadProjection::SessionList) = alias {
+            return query::session_list(
+                scope,
+                serde_json::from_value(args).map_err(invalid_json)?,
+                selection,
+            )
+            .await;
+        }
         let rpc = query::connect_selected(selection).await?;
         match alias {
+            Alias::Discovery(_) => unreachable!("discovery has its own connection policy"),
             Alias::Call(action, result) => call_alias(&rpc, action, result, args).await,
-            Alias::Read(scope, field) => {
-                if let Some(tags) = inventory {
-                    let agents = cli_agent_inventory(&rpc, scope).await?;
-                    return Ok(match tags {
-                        Some(tags) => super::converse::routes_of(&agents, tags),
-                        None => project_data(field, json!(agents)),
-                    });
-                }
-                read_alias(&rpc, name, scope, field, args).await
+            Alias::LocalWorkspace(execute) => {
+                let workspace =
+                    super::project::resolve_workspace(&rpc, args["workspaceId"].as_str()).await?;
+                execute(&workspace, args)
             }
-            Alias::Content(method, field) => rpc.read_content(method, args).await
-                .map_err(query::rpc_error).and_then(|rows| {
-                    rows.into_iter().next().map(|item| project_data(field, item))
-                        .ok_or_else(|| CliFailure::protocol("the daemon returned an empty result"))
-                }),
+            Alias::Change(plan_scope, action, _) => {
+                let space =
+                    super::project::resolve_workspace(&rpc, args["workspace"].as_str()).await?;
+                if args["expectedRevision"].is_null() {
+                    args["expectedRevision"] =
+                        json!(space.agent_space.map_or(0, |space| space.revision));
+                }
+                let args = args.as_object_mut().expect("registered change arguments");
+                args.remove("workspace");
+                args.insert("workspaceId".into(), json!(space.id));
+                let plan = args
+                    .remove("plan")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let args = Value::Object(std::mem::take(args));
+                if plan {
+                    kind = "space.change-plan";
+                    read_alias(&rpc, plan_scope, "", ReadProjection::Data, args).await
+                } else {
+                    kind = "space.configured";
+                    call_alias(&rpc, action, AliasResult::SpaceConfigured, args).await
+                }
+            }
+            Alias::Read(scope, field, projection) => {
+                read_alias(&rpc, scope, field, projection, args).await
+            }
         }
     }
     .await;
-    let kind = if name.starts_with("client.") {
-        "client.debug"
-    } else if name == "process.killAll" {
-        "process.kill-all"
-    } else {
-        name
-    };
+    if name == "process.killAll" {
+        kind = "process.kill-all";
+    }
     Some(match result {
         Ok(data) => {
             let failed_test = kind == "agent.test" && data["passed"] == false;
@@ -701,6 +788,15 @@ pub(super) async fn run_alias(name: &str, words: &[String], selection: &Selectio
         }
         Err(error) => super::output::fail(error),
     })
+}
+
+pub(super) fn required_session_id<'a>(
+    id: Option<&'a String>,
+    verb: &str,
+) -> Result<&'a str, CliFailure> {
+    id.map(String::as_str)
+        .filter(|id| !id.trim().is_empty() && !id.starts_with('-'))
+        .ok_or_else(|| CliFailure::invalid_args(format!("genet session {verb} needs a session id")))
 }
 
 fn alias_args(
@@ -734,28 +830,11 @@ fn alias_args(
         } else {
             positionals.next().or(rest).ok_or_else(usage)?
         };
-        if matches!(
+        let repeatable = matches!(
             kind,
             FieldKind::Texts | FieldKind::RestTexts | FieldKind::RawTexts
-        ) {
-            let value = if option {
-                let raw = inline.or_else(|| words.next().map(String::as_str));
-                if kind == FieldKind::RawTexts {
-                    raw.filter(|word| !word.is_empty()).ok_or_else(usage)?
-                } else {
-                    alias_value(raw, name)?
-                }
-            } else {
-                word
-            };
-            args.entry(field.to_owned())
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-                .expect("repeatable arguments have array values")
-                .push(json!(value));
-            continue;
-        }
-        if args.contains_key(field) {
+        );
+        if !repeatable && args.contains_key(field) {
             return Err(CliFailure::invalid_args(format!(
                 "{name} may be supplied only once"
             )));
@@ -773,16 +852,20 @@ fn alias_args(
                 } else {
                     Some(word.as_str())
                 };
-                let value = if kind == FieldKind::Description {
-                    let text = raw.ok_or_else(usage)?;
-                    crate::session::store::normalize_session_description(text)
-                        .map_err(CliFailure::invalid_args)?;
-                    text
-                } else if kind == FieldKind::RawText {
-                    raw.filter(|text| !required.contains(&field) || !text.is_empty())
-                        .ok_or_else(usage)?
-                } else {
-                    alias_value(raw, field)?
+                let value = match kind {
+                    _ if repeatable && !option => word.as_str(),
+                    FieldKind::RawTexts => raw.filter(|word| !word.is_empty()).ok_or_else(usage)?,
+                    FieldKind::Texts | FieldKind::RestTexts => alias_value(raw, name)?,
+                    FieldKind::Description => {
+                        let text = raw.ok_or_else(usage)?;
+                        crate::session::store::normalize_session_description(text)
+                            .map_err(CliFailure::invalid_args)?;
+                        text
+                    }
+                    FieldKind::RawText => raw
+                        .filter(|text| !required.contains(&field) || !text.is_empty())
+                        .ok_or_else(usage)?,
+                    _ => alias_value(raw, field)?,
                 };
                 match kind {
                     FieldKind::WorkspaceHandle if !value.starts_with("w_") => return Err(usage()),
@@ -804,7 +887,15 @@ fn alias_args(
                 }
             }
         };
-        args.insert(field.into(), value);
+        if repeatable {
+            args.entry(field.to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .expect("repeatable arguments have array values")
+                .push(value);
+        } else {
+            args.insert(field.into(), value);
+        }
     }
     if required.iter().any(|key| !args.contains_key(*key)) {
         return Err(usage());
@@ -836,10 +927,19 @@ macro_rules! command_flag {
     };
 }
 
+macro_rules! read_projection {
+    () => {
+        ReadProjection::Data
+    };
+    ($projection:ident $(($echo:literal))?) => {
+        ReadProjection::$projection $(($echo))?
+    };
+}
+
 macro_rules! commands {
     ($($($command:literal)|+ ($routing:ident, $behavior:ident $(, $flag:ident)?)
         => $synopsis:literal, { $($field:ident: $kind:ident $(($choices:expr))? $(= $argument:literal)? $(as $published:ident)? $(@ [$($key:literal => $constraint:expr),*])?),* $(,)? },
-        [$($required:ident),*] $(documents [$($documented:ident),*])? $(calls $action:literal => {$output:expr})? $(reads $scope:literal => ($result:literal))? $(content $method:literal => $field_name:literal)?;)*) => {
+        [$($required:ident),*] $(documents [$($documented:ident),*])? $(calls $action:literal => {$output:expr})? $(reads $scope:literal => ($result:literal) $(projects $projection:ident $(($echo:literal))?)?)? $(changes $plan:literal => $apply:literal, $change:ident)? $(discovers $discovery:ident)? $(locally $reader:path)?;)*) => {
         pub(super) fn command_names() -> &'static [&'static str] {
             &[$($($command,)+)*]
         }
@@ -861,7 +961,7 @@ macro_rules! commands {
                     },)*],
                     required: &[$(stringify!($required)),*],
                     documented: required_fields!([$($required),*] $([$($documented),*])?),
-                    alias: optional!($(Alias::Call($action, $output))? $(Alias::Read($scope, $result))? $(Alias::Content($method, $field_name))?),
+                    alias: optional!($(Alias::Call($action, $output))? $(Alias::Read($scope, $result, read_projection!($($projection $(($echo))?)?)))? $(Alias::Change($plan, $apply, super::space::Change::$change))? $(Alias::LocalWorkspace($reader))? $(Alias::Discovery(query::Discovery::$discovery))?),
                 }),)*
                 _ => None,
             }
@@ -924,11 +1024,11 @@ pub(super) fn take_value_options<'a>(
 }
 
 commands! {
-    "schema" (Static, Read, offline) => "genet schema [command]", { command: Text }, [];
+    "schema" (Static, Read, offline) => "genet schema [command]", { command: Text }, [] discovers Schema;
     "status" (LocalOnly, Read, offline) => "genet status", {}, [];
     "daemon.status" (LocalOnly, Read, offline) => "genet daemon status", {}, [];
-    "context" (Routable, Read) => "genet context", {}, [];
-    "capabilities" (Static, Read, offline) => "genet capabilities", {}, [];
+    "context" (Routable, Read) => "genet context", {}, [] discovers Context;
+    "capabilities" (Static, Read, offline) => "genet capabilities", {}, [] discovers Capabilities;
     "update.check" (LocalOnly, Read) => "genet update check", {}, [];
     "update.live" | "update.app" (LocalOnly, Write) => "genet update live|app [--request-id <id>] [--resume-session <id>] [--wait]", { requestId: Text, resumeSession: Text, wait: Flag }, [];
     "update.status" (LocalOnly, Read, offline) => "genet update status --request-id <id> [--wait]", { requestId: Text, wait: Flag }, [ requestId ];
@@ -959,8 +1059,8 @@ commands! {
     "file.transfer.cancel" (LocalOnly, Write) => "genet file transfer cancel <transferId>", { transferId: Text }, [ transferId ];
     "process.list" (Routable, Read) => "genet process list [--machine <id>]", {}, [] reads "processes" => ("processes");
     "hook.list" (LocalOnly, Read) => "genet hook list [--workspace <id>]", {
-        workspaceId: MaybeText @ ["description" => "--workspace; defaults to the project the working directory is in"],
-    }, [];
+        workspaceId: MaybeText = "--workspace" @ ["description" => "--workspace; defaults to the project the working directory is in"],
+    }, [] locally super::project::list_hooks;
     "process.kill" (Routable, Write) => "genet process kill <pid> [--session <id>] [--machine <id>]", {
         pid: Number @ ["minimum" => 1],
         sessionId: MaybeText = "--session" @ ["$comment" => "looked up from the list when absent; the machine will only end a process the named session is answerable for"],
@@ -977,46 +1077,46 @@ commands! {
         hubUrl: Text = "--hub", name: Text = "--name", wait: Flag = "--wait"
     }, [];
     "workspace.list" (Routable, Read) => "genet workspace list", {}, [] reads "workspace-list" => ("workspaces");
-    "workspace.show" (Routable, Read) => "genet workspace show <id>", { workspaceId: Text }, [ workspaceId ] reads "workspace-list" => ("workspace");
+    "workspace.show" (Routable, Read) => "genet workspace show <id>", { workspaceId: RawText @ ["minLength" => 1] }, [ workspaceId ] reads "workspace-list" => ("workspace") projects SelectedWorkspace;
     "workspace.remove" (LocalOnly, Write) => "genet workspace remove <id> [--terminate]", {
         workspaceId: WorkspaceHandle,
         stop: Flag = "--terminate" as terminate @ ["description" => "--terminate; first terminate running or waiting sessions, as workspace.terminate does"],
-    }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::WorkspaceStatus("removed", true) };
+    }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::EchoFlag(&["workspaceId"], "removed", true) };
     "workspace.terminate" (LocalOnly, Write) => "genet workspace terminate <id>", {
         workspaceId: WorkspaceHandle @ ["description" => "stops every session of the project and its members; nothing starts there again until workspace.resume"],
-    }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::WorkspaceStatus("terminated", true) };
+    }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::EchoFlag(&["workspaceId"], "terminated", true) };
     "workspace.resume" (LocalOnly, Write) => "genet workspace resume <id>", {
         workspaceId: WorkspaceHandle @ ["description" => "lifts workspace.terminate; restarts nothing by itself"],
-    }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::WorkspaceStatus("terminated", false) };
+    }, [ workspaceId ] calls "workspace.lifecycle" => { AliasResult::EchoFlag(&["workspaceId"], "terminated", false) };
     "space.open" (LocalOnly, Write) => "genet space open <root>", {
         root: Text @ ["description" => "Space directory or agent-space.genet.json on this machine"],
-    }, [ root ];
-    "space.inspect" (LocalOnly, Read) => "genet space inspect [--workspace <id>]", { workspace: Text = "--workspace" }, [];
-    "space.children" (LocalOnly, Read) => "genet space children [--workspace <id>]", { workspace: Text = "--workspace" }, [];
+    }, [ root ] calls "workspace.open" => { AliasResult::OpenSpace };
+    "space.inspect" (LocalOnly, Read) => "genet space inspect [--workspace <id>]", { workspace: Text = "--workspace" }, [] reads "workspace-list" => ("") projects SelectedWorkspace;
+    "space.children" (LocalOnly, Read) => "genet space children [--workspace <id>]", { workspace: Text = "--workspace" }, [] reads "space-children" => ("children") projects SelectedWorkspace;
     "space.component.set" (LocalOnly, Write) => "genet space component set --component <id> [--role <role>] [--disabled]", {
         workspace: Text = "--workspace", component: Text = "--component", role: Text = "--role", disabled: Flag = "--disabled",
         revision: Count = "--revision", plan: Flag = "--plan", planDigest: Text = "--plan-digest", actionId: Text = "--action-id"
-    }, [ component ];
+    }, [ component ] changes "agentSpace.changePlan" => "agentSpace.configure", SetComponent;
     "space.component.remove" (LocalOnly, Write) => "genet space component remove --component <id>", {
         workspace: Text = "--workspace", component: Text = "--component",
         revision: Count = "--revision", plan: Flag = "--plan", planDigest: Text = "--plan-digest", actionId: Text = "--action-id"
-    }, [ component ];
+    }, [ component ] changes "agentSpace.changePlan" => "agentSpace.configure", RemoveComponent;
     "space.parent.set" (LocalOnly, Write) => "genet space parent set --parent <id> | --detach", {
         workspace: Text = "--workspace", parent: Text = "--parent", detach: Flag = "--detach",
         revision: Count = "--revision", plan: Flag = "--plan", planDigest: Text = "--plan-digest", actionId: Text = "--action-id"
-    }, [];
+    }, [] changes "agentSpace.changePlan" => "agentSpace.configure", Parent;
     "space.lifecycle.set" (LocalOnly, Write) => "genet space lifecycle set --lifecycle <persistent|pooled|ephemeral>", {
         workspace: Text = "--workspace", lifecycle: Text = "--lifecycle",
         revision: Count = "--revision", plan: Flag = "--plan", planDigest: Text = "--plan-digest", actionId: Text = "--action-id"
-    }, [ lifecycle ];
-    "preview.list" (LocalOnly, Read) => "genet preview list [--workspace <id>]", { workspaceId: Text = "--workspace" }, [];
+    }, [ lifecycle ] changes "agentSpace.changePlan" => "agentSpace.configure", Lifecycle;
+    "preview.list" (LocalOnly, Read) => "genet preview list [--workspace <id>]", { workspaceId: Text = "--workspace" }, [] locally super::preview::list;
     "preview.add" (LocalOnly, Write) => "genet preview add --title <title> --entry <relative-path>", {
         workspaceId: Text = "--workspace", title: Text = "--title", entry: Text = "--entry", id: Text = "--id",
         openMode: Choices(&["fullscreen", "float"]) = "--open", kind: Choices(&["file", "service"]) = "--kind"
-    }, [ title, entry ];
+    }, [ title, entry ] locally super::preview::add;
     "preview.remove" (LocalOnly, Write) => "genet preview remove <id> [--workspace <id>]", {
         id: Text, workspaceId: Text = "--workspace", keepService: Flag = "--keep-service"
-    }, [ id ];
+    }, [ id ] locally super::preview::remove;
     "preview.feedback" (Routable, Read) => "genet preview feedback show <id> [--workspace <workspace-id>]", { id: Text, workspaceId: Text = "--workspace" }, [ id ] calls "preview.feedback" => { AliasResult::PreviewReceipt };
     "session.list" (Routable, Read) => "genet session list [--limit <1..100>] [--cursor <nextCursor>] [--active] [--workspace <id>] [--include-archived] [--lean] | --since <start|cursor> --workspace <id>... [--include-archived] [--lean]", {
         workspaceIds: Texts = "--workspace" as workspaceId @ ["description" => "--workspace; scope to a project; ordinary discovery defaults to one page of 50; repeat only with --since to sync several projects", "minLength" => 1, "type" => json!(["string", "null"])],
@@ -1028,28 +1128,28 @@ commands! {
         includeArchived: Flag = "--include-archived" @ ["description" => "--include-archived; include archived sessions"],
         lean: Flag = "--lean" @ ["description" => "--lean; legacy field projection, not a query scope; use with explicit --limit, --active or --since; bare --lean is refused to prevent old scripts mistaking one page for all history"],
         active: Flag = "--active" @ ["description" => "--active; complete current work; combine --include-archived for archived obligations"],
-    }, [];
+    }, [] reads "session.page" => ("") projects SessionList;
     "session.get" (Routable, Read) => "genet session get <id> [--summary]", {
         sessionId: Text,
         summaryOnly: Flag = "--summary" @ ["description" => "Compatibility alias; session get always returns data.summary from metadata/current state, without history"],
     }, [ sessionId ] reads "session.summary" => ("summary");
-    "session.components" (LocalOnly, Read) => "genet session components <id>", { sessionId: Text }, [ sessionId ] reads "session.components" => ("components");
-    "session.inspect" (Routable, Read) => "genet session inspect <id> [--through-round <round-id>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round" }, [ sessionId ] reads "session.inspect" => ("inspection");
-    "session.narrative" (Routable, Read) => "genet session narrative <id> [--through-round <round-id>] [--item <item-id> | --cursor <cursor>] [--limit <n>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round", itemId: MaybeText = "--item", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId ] reads "session.narrative" => ("page");
-    "session.rounds" (Routable, Read) => "genet session rounds <id> [--through-round <round-id>] [--cursor <cursor>] [--limit <n>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId ] reads "session.rounds" => ("page");
+    "session.components" (LocalOnly, Read) => "genet session components <id>", { sessionId: Text }, [ sessionId ] reads "session.components" => ("components") projects Echo("sessionId");
+    "session.inspect" (Routable, Read) => "genet session inspect <id> [--through-round <round-id>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round" }, [ sessionId ] reads "session.history" => ("inspection");
+    "session.narrative" (Routable, Read) => "genet session narrative <id> [--through-round <round-id>] [--item <item-id> | --cursor <cursor>] [--limit <n>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round", itemId: MaybeText = "--item", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId ] reads "session.history" => ("page");
+    "session.rounds" (Routable, Read) => "genet session rounds <id> [--through-round <round-id>] [--cursor <cursor>] [--limit <n>]", { sessionId: Text, throughRoundId: MaybeText = "--through-round", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId ] reads "session.history" => ("page");
     "session.trunks" (Routable, Read) => "genet session trunks <id> --round <round-id> [--cursor <cursor>] [--limit <n>]", { sessionId: Text, roundId: Text = "--round", cursor: MaybeText = "--cursor", limit: MaybeNumber = "--limit" }, [ sessionId, roundId ] reads "round.trunk.list" => ("layer");
-    "session.trunk" (Routable, Read) => "genet session trunk <id> --round <round-id> --index <n>", { sessionId: Text, roundId: Text = "--round", trunkIndex: Number = "--index" as index }, [ sessionId, roundId, trunkIndex ] reads "round.trunk.read" => ("trunk");
-    "session.blob" (Routable, Read) => "genet session blob <id> --ref <opaque-ref>", { sessionId: Text, ref: Text = "--ref" }, [ sessionId, ref ] content "blob.read" => "blob";
+    "session.trunk" (Routable, Read) => "genet session trunk <id> --round <round-id> --index <n>", { sessionId: Text, roundId: Text = "--round", trunkIndex: Number = "--index" as index }, [ sessionId, roundId, trunkIndex ] reads "round.trunk.read" => ("trunk") projects Trunk;
+    "session.blob" (Routable, Read) => "genet session blob <id> --ref <opaque-ref>", { sessionId: Text, ref: Text = "--ref" }, [ sessionId, ref ] reads "blob.read" => ("blob") projects Blob;
     "session.context" (Routable, Read) => "genet session context <id> [--through-round <round-id>] [--budget-tokens <n>]", {
         sessionId: Text,
         throughRoundId: MaybeText = "--through-round",
         tokenBudget: Count = "--budget-tokens" @ ["type" => json!(["integer", "null"])],
-    }, [ sessionId ] reads "session.context" => ("context");
+    }, [ sessionId ] reads "session.history" => ("context");
     "agent.list" (Routable, Read) => "genet agent list [--routes] [--tag <tier>]... [--media image|video]", {
         routes: Flag = "--routes" @ ["default" => false, "description" => "--routes; print only the routable Agent/model pairs, one per line: agentId, modelId, tags, cost, default. This is what `agent run --tag` chooses from"],
         tags: Texts = "--tag" @ ["description" => "--tag, repeatable; implies --routes; keep routes whose tags contain every one (Ultra, Max, Pro, Flash, Mini, 图片理解, 视频理解, or a Human-defined tag)", "items" => json!({"maxLength": 40, "minLength": 1, "type": "string"}), "maxItems" => 4],
         media: Texts = "--media" @ ["description" => "--media; implies --routes; keep routes that understand the medium", "items" => json!({"enum": ["image", "video"]}), "maxItems" => 2],
-    }, [] reads "agents" => ("agents");
+    }, [] reads "agents" => ("agents") projects Agent;
     "agent.run" (Routable, WriteStream, cwd) => "genet agent run (--agent <id> | --tag <tier>... [--media image|video]) \"<prompt>\" [--cwd <dir> | --workspace <id>] \
              [--session <id>] [--model <id>] [--mode <id>] [--effort <id>] [--title <t>] \
              [--label <label>]... [--description <text>] [--system] [--creation-id <id>] [--prepare-only] [--message-id <id>] [--wait|--no-wait] [--since-seq <n>] \
@@ -1079,7 +1179,7 @@ commands! {
         openWorkspace: Flag = "--open-workspace" @ ["default" => false],
         queue: Flag = "--queue",
     }, [] documents [prompt];
-    "agent.show" (Routable, Read) => "genet agent show <id>", { agentId: Text }, [ agentId ] reads "agents" => ("agent");
+    "agent.show" (Routable, Read) => "genet agent show <id>", { agentId: Text }, [ agentId ] reads "agents" => ("agent") projects Agent;
     "agent.action" (Routable, Write) => "genet agent action <id> <action>", {
         agentId: Text,
         actionId: Text @ ["$comment" => "one of the ids in the Agent's `actions`; needs the settings grant"],
@@ -1093,7 +1193,7 @@ commands! {
     "agent.logs" (Routable, Read) => "genet agent logs <id> [--lines <1-500>]", {
         agentId: Text,
         lines: MaybeNumber = "--lines" @ ["maximum" => 500, "minimum" => 1],
-    }, [ agentId ] reads "agent-logs" => ("lines");
+    }, [ agentId ] reads "agent-logs" => ("lines") projects Echo("agentId");
     "session.send" (Routable, WriteStream) => "genet session send <id> \"<text>\" [--system] [--message-id <id> [--task-run <run>]] [--wait|--no-wait] [--timeout <s>]", {
         sessionId: Text,
         prompt: Text,
@@ -1110,7 +1210,7 @@ commands! {
         requestId: Text = "--request-id" @ ["description" => "stable question identity; reuse only for the identical question"],
         title: Text = "--title" @ ["maxLength" => 200],
         freeform: InvertedFlag = "--no-text" @ ["default" => true],
-    }, [ sessionId, question ] calls "session.ask" => { AliasResult::Accepted };
+    }, [ sessionId, question ] calls "session.ask" => { AliasResult::EchoFlag(&["sessionId", "requestId"], "accepted", true) };
     "session.respond" (Routable, Write) => "genet session respond <id> --request <rid> (--choose <optionId> | --text \"...\" [--question <qid>])", {
         sessionId: Text,
         requestId: Text = "--request",
@@ -1152,7 +1252,7 @@ commands! {
     "machine.forget" (LocalOnly, Write) => "genet machine forget <machineId>", { machineId: Text }, [ machineId ];
     "device.list" (Routable, Read) => "genet device list", {}, [] reads "devices" => ("");
     "device.invite" (Routable, Write) => "genet device invite", {}, [] calls "device.invite" => { AliasResult::Invite };
-    "device.revoke" (Routable, Write) => "genet device revoke <deviceId>", { deviceId: Text }, [ deviceId ] calls "device.revoke" => { AliasResult::Revoked };
+    "device.revoke" (Routable, Write) => "genet device revoke <deviceId>", { deviceId: Text }, [ deviceId ] calls "device.revoke" => { AliasResult::EchoFlag(&["deviceId"], "revoked", true) };
     "client.list" (Routable, Read) => "genet client list [--machine <coordinator>]", {}, [] calls "client.debug" => { AliasResult::Data("") };
     "client.attach" (Routable, Write) => "genet client attach <clientId> --label <operator> [--machine <coordinator>]", { clientId: Text, label: Text = "--label" }, [ clientId, label ] calls "client.debug" => { AliasResult::Data("") };
     "client.status" (Routable, Read) => "genet client status <clientId> --session <capability>", { clientId: Text, session: Text = "--session" }, [ clientId, session ] calls "client.debug" => { AliasResult::Data("") };
@@ -1191,6 +1291,30 @@ mod tests {
 
     fn words(input: &[&str]) -> Vec<String> {
         input.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    #[test]
+    fn preview_add_normalizes_before_resolving_the_workspace() {
+        let command = command_metadata("preview.add").unwrap();
+        let args = command
+            .parse_alias(
+                "preview.add",
+                &words(&["--title", " Entry ", "--entry", "docs\\index.html"]),
+            )
+            .unwrap();
+        assert_eq!(args["title"], "Entry");
+        assert_eq!(args["entry"], "docs/index.html");
+        let error = command
+            .parse_alias(
+                "preview.add",
+                &words(&["--title", "Entry", "--entry", "../outside.html"]),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "invalidArgs");
+        assert_eq!(
+            error.message,
+            "--entry must remain inside the project folder"
+        );
     }
 
     #[test]

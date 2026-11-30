@@ -82,7 +82,7 @@ defineSpecialty({
     t.note(JSON.stringify({realQueryAudit:reportProof}));
     // Visible tool headers deliberately clip long commands. Resolve the existing
     // public process-detail blobs instead of drawing conclusions from that clip.
-    const rounds = await opened.client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId: observer, cursor: null, throughRoundId: null, limit: 20 });
+    const rounds = await opened.client.readScope<import("@genehub/proto").SessionRoundPage>("session.history", { layer: "rounds", sessionId: observer, cursor: null, throughRoundId: null, limit: 20 });
     if (!Array.isArray(rounds?.rounds) || rounds.nextCursor) throw new Error("missing complete source rounds");
     const tools: TimelineItem[] = [];
     for (const round of rounds.rounds) {

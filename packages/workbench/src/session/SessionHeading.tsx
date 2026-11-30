@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { AgentAvatar } from "../workspace/AgentAvatar";
 import { WorkspaceDetailsDialog } from "../workspace/WorkspaceDetailsDialog";
+import { usePendingAction } from "../protocol/scopes";
 import { useAgents, useWorkbench, useWorkspaces } from "./store";
 import { markContentRead } from "./localConversation";
 import { sessionPinned, setSessionPinned, useSessionPreferences } from "./session-preferences";
@@ -24,15 +25,16 @@ export function SessionHeading({ session, workspace, onOpenExpert, onReportSessi
   const readOnly = Boolean(session.historyOnly || session.unsupported);
   const sessionAgent = agents.find(a => a.id === session.agentId);
   const action = async (operation: () => Promise<boolean>) => {
-    setBusy(true); setError("");
-    try { if (!await operation()) setError(useWorkbench.getState().notice ?? "操作未完成，请核对后重试。"); else { setMenuOpen(false); setDeleting(false); } }
-    catch (e) { setError(e instanceof Error ? e.message : "操作未完成"); }
-    finally { setBusy(false); }
+    setError("");
+    await run(async () => {
+      if (!await operation()) setError(useWorkbench.getState().notice ?? "操作未完成，请核对后重试。");
+      else { setMenuOpen(false); setDeleting(false); }
+    }).catch(error => setError(error instanceof Error ? error.message : "操作未完成"));
   };
   const breadcrumb = workspace ? buildAgentSpaceTree(workspaces).breadcrumbById[workspace.id] ?? workspace.name : "";
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
   const [error, setError] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
   const menu = useRef<HTMLDivElement>(null);
@@ -86,13 +88,12 @@ export function SessionHeading({ session, workspace, onOpenExpert, onReportSessi
       <form onSubmit={async event => {
         event.preventDefault();
         if (busy || !title.trim()) return;
-        setBusy(true); setError("");
-        try {
+        setError("");
+        await run(async () => {
           const saved = await useWorkbench.getState().renameSession(session.id, title);
           if (saved) setEditing(false);
           else setError(useWorkbench.getState().notice ?? "标题保存失败，请重试。");
-        } catch (failure) { setError(failure instanceof Error ? failure.message : "标题保存失败，请重试。"); }
-        finally { setBusy(false); }
+        }).catch(error => setError(error instanceof Error ? error.message : "标题保存失败，请重试。"));
       }}>
         <label className="block text-sm">会话标题<input autoFocus aria-label="会话标题" value={title}
           disabled={busy} onChange={event => setTitle(event.target.value)}

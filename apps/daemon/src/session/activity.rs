@@ -2,8 +2,7 @@
 use super::*;
 
 pub(super) async fn observe(live: &Live, event: &SessionEvent) {
-    let items = live.items.lock().await;
-    let mut work = match event {
+    let mut work = live.items.read(|items| match event {
         SessionEvent::ItemDelta {
             delta: ItemDelta::Text { delta },
             ..
@@ -74,8 +73,7 @@ pub(super) async fn observe(live: &Live, event: &SessionEvent) {
                 }
         }
         _ => false,
-    };
-    drop(items);
+    });
     let usage = match event {
         SessionEvent::TurnProgress { turn_id, usage }
         | SessionEvent::TurnCompleted { turn_id, usage, .. } => Some((turn_id, usage)),

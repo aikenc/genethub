@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::dataplane::live::LiveReader;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use genehub_proto::{
@@ -25,7 +26,6 @@ use genehub_proto::{
     TimelineItem, TurnError, TurnErrorCode,
 };
 use serde_json::{json, Value};
-use crate::dataplane::live::LiveReader;
 
 use self::host::{AgentHost, SessionLink};
 use super::{
@@ -89,7 +89,7 @@ impl AgentAdapter for ScriptAdapter {
         // The first `state` frame arrives after the handshake; without this a probe during that window
         // reports 正在启动 even though the Agent is fine.
         self.host.ensure_settled(SCRIPT_SETTLE_BUDGET).await;
-        self.host.info().probe
+        self.host.info(Vec::new()).probe
     }
 
     async fn catalog(&self, _providers: &ProviderMap) -> Catalog {

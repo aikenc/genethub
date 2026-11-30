@@ -18,16 +18,33 @@ pub(crate) struct LiveDelta {
     pub(crate) turn_model_id: Option<Option<String>>,
 }
 
-impl LiveDelta {
-    pub(crate) fn from_event(event: SessionEvent, turn_model_id: Option<Option<String>>) -> Option<Self> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SessionPublication {
+    Activity,
+    History,
+    LiveOnly,
+}
+
+impl SessionPublication {
+    pub(crate) fn for_event(event: &SessionEvent) -> Option<Self> {
         use SessionEvent::*;
-        match event {
-            TurnStarted { .. } | Item { .. } | ItemDelta { .. } | TurnProgress { .. }
-            | TurnCompleted { .. } | TurnFailed { .. } | TurnCanceled { .. }
-            | PermissionRequested { .. } | PermissionResolved { .. }
-            | SessionStatusChanged { .. } => Some(Self { event, turn_model_id }),
-            _ => None,
-        }
+        Some(match event {
+            TurnStarted { .. }
+            | TurnCompleted { .. }
+            | TurnFailed { .. }
+            | TurnCanceled { .. }
+            | PermissionRequested { .. }
+            | PermissionResolved { .. }
+            | SessionStatusChanged { .. } => Self::Activity,
+            Item { .. } => Self::History,
+            ItemDelta { .. } | TurnProgress { .. } => Self::LiveOnly,
+            ModelChanged { .. }
+            | ModeChanged { .. }
+            | EffortChanged { .. }
+            | FastChanged { .. }
+            | RuntimeAxisChanged { .. }
+            | TitleChanged { .. } => return None,
+        })
     }
 }
 
@@ -71,15 +88,22 @@ struct FeedState<T> {
 
 impl LiveFeed<SessionEvent> {
     pub(crate) fn adapter(capacity: usize) -> Self {
-        Self { coalesce: Some(merge_text), ..Self::new(capacity) }
+        Self {
+            coalesce: Some(merge_text),
+            ..Self::new(capacity)
+        }
     }
 }
 
 impl<T> LiveFeed<T> {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            capacity, coalesce: None,
-            state: Arc::new(Mutex::new(FeedState { revision: 0, readers: Vec::new() })),
+            capacity,
+            coalesce: None,
+            state: Arc::new(Mutex::new(FeedState {
+                revision: 0,
+                readers: Vec::new(),
+            })),
         }
     }
 
@@ -110,7 +134,9 @@ impl<T> LiveFeed<T> {
             let mut queue = queue.lock().expect("live reader");
             // Batch only raw input. Every admitted wire record advances its cut once.
             if queue.len() >= self.capacity / 2
-                && self.coalesce.is_some_and(|merge| queue.back_mut().is_some_and(|tail| merge(tail, &update)))
+                && self
+                    .coalesce
+                    .is_some_and(|merge| queue.back_mut().is_some_and(|tail| merge(tail, &update)))
             {
                 return true;
             }
@@ -135,19 +161,30 @@ impl<T> LiveFeed<T> {
 
 fn merge_text(previous: &mut Arc<SessionEvent>, update: &SessionEvent) -> bool {
     let SessionEvent::ItemDelta {
-        turn_id, item_id, delta: ItemDelta::Text { delta },
-    } = update else {
+        turn_id,
+        item_id,
+        delta: ItemDelta::Text { delta },
+    } = update
+    else {
         return false;
     };
     let SessionEvent::ItemDelta {
-        turn_id: previous_turn, item_id: previous_item, delta: ItemDelta::Text { delta: text },
-    } = previous.as_ref() else {
+        turn_id: previous_turn,
+        item_id: previous_item,
+        delta: ItemDelta::Text { delta: text },
+    } = previous.as_ref()
+    else {
         return false;
     };
-    if previous_turn != turn_id || previous_item != item_id || text.len() + delta.len() > 16 * 1024 {
+    if previous_turn != turn_id || previous_item != item_id || text.len() + delta.len() > 16 * 1024
+    {
         return false;
     }
-    if let SessionEvent::ItemDelta { delta: ItemDelta::Text { delta: text }, .. } = Arc::make_mut(previous) {
+    if let SessionEvent::ItemDelta {
+        delta: ItemDelta::Text { delta: text },
+        ..
+    } = Arc::make_mut(previous)
+    {
         text.push_str(delta);
         return true;
     }
@@ -158,9 +195,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let body = stream.read_body(8192).await?;
     let open: LiveOpen = match serde_json::from_slice(&body) {
         Ok(open) => open,
-        Err(_) => {
-            return send_error(stream, 400, ErrorCode::BadRequest, "invalid live scope").await
-        }
+        Err(_) => return send_error(stream, ErrorCode::BadRequest, "invalid live scope").await,
     };
     let (base, mut receiver) = match services.state.sessions.open_live(&open.session_id).await {
         Ok(events) => events,
@@ -168,24 +203,13 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             return send_protocol_error(stream, crate::router::protocol_failure(error)).await
         }
     };
-    let allowed =
-        || services.admission_valid() && services.principal().permits_stream(StreamMethod::Live);
+    let allowed = || services.stream_admitted(StreamMethod::Live);
     if !allowed() {
-        return send_error(
-            stream,
-            403,
-            ErrorCode::Forbidden,
-            "live authorization revoked",
-        )
-        .await;
+        return send_error(stream, ErrorCode::Forbidden, "live authorization revoked").await;
     }
 
     stream
-        .respond_data(
-            200,
-            json!({"codec": "json-u32be", "baseRevision": base, "sessionId": open.session_id}),
-            None,
-        )
+        .respond_messages(json!({"baseRevision": base, "sessionId": open.session_id}))
         .await?;
     while let Some(update) = receiver.recv().await {
         if !allowed() {
@@ -196,7 +220,6 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     }
     stream.finish().await
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -209,7 +232,9 @@ mod tests {
         let (_, mut current) = feed.subscribe();
         assert_eq!(base, 0);
         for index in 1..=1025 {
-            let event = SessionEvent::TitleChanged { title: index.to_string() };
+            let event = SessionEvent::TitleChanged {
+                title: index.to_string(),
+            };
             assert!(feed.send(event.clone()).is_some());
             assert_eq!(*current.try_recv().unwrap(), event);
         }
@@ -221,13 +246,31 @@ mod tests {
 
     #[test]
     fn the_wire_carries_the_execution_model_at_start_without_a_metadata_event() {
-        let started = SessionEvent::TurnStarted { turn_id: "t1".into(), started_at_ms: 1 };
-        let delta = LiveDelta::from_event(started.clone(), Some(Some("executed".into()))).unwrap();
+        let started = SessionEvent::TurnStarted {
+            turn_id: "t1".into(),
+            started_at_ms: 1,
+        };
+        assert_eq!(
+            SessionPublication::for_event(&started),
+            Some(SessionPublication::Activity)
+        );
+        let delta = LiveDelta {
+            event: started.clone(),
+            turn_model_id: Some(Some("executed".into())),
+        };
         let record = serde_json::to_value(delta).unwrap();
         assert_eq!(record["type"], "turnStarted");
         assert_eq!(record["turnModelId"], "executed");
-        assert_eq!(serde_json::from_value::<SessionEvent>(record).unwrap(), started);
-        assert!(LiveDelta::from_event(SessionEvent::ModelChanged { model_id: "selected".into() }, None).is_none());
+        assert_eq!(
+            serde_json::from_value::<SessionEvent>(record).unwrap(),
+            started
+        );
+        assert_eq!(
+            SessionPublication::for_event(&SessionEvent::ModelChanged {
+                model_id: "selected".into()
+            }),
+            None
+        );
     }
 
     #[tokio::test]
@@ -246,14 +289,19 @@ mod tests {
                 })
                 .is_some());
         }
-        let barrier = SessionEvent::TurnCanceled { turn_id: "turn".into() };
+        let barrier = SessionEvent::TurnCanceled {
+            turn_id: "turn".into(),
+        };
         assert!(feed.send(barrier.clone()).is_some());
         feed.close();
         let mut actual = String::new();
         loop {
             let event = reader.recv().await.unwrap();
             match event.as_ref() {
-                SessionEvent::ItemDelta { delta: ItemDelta::Text { delta }, .. } => {
+                SessionEvent::ItemDelta {
+                    delta: ItemDelta::Text { delta },
+                    ..
+                } => {
                     assert!(delta.len() <= 16 * 1024);
                     actual.push_str(delta);
                 }

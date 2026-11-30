@@ -3,7 +3,7 @@ import { useCallback, useMemo } from "react";
 import type { MarkdownArtifactProps } from "./Markdown";
 import { inlineImagesFromTrunks } from "./roundGallery";
 import { loadSessionImage } from "./imagePreviewRequests";
-import { useHistoryObjects, useSessions, useWorkbench, useWorkspaces } from "./store";
+import { useHistoryObjects, useSessionSummary, useWorkbench, useWorkspaces } from "./store";
 
 /** Stable empty snapshot so zustand selectors do not infinite-loop on miss. */
 const NO_FOLDERS: MarkdownArtifactProps["folders"] = [];
@@ -13,7 +13,7 @@ export function useSessionArtifact(): MarkdownArtifactProps | null {
   const client = useWorkbench((state) => state.client);
   const deviceHandle = client?.identity?.machineId ?? null;
   const sessionId = useWorkbench(state => state.activeSessionId);
-  const session = useSessions().find(session => session.id === sessionId);
+  const session = useSessionSummary(sessionId);
   const cwd = session?.cwd;
   const machineFiles = !!client?.identity?.features?.includes("asset.preview.machine-file.v1");
   const workspace = useWorkbench(state => state.activeWorkspaceId ?? state.draft?.workspaceId);
@@ -21,7 +21,7 @@ export function useSessionArtifact(): MarkdownArtifactProps | null {
   const folders = useWorkspaces().find((entry) => entry.id === workspaceHandle)?.folders ?? NO_FOLDERS;
   const roundTrunks = useHistoryObjects(objects => objects.trunks);
   const inlineImages = useMemo(
-    () => inlineImagesFromTrunks(Object.values(roundTrunks)),
+    () => inlineImagesFromTrunks(roundTrunks),
     [roundTrunks],
   );
 

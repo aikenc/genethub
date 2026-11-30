@@ -146,7 +146,7 @@ pub struct SpeechRuntimeConfig {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProviderConfig {
     pub api_key: Option<String>,
@@ -305,16 +305,25 @@ impl Config {
         &mut self,
         path: &Path,
         next: Self,
-        source: &crate::dataplane::sync::Projection,
+        sources: &[&crate::dataplane::sync::Projection],
+        workspace: Option<(&Path, &str, &str)>,
         after: impl FnOnce(),
     ) -> Result<()> {
-        source.commit_confirmed(|| next.save(path).map(|()| next), |saved| {
-            *self = saved;
-            after();
-        })
+        crate::dataplane::sync::Projection::commit_confirmed_many(
+            sources,
+            || {
+                next.persist(path, workspace)?;
+                Ok(next)
+            },
+            |saved| {
+                *self = saved;
+                after();
+            },
+        )
     }
 
     pub fn load(path: &Path) -> Result<Self> {
+        recover_workspace_bundle(path)?;
         match fs::read_to_string(path) {
             Ok(raw) => {
                 let mut value: serde_json::Value = serde_json::from_str(&raw)
@@ -385,9 +394,25 @@ impl Config {
             .find(|receipt| receipt.id == action_id && receipt.workspace.id == workspace_id)
     }
 
+    fn persist(&self, path: &Path, workspace: Option<(&Path, &str, &str)>) -> Result<()> {
+        recover_workspace_bundle(path)?;
+        let saved = serde_json::to_vec_pretty(self)?;
+        if let Some((workspace_path, expected_workspace, next_workspace)) = workspace {
+            WorkspaceBundle {
+                workspace_path: workspace_path.to_path_buf(),
+                expected_workspace: expected_workspace.to_owned(),
+                next_workspace: next_workspace.to_owned(),
+                expected_config: read_optional(path)?,
+                next_config: saved,
+            }
+            .commit(path)
+        } else {
+            save_private_confirmed(path, &saved)
+        }
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
-        let body = serde_json::to_string_pretty(self)?;
-        save_private(path, body.as_bytes())
+        self.persist(path, None)
     }
 
     /// Reads the exclusive-role registrations an older build wrote and states
@@ -489,8 +514,7 @@ impl Config {
             changed = true;
         }
         if changed {
-            next.save(path)?;
-            *self = next;
+            self.commit(path, next, &[], None, || {})?;
         }
         Ok(())
     }
@@ -527,7 +551,10 @@ impl Config {
             workspace.is_git_repo = is_git_repo;
         }
         // Preserve both catalogue transitions when they occur on the same start.
-        Ok((repaired_folders, u64::from(repaired_ids) + u64::from(changed_facts)))
+        Ok((
+            repaired_folders,
+            u64::from(repaired_ids) + u64::from(changed_facts),
+        ))
     }
 
     /// A physical directory has one durable locator, independent of its projects.
@@ -672,7 +699,7 @@ impl MachineState {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        save_private(path, serde_json::to_string_pretty(self)?.as_bytes())
+        save_private_confirmed(path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Short, readable form of the machine identity for out-of-band comparison
@@ -694,16 +721,193 @@ pub fn save_private(path: &Path, body: &[u8]) -> Result<()> {
     if take_injected_save_failure(path) {
         anyhow::bail!("injected private-save failure for {}", path.display());
     }
-    replace_file(path, body, None)
+    replace_file(path, None, |file| file.write_all(body))
+}
+
+/// Stream a private payload through the same temporary-file replacement.
+pub(crate) fn copy_private(path: &Path, source: &mut impl std::io::Read) -> Result<()> {
+    replace_file(path, None, |file| std::io::copy(source, file).map(drop))
+}
+
+/// Confirm a private replacement after an ambiguous filesystem error so callers
+/// publish state only when the complete intended bytes are durable.
+pub(crate) fn save_private_confirmed(path: &Path, body: &[u8]) -> Result<()> {
+    crate::dataplane::sync::Projection::confirm_write(
+        || save_private(path, body),
+        |write_error| {
+            confirm_private_save(path, body)
+                .map(|confirmed| confirmed.then_some(()))
+                .with_context(|| {
+                    format!(
+                        "confirming {} after commit error: {write_error:#}",
+                        path.display()
+                    )
+                })
+        },
+    )
 }
 
 /// Replace a workspace definition while preserving its existing permissions
 /// and rejecting intervening edits.
 pub(crate) fn replace_workspace_file(path: &Path, expected: &str, body: &str) -> Result<()> {
-    replace_file(path, body.as_bytes(), Some(expected))
+    replace_file(path, Some(expected), |file| file.write_all(body.as_bytes()))
 }
 
-fn replace_file(path: &Path, body: &[u8], expected: Option<&str>) -> Result<()> {
+#[derive(Serialize, Deserialize)]
+struct WorkspaceBundle {
+    workspace_path: PathBuf,
+    expected_workspace: String,
+    next_workspace: String,
+    expected_config: Option<Vec<u8>>,
+    next_config: Vec<u8>,
+}
+
+impl WorkspaceBundle {
+    fn commit(&self, config_path: &Path) -> Result<()> {
+        let journal = workspace_bundle_journal(config_path);
+        save_private_confirmed(&journal, &serde_json::to_vec(self)?)?;
+        crate::dataplane::sync::Projection::confirm_write(
+            || apply_workspace_bundle(config_path, self),
+            |error| {
+                self.confirm_or_rollback(config_path).with_context(|| {
+                    format!("workspace transaction failed ({error:#}); recovery record retained")
+                })
+            },
+        )
+    }
+
+    fn confirm_or_rollback(&self, path: &Path) -> Result<Option<()>> {
+        let config = read_optional(path)?;
+        let workspace = fs::read_to_string(&self.workspace_path);
+        let advanced = workspace
+            .as_ref()
+            .is_ok_and(|text| *text == self.next_workspace);
+        if advanced && config.as_ref() == Some(&self.next_config) {
+            sync_parent(&self.workspace_path)?;
+            sync_parent(path)?;
+            return Ok(Some(()));
+        }
+        anyhow::ensure!(
+            config == self.expected_config,
+            "config already advanced; refusing workspace rollback"
+        );
+        workspace?;
+        if advanced {
+            replace_workspace_file(
+                &self.workspace_path,
+                &self.next_workspace,
+                &self.expected_workspace,
+            )?;
+        }
+        remove_workspace_bundle_journal(path).map(|()| None)
+    }
+}
+
+fn workspace_bundle_journal(config_path: &Path) -> PathBuf {
+    config_path.with_extension("workspace-transaction")
+}
+
+pub(crate) fn ignore_not_found<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    ignore_not_found(fs::read(path)).with_context(|| format!("reading {}", path.display()))
+}
+
+pub(crate) fn read_optional_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    read_optional(path)?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+        })
+        .transpose()
+}
+
+fn apply_workspace_bundle(config_path: &Path, record: &WorkspaceBundle) -> Result<()> {
+    match fs::read_to_string(&record.workspace_path)
+        .with_context(|| format!("reading {}", record.workspace_path.display()))?
+        .as_str()
+    {
+        current if current == record.next_workspace => sync_parent(&record.workspace_path)?,
+        current if current == record.expected_workspace => replace_workspace_file(
+            &record.workspace_path,
+            &record.expected_workspace,
+            &record.next_workspace,
+        )?,
+        _ => anyhow::bail!(
+            "workspace file changed during recoverable registration commit; reopen and retry"
+        ),
+    }
+
+    match read_optional(config_path)? {
+        Some(current) if current == record.next_config => {}
+        current if current == record.expected_config => {
+            save_private_confirmed(config_path, &record.next_config)?;
+        }
+        _ => anyhow::bail!("config changed during recoverable workspace registration commit"),
+    }
+    remove_workspace_bundle_journal(config_path)
+}
+
+fn recover_workspace_bundle(config_path: &Path) -> Result<()> {
+    let Some(record) = read_optional_json(&workspace_bundle_journal(config_path))? else {
+        return Ok(());
+    };
+    apply_workspace_bundle(config_path, &record)
+}
+
+fn remove_workspace_bundle_journal(config_path: &Path) -> Result<()> {
+    remove_file_confirmed(&workspace_bundle_journal(config_path))
+}
+
+/// Confirm absence before publishing a change that removes a durable fact.
+pub(crate) fn remove_file_confirmed(path: &Path) -> Result<()> {
+    crate::dataplane::sync::Projection::confirm_write(
+        || {
+            #[cfg(test)]
+            tests::file_replace_test_hooks::fail_at(
+                path,
+                tests::file_replace_test_hooks::Step::BeforeReplace,
+            )?;
+            ignore_not_found(fs::remove_file(path))?;
+            #[cfg(test)]
+            tests::file_replace_test_hooks::fail_at(
+                path,
+                tests::file_replace_test_hooks::Step::Replaced,
+            )?;
+            sync_parent(path)?;
+            Ok(())
+        },
+        |_| {
+            if ignore_not_found(fs::symlink_metadata(path))?.is_some() {
+                return Ok(None);
+            }
+            sync_parent(path)?;
+            Ok(Some(()))
+        },
+    )
+    .with_context(|| format!("removing {}", path.display()))
+}
+
+/// Some hosts cannot open directories as files. Report a failed flush
+/// when a directory handle is available.
+pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
+    fs::File::open(path).map_or(Ok(()), |directory| directory.sync_all())
+}
+
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
+    path.parent().map_or(Ok(()), sync_directory)
+}
+
+fn replace_file(
+    path: &Path,
+    expected: Option<&str>,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     let private = expected.is_none();
     let parent = match path.parent() {
         Some(parent) => parent,
@@ -712,7 +916,9 @@ fn replace_file(path: &Path, body: &[u8], expected: Option<&str>) -> Result<()> 
     };
     let name = if private {
         ensure_real_directory(parent)?;
-        path.file_name().and_then(|name| name.to_str()).unwrap_or("private")
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("private")
     } else {
         "genehub-workspace"
     };
@@ -730,15 +936,39 @@ fn replace_file(path: &Path, body: &[u8], expected: Option<&str>) -> Result<()> 
     }
     let mut file = options.open(&tmp)?;
     let mut cleanup = ReplacementTemp(Some(&tmp));
+    #[cfg(test)]
+    crate::file_replace_fault_point!(
+        path,
+        tests::file_replace_test_hooks::Step::TempCreated,
+        private
+    );
     if private {
         restrict_to_owner(&tmp)?;
+        #[cfg(test)]
+        crate::file_replace_fault_point!(
+            path,
+            tests::file_replace_test_hooks::Step::PermissionsSet,
+            private
+        );
     }
-    file.write_all(body)?;
+    write(&mut file)?;
+    #[cfg(test)]
+    crate::file_replace_fault_point!(
+        path,
+        tests::file_replace_test_hooks::Step::BodyWritten,
+        private
+    );
     #[cfg(not(target_family = "wasm"))]
     if let Some(permissions) = permissions {
         file.set_permissions(permissions)?;
     }
     file.sync_all()?;
+    #[cfg(test)]
+    crate::file_replace_fault_point!(
+        path,
+        tests::file_replace_test_hooks::Step::FileSynced,
+        private
+    );
     drop(file);
     if let Some(expected) = expected {
         anyhow::ensure!(
@@ -746,23 +976,56 @@ fn replace_file(path: &Path, body: &[u8], expected: Option<&str>) -> Result<()> 
             "workspace file changed; reopen and retry"
         );
     }
+    #[cfg(test)]
+    crate::file_replace_fault_point!(
+        path,
+        tests::file_replace_test_hooks::Step::BeforeReplace,
+        private
+    );
     replace_private(&tmp, path)?;
     cleanup.0 = None;
     if private {
-        let metadata = sensitive_metadata(path)
-            .with_context(|| format!("inspecting published private file {}", path.display()))?;
-        reject_link_or_reparse(path, &metadata)?;
-        anyhow::ensure!(
-            metadata.is_file(),
-            "published private path is not a file: {}",
-            path.display()
-        );
+        validate_published_private_file(path)?;
         // Windows replacement can retain the destination ACL.
         restrict_to_owner(path)?;
     }
-    if let Ok(directory) = fs::File::open(parent) {
-        let _ = directory.sync_all();
+    #[cfg(test)]
+    crate::file_replace_fault_point!(
+        path,
+        tests::file_replace_test_hooks::Step::Replaced,
+        private
+    );
+    sync_directory(parent)?;
+    #[cfg(test)]
+    crate::file_replace_fault_point!(
+        path,
+        tests::file_replace_test_hooks::Step::DirectorySynced,
+        private
+    );
+    Ok(())
+}
+
+/// Confirms a private replacement after a caller observed an error. Callers
+/// publish only if the atomically replaced file contains the complete intended
+/// value and still satisfies the private-file checks.
+fn confirm_private_save(path: &Path, expected: &[u8]) -> Result<bool> {
+    if read_optional(path)?.as_deref() != Some(expected) {
+        return Ok(false);
     }
+    validate_published_private_file(path)?;
+    sync_parent(path)?;
+    Ok(true)
+}
+
+fn validate_published_private_file(path: &Path) -> Result<()> {
+    let metadata = sensitive_metadata(path)
+        .with_context(|| format!("inspecting published private file {}", path.display()))?;
+    reject_link_or_reparse(path, &metadata)?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "published private path is not a file: {}",
+        path.display()
+    );
     Ok(())
 }
 
@@ -770,7 +1033,6 @@ fn replace_file(path: &Path, body: &[u8], expected: Option<&str>) -> Result<()> 
 static PRIVATE_SAVE_FAILURES: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<PathBuf>>,
 > = std::sync::OnceLock::new();
-
 #[cfg(test)]
 pub(crate) fn fail_next_private_save(path: &Path) {
     use std::collections::HashSet;
@@ -821,8 +1083,97 @@ fn simple_digest(input: &[u8]) -> [u8; 16] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) mod file_replace_test_hooks {
+        use super::super::Path;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        pub(crate) enum Step {
+            TempCreated,
+            PermissionsSet,
+            BodyWritten,
+            FileSynced,
+            BeforeReplace,
+            Replaced,
+            DirectorySynced,
+        }
+
+        static STEP_FAILURES: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<std::path::PathBuf, Step>>,
+        > = std::sync::OnceLock::new();
+        static STEP_PAUSES: std::sync::OnceLock<
+            std::sync::Mutex<
+                HashMap<
+                    std::path::PathBuf,
+                    (
+                        Step,
+                        std::sync::Arc<std::sync::Barrier>,
+                        std::sync::Arc<std::sync::Barrier>,
+                    ),
+                >,
+            >,
+        > = std::sync::OnceLock::new();
+
+        pub(crate) fn fail_next_file_replace_at(path: &Path, step: Step) {
+            STEP_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf(), step);
+        }
+
+        pub(crate) fn pause_next_file_replace_at(
+            path: &Path,
+            step: Step,
+            reached: std::sync::Arc<std::sync::Barrier>,
+            proceed: std::sync::Arc<std::sync::Barrier>,
+        ) {
+            STEP_PAUSES
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap()
+                .insert(path.to_path_buf(), (step, reached, proceed));
+        }
+
+        pub(crate) fn fail_at(path: &Path, step: Step) -> anyhow::Result<()> {
+            let pause = STEP_PAUSES
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap()
+                .get(path)
+                .filter(|(at, _, _)| *at == step)
+                .cloned();
+            if let Some((_, reached, proceed)) = pause {
+                STEP_PAUSES.get().unwrap().lock().unwrap().remove(path);
+                reached.wait();
+                proceed.wait();
+            }
+            let mut failures = STEP_FAILURES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap();
+            if failures.get(path) == Some(&step) {
+                failures.remove(path);
+                anyhow::bail!(
+                    "injected private-save failure at {step:?} for {}",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+    }
+
+    #[macro_export]
+    macro_rules! file_replace_fault_point {
+        ($path:expr, $step:expr, $private:expr) => {
+            let _ = $private;
+            $crate::config::tests::file_replace_test_hooks::fail_at($path, $step)?;
+        };
+    }
 
     #[test]
     fn a_missing_config_reads_as_defaults_rather_than_failing() {
@@ -994,13 +1345,89 @@ mod tests {
     }
 
     #[test]
+    fn config_load_finishes_a_workspace_bundle_interrupted_after_file_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let workspace_path = dir.path().join("project.code-workspace");
+        let before_workspace = r#"{ "folders": [{ "path": "primary" }] }"#;
+        let next_workspace = r#"{ "folders": [{ "path": "primary" }, { "path": "extra" }] }"#;
+        let before = Config {
+            port: 1234,
+            ..Default::default()
+        };
+        before.save(&config_path).unwrap();
+        std::fs::write(&workspace_path, before_workspace).unwrap();
+        let next = Config {
+            port: 2345,
+            ..before.clone()
+        };
+        let record = WorkspaceBundle {
+            workspace_path: workspace_path.clone(),
+            expected_workspace: before_workspace.into(),
+            next_workspace: next_workspace.into(),
+            expected_config: Some(std::fs::read(&config_path).unwrap()),
+            next_config: serde_json::to_vec_pretty(&next).unwrap(),
+        };
+
+        let journal = workspace_bundle_journal(&config_path);
+        save_private(&journal, &serde_json::to_vec(&record).unwrap()).unwrap();
+        replace_workspace_file(&workspace_path, before_workspace, next_workspace).unwrap();
+        // Simulate process loss: Config::load is the first recovery owner on restart.
+        let loaded = Config::load(&config_path).unwrap();
+
+        assert_eq!(loaded.port, 2345);
+        assert_eq!(
+            std::fs::read_to_string(&workspace_path).unwrap(),
+            next_workspace
+        );
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn config_commit_confirms_a_replacement_that_reported_an_error_after_replace() {
+        use file_replace_test_hooks::Step;
+
+        for step in [Step::BeforeReplace, Step::Replaced, Step::DirectorySynced] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            let mut current = Config {
+                port: 41_111,
+                ..Config::default()
+            };
+            current.save(&path).unwrap();
+            let mut next = current.clone();
+            next.port = 42_222;
+
+            file_replace_test_hooks::fail_next_file_replace_at(&path, step);
+            let settings = crate::dataplane::sync::Projection::default();
+            let agents = crate::dataplane::sync::Projection::default();
+            let mut published = false;
+            let result = current.commit(&path, next, &[&settings, &agents], None, || {
+                published = true
+            });
+            let confirmed = step != Step::BeforeReplace;
+            let port = if confirmed { 42_222 } else { 41_111 };
+            assert_eq!(result.is_ok(), confirmed, "{step:?}");
+            assert_eq!(Config::load(&path).unwrap().port, port, "{step:?}");
+            assert_eq!(current.port, port, "{step:?}");
+            assert_eq!(published, confirmed, "{step:?}");
+            assert_eq!(settings.revision(), u64::from(confirmed), "{step:?}");
+            assert_eq!(agents.revision(), u64::from(confirmed), "{step:?}");
+        }
+    }
+
+    #[test]
     fn legacy_speech_consent_never_grants_project_access() {
         let config: SpeechConfig = serde_json::from_value(serde_json::json!({
             "collectCorrections": true
-        })).unwrap();
+        }))
+        .unwrap();
         let observed = crate::speech::settings(&config);
         assert!(observed.correction_workspaces.is_empty());
-        assert!(!serde_json::to_value(observed).unwrap().as_object().unwrap()
+        assert!(!serde_json::to_value(observed)
+            .unwrap()
+            .as_object()
+            .unwrap()
             .contains_key("collectCorrections"));
     }
 
@@ -1185,6 +1612,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workspace_bundle_faults_leave_one_complete_config_and_definition_pair() {
+        use file_replace_test_hooks::Step;
+
+        let steps = [
+            Step::TempCreated,
+            Step::PermissionsSet,
+            Step::BodyWritten,
+            Step::FileSynced,
+            Step::BeforeReplace,
+            Step::Replaced,
+            Step::DirectorySynced,
+        ];
+        for target in ["journal", "workspace", "config"] {
+            for step in steps {
+                if target == "workspace" && step == Step::PermissionsSet {
+                    continue;
+                }
+
+                let dir = tempfile::tempdir().unwrap();
+                let config_path = dir.path().join("config.json");
+                let workspace_path = dir.path().join("project.code-workspace");
+                let journal = workspace_bundle_journal(&config_path);
+                let old_workspace = r#"{"folders":[{"path":"old"}]}"#;
+                let next_workspace = r#"{"folders":[{"path":"old"},{"path":"new"}]}"#;
+                fs::write(&workspace_path, old_workspace).unwrap();
+
+                let mut current = Config {
+                    port: 41_111,
+                    ..Config::default()
+                };
+                current.save(&config_path).unwrap();
+                let old_config = current.clone();
+                let mut next = old_config.clone();
+                next.port = 42_222;
+
+                let failure_path = match target {
+                    "journal" => journal.as_path(),
+                    "workspace" => workspace_path.as_path(),
+                    "config" => config_path.as_path(),
+                    _ => unreachable!(),
+                };
+                file_replace_test_hooks::fail_next_file_replace_at(failure_path, step);
+
+                let source = crate::dataplane::sync::Projection::default();
+                let result = current.commit(
+                    &config_path,
+                    next,
+                    &[&source],
+                    Some((&workspace_path, old_workspace, next_workspace)),
+                    || {},
+                );
+                let expected_new =
+                    target != "workspace" && matches!(step, Step::Replaced | Step::DirectorySynced);
+                assert_eq!(result.is_ok(), expected_new, "{target} at {step:?}");
+
+                let saved = Config::load(&config_path).unwrap();
+                let expected_workspace = if expected_new {
+                    next_workspace
+                } else {
+                    old_workspace
+                };
+                let expected_port = if expected_new { 42_222 } else { 41_111 };
+                assert_eq!(
+                    fs::read_to_string(&workspace_path).unwrap(),
+                    expected_workspace,
+                    "workspace definition diverged at {target} {step:?}"
+                );
+                assert_eq!(
+                    saved.port, expected_port,
+                    "config diverged at {target} {step:?}"
+                );
+                assert_eq!(
+                    current.port, expected_port,
+                    "in-memory config diverged at {target} {step:?}"
+                );
+                assert!(!journal.exists(), "journal retained at {target} {step:?}");
+                assert_eq!(
+                    source.revision(),
+                    u64::from(expected_new),
+                    "projection published the wrong bundle state at {target} {step:?}"
+                );
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn planted_sensitive_symlinks_never_touch_their_external_targets() {
@@ -1307,14 +1820,14 @@ mod tests {
         assert!(generation.starts_with("wcg_"));
 
         let mut restarted = Config::load(&path).unwrap();
-        restarted
-            .prepare_workspaces(&path)
-            .unwrap();
+        restarted.prepare_workspaces(&path).unwrap();
         assert_eq!(restarted.workspace_catalog_generation, generation);
     }
 
     #[test]
     fn a_failed_startup_workspace_commit_keeps_the_old_config() {
+        use file_replace_test_hooks::{fail_next_file_replace_at, Step};
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let raw = br#"{"port":1234,"workspaces":[{"id":"w1","name":"project","root":"/project","removed":false,"isGitRepo":false}]}"#;
@@ -1326,10 +1839,17 @@ mod tests {
         assert!(config.workspace_catalog_generation.is_empty());
         assert!(config.workspaces[0].folders.is_empty());
 
+        fail_next_file_replace_at(&path, Step::Replaced);
         config.prepare_workspaces(&path).unwrap();
         let saved = Config::load(&path).unwrap();
-        assert_eq!(saved.workspace_catalog_generation, config.workspace_catalog_generation);
-        assert_eq!(saved.workspaces[0].folders[0].root_handle, saved.workspace_roots[0].handle);
+        assert_eq!(
+            saved.workspace_catalog_generation,
+            config.workspace_catalog_generation
+        );
+        assert_eq!(
+            saved.workspaces[0].folders[0].root_handle,
+            saved.workspace_roots[0].handle
+        );
     }
 
     #[test]

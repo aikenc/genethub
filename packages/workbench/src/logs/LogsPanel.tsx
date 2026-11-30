@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { useWorkbench } from "../session/store";
+import { useLogTail, useWorkbench } from "../session/store";
 
 /**
  * What the machine has been saying.
@@ -16,12 +16,12 @@ import { useWorkbench } from "../session/store";
 export function LogsPanel({ onOpenDirectory }: { onOpenDirectory?: () => void }) {
   const [copyError, setCopyError] = useState("");
   const entries = useWorkbench(state => state.interfaceLogs);
-  const log = useWorkbench((state) => state.log);
   const loadLog = useWorkbench((state) => state.loadLog);
   const client = useWorkbench((state) => state.client);
+  const log = useLogTail(client);
 
   useEffect(() => {
-    if (client && !log) void loadLog();
+    if (client && client.connectionState !== "closed" && !log) void loadLog();
   }, [client, log, loadLog]);
 
   return (

@@ -56,76 +56,75 @@ struct CompletedReceipt {
 }
 
 impl Store {
-    fn artifact_storage(&self, workspace_id: &str, session_id: &str) -> Result<ArtifactStorage> {
+    pub(super) fn artifact_storage(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<ArtifactStorage> {
         let root = self
             .session_dir(workspace_id, session_id)?
             .join("artifacts");
         self.prepare_write(workspace_id, session_id, &root)?;
-        Ok(ArtifactStorage {
+        Ok(ArtifactStorage::new(
             root,
-            workspace_prefix: format!(".genethub/sessions/{session_id}/artifacts"),
-            owner_kind: "session",
-        })
-    }
-    pub fn begin_artifact(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        files: Vec<SessionArtifactFile>,
-        metadata: Value,
-    ) -> Result<SessionArtifactUpload> {
-        self.artifact_storage(workspace_id, session_id)?
-            .begin_artifact(session_id, files, metadata)
-    }
-    pub fn write_artifact_chunk(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        upload_id: &str,
-        file_index: u32,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<()> {
-        self.artifact_storage(workspace_id, session_id)?
-            .write_artifact_chunk(session_id, upload_id, file_index, offset, data)
-    }
-    pub fn finish_artifact(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        upload_id: &str,
-    ) -> Result<SessionArtifactBundle> {
-        self.artifact_storage(workspace_id, session_id)?
-            .finish_artifact(session_id, upload_id)
-    }
-    pub fn abort_artifact(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        upload_id: &str,
-    ) -> Result<()> {
-        self.artifact_storage(workspace_id, session_id)?
-            .abort_artifact(session_id, upload_id)
+            format!(".genethub/sessions/{session_id}/artifacts"),
+            "session",
+            session_id,
+        ))
     }
 }
+
 pub(crate) struct ArtifactStorage {
-    pub root: PathBuf,
-    pub workspace_prefix: String,
-    pub owner_kind: &'static str,
+    root: PathBuf,
+    workspace_prefix: String,
+    owner_kind: &'static str,
+    owner_id: String,
+}
+
+enum OpenUpload {
+    Staged(PathBuf, UploadState),
+    Confirmed(SessionArtifactBundle),
 }
 
 impl ArtifactStorage {
+    pub(crate) fn new(
+        root: PathBuf,
+        workspace_prefix: String,
+        owner_kind: &'static str,
+        owner_id: &str,
+    ) -> Self {
+        Self {
+            root,
+            workspace_prefix,
+            owner_kind,
+            owner_id: owner_id.to_owned(),
+        }
+    }
+
+    fn open_upload(&self, id: &str) -> Result<(std::sync::MutexGuard<'static, ()>, OpenUpload)> {
+        let guard = artifact_guard()?;
+        let root = &self.root;
+        validate_upload_id(id)?;
+        require_real_directory(root)?;
+        if let Some(bundle) = load_receipt(root, &self.owner_id, id, &self.workspace_prefix)? {
+            return Ok((guard, OpenUpload::Confirmed(bundle)));
+        }
+        let stage = root.join(stage_name(id));
+        require_real_directory(&stage).with_context(|| format!("no such artifact upload: {id}"))?;
+        let state = read_upload_state(&stage, &self.owner_id, id)?;
+        Ok((guard, OpenUpload::Staged(stage, state)))
+    }
+
     pub fn begin_artifact(
         &self,
-        session_id: &str,
         files: Vec<SessionArtifactFile>,
         metadata: Value,
     ) -> Result<SessionArtifactUpload> {
         let _guard = artifact_guard()?;
         validate_declaration(&files, &metadata)?;
-        let root = self.root.clone();
-        crate::config::ensure_real_directory(&root)?;
-        reap_stale_uploads(&root);
+        let root = &self.root;
+        crate::config::ensure_real_directory(root)?;
+        reap_stale_uploads(root);
 
         let (upload_id, bundle_name, stage) = (0..16)
             .find_map(|_| {
@@ -146,7 +145,7 @@ impl ArtifactStorage {
         crate::config::restrict_dir_to_owner(&parts)?;
         let state = UploadState {
             upload_id: upload_id.clone(),
-            session_id: session_id.to_string(),
+            session_id: self.owner_id.clone(),
             bundle_name: bundle_name.clone(),
             created_at_ms: now_ms(),
             files,
@@ -167,18 +166,14 @@ impl ArtifactStorage {
 
     pub fn write_artifact_chunk(
         &self,
-        session_id: &str,
         upload_id: &str,
         file_index: u32,
         offset: u64,
         data: &[u8],
     ) -> Result<()> {
-        let _guard = artifact_guard()?;
-        let root = self.root.clone();
-        if load_receipt(&root, session_id, upload_id, &self.workspace_prefix)?.is_some() {
+        let (_guard, OpenUpload::Staged(stage, state)) = self.open_upload(upload_id)? else {
             return Ok(());
-        }
-        let (stage, state) = load_upload(&root, session_id, upload_id)?;
+        };
         let spec = state
             .files
             .get(file_index as usize)
@@ -237,25 +232,24 @@ impl ArtifactStorage {
         )
     }
 
-    pub fn finish_artifact(
-        &self,
-        session_id: &str,
-        upload_id: &str,
-    ) -> Result<SessionArtifactBundle> {
-        let _guard = artifact_guard()?;
-        let root = self.root.clone();
-        if let Some(bundle) = load_receipt(&root, session_id, upload_id, &self.workspace_prefix)? {
-            return Ok(bundle);
-        }
-        let (stage, state) = load_upload(&root, session_id, upload_id)?;
+    pub fn finish_artifact(&self, upload_id: &str) -> Result<SessionArtifactBundle> {
+        let (_guard, upload) = self.open_upload(upload_id)?;
+        let (stage, state) = match upload {
+            OpenUpload::Staged(stage, state) => (stage, state),
+            OpenUpload::Confirmed(bundle) => return Ok(bundle),
+        };
+        let root = &self.root;
         let parts = stage.join("parts");
-        require_real_directory(&parts)?;
+        let has_parts = parts.try_exists()?;
+        if has_parts {
+            require_real_directory(&parts)?;
+        }
 
         let mut stored = Vec::with_capacity(state.files.len());
         for (index, spec) in state.files.iter().enumerate() {
             let part = part_path(&parts, index as u32);
             let destination = stage.join(&spec.name);
-            if spec.bytes == 0 && !part.exists() && !destination.exists() {
+            if has_parts && spec.bytes == 0 && !part.exists() && !destination.exists() {
                 let file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -275,12 +269,9 @@ impl ArtifactStorage {
                     spec.bytes
                 );
             }
-            let sha256 = hash_file(candidate)?;
             stored.push(SessionArtifactStoredFile {
-                name: spec.name.clone(),
-                mime: spec.mime.clone(),
-                bytes: spec.bytes,
-                sha256,
+                file: spec.clone(),
+                sha256: hash_file(candidate)?,
             });
         }
 
@@ -298,13 +289,15 @@ impl ArtifactStorage {
                 anyhow::bail!("artifact upload incomplete: {} is missing", spec.name);
             }
         }
-        fs::remove_dir(&parts).with_context(|| format!("removing {}", parts.display()))?;
+        if has_parts {
+            fs::remove_dir(&parts).with_context(|| format!("removing {}", parts.display()))?;
+        }
 
-        let total_bytes = stored.iter().map(|file| file.bytes).sum();
+        let total_bytes = stored.iter().map(|stored| stored.file.bytes).sum();
         let completed_at_ms = now_ms();
         let mut manifest = serde_json::json!({
             "schema": if self.owner_kind == "session" { "genehub.session-artifact.v1" } else { "genehub.preview-artifact.v1" },
-            "owner": { "kind": self.owner_kind, "id": session_id },
+            "owner": { "kind": self.owner_kind, "id": self.owner_id },
             "bundle": state.bundle_name,
             "createdAtMs": state.created_at_ms,
             "completedAtMs": completed_at_ms,
@@ -317,18 +310,13 @@ impl ArtifactStorage {
             "sessionId"
         } else {
             "feedbackId"
-        }] = serde_json::Value::String(session_id.into());
-        crate::config::save_private(
+        }] = serde_json::Value::String(self.owner_id.clone());
+        crate::config::save_private_confirmed(
             &stage.join("manifest.json"),
             &serde_json::to_vec_pretty(&manifest)?,
         )?;
 
         let published = root.join(&state.bundle_name);
-        if published.exists() {
-            anyhow::bail!("artifact upload conflict: bundle already exists");
-        }
-        fs::rename(&stage, &published)
-            .with_context(|| format!("publishing artifact bundle {}", published.display()))?;
         let bundle = SessionArtifactBundle {
             relative_path: relative_path(&state.bundle_name),
             workspace_path: format!("{}/{}", self.workspace_prefix, state.bundle_name),
@@ -342,33 +330,29 @@ impl ArtifactStorage {
         };
         let receipt = CompletedReceipt {
             upload_id: upload_id.to_string(),
-            session_id: session_id.to_string(),
+            session_id: self.owner_id.clone(),
             bundle: bundle.clone(),
         };
-        if let Err(error) = crate::config::save_private(
-            &receipt_path(&root, upload_id),
+        // Keep the exact receipt recoverable before the directory becomes visible.
+        crate::config::save_private_confirmed(
+            &preparation_path(root, upload_id),
             &serde_json::to_vec_pretty(&receipt)?,
-        ) {
-            tracing::warn!(%error, "could not persist artifact completion receipt");
+        )?;
+        if published.try_exists()? {
+            anyhow::bail!("artifact upload conflict: bundle already exists");
         }
-        if let Err(error) = fs::remove_file(published.join(UPLOAD_STATE)) {
-            tracing::warn!(%error, "published artifact retained its hidden upload state");
-        }
-        if let Ok(directory) = File::open(&root) {
-            let _ = directory.sync_all();
-        }
+        fs::rename(&stage, &published)
+            .with_context(|| format!("publishing artifact bundle {}", published.display()))?;
+        promote_receipt(root, upload_id, &published)?;
 
         Ok(bundle)
     }
 
-    pub fn abort_artifact(&self, session_id: &str, upload_id: &str) -> Result<()> {
-        let _guard = artifact_guard()?;
-        let root = self.root.clone();
-        if load_receipt(&root, session_id, upload_id, &self.workspace_prefix)?.is_some() {
+    pub fn abort_artifact(&self, upload_id: &str) -> Result<()> {
+        let (_guard, OpenUpload::Staged(stage, _)) = self.open_upload(upload_id)? else {
             return Ok(());
-        }
-        let (stage, _) = load_upload(&root, session_id, upload_id)?;
-        fs::remove_dir_all(&stage).with_context(|| format!("removing {}", stage.display()))
+        };
+        discard_upload(&self.root, upload_id, &stage)
     }
 }
 
@@ -434,13 +418,8 @@ fn artifact_guard() -> Result<std::sync::MutexGuard<'static, ()>> {
         .map_err(|_| anyhow!("session artifact storage lock is poisoned"))
 }
 
-fn load_upload(root: &Path, session_id: &str, upload_id: &str) -> Result<(PathBuf, UploadState)> {
-    validate_upload_id(upload_id)?;
-    require_real_directory(root)?;
-    let stage = root.join(stage_name(upload_id));
-    require_real_directory(&stage)
-        .with_context(|| format!("no such artifact upload: {upload_id}"))?;
-    let state_path = stage.join(UPLOAD_STATE);
+fn read_upload_state(dir: &Path, session_id: &str, upload_id: &str) -> Result<UploadState> {
+    let state_path = dir.join(UPLOAD_STATE);
     reject_non_file_if_present(&state_path)?;
     let raw =
         fs::read(&state_path).with_context(|| format!("no such artifact upload: {upload_id}"))?;
@@ -449,7 +428,7 @@ fn load_upload(root: &Path, session_id: &str, upload_id: &str) -> Result<(PathBu
     if state.upload_id != upload_id || state.session_id != session_id {
         anyhow::bail!("artifact upload does not belong to this session");
     }
-    Ok((stage, state))
+    Ok(state)
 }
 
 fn load_receipt(
@@ -458,17 +437,12 @@ fn load_receipt(
     upload_id: &str,
     workspace_prefix: &str,
 ) -> Result<Option<SessionArtifactBundle>> {
-    validate_upload_id(upload_id)?;
-    if !root.exists() {
-        return Ok(None);
-    }
-    require_real_directory(root)?;
-    let path = receipt_path(root, upload_id);
-    reject_non_file_if_present(&path)?;
-    let raw = match fs::read(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    let (raw, prepared) = match read_receipt_bytes(&receipt_path(root, upload_id))? {
+        Some(raw) => (raw, false),
+        None => match read_receipt_bytes(&preparation_path(root, upload_id))? {
+            Some(raw) => (raw, true),
+            None => return Ok(None),
+        },
     };
     let receipt: CompletedReceipt = serde_json::from_slice(&raw)
         .with_context(|| format!("invalid artifact completion receipt: {upload_id}"))?;
@@ -482,7 +456,70 @@ fn load_receipt(
     {
         anyhow::bail!("invalid artifact completion receipt: {upload_id}");
     }
+    if prepared {
+        if root.join(stage_name(upload_id)).try_exists()? {
+            return Ok(None);
+        }
+        let name = receipt
+            .bundle
+            .workspace_path
+            .strip_prefix(&prefix)
+            .unwrap_or_default();
+        validate_name(name)?;
+        anyhow::ensure!(
+            receipt.bundle.relative_path == relative_path(name),
+            "invalid artifact completion receipt: {upload_id}"
+        );
+        let published = root.join(name);
+        if !published.try_exists()? {
+            return Ok(None);
+        }
+        require_real_directory(&published)?;
+        let state = read_upload_state(&published, session_id, upload_id)?;
+        anyhow::ensure!(
+            state.bundle_name == name,
+            "invalid artifact completion receipt: {upload_id}"
+        );
+        promote_receipt(root, upload_id, &published)?;
+    }
     Ok(Some(receipt.bundle))
+}
+
+fn read_receipt_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    reject_non_file_if_present(path)?;
+    crate::config::read_optional(path)
+}
+
+fn promote_receipt(root: &Path, upload_id: &str, published: &Path) -> Result<()> {
+    #[cfg(test)]
+    crate::file_replace_fault_point!(
+        published,
+        crate::config::tests::file_replace_test_hooks::Step::Replaced,
+        true
+    );
+    // Both finish and recovery confirm the published directory while the
+    // prepared receipt is still durable. Keep recovery state until the
+    // receipt's final name is confirmed as well.
+    crate::config::sync_directory(root)?;
+    if let Err(error) = fs::rename(
+        preparation_path(root, upload_id),
+        receipt_path(root, upload_id),
+    )
+    .and_then(|()| crate::config::sync_directory(root))
+    {
+        tracing::warn!(%error, "artifact completion receipt remains recoverable");
+        return Ok(());
+    }
+    if let Err(error) = fs::remove_file(published.join(UPLOAD_STATE)) {
+        tracing::warn!(%error, "published artifact retained its hidden upload state");
+    }
+    Ok(())
+}
+
+fn discard_upload(root: &Path, upload_id: &str, stage: &Path) -> Result<()> {
+    crate::config::remove_file_confirmed(&preparation_path(root, upload_id))
+        .context("removing artifact publication intent")?;
+    fs::remove_dir_all(stage).with_context(|| format!("removing {}", stage.display()))
 }
 
 fn validate_upload_id(upload_id: &str) -> Result<()> {
@@ -504,15 +541,15 @@ fn require_real_directory(path: &Path) -> Result<()> {
 }
 
 fn reject_non_file_if_present(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            crate::config::reject_link_or_reparse(path, &metadata)?;
-            if !metadata.is_file() {
-                anyhow::bail!("invalid session artifact file {}", path.display());
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    if let Some(metadata) = crate::config::ignore_not_found(fs::symlink_metadata(path))
+        .with_context(|| format!("reading {}", path.display()))?
+    {
+        crate::config::reject_link_or_reparse(path, &metadata)?;
+        anyhow::ensure!(
+            metadata.is_file(),
+            "invalid session artifact file {}",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -558,7 +595,7 @@ fn reap_stale_uploads(root: &Path) {
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > STALE_UPLOAD_AGE);
         if stale {
-            if let Err(error) = fs::remove_dir_all(&path) {
+            if let Err(error) = discard_upload(root, upload_id, &path) {
                 tracing::warn!(%error, upload = %upload_id, "could not reap stale artifact upload");
             }
         }
@@ -575,6 +612,10 @@ fn part_path(parts: &Path, file_index: u32) -> PathBuf {
 
 fn receipt_path(root: &Path, upload_id: &str) -> PathBuf {
     root.join(format!(".receipt-{upload_id}.json"))
+}
+
+fn preparation_path(root: &Path, upload_id: &str) -> PathBuf {
+    root.join(format!(".publish-{upload_id}.json"))
 }
 
 fn relative_path(bundle_name: &str) -> String {
@@ -597,9 +638,9 @@ mod tests {
     fn finalizes_a_hashed_bundle_inside_the_session() {
         let (temp, store) = fixture();
         let upload = store
+            .artifact_storage("w1", "s_demo")
+            .unwrap()
             .begin_artifact(
-                "w1",
-                "s_demo",
                 vec![
                     SessionArtifactFile {
                         name: "events.jsonl".into(),
@@ -616,30 +657,53 @@ mod tests {
             )
             .unwrap();
         store
-            .write_artifact_chunk(
-                "w1",
-                "s_demo",
-                &upload.upload_id,
-                0,
-                0,
-                b"hello",
-            )
+            .artifact_storage("w1", "s_demo")
+            .unwrap()
+            .write_artifact_chunk(&upload.upload_id, 0, 0, b"hello")
             .unwrap();
         // Lost acknowledgements are safe to retry.
         store
-            .write_artifact_chunk(
-                "w1",
-                "s_demo",
-                &upload.upload_id,
-                0,
-                0,
-                b"hello",
-            )
+            .artifact_storage("w1", "s_demo")
+            .unwrap()
+            .write_artifact_chunk(&upload.upload_id, 0, 0, b"hello")
             .unwrap();
+        let root = store.session_dir("w1", "s_demo").unwrap().join("artifacts");
+        let storage = store.artifact_storage("w1", "s_demo").unwrap();
+        let (stage, state) = {
+            let (_guard, OpenUpload::Staged(stage, state)) =
+                storage.open_upload(&upload.upload_id).unwrap()
+            else {
+                panic!("upload was confirmed before finishing");
+            };
+            (stage, state)
+        };
+        let prepared = preparation_path(&root, &upload.upload_id);
+        crate::config::fail_next_private_save(&prepared);
+        assert!(store
+            .artifact_storage("w1", "s_demo")
+            .unwrap()
+            .finish_artifact(&upload.upload_id)
+            .is_err());
+        assert!(stage.is_dir());
+        let published = root.join(&state.bundle_name);
+        assert!(!published.exists());
+        crate::config::tests::file_replace_test_hooks::fail_next_file_replace_at(
+            &published,
+            crate::config::tests::file_replace_test_hooks::Step::Replaced,
+        );
+        assert!(storage.finish_artifact(&upload.upload_id).is_err());
+        assert!(published.is_dir());
+        assert!(published.join(UPLOAD_STATE).is_file());
+        let pending: CompletedReceipt =
+            serde_json::from_slice(&fs::read(&prepared).unwrap()).unwrap();
+        assert!(!receipt_path(&root, &upload.upload_id).exists());
         let bundle = store
-            .finish_artifact("w1", "s_demo", &upload.upload_id)
+            .artifact_storage("w1", "s_demo")
+            .unwrap()
+            .finish_artifact(&upload.upload_id)
             .unwrap();
 
+        assert_eq!(bundle, pending.bundle);
         let name = bundle.relative_path.strip_prefix("artifacts/").unwrap();
         assert_eq!(name.len(), 18);
         assert_eq!(name.as_bytes()[6], b'-');
@@ -652,17 +716,50 @@ mod tests {
             serde_json::from_slice(&fs::read(path.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["schema"], "genehub.session-artifact.v1");
         assert_eq!(manifest["capture"]["source"], "preview");
-        assert_eq!(manifest["files"][0]["sha256"], bundle.files[0].sha256);
+        assert_eq!(
+            manifest["files"][0],
+            json!({
+                "name": "events.jsonl", "mime": "application/x-ndjson", "bytes": 5,
+                "sha256": bundle.files[0].sha256,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<SessionArtifactStoredFile>(manifest["files"][0].clone())
+                .unwrap(),
+            bundle.files[0]
+        );
+        // Reconstruct both sides of the directory rename while the receipt
+        // is still prepared. Only the published directory backs a receipt.
+        let receipt = receipt_path(&root, &upload.upload_id);
+        fs::write(path.join(UPLOAD_STATE), serde_json::to_vec(&state).unwrap()).unwrap();
+        fs::rename(&receipt, &prepared).unwrap();
+        fs::rename(&path, &stage).unwrap();
+        assert!(matches!(
+            storage.open_upload(&upload.upload_id).unwrap().1,
+            OpenUpload::Staged(..)
+        ));
+        fs::rename(&stage, &path).unwrap();
+        drop(store);
+        let homes = super::super::store::WorkspaceHomes::default();
+        homes.attach("w1", temp.path());
+        let store = Store::new(homes);
         // Finish and a subsequent best-effort abort are idempotent after a
         // response is lost; neither can delete a published bundle.
         assert_eq!(
             store
-                .finish_artifact("w1", "s_demo", &upload.upload_id)
+                .artifact_storage("w1", "s_demo")
+                .unwrap()
+                .finish_artifact(&upload.upload_id)
                 .unwrap(),
             bundle
         );
+        assert!(receipt.is_file());
+        assert!(!prepared.exists());
+        assert!(!path.join(UPLOAD_STATE).exists());
         store
-            .abort_artifact("w1", "s_demo", &upload.upload_id)
+            .artifact_storage("w1", "s_demo")
+            .unwrap()
+            .abort_artifact(&upload.upload_id)
             .unwrap();
         assert!(path.exists());
     }
@@ -671,9 +768,9 @@ mod tests {
     fn rejects_paths_sizes_and_wrong_offsets() {
         let (_temp, store) = fixture();
         assert!(store
+            .artifact_storage("w1", "s_demo")
+            .unwrap()
             .begin_artifact(
-                "w1",
-                "s_demo",
                 vec![SessionArtifactFile {
                     name: "../escape".into(),
                     mime: "text/plain".into(),
@@ -683,9 +780,9 @@ mod tests {
             )
             .is_err());
         let upload = store
+            .artifact_storage("w1", "s_demo")
+            .unwrap()
             .begin_artifact(
-                "w1",
-                "s_demo",
                 vec![SessionArtifactFile {
                     name: "safe.txt".into(),
                     mime: "text/plain".into(),
@@ -695,20 +792,19 @@ mod tests {
             )
             .unwrap();
         assert!(store
-            .write_artifact_chunk(
-                "w1",
-                "s_demo",
-                &upload.upload_id,
-                0,
-                1,
-                b"x",
-            )
+            .artifact_storage("w1", "s_demo")
+            .unwrap()
+            .write_artifact_chunk(&upload.upload_id, 0, 1, b"x",)
             .is_err());
         assert!(store
-            .finish_artifact("w1", "s_demo", &upload.upload_id)
+            .artifact_storage("w1", "s_demo")
+            .unwrap()
+            .finish_artifact(&upload.upload_id)
             .is_err());
         store
-            .abort_artifact("w1", "s_demo", &upload.upload_id)
+            .artifact_storage("w1", "s_demo")
+            .unwrap()
+            .abort_artifact(&upload.upload_id)
             .unwrap();
         assert!(!store
             .session_dir("w1", "s_demo")
@@ -722,9 +818,9 @@ mod tests {
     fn upload_ids_cannot_cross_sessions_and_delete_removes_the_bundle() {
         let (temp, store) = fixture();
         let upload = store
+            .artifact_storage("w1", "s_one")
+            .unwrap()
             .begin_artifact(
-                "w1",
-                "s_one",
                 vec![SessionArtifactFile {
                     name: "note.txt".into(),
                     mime: "text/plain".into(),
@@ -734,27 +830,19 @@ mod tests {
             )
             .unwrap();
         assert!(store
-            .write_artifact_chunk(
-                "w1",
-                "s_two",
-                &upload.upload_id,
-                0,
-                0,
-                b"x",
-            )
+            .artifact_storage("w1", "s_two")
+            .unwrap()
+            .write_artifact_chunk(&upload.upload_id, 0, 0, b"x",)
             .is_err());
         store
-            .write_artifact_chunk(
-                "w1",
-                "s_one",
-                &upload.upload_id,
-                0,
-                0,
-                b"x",
-            )
+            .artifact_storage("w1", "s_one")
+            .unwrap()
+            .write_artifact_chunk(&upload.upload_id, 0, 0, b"x")
             .unwrap();
         let bundle = store
-            .finish_artifact("w1", "s_one", &upload.upload_id)
+            .artifact_storage("w1", "s_one")
+            .unwrap()
+            .finish_artifact(&upload.upload_id)
             .unwrap();
         let path = temp.path().join(bundle.workspace_path);
         assert!(path.exists());
@@ -775,16 +863,15 @@ mod tests {
         symlink(&outside, session.join("artifacts")).unwrap();
 
         assert!(store
-            .begin_artifact(
-                "w1",
-                "s_demo",
+            .artifact_storage("w1", "s_demo")
+            .and_then(|storage| storage.begin_artifact(
                 vec![SessionArtifactFile {
                     name: "note.txt".into(),
                     mime: "text/plain".into(),
                     bytes: 0,
                 }],
                 json!({}),
-            )
+            ))
             .is_err());
         assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
     }

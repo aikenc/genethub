@@ -27,13 +27,13 @@ defineJourney(
       await t.tools.waitUntil(() => total() === 1, 45_000);
       await t.flows.main.sendPrompt(opened.client, sessionId, "Second.");
       await t.tools.waitUntil(() => total() === 2, 45_000);
-      const both = await opened.client.readScope<SessionRoundPage>("session.rounds", { sessionId, limit: 2 });
+      const both = await opened.client.readScope<SessionRoundPage>("session.history", { layer: "rounds", sessionId, limit: 2 });
       t.assertions.assert(both.rounds.length === 2, "two settled rounds are required");
 
       returning = await t.flows.main.openSecondClient(opened, "after-old-gap");
-      const recent = await returning.readScope<SessionRoundPage>("session.rounds", { sessionId, limit: 1 });
+      const recent = await returning.readScope<SessionRoundPage>("session.history", { layer: "rounds", sessionId, limit: 1 });
       t.assertions.assert(recent.rounds.length === 1 && !!recent.nextCursor, "latest page must offer an older continuation");
-      const earlier = await returning.readScope<SessionRoundPage>("session.rounds", { sessionId, limit: 1, cursor: recent.nextCursor });
+      const earlier = await returning.readScope<SessionRoundPage>("session.history", { layer: "rounds", sessionId, limit: 1, cursor: recent.nextCursor });
       t.assertions.assert(earlier.rounds.length === 1 && !earlier.nextCursor, "older page must exhaust the known history");
       t.assertions.assert(earlier.rounds[0]?.roundId === both.rounds[0]?.roundId, "older round was skipped or duplicated");
       t.assertions.assert(recent.rounds[0]?.roundId === both.rounds[1]?.roundId, "latest round changed across connections");

@@ -49,10 +49,13 @@ defineJourney(
       const rgignore = path.join(opened.workspaceRoot, ".genethub", ".rgignore");
       t.assertions.assert(existsSync(rgignore) && readFileSync(rgignore, "utf8").includes("!sessions/**") && readFileSync(rgignore, "utf8").includes("sessions/*/blobs/"), ".genethub/.rgignore missing or incomplete");
       const indexFile = path.join(opened.workspaceRoot, ".genethub", "sessions", sessionId, "rounds", "r-000", "index.jsonl");
-      t.assertions.assert(existsSync(indexFile) && readFileSync(indexFile, "utf8").includes(`"roundId":"${roundId}"`), "rounds/r-000/index.jsonl lacks roundId");
+      t.assertions.assert(!existsSync(indexFile), "new-format trunk unexpectedly wrote a separate summary index");
       const trunkFile = path.join(opened.workspaceRoot, ".genethub", "sessions", sessionId, "rounds", "r-000", "t-0000.jsonl");
       const trunkRaw = existsSync(trunkFile) ? readFileSync(trunkFile, "utf8") : "";
-      t.assertions.assert(trunkRaw.includes(`"roundId":"${roundId}"`), "t-0000.jsonl lacks roundId");
+      const header = trunkRaw.split("\n", 1)[0];
+      const trunkHeader = header ? JSON.parse(header) as { t?: string; round_id?: string } : null;
+      t.assertions.assert(trunkHeader?.t === "header" && trunkHeader.round_id === roundId, "t-0000.jsonl summary header lacks its round_id");
+      t.assertions.assert(trunkRaw.includes(`"round_id":"${roundId}"`), "t-0000.jsonl body rows lack round_id");
       t.assertions.assert(trunkRaw.includes("hundred twenty characters for rg"), "t-0000.jsonl reasoning overview was truncated at 24 chars instead of 120 chars");
       const layer = await opened.client.readScope<import("@genehub/proto").RoundLayer>("round.trunk.list", { sessionId, roundId: roundId!, cursor: null, limit: 20 });
       t.assertions.assert(Array.isArray(layer?.trunks), "the completed round has no process layer");

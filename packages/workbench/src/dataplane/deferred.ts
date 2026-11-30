@@ -13,7 +13,8 @@ export function raceDeadline<T>(
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(onTimeout());
+      try { reject(onTimeout()); }
+      catch (error) { reject(error); }
     }, timeoutMs);
     promise.then(
       (value) => {

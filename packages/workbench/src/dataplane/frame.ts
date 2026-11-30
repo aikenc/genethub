@@ -1,26 +1,10 @@
 /** Business-neutral logical-stream frames carried inside one E2EE peer link. */
 
-export const DATA_PLANE_VERSION = 4;
-export const DATA_FRAME_HEADER_BYTES = 16;
-export const SECURE_RECORD_HEADER_BYTES = 12;
-export const SECURE_RECORD_TAG_BYTES = 16;
-export const MAX_DATA_FRAME_BYTES = 16 * 1024;
-export const MAX_DATA_PAYLOAD_BYTES =
-  MAX_DATA_FRAME_BYTES -
-  SECURE_RECORD_HEADER_BYTES -
-  SECURE_RECORD_TAG_BYTES -
-  DATA_FRAME_HEADER_BYTES;
-export const MAX_FINITE_EXCHANGE_BODY_BYTES = 64 * 1024 * 1024;
+import { DataKind, DATA_FRAME_HEADER_BYTES, DATA_PLANE_VERSION, MAX_DATA_PAYLOAD_BYTES } from "@genehub/proto/stream-wire";
 
-export const DataKind = {
-  Open: 1,
-  Head: 2,
-  Data: 3,
-  Fin: 5,
-  Reset: 6,
-  Ping: 7,
-  Pong: 8,
-} as const;
+export { DataKind, DATA_FRAME_HEADER_BYTES, DATA_PLANE_VERSION, MAX_DATA_PAYLOAD_BYTES,
+  MAX_DATA_FRAME_BYTES, MAX_FINITE_EXCHANGE_BODY_BYTES, SECURE_RECORD_HEADER_BYTES, SECURE_RECORD_TAG_BYTES,
+} from "@genehub/proto/stream-wire";
 
 export type DataKindValue = (typeof DataKind)[keyof typeof DataKind];
 

@@ -1,7 +1,6 @@
 use anyhow::Result;
 use genehub_proto::{
-    ErrorCode, ProtocolError, PtyAttach, PtyFrame, PtyInput,
-    MAX_PTY_MESSAGE_BYTES,
+    ErrorCode, ProtocolError, PtyAttach, PtyFrame, PtyInput, MAX_PTY_MESSAGE_BYTES,
 };
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
@@ -14,13 +13,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let attach: PtyAttach = match serde_json::from_value(stream.head.metadata.clone()) {
         Ok(attach) => attach,
         Err(_) => {
-            return send_error(
-                stream,
-                400,
-                ErrorCode::BadRequest,
-                "invalid terminal attachment",
-            )
-            .await
+            return send_error(stream, ErrorCode::BadRequest, "invalid terminal attachment").await
         }
     };
     let terminals = &services.state.terminals;
@@ -33,7 +26,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             let workspace = match services.state.workspaces.get(&workspace_id).await {
                 Ok(workspace) => workspace,
                 Err(error) => {
-                    return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await
+                    return send_error(stream, ErrorCode::NotFound, error.to_string()).await
                 }
             };
             match terminals
@@ -42,23 +35,18 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             {
                 Ok(terminal) => terminal,
                 Err(error) => {
-                    return send_error(stream, 400, ErrorCode::BadRequest, error.to_string()).await
+                    return send_error(stream, ErrorCode::BadRequest, error.to_string()).await
                 }
             }
         }
         PtyAttach::Resume { pty_id } => match terminals.observe(&pty_id).await {
             Ok(receiver) => (pty_id, receiver),
-            Err(error) => {
-                return send_error(stream, 404, ErrorCode::NotFound, error.to_string()).await
-            }
+            Err(error) => return send_error(stream, ErrorCode::NotFound, error.to_string()).await,
         },
     };
-    stream
-        .respond_data(200, json!({ "codec": "json-u32be", "ptyId": pty_id }), None)
-        .await?;
+    stream.respond_messages(json!({ "ptyId": pty_id })).await?;
 
-    let allowed =
-        || services.admission_valid() && services.principal().permits_stream(StreamMethod::Pty);
+    let allowed = || services.stream_admitted(StreamMethod::Pty);
     let mut pending = Vec::new();
     loop {
         let frame = tokio::select! {

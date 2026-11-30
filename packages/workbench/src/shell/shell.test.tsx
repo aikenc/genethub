@@ -1,12 +1,13 @@
-import { setWorkbenchFixture } from "../fixtures/agent-inventory";
+import { publishCatalogFixture, setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Endpoint, Host, WindowControls } from "../host";
 import { useSessions, useWorkbench, useWorkspaces } from "../session/store";
+import { sourceScopeCache, updateScopeObjects } from "../protocol/scope-cache";
 import { useTheme } from "../theme/store";
 import { RecentSessions } from "./ConversationRows";
 import { SessionHeading } from "../session/SessionHeading";
@@ -103,15 +104,49 @@ function openConversation(id = "s2", listHistory = false) {
     return <>
       <SessionHeading session={session} workspace={workspaces.find(row => row.id === session.workspaceId)}
         onOpenExpert={vi.fn()} />
-      {listHistory && <RecentSessions sessions={sessions.map(row => ({ ...row, unread: false }))}
+      {listHistory && <RecentSessions sessions={sessions}
         workspaces={workspaces} activeSessionId={id} onPickSession={vi.fn()} />}
     </>;
   }
   render(<OpenConversation />);
 }
 
+it("selects the most recent confirmed rows before applying the history limit", () => {
+  const project = workspace("w1", "genethub");
+  const old = session("old", project.id, "旧会话");
+  const newest = { ...session("a", project.id, "先显示"), updatedAtMs: 1, messagePreview: { itemId: "reply", text: "新回复", atMs: 10 } };
+  const tied = { ...session("b", project.id, "后显示"), updatedAtMs: 10 };
+  render(<RecentSessions sessions={[old, tied, newest]} limit={2} unread={row => row.id === newest.id}
+    workspaces={[project]} activeSessionId={null} onPickSession={vi.fn()} />);
+
+  const rows = within(screen.getByRole("list", { name: "最近会话" })).getAllByRole("listitem");
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toHaveTextContent("先显示");
+  expect(within(rows[0]!).getByRole("img", { name: "有未读新回复" })).toBeInTheDocument();
+  expect(rows[1]).toHaveTextContent("后显示");
+  expect(within(rows[1]!).queryByRole("img", { name: "有未读新回复" })).toBeNull();
+});
+
 describe("what can be done to one conversation", () => {
   const openMenu = () => userEvent.click(screen.getByRole("button", { name: "会话菜单" }));
+
+  it("refreshes selected catalog facts without rendering unrelated cache changes", () => {
+    const client = useWorkbench.getState().client!;
+    let renders = 0;
+    function useSelectedCatalog() {
+      renders++;
+      return { sessions: useSessions(), projects: useWorkspaces() };
+    }
+    const { result } = renderHook(useSelectedCatalog);
+    const initial = result.current;
+    const before = renders;
+    act(() => { updateScopeObjects(sourceScopeCache(client), [["unrelated", { open: true }]], []); });
+    expect(result.current).toBe(initial);
+    expect(renders).toBe(before);
+    const sessions = [session("s2", "w1", "发布收尾")], workspaces = [workspace("w1", "当前项目")];
+    act(() => { publishCatalogFixture(client, { sessions, workspaces }); });
+    expect(result.current).toEqual({ sessions, projects: workspaces });
+  });
 
   it("renames it from the session heading and sends the new name to the machine", async () => {
     openConversation();

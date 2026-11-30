@@ -44,14 +44,14 @@ import type {
   ForwardController,
 } from "../session/TimelineView";
 import type { ForkMachineOption } from "../session/ForkDialog";
-import { useSessions, readSessions, agentPreferencesOf, catalogLoaded, readAgents, readWorkspaces, timelineOf, useAgentPreferences, useAgents, useCatalog, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
+import { useSessionSummary, readSessions, catalogLoaded, readWorkspaces, useTimeline, useAgentPreferences, useAgents, useCatalog, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
 import {
   mediaTagsForTimeline,
   normalizeTags,
   normalizeAgentPreferences,
   resolveTagRoute,
 } from "../session/capability-preferences";
-import { MachineSummaryDirectory } from "../workspace/directory";
+import { catalogSession, MachineSummaryDirectory } from "../workspace/directory";
 import { SessionCoordination } from "../session/SessionCoordination";
 import { MachineDirectoryLists } from "./MachineDirectoryLists";
 import { ToolsMenu } from "../shell/ToolsMenu";
@@ -85,14 +85,9 @@ const openConnection = (
   redial: () => Promise<string | ProtocolDial>,
 ) =>
   new Client({
-    bulk: endpoint.bulk,
-    url: endpoint.url,
+    ...dialOf(endpoint),
     redial,
     credential: endpoint.credential,
-    channelCredential: endpoint.channelCredential,
-    fabricRouteTicket: endpoint.fabricRouteTicket,
-    fabricAuthorizationExpiresAt: endpoint.fabricAuthorizationExpiresAt,
-    localServerProof: endpoint.localServerProof,
     rtcEnabled: readRtcEnabled(),
     onDiagnostic: emitClientDiagnostic,
   });
@@ -104,6 +99,13 @@ const openConnection = (
  * machines through this, so the dialing details live in exactly one place.
  */
 type MachineBroker = ForkController & ForwardController;
+type PendingNavigation =
+  | { machineId: string; sessionId: string; from: Client | null }
+  | { machineId: string; workspaceId?: string | null; addProject?: boolean; newDraft?: boolean; localId?: string };
+
+function navigationProblem(error: unknown) {
+  useWorkbench.setState({ notice: error instanceof Error ? error.message : String(error) });
+}
 
 /**
  * The workbench shell: left session tree, closable tabs, chat in the middle,
@@ -216,11 +218,40 @@ export function App({
   }, [connections]);
   const directoryView = useSyncExternalStore(directory.subscribe, directory.snapshot, directory.snapshot);
   const [draftChooser, setDraftChooser] = useState(false);
-  const [pendingProject, setPendingProject] = useState<{ machineId: string; workspaceId?: string | null; addProject?: boolean; newDraft?: boolean; localId?: string } | null>(null);
-  const [pendingJumpSession, setPendingJumpSession] = useState<string | null>(null);
-  const [pendingJumpFrom,setPendingJumpFrom]=useState<Client|null>(null);
-  const pickTarget = useCallback((picked: Target, next: Endpoint) => {
-    setPendingJumpSession(null);setPendingJumpFrom(null);
+  const [pendingNavigation, setPendingNavigation] = useState<PendingNavigation>();
+  const navigationRequest = useRef<AbortController>();
+  const clearNavigation = useCallback(() => {
+    navigationRequest.current?.abort();
+    setPendingNavigation(undefined);
+  }, []);
+  useEffect(() => () => navigationRequest.current?.abort(), [connections]);
+  const navigate = useCallback(async (
+    destination: Target | ((signal: AbortSignal) => Promise<Target>),
+    apply: (target: Target, lease: MachineLease, signal: AbortSignal) => void | Promise<void>,
+    options: { signal?: AbortSignal; foreground?: boolean } = {},
+  ) => {
+    options.signal?.throwIfAborted();
+    clearNavigation();
+    const controller = navigationRequest.current = new AbortController();
+    const abort = () => controller.abort(options.signal?.reason);
+    options.signal?.addEventListener("abort", abort, { once: true });
+    const { signal } = controller;
+    try {
+      const machine = typeof destination === "function" ? await destination(signal) : destination;
+      const lease = await connections.acquire(machine, { signal, foreground: options.foreground });
+      try {
+        signal.throwIfAborted();
+        await apply(machine, lease, signal);
+      } finally { lease.release(); }
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    } finally {
+      options.signal?.removeEventListener("abort", abort);
+      if (navigationRequest.current === controller) navigationRequest.current = undefined;
+    }
+  }, [connections, clearNavigation]);
+  const pickTarget = useCallback((picked: Target, next: Endpoint, intent?: PendingNavigation) => {
+    setPendingNavigation(intent);
     pickedMachine.current = picked;
     // The local machine goes back to following the shell, which is the only
     // thing that knows where its daemon moved to.
@@ -233,10 +264,12 @@ export function App({
     );
   }, []);
 
-  useEffect(() => host.onTargetRequested?.(pickTarget), [host, pickTarget]);
+  useEffect(() => host.onTargetRequested?.((picked, next) => {
+    clearNavigation();
+    pickTarget(picked, next);
+  }), [host, pickTarget, clearNavigation]);
   const workbench = useWorkbench();
-  const timeline = timelineOf(workbench);
-  const sessions = useSessions();
+  const timeline = useTimeline(workbench);
   const sessionsLoaded = catalogLoaded(useCatalog());
   const workspaces = useWorkspaces();
   const agents = useAgents();
@@ -294,9 +327,7 @@ export function App({
   const activeTab = workbench.tabs.find(
     (tab) => tab.id === workbench.activeTabId,
   );
-  const session = sessions.find(
-    (item) => item.id === workbench.activeSessionId,
-  );
+  const session = useSessionSummary(workbench.activeSessionId);
   const interactionController = session && canHandleInteraction(session) ? session : undefined;
   // `activeTurn` is learned from the live `turnStarted` event and deliberately
   // is not part of a snapshot. The durable session status is: after leaving a
@@ -400,37 +431,34 @@ export function App({
 
   useEffect(() => {
     if (host.kind !== "browser") return;
-    let routeController: AbortController | null = null;
     const apply = () => {
-      routeController?.abort();
+      clearNavigation();
       const saved = window.history.state?.genehubPage as { machineId?: string; sessionId?: string; workspaceId?: string } | undefined;
       const loc = readWorkbenchLocation();
       if (!loc) return;
       const state = useWorkbench.getState();
       const desiredDevice = saved?.machineId ?? loc.deviceHandle;
       if (state.client?.identity && !locatorsMatch(state.client.identity.machineId, desiredDevice) && host.targets && host.openTarget) {
-        const controller = new AbortController(); routeController = controller;
-        void connections.targets().then(async targets => {
+        void navigate(async signal => {
+          const targets = await connections.targets(signal);
           const machine = targets.find(target => locatorsMatch(target.deviceHandle ?? target.id, desiredDevice));
           if (!machine) throw new Error("此地址的机器不在已授权目录中。");
-          const lease = await connections.acquire(machine, { signal: controller.signal });
-          try {
-            if (controller.signal.aborted) return;
-            const cached = workbenchForClient(lease.client);
-            pickTarget(machine, lease.endpoint);
-            const wantedSession = saved?.sessionId ?? loc.sessionId;
-            const wantedWorkspace = saved?.workspaceId ?? loc.workspaceId;
-            if (wantedSession && wantedSession !== NEW_SESSION_ID) {
-              const id = expandLocator(wantedSession, cached ? readSessions(cached).map(session => session.id) : []) ?? (wantedSession.startsWith("s_") ? wantedSession : null);
-              if (id) { setPendingJumpFrom(state.client); setPendingJumpSession(id); }
-            } else if (wantedWorkspace) {
-              const id = expandLocator(wantedWorkspace, readWorkspaces(lease.client).map(workspace => workspace.id)) ?? (wantedWorkspace.startsWith("w_") ? wantedWorkspace : null);
-              if (id) setPendingProject({ machineId: machine.deviceHandle ?? lease.client.identity!.machineId, workspaceId: id });
-            }
-          } finally { lease.release(); }
-        }).catch((error: unknown) => {
-          if (!controller.signal.aborted) useWorkbench.setState({ notice: error instanceof Error ? error.message : String(error) });
-        });
+          return machine;
+        }, (machine, lease) => {
+          const cached = workbenchForClient(lease.client);
+          const machineId = lease.client.identity!.machineId;
+          let intent: PendingNavigation | undefined;
+          const wantedSession = saved?.sessionId ?? loc.sessionId;
+          const wantedWorkspace = saved?.workspaceId ?? loc.workspaceId;
+          if (wantedSession && wantedSession !== NEW_SESSION_ID) {
+            const id = expandLocator(wantedSession, cached ? readSessions(cached).map(session => session.id) : []) ?? (wantedSession.startsWith("s_") ? wantedSession : null);
+            if (id) intent = { machineId, sessionId: id, from: state.client };
+          } else if (wantedWorkspace) {
+            const id = expandLocator(wantedWorkspace, readWorkspaces(lease.client).map(workspace => workspace.id)) ?? (wantedWorkspace.startsWith("w_") ? wantedWorkspace : null);
+            if (id) intent = { machineId, workspaceId: id };
+          }
+          pickTarget(machine, lease.endpoint, intent);
+        }).catch(navigationProblem);
         return;
       }
       if (saved) return;
@@ -495,8 +523,8 @@ export function App({
       }
     };
     window.addEventListener("popstate", apply);
-    return () => { routeController?.abort(); window.removeEventListener("popstate", apply); };
-  }, [host, connections, pickTarget]);
+    return () => window.removeEventListener("popstate", apply);
+  }, [host, connections, pickTarget, navigate, clearNavigation]);
 
   // The frame the compositor paints while a window is being resized is the
   // shell's, not the page's, so it has to be told which palette is in force —
@@ -632,38 +660,22 @@ export function App({
   }, [endpoint, connections, host, target, claiming]);
 
   useEffect(() => {
-    if (
-      !pendingJumpSession ||
-      (pendingJumpFrom !== null && workbench.client === pendingJumpFrom) ||
-      workbench.connection !== "ready"
-    ) return;
-    // The full session ID is already known. selectSession reads its metadata
-    // and body directly; unrelated directory hydration must not block it.
-    const sessionId = pendingJumpSession;
-    setPendingJumpSession(null);
-    setPendingJumpFrom(null);
-    // The dial/hydration crossed event turns. Record the root navigation now,
-    // with the destination's session, rather than an earlier source snapshot.
+    const intent = pendingNavigation;
+    if (!intent || workbench.client?.identity?.machineId !== intent.machineId) return;
+    const session = "sessionId" in intent;
+    // Direct session selection can start before the directory is hydrated.
+    if (session ? workbench.connection !== "ready" || workbench.client === intent.from
+      : !intent.addProject && !sessionsLoaded) return;
+    setPendingNavigation(undefined);
     rootNextPage();
-    const selecting = useWorkbench.getState().selectSession(sessionId);
-    setSection("sessions"); setSessionsOpen(false);
-    void selecting.catch((error: unknown) => {
-      useWorkbench.setState({
-        notice: error instanceof Error ? error.message : String(error),
+    if (session) {
+      void useWorkbench.getState().selectSession(intent.sessionId).catch((error: unknown) => {
+        useWorkbench.setState({ notice: error instanceof Error ? error.message : String(error) });
       });
-    });
-  }, [pendingJumpSession, pendingJumpFrom, workbench.client, workbench.connection, sessions, sessionsLoaded]);
-
-  useEffect(() => {
-    if (!pendingProject || workbench.client?.identity?.machineId !== pendingProject.machineId ||
-        (!pendingProject.addProject && !sessionsLoaded)) return;
-    const intent = pendingProject;
-    setPendingProject(null);
-    rootNextPage();
-    if (intent.addProject) expertCreator.current?.open();
+    } else if (intent.addProject) expertCreator.current?.open();
     else if (intent.newDraft || intent.workspaceId) useWorkbench.getState().newSession(intent.workspaceId ?? null, null, { addressScope: intent.newDraft ? "machine" : "workspace", localId:intent.localId });
-    setSection("spaces"); setSessionsOpen(false);
-  }, [pendingProject, workbench.client, sessionsLoaded]);
+    setSection(session ? "sessions" : "spaces"); setSessionsOpen(false);
+  }, [pendingNavigation, workbench.client, workbench.connection, sessionsLoaded]);
 
   const sourceMachineId = workbench.client?.identity?.machineId ?? "current";
   const sourceMachine = useMemo<ForkMachineOption>(
@@ -685,46 +697,26 @@ export function App({
     const jumpTo: MachineBroker["jumpTo"] = (machine, sessionId) => {
       // The one navigation cross-machine flows still perform — deliberately
       // chosen from the completion banner, never a side effect of confirming.
-      void connections.acquire({ id: machine.routeId, deviceHandle: machine.id, label: machine.label, kind: machine.kind }).then(lease => {
+      const destination: Target = { id: machine.routeId, deviceHandle: machine.id, label: machine.label, kind: machine.kind, online: true };
+      void navigate(destination, (target, lease) => {
         const previous = useWorkbench.getState().client;
-        try {
-          pickTarget({ id: machine.routeId, deviceHandle: machine.id, label: machine.label, kind: machine.kind, online: true }, lease.endpoint);
-          setPendingJumpFrom(previous?.identity?.machineId === machine.id ? null : previous);
-          setPendingJumpSession(sessionId);
-        } finally {
-          lease.release();
-        }
-      }).catch((error: unknown) => useWorkbench.setState({ notice: error instanceof Error ? error.message : String(error) }));
+        const machineId = lease.client.identity!.machineId;
+        pickTarget(target, lease.endpoint,
+          { machineId, sessionId, from: previous?.identity?.machineId === machineId ? null : previous });
+      }).catch(navigationProblem);
     };
     return {
       sourceMachine,
       async listMachines() {
-        const listed = await connections.targets();
-        const machines = listed.map((machine): ForkMachineOption => ({
+        return (await connections.targets()).map((machine): ForkMachineOption => ({
           id: machine.deviceHandle ?? machine.id,
           routeId: machine.id,
           label: machine.label,
           kind: machine.kind,
           ...(machine.online === undefined ? {} : { online: machine.online }),
         }));
-        const current = machines.find((machine) => machine.id === sourceMachine.id);
-        if (current) {
-          current.label = sourceMachine.label;
-          current.online = true;
-        } else {
-          machines.unshift(sourceMachine);
-        }
-        return machines;
       },
       async loadCatalog(machine) {
-        if (machine.id === sourceMachine.id) {
-          const state = useWorkbench.getState();
-          return {
-            agents: readAgents(state.client),
-            workspaces: readWorkspaces(state.client),
-            agentPreferences: agentPreferencesOf(state),
-          };
-        }
         return onMachine(machine, async (client) => {
           const [agents, workspaces, settings] = await Promise.all([
             client.readScope<import("@genehub/proto").AgentInfo[]>("agents"),
@@ -739,7 +731,6 @@ export function App({
         });
       },
       async loadSessions(machine) {
-        if (machine.id === sourceMachine.id) return readSessions(useWorkbench.getState());
         return onMachine(machine, client => readRecentSessions(client));
       },
       async deliver(machine, target, capsule) {
@@ -757,7 +748,7 @@ export function App({
       },
       async fork(turnId, selection) {
         const state = useWorkbench.getState();
-        const source = readSessions(state).find((entry) => entry.id === state.activeSessionId);
+        const source = catalogSession(state.client, state.activeSessionId);
         if (!source || !state.client) return false;
         if (selection.machine.id === sourceMachine.id) {
           return state.forkSession(turnId, { target: selection.target ?? undefined });
@@ -781,7 +772,7 @@ export function App({
       },
       jumpTo,
     };
-  }, [connections, host.openTarget, host.targets, pickTarget, sourceMachine]);
+  }, [connections, host.openTarget, host.targets, pickTarget, navigate, sourceMachine]);
 
   if (claiming === "working") return <Splash>正在和这台机器配对…</Splash>;
   if (claiming !== "idle") {
@@ -841,9 +832,10 @@ export function App({
     const carry = oldId ? readLocalDraft(`${before.client?.identity?.machineId}:${oldId}`) : undefined;
     setDraftChooser(true); setOverviewSurface("sessions");
     if (!machine || machine.deviceHandle === useWorkbench.getState().client?.identity?.machineId) {
+      clearNavigation();
       workbench.newSession(workspaceId ?? null, null, {localId}); rootNextPage(); setSessionsOpen(false); setSection("spaces"); return;
     }
-    void connections.acquire(machine).then(lease => {
+    void navigate(machine, (machine, lease) => {
       const destination = machine.deviceHandle ?? lease.client.identity!.machineId;
       if (carry) {
         const portable = carry.attachments.filter(a => Boolean(a.dataBase64)).map(a => ({...a,path:undefined}));
@@ -851,10 +843,8 @@ export function App({
         saveLocalDraft(`${destination}:${localId}`, {...carry, attachments:portable, missingAttachments:carry.missingAttachments+missing,
           ...(missing ? {recoveryNotice:"原设备附件保留在原草稿，请在此设备重新添加。"} : {})});
       }
-      pickTarget(machine, lease.endpoint);
-      setPendingProject({ machineId: destination, workspaceId: workspaceId ?? null, newDraft: true, localId });
-      lease.release();
-    }).catch((error: unknown) => useWorkbench.setState({ notice: error instanceof Error ? error.message : String(error) }));
+      pickTarget(machine, lease.endpoint, { machineId: lease.client.identity!.machineId, workspaceId: workspaceId ?? null, newDraft: true, localId });
+    }).catch(navigationProblem);
   };
   return (
     <MachineConnectionsContext.Provider value={connections}><AgentDetailsEnvironment.Provider value={{ host, endpoint, onCreateExpert: () => expertCreator.current?.open(), onOverview: (id, surface, child) => { if (sessionsOpen && section === "spaces") rootNextPage(); else if (useWorkbench.getState().draft && !useWorkbench.getState().activeSessionId && !child) replaceNextPage(); openOverview(id, surface); }, workspaceTools: (id) => <div className="mt-3 flex flex-wrap gap-2">{extraTabs.filter(tab => !tab.scope || tab.scope === "workspace").map(tab => <button type="button" key={tab.id} className="min-h-11 rounded-lg border border-line px-3 text-sm" onClick={() => { useWorkbench.setState({activeWorkspaceId: id}); workbench.openTab(`extra:${tab.id}`, tab.label); }}>{tab.label}</button>)}</div> }}>
@@ -881,16 +871,19 @@ export function App({
         <MachineDirectoryLists connections={connections} directory={directory} view={directoryView}
           endpoint={endpoint} section={section === "spaces" ? "projects" : "sessions"}
           open={sessionsOpen} hidden={sidebarHidden || !["sessions", "spaces"].includes(section) || section === "sessions" && !showChat}
-          onOpen={async (machine, sessionId, workspaceId, signal) => {
-            signal?.throwIfAborted();
-            const lease = await connections.acquire(machine, {signal, foreground: true});
-            try {
-              signal?.throwIfAborted();
+          onOpen={(machine, sessionId, workspaceId, signal) =>
+            navigate(machine, async (machine, lease, current) => {
               if (workspaceId) setDraftChooser(false);
               const previous = useWorkbench.getState().client;
               // Align even a cached source with the latest intent: an older
               // remote attachment may still be pending when the user returns.
-              pickTarget(machine, lease.endpoint);
+              const machineId = lease.client.identity!.machineId;
+              let intent: PendingNavigation | undefined;
+              if (previous !== lease.client) {
+                if (sessionId) intent = { machineId, sessionId, from: previous };
+                else if (workspaceId) intent = { machineId, workspaceId };
+              }
+              pickTarget(machine, lease.endpoint, intent);
               if (previous === lease.client) {
                 if (sessionId) {
                   rootNextPage();
@@ -899,18 +892,19 @@ export function App({
                   await selecting;
                   return; // A late body reply cannot replace a newly opened page.
                 } else if (workspaceId) openOverview(workspaceId);
-              } else if (sessionId) { setPendingJumpFrom(previous); setPendingJumpSession(sessionId); }
-              else if (workspaceId) setPendingProject({ machineId: lease.client.identity!.machineId, workspaceId });
-              if (!signal?.aborted) { rootNextPage(); setSessionsOpen(false); setSection(sessionId ? "sessions" : "spaces"); }
-            } finally { lease.release(); }
-          }} onNewSession={beginDraft}
+              }
+              if (!current.aborted) { rootNextPage(); setSessionsOpen(false); setSection(sessionId ? "sessions" : "spaces"); }
+            }, { signal, foreground: true })
+          } onNewSession={beginDraft}
           onAddProject={machine => {
-            if (!machine || machine.deviceHandle === useWorkbench.getState().client?.identity?.machineId) { expertCreator.current?.open(); return; }
-            void connections.acquire(machine).then(lease => {
-              pickTarget(machine, lease.endpoint);
-              setPendingProject({ machineId: machine.deviceHandle ?? lease.client.identity!.machineId, addProject: true });
-              lease.release();
-            }).catch((error: unknown) => useWorkbench.setState({ notice: error instanceof Error ? error.message : String(error) }));
+            if (!machine || machine.deviceHandle === useWorkbench.getState().client?.identity?.machineId) {
+              clearNavigation();
+              expertCreator.current?.open();
+              return;
+            }
+            void navigate(machine, (machine, lease) => {
+              pickTarget(machine, lease.endpoint, { machineId: lease.client.identity!.machineId, addProject: true });
+            }).catch(navigationProblem);
           }} />
         {section === "discover" ? <section style={{ paddingTop: "calc(1.5rem + var(--safe-area-top))" }} className="min-h-0 min-w-0 flex-1 overflow-y-auto p-6" aria-label="发现"><div className="mx-auto max-w-2xl py-8"><p className="text-xs text-muted">{endpoint.label}</p><h1 className="mt-3 text-2xl font-medium">发现</h1><p className="mt-6 text-base leading-relaxed text-muted">来自各个项目的新想法，将在这里与你见面。</p><p className="mt-3 text-sm leading-relaxed text-faint">自动发现尚未启用。你现在可以进入任一项目，让它基于已有内容提出建议。</p><button type="button" className="mt-6 min-h-11 rounded-xl bg-accent px-4 text-sm text-white" onClick={() => { setSessionsOpen(true); setSection("spaces"); }}>浏览项目</button></div></section> : null}
         {section === "tools" ? <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="全局设置"><header style={{ paddingTop: "calc(1rem + var(--safe-area-top))" }} className="border-b border-line px-6 py-4"><p className="text-xs text-muted">{endpoint.label}</p><h1 className="mt-1 text-xl font-medium">设置</h1><p className="mt-2 text-xs text-muted">文件、变更和终端位于所属项目。</p></header><ToolsMenu scope="global" density="phone" extraTabs={extraTabs} onNavigate={() => setSection("sessions")}><div>{sidebarMenu}</div><div className="md:hidden">{mobileTools}</div><div className="hidden md:block">{desktopTools}</div></ToolsMenu></section> : null}
@@ -1012,10 +1006,11 @@ export function App({
                           hidden. */}
                       {starting ? (
                         <NewSessionPanel onOpenProject={(machine,id) => {
-                          void connections.acquire(machine,{foreground:true}).then(lease => {
-                            try { setDraftChooser(false); pickTarget(machine,lease.endpoint); setPendingProject({machineId:lease.client.identity!.machineId,workspaceId:id}); rootNextPage(); setSection("spaces"); setSessionsOpen(false); }
-                            finally { lease.release(); }
-                          }).catch(error => useWorkbench.setState({notice:error instanceof Error ? error.message : String(error)}));
+                          void navigate(machine, (machine, lease) => {
+                            setDraftChooser(false);
+                            pickTarget(machine, lease.endpoint, { machineId: lease.client.identity!.machineId, workspaceId: id });
+                            rootNextPage(); setSection("spaces"); setSessionsOpen(false);
+                          }, { foreground: true }).catch(navigationProblem);
                         }} draftPicker={draftChooser} sources={directoryView.sources} onPickDraftProject={(machine,id) => beginDraft(machine,id,true)} host={host} endpoint={endpoint} surface={overviewSurface} onSurface={setOverviewSurface} onBack={backPage} nested={nested} />
                       ) : (
                         // Anchors the transcript's own furniture — the fade at

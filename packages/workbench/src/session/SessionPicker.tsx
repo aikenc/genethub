@@ -40,8 +40,7 @@ export function SessionPicker({
         const project = workspaces.find((workspace) => workspace.id === session.workspaceId);
         return `${session.title ?? ""} ${project?.name ?? ""}`.toLowerCase().includes(needle);
       })
-      .slice(0, 50)
-      .map((session) => ({ ...session, unread: false }));
+      .slice(0, 50);
   }, [sessions, workspaces, excludeId, query]);
 
   return (

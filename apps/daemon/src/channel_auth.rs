@@ -10,6 +10,7 @@ use std::sync::Arc;
 use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, Result};
+use genehub_proto::{SECURE_RECORD_HEADER_BYTES, SECURE_RECORD_TAG_BYTES};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -17,8 +18,6 @@ const HANDSHAKE_DOMAIN: &[u8] = b"genehub-channel-handshake-v1";
 const KEY_DOMAIN: &[u8] = b"genehub-channel-key-v1";
 const DATA_RECORD_DOMAIN: &[u8] = b"genehub-data-record-v1";
 const DATA_RECORD_MAGIC: [u8; 2] = *b"GH";
-const DATA_RECORD_HEADER_BYTES: usize = 12;
-const DATA_RECORD_TAG_BYTES: usize = 16;
 
 #[derive(Clone)]
 pub struct SessionKey {
@@ -91,6 +90,20 @@ pub fn derive_key(
     }
 }
 
+pub(crate) fn accept_proof(
+    secret: &str,
+    context: &str,
+    client_nonce: &str,
+    server_nonce: &str,
+    presented: &str,
+) -> Result<(String, SessionKey)> {
+    verify_proof(&client_proof(secret, context, client_nonce), presented)?;
+    Ok((
+        server_proof(secret, context, client_nonce, server_nonce),
+        derive_key(secret, context, client_nonce, server_nonce),
+    ))
+}
+
 fn derive_encryption_key(
     secret: &str,
     context: &str,
@@ -118,12 +131,14 @@ pub fn seal_data_record(
 ) -> Result<Vec<u8>> {
     if sequence == 0
         || plaintext.len()
-            > genehub_proto::MAX_DATA_FRAME_BYTES - DATA_RECORD_HEADER_BYTES - DATA_RECORD_TAG_BYTES
+            > genehub_proto::MAX_DATA_FRAME_BYTES
+                - SECURE_RECORD_HEADER_BYTES
+                - SECURE_RECORD_TAG_BYTES
     {
         return Err(anyhow!("invalid secure data record size or sequence"));
     }
     let mut wire =
-        Vec::with_capacity(DATA_RECORD_HEADER_BYTES + plaintext.len() + DATA_RECORD_TAG_BYTES);
+        Vec::with_capacity(SECURE_RECORD_HEADER_BYTES + plaintext.len() + SECURE_RECORD_TAG_BYTES);
     wire.extend_from_slice(&DATA_RECORD_MAGIC);
     wire.push(genehub_proto::DATA_PLANE_VERSION as u8);
     wire.push(0);
@@ -135,7 +150,7 @@ pub fn seal_data_record(
         .encrypt_in_place_detached(
             Nonce::from_slice(&data_record_nonce(direction, sequence)),
             &aad,
-            &mut wire[DATA_RECORD_HEADER_BYTES..],
+            &mut wire[SECURE_RECORD_HEADER_BYTES..],
         )
         .map_err(|_| anyhow!("data record encryption failed"))?;
     wire.extend_from_slice(&tag);
@@ -149,12 +164,13 @@ pub fn open_data_record(
     wire: &[u8],
 ) -> Result<Vec<u8>> {
     if expected_sequence == 0
-        || wire.len() < DATA_RECORD_HEADER_BYTES + DATA_RECORD_TAG_BYTES
+        || wire.len() < SECURE_RECORD_HEADER_BYTES + SECURE_RECORD_TAG_BYTES
         || wire.len() > genehub_proto::MAX_DATA_FRAME_BYTES
         || wire[..2] != DATA_RECORD_MAGIC
         || wire[2] != genehub_proto::DATA_PLANE_VERSION as u8
         || wire[3] != 0
-        || u64::from_be_bytes(wire[4..12].try_into().unwrap()) != expected_sequence
+        || u64::from_be_bytes(wire[4..SECURE_RECORD_HEADER_BYTES].try_into().unwrap())
+            != expected_sequence
     {
         return Err(anyhow!("invalid secure data record header"));
     }
@@ -163,7 +179,7 @@ pub fn open_data_record(
         .decrypt(
             Nonce::from_slice(&data_record_nonce(direction, expected_sequence)),
             Payload {
-                msg: &wire[DATA_RECORD_HEADER_BYTES..],
+                msg: &wire[SECURE_RECORD_HEADER_BYTES..],
                 aad: &aad,
             },
         )

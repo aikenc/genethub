@@ -9,15 +9,13 @@ import { sessionAttention } from "../session/attention";
 import { Hand, Loader2 } from "lucide-react";
 import { pointCheckedAt } from "../workspace/directory";
 import { catalogUnavailable, useCatalog, useWorkbench } from "../session/store";
-import { orderSessions } from "../session/session-order";
+import { orderSessions, sessionLatest } from "../session/session-order";
 import { relativeTime } from "../ui/relativeTime";
 import type { agentActivity } from "../workspace/useAgentActivity";
 import { AgentDetailsEnvironment } from "../workspace/AgentDetails";
 import { AgentAvatar } from "../workspace/AgentAvatar";
 import { SessionStatusIcon } from "./SessionStatusIcon";
 import { buildAgentSpaceTree } from "../workspace/agent-space-tree";
-
-type ListedSession = SessionSummary & { unread: boolean };
 
 /** Every workspace, with its conversations under it. */
 export function WorkspaceRow({
@@ -131,30 +129,34 @@ export function WorkspaceRow({
 /** Recent history and session selection share the same read-only rows. */
 export function RecentSessions({
   density = "auto", sessions, workspaces, activeSessionId, pick = false,
-  listLabel = "最近会话", onPickSession,
+  listLabel = "最近会话", limit, unread, onPickSession,
 }: {
   density?: "auto" | "comfortable" | "compact";
-  sessions: ListedSession[];
+  sessions: readonly SessionSummary[];
   workspaces: WorkspaceInfo[];
   activeSessionId: string | null;
   pick?: boolean;
   listLabel?: string;
+  limit?: number;
+  unread?(session: SessionSummary): boolean;
   onPickSession(id: string): void;
 }) {
   const { byId, breadcrumbById } = buildAgentSpaceTree(workspaces);
+  const ordered = orderSessions(sessions);
   return <ul data-density={density}
     className={`entity-list conversation-list w-full min-w-0 max-w-full space-y-1 ${pick ? "overflow-hidden" : ""}`}
     role={pick ? "listbox" : undefined} aria-label={listLabel}>
-    {orderSessions(sessions).map(session =>
-      <SessionRow key={session.id} session={session} pick={pick} active={session.id === activeSessionId}
+    {(limit === undefined ? ordered : ordered.slice(0, limit)).map(session =>
+      <SessionRow key={session.id} session={session} pick={pick} active={session.id === activeSessionId} unread={unread?.(session)}
         project={byId.get(session.workspaceId)} breadcrumb={breadcrumbById[session.workspaceId]}
         onPickSession={onPickSession} />)}
   </ul>;
 }
 
-function SessionRow({ session, active, project, breadcrumb, pick, onPickSession }: {
-  session: ListedSession;
+function SessionRow({ session, active, project, breadcrumb, pick, unread, onPickSession }: {
+  session: SessionSummary;
   active: boolean;
+  unread?: boolean;
   project?: WorkspaceInfo;
   breadcrumb?: string;
   pick: boolean;
@@ -168,9 +170,7 @@ function SessionRow({ session, active, project, breadcrumb, pick, onPickSession 
   const facts = sessionAttention(session);
   // Written by a newer build into this project's folder. Listed, so the
   // conversation does not appear to have vanished, but not openable here.
-  const messageDate = new Date(
-    session.messagePreview?.atMs ?? session.updatedAtMs,
-  );
+  const messageDate = new Date(sessionLatest(session));
   const unsupported = session.unsupported;
   const historyOnly = session.historyOnly === true;
   const displayTitle = title(session, Boolean(project?.agentSpace?.parentWorkspaceId));
@@ -198,7 +198,7 @@ function SessionRow({ session, active, project, breadcrumb, pick, onPickSession 
             {/* Always three lines: title, time and project, then a short status icon with labels. */}
             <span className="entity-copy block min-w-0">
               <span className="gh-conversation-title entity-title flex min-w-0 items-center gap-1.5 font-medium leading-5 text-fg">
-                {session.unread && <span role="img" aria-label="有未读新回复" title="有未读新回复" className="block h-2 w-2 shrink-0 rounded-full bg-accent" />}
+                {unread && <span role="img" aria-label="有未读新回复" title="有未读新回复" className="block h-2 w-2 shrink-0 rounded-full bg-accent" />}
                 <span className="truncate" title={displayTitle}>{displayTitle}</span>
               </span>
               <span className={`conversation-facts entity-secondary flex min-w-0 items-center gap-1 text-xs font-normal leading-4 text-muted ${!pick ? "conversation-row-meta" : ""}`} title={`${messageDate.toLocaleString()} · ${projectPath}`}>

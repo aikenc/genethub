@@ -50,7 +50,7 @@ defineSpecialty({...base,
     let frames:ScopePublication[]=[];
     const follow=async(known:Record<string,string>) => {
       frames=[];
-      const sub=observeScope(o.client, "directory", { cache: knownScopeObjects(known) }, b=>frames.push(b));
+      const sub=observeScope(o.client, "directory", { cache: knownScopeObjects(known), recoverObjects: true }, b=>frames.push(b));
       stop=sub.stop;await sub.ready;
       return frames.filter(b=>b.initial).flatMap(publishedSessions);
     };

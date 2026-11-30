@@ -57,5 +57,36 @@ pub(super) fn load(path: &Path) -> Result<PendingActions> {
 pub(super) fn save(path: &Path, actions: &PendingActions) -> Result<()> {
     let parent = path.parent().expect("pending file has a parent");
     std::fs::create_dir_all(parent)?;
-    crate::config::save_private(path, &serde_json::to_vec(actions)?)
+    crate::config::save_private_confirmed(path, &serde_json::to_vec(actions)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
+
+    #[test]
+    fn pending_claim_matches_the_durable_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.json");
+        let mut actions: PendingActions = serde_json::from_value(serde_json::json!({
+            "decision": {
+                "request": {
+                    "agentId": "fixture", "id": "decision", "title": "Confirm",
+                    "options": [{"id": "ok", "label": "OK"}]
+                },
+                "job": "job", "action": "test", "step": "confirm",
+                "claimed": false
+            }
+        }))
+        .unwrap();
+        save(&path, &actions).unwrap();
+        actions.get_mut("decision").unwrap().claimed = true;
+        fail_next_file_replace_at(&path, Step::BeforeReplace);
+        assert!(save(&path, &actions).is_err());
+        assert!(!load(&path).unwrap()["decision"].claimed);
+        fail_next_file_replace_at(&path, Step::Replaced);
+        save(&path, &actions).unwrap();
+        assert!(load(&path).unwrap()["decision"].claimed);
+    }
 }

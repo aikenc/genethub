@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { writeWorkspaceFile } from "../../framework/public.ts";
 import { act } from "../../framework/drivers/client.ts";
 
@@ -102,6 +104,19 @@ authStateCase("revoke-live-immediate", "Revoking a live credential takes effect 
 
 authStateCase("revoke-removes-list-entry", "Revocation removes the authorization record", "the revoked id disappears from device.list", ["revoke leaves reusable tombstone", "list reports stale authorization"], async (t, opened) => {
   const paired = await t.flows.main.pairDevice(opened.client, opened.daemon, "remove-list"); paired.client.close(); await act(opened.client, "device.revoke", { deviceId: paired.deviceId }); t.assertions.assert(!(await list(opened)).some((item) => item.id === paired.deviceId), "revoked id remained listed");
+  const { stdout } = await promisify(execFile)("cargo", [
+    "test", "--profile", "iterate", "-p", "genet-daemon", "--lib",
+    "devices::tests::device_revoke_confirms_a_replacement_reported_as_failed",
+    "--", "--exact", "--nocapture",
+  ], {
+    cwd: t.openRoot,
+    env: { ...process.env, CARGO_TERM_COLOR: "never" },
+    timeout: 170_000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  const passed = stdout.match(/test result: ok\. ([1-9]\d*) passed; 0 failed/);
+  t.assertions.assert(Boolean(passed), `device revoke confirmation matrix did not run successfully:\n${stdout.slice(-3000)}`);
+  t.note(`device_revoke_confirms_a_replacement_reported_as_failed passed=${passed![1]}`);
 });
 
 authStateCase("default-invite-can-read", "A default invitation includes usable read access", "the claimed full device lists workspaces with its stable identity and no live grant projection", ["default invite mints unusable credential", "effective read omitted from listing"], async (t, opened) => {

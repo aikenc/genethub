@@ -12,7 +12,14 @@ const fixture = {
 `,
   viewRoutes: '{"scopes":["session.history"]}',
   endpoint: "async fn serve_stream() {\n    if stream.head.method == CALL_METHOD {}\n}",
-  streamMethods: "pub fn parse(method: &str) {\n    match method {}\n}",
+  streamMethods: `impl StreamMethod {
+    pub fn parse(method: &str) {
+        Self::registration(method);
+    }
+    fn registration(method: &str) {
+        const STREAMS: &[(&str, StreamMethod, bool)] = &[];
+    }
+}`,
   router: 'features: Some(vec!["fabric.channels.v1"].into_iter().collect())',
 };
 
@@ -33,7 +40,7 @@ test("canonical sync routes satisfy the retirement contract", () => {
 });
 
 test("old transports and frames cannot return", () => {
-  rejected("streamMethods", "match method {", 'match method { "events" => Some(StreamMethod::Live),', "retired exchange events");
+  rejected("streamMethods", "&[];", '&[("events", StreamMethod::Live, false)];', "retired exchange events");
   rejected("endpoint", "if stream.head.method == CALL_METHOD", 'if stream.head.method == "rpc"', "retired exchange rpc");
   rejected("requests", "pub enum Request {", "pub enum ServerFrame {}\npub enum Request {", "legacy ServerFrame");
 });

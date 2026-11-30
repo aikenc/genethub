@@ -37,6 +37,11 @@ defineJourney(
       await t.assertions.expectProtocolCode(() => opened.client.readScope("directory.list", { path: [] }), "badRequest");
       const tree = fileTreeFromSync(await opened.client.readScope("file-tree", { workspaceId: opened.workspaceId, path: null, depth: 3 }));
       await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "main.rs") ?? false, 10000);
+      const scopedTree = fileTreeFromSync(await opened.client.readScope("file-tree", {
+        workspaceId: opened.workspaceId, path: `${opened.rootHandle}/src`, depth: 1,
+      }));
+      t.assertions.assert(scopedTree.children?.some(node => node.name === "main.rs"),
+        "one-shot read of an actively watched file scope returned a different tree");
       const children = tree.children ?? [];
       t.assertions.assert(
         children.some((node) => node.name === "src" && node.isDir),
@@ -48,6 +53,11 @@ defineJourney(
       await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "main.rs" && node.size === bytes) ?? false, 10000);
       const externalAt = performance.now();
       writeFileSync(path.join(t.env.workspace, "src/external.rs"), "pub fn fresh() {}");
+      const fresh = fileTreeFromSync(await opened.client.readScope("file-tree", {
+        workspaceId: opened.workspaceId, path: `${opened.rootHandle}/src`, depth: 1,
+      }));
+      t.assertions.assert(fresh.children?.some(node => node.name === "external.rs"),
+        "finite read relied on the previous confirmed file tree");
       await t.tools.waitUntil(() => directory?.children?.some(node => node.name === "external.rs") ?? false, 3000);
       t.note(JSON.stringify({ externalChangeMs: Math.round(performance.now() - externalAt) }));
       t.assertions.assert(!observationError, "workspace file observation reported an error");

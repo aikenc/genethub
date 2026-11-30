@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { AccessItem, AccessReport } from "@genehub/proto";
 import { describe, expect, it, vi } from "vitest";
@@ -88,5 +88,40 @@ describe("the system permissions page", () => {
     render(<AccessSettings client={client([withCommand])} />);
     await screen.findByText(/sudo socketfilterfw/);
     expect(screen.getByTestId("access-mac.firewall").querySelector("button")).toBeNull();
+  });
+
+  it("keeps the currently selected machine's report when another reply arrives late", async () => {
+    let deliver!: (value: AccessReport) => void;
+    const reply = new Promise<AccessReport>(resolve => { deliver = resolve; });
+    const earlier = { readScope: () => reply } as unknown as Client;
+    const current = client([report({ items: [item({ label: "当前机器权限" })] })]);
+    const { rerender } = render(<AccessSettings client={earlier} />);
+    rerender(<AccessSettings client={current} />);
+    await screen.findByText("当前机器权限");
+
+    await act(async () => deliver(report({ items: [item({ label: "旧机器权限" })] })));
+    expect(screen.queryByText("旧机器权限")).toBeNull();
+    expect(screen.getByText("当前机器权限")).toBeTruthy();
+  });
+
+  it("keeps an action's confirmed report when an earlier recheck finishes late", async () => {
+    let deliver!: (value: AccessReport) => void;
+    const earlier = new Promise<AccessReport>(resolve => { deliver = resolve; });
+    const original = report({ items: [item({ label: "申请前" })] });
+    const confirmed = report({ items: [item({ label: "确认后", state: "granted" })] });
+    const connection = {
+      readScope: vi.fn().mockResolvedValueOnce(original).mockReturnValueOnce(earlier),
+      act: vi.fn().mockResolvedValue({ outcomes: [], report: confirmed }),
+    } as unknown as Client;
+    render(<AccessSettings client={connection} />);
+    await screen.findByText("申请前");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "重新检查" }));
+    await user.click(screen.getByRole("button", { name: "一键申请推荐项" }));
+    await screen.findByText("确认后");
+
+    await act(async () => deliver(original));
+    expect(screen.queryByText("申请前")).toBeNull();
+    expect(screen.getByText("确认后")).toBeTruthy();
   });
 });

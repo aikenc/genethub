@@ -23,6 +23,8 @@ use image::ImageReader;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::manager::BlobPut;
+
 /// Read images are the common case and pure navigation aids.
 pub const READ_THUMB_WIDTH: u32 = 64;
 /// Produced images are content; give them a bit more room.
@@ -31,26 +33,19 @@ pub const OUTPUT_THUMB_WIDTH: u32 = 128;
 /// finite-exchange response cap.
 pub const MAX_IMAGE_BYTES: usize = 48 * 1024 * 1024;
 
-/// One produced image's payload, queued for the blob writer under a synthetic
-/// item id (`<tool item>:img:<n>`) so the regular ref merge addresses it.
-pub struct ImageBlobPut {
-    pub item_id: String,
-    pub value: Value,
-}
-
 /// Strips `data_base64` from every image in place and returns the blob
 /// payloads to preserve. `cwd` resolves relative tool paths; `workspace_root`
 /// decides whether a read image stays a path reference (inside) or becomes a
 /// produced file (outside — the workspace boundary is the preview boundary).
 /// Produced originals are written under the session directory so click
 /// reuses `asset.preview`.
-pub fn shed_tool_images(
+pub(super) fn shed_tool_images(
     item_id: &str,
     images: &mut [ToolImage],
     cwd: &Path,
     workspace_root: &Path,
     session_id: &str,
-) -> Vec<ImageBlobPut> {
+) -> Vec<BlobPut> {
     let mut puts = Vec::new();
     for (index, image) in images.iter_mut().enumerate() {
         let workspace_path = image
@@ -94,7 +89,8 @@ pub fn shed_tool_images(
         } else {
             image.path = Some(relative);
         }
-        puts.push(ImageBlobPut {
+        // The synthetic id keeps refs keyed by tool item and image position.
+        puts.push(BlobPut {
             item_id: format!("{item_id}:img:{index}"),
             value: json!({
                 "mime": image.mime,
@@ -202,24 +198,6 @@ pub fn sniff_image_mime_base64(data_base64: &str) -> Option<String> {
         return None;
     };
     Some(mime.to_string())
-}
-
-/// Best-effort mime for a path-only image reference, by extension.
-pub fn mime_from_path(path: &str) -> String {
-    match Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        _ => "application/octet-stream",
-    }
-    .to_string()
 }
 
 /// Decodes, downscales to `target_width` keeping aspect, re-encodes as JPEG.

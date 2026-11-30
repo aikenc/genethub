@@ -1,9 +1,9 @@
-import type { ProviderOperationReceipt } from "@genehub/proto";
+import { timelineExecution } from "../protocol/history-cache";
+import type { RegisteredActionResults } from "@genehub/proto/sync-types";
 import { savedInputReceipts, saveInputReceipt, rememberDraftIdentity, draftIdentities, forgetDraftIdentity, saveLocalValue, localValue } from "./localConversation";
 import type {
   AgentSpaceOperation,
   AgentInfo,
-  AgentRequestOutcome,
   AgentSelectionPreferences,
   Attachment,
   ForkDestination,
@@ -14,19 +14,17 @@ import type {
   BlobRef,
   RoundTrunk,
   TrunkLocator,
-  SessionSnapshot,
   SessionEvent,
-  SessionNarrativePage,
   SessionImportListing,
   SessionDraft,
   SessionDraftRow,
   SessionAgentTarget,
   SessionSummary,
   SpeechRuntimeStatus,
+  UpdateComponent,
   UpdateStatus,
   WorkspaceInfo,
 } from "@genehub/proto";
-import { useCallback, useSyncExternalStore } from "react";
 import { create, createStore, useStore, type StoreApi, type UseBoundStore } from "zustand";
 
 import { takeLandingIntent, type LandingIntent } from "../location/landing";
@@ -38,13 +36,15 @@ import {
   NEW_SESSION_ID,
 } from "../location/locator";
 import type { AddressScope } from "../location/workbench";
-import type { ActionArgs, Client, ConnectionState, TimelineSnapshot } from "../protocol/client";
-import { confirmHistoryRounds, confirmRoundPage, historyFor, historyRecords, readBlobObjects, readPages, readRoundPage, readSessionPages, readTrunkObjects, useScope } from "../protocol/scopes";
-import { catalogSourceSnapshot, confirmSessionObservation, observeCatalogSource, readCatalogSource, type MachineSummary } from "../workspace/directory";
+import type { ActionArgs, Client, ConnectionState, RegisteredAction, TimelineSnapshot } from "../protocol/client";
+import { clearHistory, confirmRoundPage, historyFor, lookupNarrativeItem, readBlobObjects, readEarlierHistory, readNarrativeItem, readRoundPage, readSessionPages, readTrunkObjects, timelineNarrative, useAction, useScope, useSourceCache } from "../protocol/scopes";
+import { historyPrefix, readPages, refreshScopeCell, scopeCellValue, scopeReadFence, sourceScopeCache, updateScopeCell } from "../protocol/scope-cache";
+import { catalogSession, catalogSourceSnapshot, catalogWorkspaceSessions, confirmSessionObservation, observeCatalogSource, readCatalogSource, type MachineSummary } from "../workspace/directory";
 import { resolveWorkspacePath } from "../preview/resolveArtifactRef";
 import { isAbsoluteFilePath } from "../preview/url";
 import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
 import { ClientRequestTimeoutError, ConnectionOutcomeUnknownError, ProtocolError_ } from "../protocol/client";
+import { accessDenied } from "../protocol/target";
 import { resolveFileMime, stagedFileName } from "./attachments";
 import { canStartAgent } from "../presentation/catalog/resolve";
 import {
@@ -59,13 +59,14 @@ import {
   withSelectedTags,
 } from "./capability-preferences";
 import {
-  apply,
-  emptyTimeline,
-  confirmNarrative,
-  fromSnapshot,
+  emptyTimelineRuntime,
   runtimeFields,
   sessionCreateArgs,
+  timelineControlChanges,
+  unconfirmedInputs,
   type PendingMessage,
+  type TimelineControls,
+  type TimelineRuntime,
   type TimelineState,
 } from "./timeline";
 
@@ -220,10 +221,6 @@ export interface AgentConfigState {
   target: string | null;
 }
 
-type ProviderFields = Omit<Extract<ActionArgs<"settings.provider">, { operation: "set" }>, "operation">;
-export type ProviderInput = Pick<ProviderFields, "providerId"> & Partial<ProviderFields>;
-export type SpeechInput = ActionArgs<"speech.settings.setQwen3"> & { stubEnabled: boolean };
-
 interface WorkbenchState {
   client: Client | null;
   connection: ConnectionState;
@@ -253,12 +250,8 @@ interface WorkbenchState {
   rightPanel: RightPanel;
   /** Default Preview surface; null when closed. New-tab Preview is opt-in only. */
   previewFloat: PreviewFloatTarget | null;
-  /**
-   * Warm snapshots for every chat tab still in the strip. Switching back to a
-   * warm tab must not throw its rendered history away and ask the daemon to
-   * replay it again.
-   */
-  sessionTimelines: Record<string, TimelineState>;
+  /** Local controls and pending input for warm chat tabs. */
+  sessionTimelines: Record<string, StoredTimeline>;
   /** Six tabs fit a phone; a desktop can keep sixteen useful work surfaces. */
   tabLimit: number;
   notice: string | null;
@@ -285,26 +278,8 @@ interface WorkbenchState {
    * too, and both have to end up on the same screen. Never fetched on mount —
    * a recovery key comes back once, so it exists only where it was minted.
    */
-  claim: HubClaim | null;
   /** A pending preference edit, displayed until the settings scope confirms it. */
   preferenceEdit: AgentSelectionPreferences | null;
-  /** The log being read, if the log tab has been opened. */
-  log: LogTail | null;
-  /**
-   * The answer to the last update check, or null because nobody has asked.
-   *
-   * Never fetched on mount, and never on a timer: this is the one piece of state
-   * here that only exists because a person pressed something (`UpdateStatus`).
-   * It lives in the store rather than in the About section because the tray can
-   * ask too, and both have to end up on the same screen.
-   */
-  update: UpdateStatus | null;
-  /** The desktop shell's answer, independent of the selected machine. */
-  appUpdate: UpdateStatus | null;
-  /** A check is in flight. Shared, for the same reason `update` is. */
-  updating: boolean;
-  appUpdating: boolean;
-
   attach(client: Client): Promise<void>;
   detach(client: Client): void;
   /** Stop consuming conversation bodies while retaining local tabs and text. */
@@ -327,28 +302,11 @@ interface WorkbenchState {
     expectedRevision: number,
     operation: AgentSpaceOperation,
   ): Promise<void>;
-  submitProviderConfiguration(sessionId: string, actionId: string, approved: boolean, apiKey?: string): Promise<ProviderOperationReceipt | null>;
-  /**
-   * Fetches the end of a log file.
-   *
-   * Over the connection rather than off the disk, because the browser asking may
-   * be on a phone: a path under the machine's data directory is not something it
-   * can open.
-   */
   loadLog(name?: string): Promise<void>;
   /** Checks both the Live component and this machine's App build, both answered
    * by the daemon. */
   checkUpdates(): Promise<void>;
-  /**
-   * Asks the machine to fetch the installer. Returns once it has started, not
-   * once it has finished: what happens after that arrives as pushes.
-   */
-  downloadUpdate(): Promise<void>;
-  setProvider(input: ProviderInput): Promise<void>;
-  setSpeechQwen3(input: SpeechInput): Promise<void>;
   probeSpeechRuntime(): Promise<SpeechRuntimeStatus | null>;
-  /** Removes a provider the user added (a shipped one is cleared with an empty key). */
-  forgetProvider(providerId: string): Promise<void>;
   /**
    * Opens an empty conversation. Writes nothing until the first message.
    *
@@ -433,11 +391,6 @@ interface WorkbenchState {
    * the daemon cached for its lifetime.
    */
   refreshAgents(): Promise<void>;
-  /** Runs one action a script Agent declared; progress arrives on the `agents` frame. */
-  runAgentAction(agentId: string, actionId: string): Promise<void>;
-  /** Answers or cancels an Agent-level user request. Only a person reaches this. */
-  answerAgentRequest(agentId: string, requestId: string, outcome: AgentRequestOutcome): Promise<boolean>;
-  /** Replaces the pending requests with what the daemon holds now. */
   /** Sets a request aside on this window only; another device may answer it. */
   hideAgentRequest(agentId: string, requestId: string): void;
   showAgentRequest(agentId: string, requestId: string): void;
@@ -446,37 +399,62 @@ interface WorkbenchState {
   /** Closes the window over the list, keeping the list. */
   closeAgentConfigTarget(): void;
   closeAgentConfig(): void;
-  /** Restarts a script Agent from its directory after an edit under `user/`. */
-  reloadAgent(agentId: string): Promise<void>;
-  /** Drops a local override so the built-in script Agent takes over again. */
-  resetAgent(agentId: string): Promise<void>;
   /** Opens a built-in Agent session whose first message carries `agentId`'s
    * logs and directory and asks it to repair the Agent under `user/`. */
   repairAgent(agentId: string): Promise<boolean>;
-  /** Pairs with an identity the Hub makes up on the spot, nobody to approve it. */
   /** A fresh link into this machine's identity, to open on another device. */
   claimLink(): Promise<HubClaim | null>;
 }
 
-// A warm tab retains its timeline index and selects bodies from the source cache.
-const idleTimeline = emptyTimeline();
+const idleRuntime = emptyTimelineRuntime();
+type RuntimeFields = ReturnType<typeof runtimeFields>;
+type StoredTimeline = Partial<TimelineControls>;
+const runtimeKeys = ["modelId", "modeId", "effortId", "fast"] as const;
 
-export function timelineOf(state: WorkbenchState, sessionId = state.activeSessionId): TimelineState {
-  return state.sessionTimelines[sessionId ?? DRAFT_TAB] ?? idleTimeline;
+function runtimeOf(
+  state: WorkbenchState, sessionId: string | null,
+  summary = catalogSession(state.client, sessionId), execution = timelineExecution(state.client, sessionId),
+): TimelineRuntime {
+  const restored = state.sessionTimelines[sessionId ?? DRAFT_TAB];
+  return { ...idleRuntime, ...(summary && runtimeFields(summary)), ...execution, ...restored };
 }
 
-function timelineUpdate(state: WorkbenchState, sessionId: string | null, timeline: TimelineState) {
-  return { sessionTimelines: { ...state.sessionTimelines, [sessionId ?? DRAFT_TAB]: timeline } };
+export function timelineOf(state: WorkbenchState, sessionId = state.activeSessionId): TimelineState {
+  return { ...runtimeOf(state, sessionId), ...timelineNarrative(state.client, sessionId) };
+}
+
+export function useTimeline(state: WorkbenchState): TimelineState {
+  const { client, activeSessionId } = state;
+  const summary = useSourceCache(client, () => catalogSession(client, activeSessionId));
+  const narrative = useSourceCache(client, () => timelineNarrative(client, activeSessionId));
+  const execution = useSourceCache(client, () => timelineExecution(client, activeSessionId));
+  return { ...runtimeOf(state, activeSessionId, summary, execution), ...narrative };
+}
+
+function timelineUpdate(state: WorkbenchState, sessionId: string | null, patch: StoredTimeline) {
+  const key = sessionId ?? DRAFT_TAB;
+  const stored: StoredTimeline = { ...state.sessionTimelines[key], ...patch };
+  const summary = catalogSession(state.client, sessionId);
+  if (summary) {
+    const confirmed = runtimeFields(summary);
+    for (const key of runtimeKeys) if (stored[key] === confirmed[key]) delete stored[key];
+    if (stored.runtimeValues) {
+      const values = Object.entries(stored.runtimeValues);
+      if (values.length === Object.keys(confirmed.runtimeValues).length &&
+          values.every(([key, value]) => confirmed.runtimeValues[key] === value)) delete stored.runtimeValues;
+    }
+  }
+  return { sessionTimelines: { ...state.sessionTimelines, [key]: stored } };
 }
 
 function patchTimeline(
   sessionId: string | null,
   set: Setter,
-  patch: (timeline: TimelineState) => Partial<TimelineState>,
+  patch: (runtime: TimelineRuntime) => StoredTimeline,
 ): void {
   set((state) => {
-    const current = timelineOf(state, sessionId);
-    return timelineUpdate(state, sessionId, { ...current, ...patch(current) });
+    const current = runtimeOf(state, sessionId);
+    return timelineUpdate(state, sessionId, patch(current));
   });
 }
 
@@ -525,12 +503,11 @@ async function readSelectedHistory(
   const { client, activeSessionId: sessionId } = get();
   if (!client || !sessionId) return;
   const selection = selectedSessionLoad;
-  const source = historySource(get, client);
-  await read(client, sessionId, () => source() && get().activeSessionId === sessionId && selectedSessionLoad === selection);
+  await read(client, sessionId, historySource(get, client, sessionId, () => selectedSessionLoad === selection));
 }
 
 function discardSubscriptions(client: Client | null, tabs: WorkbenchTab[]): void {
-  if (client) historyRecords(client).setState(state => omitMany(state, tabTimelineKeys(tabs)), true);
+  if (client) clearHistory(client, tabTimelineKeys(tabs));
   if (selectedSessionLoad?.client === client && tabs.some(tab => tab.sessionId === selectedSessionLoad?.sessionId)) releaseSelection();
 }
 
@@ -538,7 +515,7 @@ function retainTabs(
   state: WorkbenchState, opened: WorkbenchTab[], focus: string | null,
   resetDraft = false, limit = state.tabLimit,
 ) {
-  const { tabs, evicted } = limitTabs(opened, focus, limit, readSessions(state));
+  const { tabs, evicted } = limitTabs(opened, focus, limit, state.client);
   discardSubscriptions(state.client, evicted);
   const keys = tabTimelineKeys(evicted);
   if (resetDraft) keys.push(DRAFT_TAB);
@@ -547,7 +524,7 @@ function retainTabs(
 
 function discardSource(client: Client): void {
   releaseSelection();
-  historyRecords(client).setState({}, true);
+  clearHistory(client);
 }
 
 function releaseSelection(): void {
@@ -572,12 +549,6 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
   composerDraftInserts: [],
 
   completionNotice: null,
-  claim: null,
-  log: null,
-  update: null,
-  appUpdate: null,
-  updating: false,
-  appUpdating: false,
 
   attach: attachMachine,
   detach: detachMachine,
@@ -590,8 +561,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     }
     recoveryNotices.delete(set);
     set({ client, connection: client.connectionState, notice: null,
-      ...clearedSessionContent, rightPanel: null, claim: null,
-      update: null, appUpdate: null, updating: false, appUpdating: false,
+      ...clearedSessionContent, rightPanel: null,
       completionNotice: null,
       hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
     attachedListeners.push(observeCatalogSource(client, row => {
@@ -608,7 +578,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       // device, protocol mismatch — and none of those are fixed by waiting. Say
       // it, instead of leaving a spinner and a guess about ports.
       if (connection === "closed" && client.failure) {
-        const denied = ["unauthorized", "unauthenticated", "forbidden"].includes(client.failure.code);
+        const denied = accessDenied(client.failure);
         if (denied) discardSource(client);
         set({ notice: client.failure.message, ...(denied ? clearedSessionContent : {}) });
       }
@@ -840,7 +810,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     const selection = warm ? previousSelection : { client, sessionId, controller: new AbortController(), ready: false };
     selectedSessionLoad = selection;
     const ownsSelection = () => get().client === client && get().activeSessionId === sessionId && selectedSessionLoad === selection;
-    const summary = readSessions(get()).find((entry) => entry.id === sessionId) ?? initial;
+    const summary = catalogSession(client, sessionId) ?? initial;
     if (summary && client.identity) saveLocalValue(`last:${client.identity.machineId}:${summary.workspaceId}`, sessionId);
     const tabId = `chat:${sessionId}`;
     set((state) => {
@@ -852,7 +822,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       const opened = existing
         ? kept.map((tab) =>
             tab.id === tabId
-              ? { ...tab, title: summary?.title ?? tab.title, lastActivatedAt: Date.now() }
+              ? { ...tab, lastActivatedAt: Date.now() }
               : tab,
           )
         : [
@@ -860,7 +830,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
             {
               id: tabId,
               kind: "chat" as const,
-              title: summary?.title ?? "新会话",
+              title: TAB_TITLES.chat!,
               sessionId,
               lastActivatedAt: Date.now(),
             },
@@ -890,48 +860,48 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
 
     let detailConfirmed = false;
     const installSelection = (summary: SessionSummary, revision: unknown, instance?: string, snapshot?: TimelineSnapshot) => {
-      if (!ownsSelection() || summary?.id !== sessionId || instance !== client.identity?.daemonInstanceId) return false;
-      const previous = readSessions(get()).find(entry => entry.id === sessionId && entry.workspaceId === summary.workspaceId);
+      const ownsReceipt = scopeReadFence(sourceScopeCache(client), "", instance,
+        () => ownsSelection() && instance === client.identity?.daemonInstanceId);
+      if (!ownsReceipt() || summary?.id !== sessionId) return false;
+      const previous = catalogSession(client, sessionId, summary.workspaceId);
       const confirmed = confirmSessionObservation(client, summary, revision) ?? !detailConfirmed;
-      if (!ownsSelection() || !confirmed && !snapshot) return false;
+      if (!ownsReceipt() || !confirmed && !snapshot) return false;
 
-      const prior = timelineOf(get(), sessionId);
+      const prior = runtimeOf(get(), sessionId);
       const runtime = runtimeFields(confirmed ? summary : prior);
-      let next: TimelineState | undefined;
       if (snapshot) {
+        const incoming = new Set(snapshot.items.map(item => item.id));
         const machineId = client.identity?.machineId;
         const inputs = new Map(prior.inputOutbox?.map(input => [input.messageId, input]));
         if (machineId) {
           for (const saved of savedInputReceipts(machineId, sessionId)) {
             if (!inputs.has(saved.messageId)) inputs.set(saved.messageId, saved);
           }
-          const observed = new Set(snapshot.items.map(item => item.id));
           for (const input of inputs.values()) {
-            if (input.messageId && observed.has(input.messageId)) saveInputReceipt(machineId, sessionId, input, true);
+            if (input.messageId && incoming.has(input.messageId)) saveInputReceipt(machineId, sessionId, input, true);
           }
         }
-        next = fromSnapshot(snapshot, prior.pending, { ...prior, inputOutbox: [...inputs.values()] }, runtime);
+        if (!ownsReceipt()) return false;
         selection.ready = true;
-        confirmHistoryRounds(client, sessionId, snapshot.rounds ?? [], snapshot.historyWindowed ? "update" : "replace");
-      } else {
-        detailConfirmed = true;
-        if (!previous || JSON.stringify(runtime) !== JSON.stringify(runtimeFields(previous))) {
-          next = { ...prior, ...runtime };
-        }
+        set(current => ({
+          ...timelineUpdate(current, sessionId, {
+            ...runtime, pending: prior.pending, permissionProgress: null,
+            inputOutbox: unconfirmedInputs(inputs.values(), incoming),
+          }),
+          ...(confirmed ? { activeWorkspaceId: summary.workspaceId } : {}),
+        }));
+        return true;
       }
-      if (!ownsSelection()) return false;
+      detailConfirmed = true;
+      if (!ownsReceipt()) return false;
+      const changed = !previous || JSON.stringify(runtime) !== JSON.stringify(runtimeFields(previous));
+      if (!changed && (!confirmed || get().activeWorkspaceId === summary.workspaceId)) return true;
       set(current => ({
-        ...(confirmed ? {
-          tabs: current.tabs.map(tab => tab.kind === "chat" && tab.sessionId === sessionId
-            ? { ...tab, title: summary.title || "新会话" } : tab),
-          activeWorkspaceId: summary.workspaceId,
-        } : {}),
-        ...(next ? timelineUpdate(current, sessionId, next) : {}),
+        ...(confirmed ? { activeWorkspaceId: summary.workspaceId } : {}),
+        ...(changed ? timelineUpdate(current, sessionId, runtime) : {}),
       }));
       return true;
     };
-    const installSnapshot = (snapshot: TimelineSnapshot) =>
-      installSelection(snapshot.summary, snapshot.observation, snapshot.source, snapshot);
     const typedSnapshot = await client.stream({
       method: "live",
       timeline: { sessionId, recentRounds: 10 },
@@ -940,9 +910,9 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
         const options = { query: { sessionId }, onError: (problem: string) => {
           if (ownsSelection()) reportError(set, problem);
         } };
-        const stopRound = source.watchScope("round.latest", options).subscribe(layer => {
+        const stopRound = source.watchScope("round.trunk.list", options).subscribe(layer => {
           if (!ownsSelection() || !layer) return;
-          confirmRoundPage(client, sessionId, layer);
+          confirmRoundPage(client, sessionId, layer, { instance: source.identity?.daemonInstanceId });
         });
         const stopSummary = source.watchScope("session.summary", options).subscribe((summary, _initial, objects) => {
           installSelection(summary, objects?.get("catalog.revision"), source.identity?.daemonInstanceId);
@@ -952,41 +922,32 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
           stopSummary();
         };
       },
-      onEvent: (event) => {
+      executionModel: () => runtimeOf(get(), sessionId).modelId,
+      onEvent: ({ event }, before) => {
         if (!ownsSelection()) return;
-        if (endsATurn(event.event.type) && readAgents(get().client).some((agent) => !canStartAgent(agent))) {
+        if (endsATurn(event.type) && readAgents(get().client).some((agent) => !canStartAgent(agent))) {
           void get().refreshAgents();
         }
-        set((state) => timelineUpdate(state, sessionId, apply(timelineOf(state, sessionId), event.event)));
+        const controls = timelineControlChanges(get().sessionTimelines[sessionId] ?? {}, event, before);
+        if (controls && ownsSelection()) set(current => timelineUpdate(current, sessionId, controls));
       },
-      onResync: installSnapshot,
+      onSnapshot: snapshot => {
+        if (!installSelection(snapshot.summary, snapshot.observation, snapshot.source, snapshot)) {
+          selection.controller.abort();
+        }
+      },
     }).catch((error: unknown) => {
       if (ownsSelection()) { releaseSelection(); throw error; }
       return null;
     });
 
-    if (!typedSnapshot || !installSnapshot(typedSnapshot)) selection.controller.abort();
+    if (!typedSnapshot) selection.controller.abort();
   },
 
-  loadNarrativeItem: itemId => readSelectedHistory(get, async (client, sessionId, current) => {
-    const reply = await client.readScope<SessionNarrativePage>("session.narrative", { sessionId, itemId });
-    if (current() && Array.isArray(reply?.items)) {
-      patchTimeline(sessionId, set, timeline => confirmNarrative(timeline, reply));
-    }
-  }),
+  loadNarrativeItem: itemId => readSelectedHistory(get, (client, sessionId, current) =>
+    readNarrativeItem(client, sessionId, itemId, current)),
 
-  loadHistory: () => readSelectedHistory(get, async (client, sessionId, current) => {
-    const beforeItemId = timelineOf(get()).historyBefore;
-    if (!beforeItemId) return;
-    const page = await client.readScope<SessionSnapshot>("session.history", { sessionId, recentRounds: 10, beforeItemId });
-    if (!current() || timelineOf(get()).historyBefore !== beforeItemId) return;
-    if (!page.historyWindowed) throw new Error("此服务尚不支持历史窗口，请更新服务后重试。");
-    confirmHistoryRounds(client, sessionId, page.rounds ?? [], "earlier");
-    patchTimeline(sessionId, set, timeline => ({
-      ...confirmNarrative(timeline, page, true, beforeItemId),
-      historyBefore: page.historyBefore ?? null,
-    }));
-  }),
+  loadHistory: () => readSelectedHistory(get, readEarlierHistory),
 
   loadRound: (roundId, cursor) => readSelectedHistory(get, (client, sessionId, current) =>
     readRoundPage(client, sessionId, roundId, current, cursor)),
@@ -999,8 +960,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     set((state) => {
       const existing = new Map(state.tabs.map((tab) => [tab.id, tab]));
       const next = new Map<string, WorkbenchTab>();
-      const sessions = readSessions(state);
-      const sessionIds = sessions.map(session => session.id);
+      const sessionIds = readSessions(state).map(session => session.id);
       for (const raw of tokens) {
         const decoded = decodeTabToken(raw);
         if (!decoded) continue;
@@ -1012,9 +972,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
         if (next.has(id)) continue;
         const prior = existing.get(id);
         if (isDraft && !prior && !state.draft) continue;
-        const title = isDraft ? "新会话" : sessionId
-          ? sessions.find(session => session.id === sessionId)?.title || "会话"
-          : TAB_TITLES[kind] ?? kind;
+        const title = sessionId ? "会话" : TAB_TITLES[kind] ?? kind;
         next.set(id, prior ?? { id, kind, title, ...(sessionId ? { sessionId } : {}) });
       }
       for (const tab of state.tabs) if (!next.has(tab.id)) next.set(tab.id, tab);
@@ -1096,7 +1054,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
 
   async retryPending(messageId) {
     const sessionId = get().activeSessionId;
-    const input = sessionId ? timelineOf(get(), sessionId).inputOutbox?.find(item => item.messageId === messageId) : undefined;
+    const input = sessionId ? runtimeOf(get(), sessionId).inputOutbox?.find(item => item.messageId === messageId) : undefined;
     if (input) await sendDurableInput(get, set, input.text, input.attachments, input);
   },
 
@@ -1241,12 +1199,17 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     }
     const sessionId = state.activeSessionId;
     if (!sessionId) return;
-    const session = readSessions(state).find(entry => entry.id === sessionId);
+    const client = state.client;
+    if (!client) {
+      await asked(set, async () => require_(client));
+      return;
+    }
+    const source = historySource(get, client);
+    const session = catalogSession(state.client, sessionId);
     if (session?.agentId === target.agentId && (target.modelId != null || session.modelId == null)) {
       // Model changes can alter the controls offered by the running Agent.
-      const instance = state.client?.identity?.daemonInstanceId;
-      const current = () => activeStore().getState().client === state.client &&
-        state.client?.identity?.daemonInstanceId === instance && get().activeSessionId === sessionId;
+      const current = () => source() && activeStore().getState().client === client &&
+        get().activeSessionId === sessionId;
       const choices: RuntimeChoice[] = [];
       for (const field of ["modelId", "modeId", "effortId"] as const) {
         const value = target[field];
@@ -1262,15 +1225,16 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       if (current()) await get().setAgentPreferences(remembered);
       return;
     }
-    const summary = await asked(set, () =>
-      require_(state.client).act("session.switchAgent", { sessionId, target: exact }),
-    );
-    if (!summary || get().client !== state.client) return;
+    if (!source()) return;
+    const summary = await client.act("session.switchAgent", { sessionId, target: exact }).catch(error => {
+      if (source()) reportError(set, error);
+    });
+    if (!summary || !source()) return;
     await get().setAgentPreferences(remembered);
   },
 
   async setAgentPreferences(preferences) {
-    const { client, preferenceEdit: beforeEdit } = get();
+    const { client } = get();
     const agents = readAgents(client);
     const before = agentPreferencesOf(get());
     // Routing and the editor only expose currently usable catalog entries.
@@ -1290,7 +1254,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     set({ preferenceEdit: preferences });
     const reply = await asked(set, () => require_(client).act("settings.setAgentPreferences", preferences));
     if (reply === undefined && get().client === client && get().preferenceEdit === preferences)
-      set({ preferenceEdit: beforeEdit });
+      set({ preferenceEdit: null });
     return reply !== undefined;
   },
 
@@ -1307,7 +1271,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     const client = require_(get().client);
     const reply = await asked(set, () => client.act("session.delete", { sessionId }));
     if (reply !== null || get().client !== client) return false;
-    historyRecords(client).setState(state => omit(state, sessionId), true);
+    clearHistory(client, [sessionId]);
     const wasOpen = get().activeSessionId === sessionId;
     const tabId = `chat:${sessionId}`;
     set((state) => ({
@@ -1325,66 +1289,49 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     return true;
   },
 
-  async submitProviderConfiguration(sessionId, actionId, approved, apiKey) {
-    // Do not place the credential in store, timeline, notices or logs.
-    const receipt = await asked(set, () => require_(get().client).act("provider.operation", {
-      sessionId, type: "submit", actionId, approved, ...(apiKey === undefined ? {} : { apiKey }),
-    }));
-    if (!receipt) return null;
-    if (receipt.state === "saved") {
-      set({ notice: receipt.validation.status === "ready" ? "模型服务已保存，认证与模型调用已验证。" : `模型服务已保存；${receipt.validation.detail}` });
-    }
-    return receipt;
-  },
-
   async loadLog(name) {
-    const log = await asked(set, () => require_(get().client).readScope<LogTail>("log.tail", { name: name ?? null }));
-    if (log) set({ log });
+    const client = get().client;
+    if (!client) {
+      await asked(set, async () => require_(client));
+      return;
+    }
+    await refreshScopeCell(sourceScopeCache(client), logTailKey, client.identity?.daemonInstanceId,
+      () => client.readScope<LogTail>("log.tail", { name: name ?? null }),
+      () => get().client === client, error => reportError(set, error));
   },
 
   async checkUpdates() {
     const client = get().client;
-    set({ notice: null, update: null, appUpdate: null, updating: true, appUpdating: true });
-    const check = async (component: "daemon" | "app") => {
-      const status = await asked(set, () => require_(client).act("update.check", component));
-      if (get().client !== client) return;
-      set(component === "app" ? { appUpdate: status ?? null, appUpdating: false } : { update: status ?? null, updating: false });
+    if (!client) {
+      await asked(set, async () => require_(client));
+      return;
+    }
+    const cache = sourceScopeCache(client);
+    if (updateCheck(client)?.pending) return;
+    const current = scopeReadFence(cache, updateCheckKey, client.identity?.daemonInstanceId, () => get().client === client);
+    set({ notice: null });
+    updateScopeCell(cache, updateCheckKey, { pending: true });
+    const check = async (component: UpdateComponent) => {
+      const result = await client.act("update.check", component).catch(error => {
+        if (current()) reportError(set, error);
+      });
+      if (result && current()) {
+        updateScopeCell(cache, updateCheckKey, { ...updateCheck(client), pending: true, [component]: result });
+      }
     };
     await Promise.all([check("daemon"), check("app")]);
+    if (current()) updateScopeCell(cache, updateCheckKey, { ...updateCheck(client), pending: false });
   },
-
-  async downloadUpdate() {
-    await asked(set, () => require_(get().client).act("update.download", null));
-  },
-
-  setProvider(input) {
-    const { apiKey = null, baseUrl = null, label = null, dialect = null, models = null } = input;
-    return withNotice(set, () => require_(get().client).act("settings.provider", {
-      operation: "set", ...input, apiKey, baseUrl, label, dialect, models,
-    }));
-  },
-
-  setSpeechQwen3: payload => withNotice(set, () => require_(get().client).act("speech.settings.setQwen3", payload)),
 
   async probeSpeechRuntime() {
     set({ notice: null });
     return await asked(set, () => require_(get().client).readScope<SpeechRuntimeStatus>("speech.runtime.probe")) ?? null;
   },
 
-  forgetProvider: providerId => withNotice(set, () =>
-    require_(get().client).act("settings.provider", { operation: "forget", providerId })),
-
   async refreshAgents() {
     const client = get().client;
     if (!client) return;
     await client.act("agent.refresh", null).catch(unattended(client, get, set));
-  },
-
-  runAgentAction: (agentId, actionId) => withNotice(set,
-    () => require_(get().client).act("agent.action", { agentId, actionId })),
-
-  async answerAgentRequest(agentId, requestId, outcome) {
-    return await asked(set, () => require_(get().client).act("agent.requestAnswer", { agentId, requestId, outcome })) !== undefined;
   },
 
   hideAgentRequest(agentId, requestId) {
@@ -1415,11 +1362,6 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     set((state) => (state.agentConfig?.open ? { agentConfig: { open: false, target: null } } : {}));
   },
 
-  reloadAgent: agentId => withNotice(set,
-    () => require_(get().client).act("agent.restart", { agentId, reset: false })),
-  resetAgent: agentId => withNotice(set,
-    () => require_(get().client).act("agent.restart", { agentId, reset: true })),
-
   async repairAgent(agentId) {
     const state = get();
     const agents = readAgents(state.client);
@@ -1436,11 +1378,14 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     // The logs and the directory go in up front (proposal §8.4), so the
     // session starts from the failure instead of asking for it.
     const client = require_(state.client);
+    const current = historySource(get, client);
     const logs = await asked(set, () => client.readScope<string[]>("agent-logs", { agentId }));
-    const listed = await asked(set, () => client.readScope<AgentInfo[]>("agents"));
-    const dir =
-      (listed ?? agents).find((agent) => agent.id === agentId)
-        ?.dir ?? null;
+    if (!current()) return false;
+    const inventory = client.watchScope("agents");
+    const findDirectory = () => inventory.snapshot()?.find(agent => agent.id === agentId)?.dir;
+    if (findDirectory() == null) await asked(set, inventory.refresh);
+    if (!current()) return false;
+    const dir = findDirectory();
     if (!dir) {
       set({ notice: "找不到这个 Agent 的目录，无法开始修复会话。" });
       return false;
@@ -1449,7 +1394,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     const sent = await get().send(
       agentRepairPrompt({ agentId, dir, logs: logs ?? [] }),
     );
-    if (sent) {
+    if (sent && current()) {
       set((current) => ({
         repairingAgentIds: current.repairingAgentIds.includes(agentId)
           ? current.repairingAgentIds
@@ -1459,17 +1404,11 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     return sent;
   },
 
-  async claimLink() {
-    const client = require_(get().client);
-    const { claim } = await client.act("hub.claimLink", null);
-    if (get().client !== client) return null;
-    set({ claim });
-    return claim;
-  },
+  claimLink: () => requestHubClaim(get().client, client => client.act("hub.claimLink", null)),
 
   async answerPermission(outcome) {
     const sessionId = get().activeSessionId;
-    const request = timelineOf(get(), sessionId).pendingPermission;
+    const request = runtimeOf(get(), sessionId).pendingPermission;
     if (!sessionId || !request) return;
     patchTimeline(sessionId, set, () => ({
       permissionProgress: {
@@ -1527,6 +1466,61 @@ export const useWorkbench: UseBoundStore<StoreApi<WorkbenchState>> = Object.assi
   },
 );
 
+type UpdateCheck = Partial<Record<UpdateComponent, UpdateStatus>> & { pending: boolean };
+const updateCheckKey = "ui.update-check";
+const updateCheck = (client: Client | null) =>
+  scopeCellValue<UpdateCheck>(sourceScopeCache(client), updateCheckKey);
+
+const hubClaimKey = "ui.hub-claim";
+
+export async function requestHubClaim(
+  client: Client | null,
+  request: (source: Client) => Promise<{ claim: HubClaim }>,
+): Promise<HubClaim | null> {
+  const source = require_(client);
+  const claim = await refreshScopeCell(sourceScopeCache(source), hubClaimKey, source.identity?.daemonInstanceId, async () => {
+    const reply = await request(source);
+    if (!reply.claim) throw new Error("Hub 没有给出链接");
+    return reply.claim;
+  }, () => useWorkbench.getState().client === source);
+  return claim ?? null;
+}
+
+export function useHubClaim(client: Client | null) {
+  const cache = sourceScopeCache(client);
+  return useSourceCache(client, () => scopeCellValue<HubClaim>(cache, hubClaimKey));
+}
+
+const logTailKey = "ui.log-tail";
+
+export function useLogTail(client: Client | null) {
+  const cache = sourceScopeCache(client);
+  return useSourceCache(client, () => scopeCellValue<LogTail>(cache, logTailKey));
+}
+
+export function useUpdateCheck(client: Client | null) {
+  return useSourceCache(client, () => updateCheck(client));
+}
+
+/** Keep action notices in the machine store that displayed the controls. */
+export function useWorkbenchAction<Name extends RegisteredAction>(name: Name): (args: ActionArgs<Name>) => Promise<void>;
+export function useWorkbenchAction<Name extends RegisteredAction>(
+  name: Name, describe: (result: RegisteredActionResults[Name]) => string | undefined,
+): (args: ActionArgs<Name>) => Promise<RegisteredActionResults[Name] | undefined>;
+export function useWorkbenchAction<Name extends RegisteredAction>(
+  name: Name, describe?: (result: RegisteredActionResults[Name]) => string | undefined,
+): (args: ActionArgs<Name>) => Promise<unknown> {
+  const store = useVisibleMachine();
+  const run = useAction(useStore(store, state => state.client), name);
+  return async (args: ActionArgs<Name>) => {
+    store.setState({ notice: null });
+    const result = await asked(store.setState, () => run(args));
+    const notice = result === undefined ? undefined : describe?.(result);
+    if (notice) store.setState({ notice });
+    return describe ? result : undefined;
+  };
+}
+
 async function attachMachine(client: Client): Promise<void> {
   let store = storesByClient.get(client);
   if (!store) { store = createMachineStore(); storesByClient.set(client, store); }
@@ -1553,8 +1547,7 @@ const noWorkspaces: WorkspaceInfo[] = [];
 export const readWorkspaces = (client: Client | null) => catalogSourceSnapshot(client)?.workspaces ?? noWorkspaces;
 function useCatalogValue<T>(select: (client: Client | null) => T, empty: T): T {
   const client = useWorkbench(state => state.connection === "closed" ? null : state.client);
-  const subscribe = useCallback((change: () => void) => client ? observeCatalogSource(client, change) : () => {}, [client]);
-  return useSyncExternalStore(subscribe, () => select(client), () => empty);
+  return useSourceCache(client, () => select(client), () => empty);
 }
 export const useCatalog = () => useCatalogValue(client => catalogSourceSnapshot(client) ?? null, null);
 export const useWorkspaces = () => useCatalogValue(readWorkspaces, noWorkspaces);
@@ -1599,10 +1592,16 @@ const emptySessions: SessionSummary[] = [];
 export const readSessions = ({ client }: Pick<WorkbenchState, "client">): SessionSummary[] =>
   catalogSourceSnapshot(client)?.sessions ?? emptySessions;
 
-export function historySource(get: () => WorkbenchState, client: Client): () => boolean {
+export function historySource(
+  get: () => WorkbenchState, client: Client, sessionId?: string, ownsRequest?: () => boolean,
+): () => boolean {
   const instance = client.identity?.daemonInstanceId;
-  return () => get().client === client && client.identity?.daemonInstanceId === instance &&
-    get().connection !== "closed" && catalogSourceSnapshot(client)?.state !== "denied";
+  return scopeReadFence(sourceScopeCache(client), sessionId === undefined ? "" : historyPrefix(sessionId), instance, () => {
+    const { client: selected, connection, activeSessionId } = get();
+    return selected === client && client.identity?.daemonInstanceId === instance &&
+      connection !== "closed" && catalogSourceSnapshot(client)?.state !== "denied" &&
+      (sessionId === undefined || activeSessionId === sessionId) && (ownsRequest?.() ?? true);
+  });
 }
 
 async function fetchHistory<Ref, Body>(
@@ -1617,10 +1616,12 @@ async function fetchHistory<Ref, Body>(
 export function useHistoryObjects<T>(select: (objects: ReturnType<typeof historyFor>) => T): T {
   const source = useWorkbench(state => state.client);
   const id = useWorkbench(state => state.activeSessionId) ?? DRAFT_TAB;
-  return useStore(historyRecords(source), () => select(historyFor(source, id)));
+  return useSourceCache(source, () => select(historyFor(source, id)), () => select(historyFor(null, id)));
 }
 
 export const useSessions = () => useCatalogValue(client => readSessions({ client }), emptySessions);
+export const useSessionSummary = (id: string | null, workspaceId?: string) =>
+  useCatalogValue(client => catalogSession(client, id, workspaceId), undefined);
 
 /**
  * Puts the user on the page the address named, or continues the last thing
@@ -1661,7 +1662,7 @@ async function land(get: () => WorkbenchState, set: Setter, removed?: string): P
   if (!workspaceId) return;
 
   const latest = newest(
-    readSessions(state).filter((session) => session.workspaceId === workspaceId && session.id !== removed),
+    catalogWorkspaceSessions(readSessions(state), workspaceId).filter(session => session.id !== removed),
   );
   if (latest) {
     await get().selectSession(latest.id);
@@ -1696,17 +1697,22 @@ async function applyLanding(
     // Resolve only that addressed Space, through bounded metadata pages. Never
     // turn initial navigation into a machine-wide full-history read.
     if (!sessionId && client && workspaceId) {
+      const current = historySource(get, client, undefined, () => activeStore().getState().client === client &&
+        get().activeSessionId === before.activeSessionId && get().activeTabId === before.activeTabId);
       const matches = new Set<string>();
-      for await (const page of readPages(async cursor => {
-        const [page] = await readSessionPages(client, [{ workspaceId, limit: 100, cursor }], true);
-        return page!;
-      }, true)) {
-        if (get().client !== client || get().activeSessionId !== before.activeSessionId || get().activeTabId !== before.activeTabId) return "superseded";
-        if (page.error) break;
-        for (const { summary } of page.rows) if (locatorsMatch(intent.sessionId, summary.id)) matches.add(summary.id);
-        if (matches.size > 1) break;
-        if (!page.nextCursor && matches.size === 1) sessionId = [...matches][0]!;
+      try {
+        for await (const page of readPages(async cursor => (await readSessionPages(
+          client, [{ workspaceId, limit: 100, cursor }], true, current,
+        ))[0], true)) {
+          if (page.error) break;
+          for (const { summary } of page.rows) if (locatorsMatch(intent.sessionId, summary.id)) matches.add(summary.id);
+          if (matches.size > 1) break;
+          if (!page.nextCursor && matches.size === 1) sessionId = [...matches][0]!;
+        }
+      } catch (error) {
+        if (current()) throw error;
       }
+      if (!current()) return "superseded";
     }
     if (sessionId) {
       await get().selectSession(sessionId);
@@ -1789,7 +1795,7 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
   if (!client || !machine) { set({ notice: "连接恢复后再发送。", restoreDraft: restore }); return false; }
   const { activeSessionId: origin, draft } = get();
   const draftId = draft?.localId;
-  if (!origin && timelineOf(get(), null).pending) { set({ restoreDraft: restore }); return false; }
+  if (!origin && runtimeOf(get(), null).pending) { set({ restoreDraft: restore }); return false; }
   // A Session can receive a new independent request while its squad works.
   // Do not silently bind arbitrary chat to the sole existing task. Explicit
   // task references and retries retain the target captured at admission.
@@ -1799,9 +1805,9 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
   if (get().client !== client) return false;
   if (!sessionId) {
     set(state => {
-      const draft = timelineOf(state, null);
+      const draft = runtimeOf(state, null);
       return !state.activeSessionId && draft.pending === input
-        ? { restoreDraft: restore, ...timelineUpdate(state, null, { ...draft, pending: null }) }
+        ? { restoreDraft: restore, ...timelineUpdate(state, null, { pending: null }) }
         : {};
     });
     return false;
@@ -1821,9 +1827,9 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
     if (retry) {
       let confirmed = false;
       try {
-        const lookup = await client.readScope<SessionNarrativePage>("session.narrative", { sessionId, itemId: input.messageId ?? null });
-        if (!Array.isArray(lookup?.items)) throw new Error("未能核对原消息，请重试。");
-        confirmed = lookup.items.some(item => item.id === input.messageId);
+        const item = await lookupNarrativeItem(client, sessionId, input.messageId ?? null);
+        if (item === null) throw new Error("未能核对原消息，请重试。");
+        confirmed = item !== undefined;
       } catch (error) {
         // Absence is the only lookup failure that permits an idempotent resend.
         // Transport and authorization failures leave the receipt unresolved.
@@ -1889,11 +1895,7 @@ async function start(
     // Seed before `selectSession` so the first paint of the new session still
     // holds the message that is in flight; otherwise subscribe's empty
     // timeline puts Send back until this function patches pending afterwards.
-    ...(pending
-      ? {
-          ...timelineUpdate(current, created.id, { ...timelineOf(current, created.id), pending }),
-        }
-      : {}),
+    ...(pending ? timelineUpdate(current, created.id, { pending }) : {}),
   }));
   if (get().forwardDraft?.sessionId === created.id) {
     const moved = get().forwardDraft;
@@ -1930,7 +1932,7 @@ async function ensureWorkbenchTagRoute(
   if (!client.identity?.features?.includes("agent-tag-routing.v1")) return;
   const requiredMedia = mediaRequiredBy(pending);
   if (requiredMedia.length === 0) return;
-  const session = readSessions(get()).find((candidate) => candidate.id === sessionId);
+  const session = catalogSession(get().client, sessionId);
   if (!session) return;
   const preferences = preferencesFor(get());
   const support = configuredMediaInputSupport(
@@ -1964,7 +1966,8 @@ type RuntimeChoice =
   | { axisId: string; value: string };
 
 type RuntimeValue = RuntimeChoice["value"] | null | undefined;
-const runtimeChanges = new WeakMap<Client, Map<string, { latest: symbol; confirmed: RuntimeValue }>>();
+type RuntimeChanges = Map<string, { latest: symbol; confirmed: RuntimeValue }>;
+const runtimeChangesKey = "ui.runtime-changes";
 
 /** Optimistic controls settle against the action and the confirmed summary. */
 async function configureRuntime(
@@ -1975,33 +1978,41 @@ async function configureRuntime(
   const { value } = choice;
   const instance = client.identity?.daemonInstanceId;
   const key = JSON.stringify([instance, sessionId, "axisId" in choice, "axisId" in choice ? choice.axisId : choice.field]);
-  const pending = runtimeChanges.get(client) ?? new Map();
-  runtimeChanges.set(client, pending);
-  const read = (timeline: TimelineState) => "axisId" in choice ? timeline.runtimeValues[choice.axisId] : timeline[choice.field];
-  const write = (timeline: TimelineState, next: RuntimeValue) =>
+  const cache = sourceScopeCache(client);
+  const pending = scopeCellValue<RuntimeChanges>(cache, runtimeChangesKey) ?? new Map();
+  updateScopeCell(cache, runtimeChangesKey, pending);
+  const read = (runtime: Partial<RuntimeFields>) =>
+    "axisId" in choice ? runtime.runtimeValues?.[choice.axisId] : runtime[choice.field];
+  const write = (timeline: TimelineRuntime, next: RuntimeValue) =>
     "axisId" in choice
       ? { runtimeValues: typeof next === "string"
         ? { ...timeline.runtimeValues, [choice.axisId]: next } : omit(timeline.runtimeValues, choice.axisId) }
       : { [choice.field]: next };
   const attempt = Symbol();
-  const field = pending.get(key) ?? { confirmed: read(timelineOf(get(), sessionId)), latest: attempt };
+  const field = pending.get(key) ?? { confirmed: read(runtimeOf(get(), sessionId)), latest: attempt };
   field.latest = attempt;
   pending.set(key, field);
-  const ownsSource = () => get().client === client && client.identity?.daemonInstanceId === instance;
+  const ownsSource = historySource(get, client);
   const owns = () => field.latest === attempt && ownsSource();
+  const settle = () => {
+    const current = get().sessionTimelines[sessionId];
+    if (owns() && current && read(current) === value && field.confirmed !== value) {
+      patchTimeline(sessionId, set, timeline => write(timeline, field.confirmed));
+    }
+  };
   patchTimeline(sessionId, set, timeline => write(timeline, value));
   const request = "axisId" in choice ? { sessionId, axisId: choice.axisId, valueId: choice.value }
     : { sessionId, [choice.field]: value } as ActionArgs<"session.configure">;
   try {
-    await client.act("session.configure", request);
-    if (ownsSource()) field.confirmed = value;
+    const reply = await client.act("session.configure", request);
+    if (ownsSource()) {
+      field.confirmed = reply?.id === sessionId ? read(runtimeFields(reply)) : value;
+      settle();
+    }
     return owns();
   } catch (error) {
     if (owns()) {
-      const current = get().sessionTimelines[sessionId];
-      if (current && read(current) === value) {
-        patchTimeline(sessionId, set, timeline => write(timeline, field.confirmed));
-      }
+      settle();
       reportError(set, error);
     }
     return false;
@@ -2029,7 +2040,7 @@ async function updateSessionSummary(get: () => WorkbenchState, set: Setter, patc
 }
 
 export function currentWorkspace(state: WorkbenchState): string | null {
-  const session = readSessions(state).find((entry) => entry.id === state.activeSessionId);
+  const session = catalogSession(state.client, state.activeSessionId);
   return session?.workspaceId ?? state.activeWorkspaceId ?? readWorkspaces(state.client)[0]?.id ?? null;
 }
 
@@ -2038,12 +2049,12 @@ function limitTabs(
   tabs: WorkbenchTab[],
   activeTabId: string | null,
   limit: number,
-  sessions: SessionSummary[],
+  client: Client | null,
 ): { tabs: WorkbenchTab[]; evicted: WorkbenchTab[] } {
   const excess = tabs.length - limit;
   if (excess <= 0) return { tabs: [...tabs], evicted: [] };
   const candidates = tabs.filter(tab => tab.id !== activeTabId).map(tab => {
-    const status = tab.sessionId ? sessions.find(session => session.id === tab.sessionId)?.status : undefined;
+    const status = catalogSession(client, tab.sessionId ?? null)?.status;
     return { tab, running: status === "running" || status === "waiting" };
   });
   // Keep active execution visible whenever another inactive tab can make room.
@@ -2085,20 +2096,7 @@ function unattended(client: Client, get: () => WorkbenchState, set: Setter) {
   };
 }
 
-/**
- * Runs something the user just asked for, and says why if it does not happen.
- *
- * Every one of these is called from a click handler, with nobody awaiting the
- * promise. A rejection there lands in the console — which no user has open — and
- * on screen it looks like the button did nothing. "I pressed send and nothing
- * happened" is the least debuggable report a person can give, and it was ours to
- * prevent: the daemon had already said what was wrong.
- */
-async function withNotice(set: Setter, run: () => Promise<unknown>): Promise<void> {
-  set({ notice: null });
-  await asked(set, run);
-}
-
+/** Report user-initiated failures in the originating machine's UI. */
 async function asked<T>(set: Setter, run: () => Promise<T>): Promise<T | undefined> {
   try {
     return await run();

@@ -1,21 +1,8 @@
 /** GeneHub speech application framing carried inside one data-plane stream. */
 
-export const SPEECH_FRAME_VERSION = 2;
-export const SPEECH_FRAME_HEADER_BYTES = 8;
-export const MAX_SPEECH_FRAME_PAYLOAD_BYTES = 256 * 1024;
+import { SpeechFrameKind, SPEECH_FRAME_HEADER_BYTES, SPEECH_FRAME_VERSION, MAX_SPEECH_FRAME_PAYLOAD_BYTES } from "@genehub/proto/stream-wire";
 
-export const SpeechFrameKind = {
-  Start: 0x01,
-  Audio: 0x02,
-  ContextUpdate: 0x03,
-  Finish: 0x04,
-  Cancel: 0x05,
-  Ready: 0x80,
-  ContextApplied: 0x81,
-  Completed: 0x82,
-  Failed: 0x83,
-  Partial: 0x84,
-} as const;
+export { SpeechFrameKind, SPEECH_FRAME_HEADER_BYTES, SPEECH_FRAME_VERSION, MAX_SPEECH_FRAME_PAYLOAD_BYTES } from "@genehub/proto/stream-wire";
 
 export type SpeechFrameKindValue = (typeof SpeechFrameKind)[keyof typeof SpeechFrameKind];
 

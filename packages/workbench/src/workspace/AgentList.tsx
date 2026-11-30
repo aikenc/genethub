@@ -1,11 +1,13 @@
 import { useState, type ReactNode } from "react";
 import type { WorkspaceInfo, SessionSummary } from "@genehub/proto";
 import { WorkspaceRow } from "../shell/ConversationRows";
+import { projectFrontTime } from "../session/project-view";
 import {
   buildAgentSpaceTree,
   type AgentSpaceTreeNode,
 } from "./agent-space-tree";
 import { agentActivity, useAgentActivities } from "./useAgentActivity";
+import { catalogWorkspaceSessions } from "./directory";
 
 /** Shared contact list and new-conversation picker. Expanding never selects an Agent. */
 export function AgentList({
@@ -43,7 +45,8 @@ export function AgentList({
       next.has(id) ? next.delete(id) : next.add(id);
       return next;
     });
-  const recent = (id: string) => activity.agents?.get(id)?.recent ?? sessions.reduce((at, s) => s.workspaceId === id ? Math.max(at, s.messagePreview?.atMs ?? s.updatedAtMs) : at, 0);
+  const recent = (id: string) => activity.agents?.get(id)?.recent ??
+    projectFrontTime(catalogWorkspaceSessions(sessions, id));
   const sorted = (nodes: AgentSpaceTreeNode[]) => [...nodes].sort((a, b) => recent(b.workspace.id) - recent(a.workspace.id) || a.workspace.name.localeCompare(b.workspace.name, "zh-CN") || a.workspace.id.localeCompare(b.workspace.id));
   const matching = (node: AgentSpaceTreeNode): AgentSpaceTreeNode[] => [
     node,

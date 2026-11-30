@@ -10,7 +10,9 @@ import { previewFeedback, useFileFeedback } from "./fileFeedback";
 import { HtmlAnnotationOverlay, PreviewReviewChrome } from "./PreviewAnnotation";
 import { PreviewFeedbackPanel } from "./PreviewFeedbackPanel";
 import {
+  isPreviewDiagnosticKind,
   PreviewRuntimeControls,
+  createPreviewRuntimeLog,
   type PreviewDomSnapshot,
   type PreviewRuntimeEvent,
   type RuntimeArtifactSubmit,
@@ -19,15 +21,9 @@ import { PreviewFileFeedbackOpenContext, PreviewShareOpenContext, PreviewShareAc
 import { ServiceMediaPanel } from "./ServiceMediaPanel";
 import { formatPreviewMediaPath } from "./ServiceStatusMenu";
 import type { ServicePreviewClient } from "./serviceClient";
-import type { PixelSnapshot } from "./runtimeCapture";
+import { FrameCaptureRequests, PREVIEW_RUNTIME_SOURCE, type PixelSnapshot } from "./runtimeCapture";
 import { PreviewShareButton, PreviewShareCopyButton } from "./PreviewShareButton";
 import { independentPreviewUrl, isAbsoluteFilePath, type AssetPreviewLocation } from "./url";
-
-type Request = {
-  resolve(detail: unknown): void;
-  reject(error: Error): void;
-  timer: number;
-};
 
 function viewedPath(origin: string, start: string, value: unknown): string | null {
   if (typeof value !== "string" || value.length > 4096) return null;
@@ -106,8 +102,8 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
 }) {
   const form = useRef<HTMLFormElement>(null);
   const frame = useRef<HTMLIFrameElement>(null);
-  const requests = useRef(new Map<string, Request>());
-  const eventsRef = useRef<PreviewRuntimeEvent[]>([]);
+  const [frameCaptures] = useState(() => new FrameCaptureRequests());
+  const [runtimeLog] = useState(createPreviewRuntimeLog);
   const origin = new URL(grant.action).origin;
   const storageNamespace = grant.storageScope ? previewStorageNamespace({
     deviceHandle: source.deviceHandle, workspaceHandle: source.workspaceHandle,
@@ -127,7 +123,6 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
   const [toolbar, setToolbar] = useState<HTMLDivElement | null>(null);
   const [filePath, setFilePath] = useState(source.path);
   const [info, setInfo] = useState<PreviewSourceInfo>();
-  const [eventCount, setEventCount] = useState(0);
   const [ready, setReady] = useState(false);
   const [problem, setProblem] = useState("");
   const [openShare, setOpenShare] = useState<(() => void) | null>(null);
@@ -147,7 +142,6 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
   const feedback = useFileFeedback(client, workspaceId, filePath, version, feedbackScope);
 
   useEffect(() => {
-    const pending = requests.current;
     const submit = () => {
       if (submitted.current === grant.code || !form.current) return;
       submitted.current = grant.code;
@@ -186,22 +180,19 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
         return;
       }
       const { source: protocol, kind, requestId, detail } = event.data ?? {};
-      if (protocol === "genehub-preview-diag" && ["console", "error", "resource", "csp", "log"].includes(kind)) {
+      if (protocol === "genehub-preview-diag" && isPreviewDiagnosticKind(kind)) {
         const sanitized = runtimeDetail(detail);
-        if (sanitized.topic === "html-preview-iframe" && sanitized.phase === "bridge-ready") {
+        const fresh = sanitized.topic === "html-preview-iframe" && sanitized.phase === "bridge-ready";
+        if (fresh) {
           const path = viewedPath(origin, source.path, sanitized.url);
           if (!path) return;
-          eventsRef.current = [];
           setFilePath(path);
           setReady(true);
         }
-        const events = eventsRef.current;
-        if (events.length >= 1_000) events.shift();
-        events.push({ at: Date.now(), kind, detail: sanitized });
-        setEventCount(count => count + 1);
+        runtimeLog.record({ at: Date.now(), kind, detail: sanitized }, { fresh });
         return;
       }
-      if (protocol !== "genehub-preview-runtime") return;
+      if (protocol !== PREVIEW_RUNTIME_SOURCE) return;
       if (kind === "review-new-window") {
         const urlText = detail?.url;
         if (typeof urlText !== "string" || urlText.length > 4096) return;
@@ -256,12 +247,7 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
         setDocumentTitle(typeof detail.title === "string" ? detail.title.slice(0, 500) : "");
         return;
       }
-      if (kind !== "dom-snapshot" && kind !== "render-snapshot") return;
-      const request = pending.get(requestId);
-      if (!request) return;
-      clearTimeout(request.timer);
-      pending.delete(requestId);
-      request.resolve(detail);
+      frameCaptures.receive(kind, requestId, detail);
     };
     window.addEventListener("message", receive);
     // Older daemons have no storage handshake. If the browser blocks the
@@ -276,13 +262,9 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
     return () => {
       window.clearTimeout(storageTimeout);
       window.removeEventListener("message", receive);
-      for (const request of pending.values()) {
-        clearTimeout(request.timer);
-        request.reject(new Error("独立预览已关闭"));
-      }
-      pending.clear();
+      frameCaptures.cancel("独立预览已关闭");
     };
-  }, [feedbackScope, grant.code, origin, sendStorage, source, stopPlayerUrl, storageNamespace]);
+  }, [feedbackScope, grant.code, origin, sendStorage, source, stopPlayerUrl, storageNamespace, frameCaptures, runtimeLog]);
 
   useEffect(() => {
     if (ready) return;
@@ -315,35 +297,21 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
     const url = trail.current.entries[index];
     if (!url || index === trail.current.at || !frame.current?.contentWindow) return;
     trail.current.pending = index;
-    for (const request of requests.current.values()) {
-      clearTimeout(request.timer);
-      request.reject(new Error("预览页面已切换"));
-    }
-    requests.current.clear();
+    frameCaptures.cancel("预览页面已切换");
     frame.current.contentWindow.postMessage({
       source: "genehub-preview-runtime-command", command: "review-go", url,
     }, origin);
   };
 
-  const queryFrame = useCallback((command: "snapshot-dom" | "snapshot-render", timeout: number) => {
-    const target = frame.current?.contentWindow;
-    if (!target) return Promise.reject(new Error("独立预览页面未就绪"));
-    const requestId = crypto.randomUUID();
-    const pending = requests.current;
-    return new Promise<unknown>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
-        pending.delete(requestId);
-        reject(new Error("独立预览采集超时"));
-      }, timeout);
-      pending.set(requestId, { resolve, reject, timer });
-      target.postMessage({
-        source: "genehub-preview-runtime-command", command, requestId,
-        ...(command === "snapshot-render" ? { renderer: modernScreenshotSource } : {}),
-      }, origin);
-    });
-  }, [origin]);
-  const requestDomSnapshot = useCallback(() => queryFrame("snapshot-dom", 3000).then(expectDom), [queryFrame]);
-  const requestRenderedSnapshot = useCallback(() => queryFrame("snapshot-render", 15000).then(expectPixels), [queryFrame]);
+  const requestDomSnapshot = useCallback(() =>
+    frameCaptures.request(frame.current?.contentWindow, origin, "snapshot-dom", {
+      unavailable: "独立预览页面未就绪", timedOut: "独立预览采集超时", decode: expectDom,
+    }), [frameCaptures, origin]);
+  const requestRenderedSnapshot = useCallback(() =>
+    frameCaptures.request(frame.current?.contentWindow, origin, "snapshot-render", {
+      unavailable: "独立预览页面未就绪", timedOut: "独立预览采集超时", decode: expectPixels,
+      renderer: modernScreenshotSource,
+    }), [frameCaptures, origin]);
   const save: RuntimeArtifactSubmit = useCallback(async (artifact, progress) => {
     const bundle = await feedback.upload(artifact, ({ uploadedBytes, totalBytes }) => progress(uploadedBytes, totalBytes));
     return { relativePath: bundle.relativePath, addedToDraft: false, feedbackSaved: true };
@@ -400,7 +368,7 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
           >
             <PreviewRuntimeControls
               frameRef={frame} ready={ready} entryPath={filePath} sourceVersion={version}
-              eventCount={eventCount} eventsRef={eventsRef}
+              runtimeLog={runtimeLog}
               requestDomSnapshot={requestDomSnapshot} requestRenderedSnapshot={requestRenderedSnapshot}
               onSubmit={mayWrite ? save : undefined} allowCapture={feedbackScope === "owner" || mayWrite}
             />

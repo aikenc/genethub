@@ -1,3 +1,4 @@
+import { seedTimelineExecution, splitTimelineFixture } from "../fixtures/timeline";
 import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { fixtureTimeline } from "../fixtures/timeline";
 import { fixtureAgentInventory } from "../fixtures/agent-inventory";
@@ -825,25 +826,22 @@ describe("a stopped interaction", () => {
     expect(screen.getByLabelText("任务描述")).toBeInTheDocument();
 
     act(() => {
-      useWorkbench.setState((state) => ({
-        sessionTimelines: {
-          ...state.sessionTimelines,
-          s1: {
-            ...timelineOf(state),
-            status: "waiting",
-            pendingPermission: {
-              id: "plan-1",
-              kind: "planApproval",
-              title: "初始化 PM 项目",
-              detail: "创建 Executor、Coder、Reviewer 和 WorkflowManager。",
-              options: [
-                { id: "accept", label: "批准并继续", kind: "allowOnce" },
-                { id: "reject", label: "拒绝计划", kind: "reject" },
-              ],
-            },
-          },
+      const state = useWorkbench.getState();
+      const { execution } = splitTimelineFixture({
+        ...timelineOf(state),
+        status: "waiting",
+        pendingPermission: {
+          id: "plan-1",
+          kind: "planApproval",
+          title: "初始化 PM 项目",
+          detail: "创建 Executor、Coder、Reviewer 和 WorkflowManager。",
+          options: [
+            { id: "accept", label: "批准并继续", kind: "allowOnce" },
+            { id: "reject", label: "拒绝计划", kind: "reject" },
+          ],
         },
-      }));
+      });
+      seedTimelineExecution(state.client!, "s1", execution);
     });
 
     expect(await screen.findByLabelText("Agent 计划确认")).toBeInTheDocument();

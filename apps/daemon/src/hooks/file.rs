@@ -79,9 +79,13 @@ pub(super) fn present(dir: &Path) -> std::io::Result<impl Iterator<Item = String
 
 pub(super) fn enabled(dir: &Path, id: &str) -> Option<Spec> {
     let folded = id.to_lowercase();
-    let mut matching = members(dir).ok()?.filter(|(name, _)| name.to_lowercase() == folded);
+    let mut matching = members(dir)
+        .ok()?
+        .filter(|(name, _)| name.to_lowercase() == folded);
     let (name, path) = matching.next()?;
-    if name != id || matching.next().is_some() { return None; }
+    if name != id || matching.next().is_some() {
+        return None;
+    }
     read(&path).ok().filter(|spec| spec.enabled)
 }
 
@@ -90,15 +94,19 @@ pub fn snapshot(dir: &Path) -> Vec<Entry> {
     let members = match members(dir) {
         Ok(members) => members,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(error) => return vec![Entry::Invalid {
-            id: ".".into(),
-            problem: format!("the hooks directory cannot be read: {error}"),
-        }],
+        Err(error) => {
+            return vec![Entry::Invalid {
+                id: ".".into(),
+                problem: format!("the hooks directory cannot be read: {error}"),
+            }]
+        }
     };
-    let mut entries: Vec<_> = members.map(|(id, path)| match read(&path) {
-        Ok(spec) => Entry::Valid { id, spec },
-        Err(problem) => Entry::Invalid { id, problem },
-    }).collect();
+    let mut entries: Vec<_> = members
+        .map(|(id, path)| match read(&path) {
+            Ok(spec) => Entry::Valid { id, spec },
+            Err(problem) => Entry::Invalid { id, problem },
+        })
+        .collect();
     entries.sort_by(|a, b| a.id().cmp(b.id()));
     refuse_duplicates(entries)
 }

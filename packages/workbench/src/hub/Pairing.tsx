@@ -2,6 +2,7 @@ import type { HubClaim, HubStatus } from "@genehub/proto";
 import { useEffect, useState } from "react";
 
 import type { Host } from "../host";
+import { usePendingAction } from "../protocol/scopes";
 
 import { openAccount } from "./account";
 import { Claim } from "./Claim";
@@ -39,7 +40,7 @@ export function Pairing({
   defaultHubUrl = "",
 }: {
   status: HubStatus | null;
-  /** Owned by the store, because the tray can ask for one too. */
+  /** The current source’s one-time claim, which the tray can request too. */
   claim?: HubClaim | null;
   host: Host;
   onPair(hubUrl: string): Promise<void>;
@@ -49,7 +50,7 @@ export function Pairing({
   defaultHubUrl?: string;
 }) {
   const [hubUrl, setHubUrl] = useState(defaultHubUrl);
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
 
   useEffect(() => {
     if (status && "hubUrl" in status) setHubUrl(status.hubUrl);
@@ -75,10 +76,7 @@ export function Pairing({
             type="button"
             className="rounded border border-line px-3 py-1.5 text-xs hover:border-accent"
             disabled={busy}
-            onClick={() => {
-              setBusy(true);
-              void openAccount(host).finally(() => setBusy(false));
-            }}
+            onClick={() => void run(() => openAccount(host))}
           >
             打开我的账户
           </button>
@@ -87,10 +85,7 @@ export function Pairing({
               type="button"
               className="rounded border border-line px-3 py-1.5 text-xs hover:border-accent"
               disabled={busy}
-              onClick={() => {
-                setBusy(true);
-                void onClaimLink().finally(() => setBusy(false));
-              }}
+              onClick={() => void run(onClaimLink)}
             >
               在别的设备上打开
             </button>
@@ -99,10 +94,7 @@ export function Pairing({
             type="button"
             className="rounded border border-line px-3 py-1.5 text-xs hover:border-danger hover:text-danger"
             disabled={busy}
-            onClick={() => {
-              setBusy(true);
-              void onUnpair().finally(() => setBusy(false));
-            }}
+            onClick={() => void run(onUnpair)}
           >
             断开连接
           </button>
@@ -161,10 +153,7 @@ export function Pairing({
               data-testid="connect-hub"
               className="rounded bg-accent px-4 py-2 text-sm text-white disabled:opacity-40"
               disabled={busy}
-              onClick={() => {
-                setBusy(true);
-                void onTrial(defaultHubUrl.trim()).finally(() => setBusy(false));
-              }}
+              onClick={() => void run(() => onTrial(defaultHubUrl.trim()))}
             >
               {busy ? "连接中…" : "先试用，不注册"}
             </button>
@@ -173,10 +162,7 @@ export function Pairing({
               data-testid="pair-hub"
               className="rounded border border-line px-4 py-2 text-sm hover:border-accent disabled:opacity-40"
               disabled={busy}
-              onClick={() => {
-                setBusy(true);
-                void onPair(defaultHubUrl.trim()).finally(() => setBusy(false));
-              }}
+              onClick={() => void run(() => onPair(defaultHubUrl.trim()))}
             >
               用已有身份连接
             </button>
@@ -202,10 +188,7 @@ export function Pairing({
             type="button"
             className="rounded border border-line px-4 py-1.5 text-sm hover:border-accent disabled:opacity-40"
             disabled={busy || hubUrl.trim().length === 0}
-            onClick={() => {
-              setBusy(true);
-              void onPair(hubUrl.trim()).finally(() => setBusy(false));
-            }}
+            onClick={() => void run(() => onPair(hubUrl.trim()))}
           >
             获取配对码
           </button>
@@ -218,10 +201,7 @@ export function Pairing({
             type="button"
             className="text-xs text-accent disabled:opacity-40"
             disabled={busy || hubUrl.trim().length === 0}
-            onClick={() => {
-              setBusy(true);
-              void onTrial(hubUrl.trim()).finally(() => setBusy(false));
-            }}
+            onClick={() => void run(() => onTrial(hubUrl.trim()))}
           >
             先体验：不注册，直接连上
           </button>

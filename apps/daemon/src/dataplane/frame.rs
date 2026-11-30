@@ -1,54 +1,51 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 
-pub const HEADER_BYTES: usize = 16;
-pub const SECURE_RECORD_HEADER_BYTES: usize = 12;
-pub const SECURE_RECORD_TAG_BYTES: usize = 16;
-pub const MAX_PAYLOAD_BYTES: usize = genehub_proto::MAX_DATA_FRAME_BYTES
-    - SECURE_RECORD_HEADER_BYTES
-    - SECURE_RECORD_TAG_BYTES
-    - HEADER_BYTES;
+pub use genehub_proto::{
+    DataFrameKind as Kind, DATA_FRAME_HEADER_BYTES as HEADER_BYTES,
+    MAX_DATA_PAYLOAD_BYTES as MAX_PAYLOAD_BYTES,
+};
+#[cfg(test)]
+use genehub_proto::{SECURE_RECORD_HEADER_BYTES, SECURE_RECORD_TAG_BYTES};
+
+pub(crate) const MESSAGE_PREFIX_BYTES: usize = size_of::<u32>();
+
+pub(crate) fn encode_message(message: &impl serde::Serialize) -> Result<Vec<u8>> {
+    let mut wire = Vec::with_capacity(128);
+    wire.extend_from_slice(&[0; MESSAGE_PREFIX_BYTES]);
+    serde_json::to_writer(&mut wire, message)?;
+    let length =
+        u32::try_from(wire.len() - MESSAGE_PREFIX_BYTES).context("event message is too large")?;
+    wire[..MESSAGE_PREFIX_BYTES].copy_from_slice(&length.to_be_bytes());
+    Ok(wire)
+}
 
 /// A complete length-prefixed message, or a prefix waiting for more bytes.
-pub(crate) fn message_payload<'a>(input: &'a [u8], max: usize, error: &str) -> Result<Option<&'a [u8]>> {
-    let Some((prefix, payload)) = input.split_at_checked(4) else { return Ok(None); };
+pub(crate) fn message_payload<'a>(
+    input: &'a [u8],
+    max: usize,
+    error: &str,
+) -> Result<Option<&'a [u8]>> {
+    let Some((prefix, payload)) = input.split_at_checked(MESSAGE_PREFIX_BYTES) else {
+        return Ok(None);
+    };
     let length = u32::from_be_bytes(prefix.try_into()?) as usize;
     anyhow::ensure!((1..=max).contains(&length), "{error}");
     Ok(payload.get(..length))
 }
 
-pub(crate) fn json_message<T: serde::de::DeserializeOwned>(input: &[u8], max: usize, error: &str) -> Result<Option<(T, usize)>> {
+pub(crate) fn json_message<T: serde::de::DeserializeOwned>(
+    input: &[u8],
+    max: usize,
+    error: &str,
+) -> Result<Option<(T, usize)>> {
     message_payload(input, max, error)?
-        .map(|payload| Ok((serde_json::from_slice(payload)?, payload.len() + 4)))
-        .transpose()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Kind {
-    Open = 1,
-    Head = 2,
-    Data = 3,
-    Fin = 5,
-    Reset = 6,
-    Ping = 7,
-    Pong = 8,
-}
-
-impl TryFrom<u8> for Kind {
-    type Error = anyhow::Error;
-
-    fn try_from(value: u8) -> Result<Self> {
-        Ok(match value {
-            1 => Self::Open,
-            2 => Self::Head,
-            3 => Self::Data,
-            5 => Self::Fin,
-            6 => Self::Reset,
-            7 => Self::Ping,
-            8 => Self::Pong,
-            _ => return Err(anyhow!("unknown data frame kind")),
+        .map(|payload| {
+            Ok((
+                serde_json::from_slice(payload)?,
+                payload.len() + MESSAGE_PREFIX_BYTES,
+            ))
         })
-    }
+        .transpose()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +82,7 @@ impl Frame {
         {
             return Err(anyhow!("invalid data frame header"));
         }
-        let kind = Kind::try_from(wire[1])?;
+        let kind = Kind::from_byte(wire[1]).ok_or_else(|| anyhow!("unknown data frame kind"))?;
         let stream_id = u32::from_be_bytes(wire[4..8].try_into().unwrap());
         let value = u32::from_be_bytes(wire[8..12].try_into().unwrap());
         let length = u32::from_be_bytes(wire[12..16].try_into().unwrap()) as usize;
@@ -114,12 +111,22 @@ mod tests {
         for cut in 0..6 {
             assert_eq!(message_payload(&bytes[..cut], 2, "invalid").unwrap(), None);
         }
-        assert_eq!(message_payload(&bytes, 2, "invalid").unwrap(), Some(&b"ab"[..]));
-        assert_eq!(message_payload(&bytes[6..], 2, "invalid").unwrap(), Some(&b"c"[..]));
-        assert_eq!(message_payload(&bytes[..4], 1, "invalid").unwrap_err().to_string(), "invalid");
+        assert_eq!(
+            message_payload(&bytes, 2, "invalid").unwrap(),
+            Some(&b"ab"[..])
+        );
+        assert_eq!(
+            message_payload(&bytes[6..], 2, "invalid").unwrap(),
+            Some(&b"c"[..])
+        );
+        assert_eq!(
+            message_payload(&bytes[..4], 1, "invalid")
+                .unwrap_err()
+                .to_string(),
+            "invalid"
+        );
         assert!(message_payload(&[0; 4], 2, "invalid").is_err());
     }
-
 
     #[test]
     fn matches_the_web_binary_golden_vector() {

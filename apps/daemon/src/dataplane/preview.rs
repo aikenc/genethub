@@ -216,7 +216,7 @@ async fn send_image_representation(
         AssetPreviewRepresentation::Image1024 => 1024,
         AssetPreviewRepresentation::Original => unreachable!(),
     };
-    let (mut metadata, mut source, expected_digest) = file.into_parts();
+    let (metadata, mut source, expected_digest) = file.into_parts();
     if let Some(result) = cached_image(&metadata.version, representation) {
         tracing::debug!(
             event = "preview_image_cache_hit",
@@ -224,14 +224,16 @@ async fn send_image_representation(
             source_bytes = metadata.source_bytes,
             output_bytes = result.bytes.len()
         );
-        metadata.media_type = result.media_type.clone();
-        metadata.representation = Some(representation);
-        metadata.width = Some(result.width);
-        metadata.height = Some(result.height);
-        authorized
-            .recheck(&services.state, &services.access)
-            .await?;
-        return send_image_bytes(stream, metadata, &result.bytes, services, authorized).await;
+        drop(source);
+        return send_image_bytes(
+            stream,
+            metadata,
+            representation,
+            &result,
+            services,
+            authorized,
+        )
+        .await;
     }
     let _queue_slot = match IMAGE_QUEUE_SLOTS
         .get_or_init(|| Arc::new(Semaphore::new(8)))
@@ -315,27 +317,41 @@ async fn send_image_representation(
     };
     drop(image_slot);
     drop(source);
-    metadata.media_type = result.media_type.clone();
-    metadata.representation = Some(representation);
-    metadata.width = Some(result.width);
-    metadata.height = Some(result.height);
-    authorized
-        .recheck(&services.state, &services.access)
-        .await?;
-    send_image_bytes(stream, metadata, &result.bytes, services, authorized).await
+    send_image_bytes(
+        stream,
+        metadata,
+        representation,
+        &result,
+        services,
+        authorized,
+    )
+    .await
 }
 
 async fn send_image_bytes(
     stream: &mut ServerStream,
-    metadata: AssetPreviewMetadata,
-    bytes: &[u8],
+    mut metadata: AssetPreviewMetadata,
+    representation: AssetPreviewRepresentation,
+    image: &crate::image_preview::ImageResult,
     services: &PeerServices,
     authorized: &crate::file_access::AuthorizedFile,
 ) -> Result<()> {
+    metadata.media_type = image.media_type.clone();
+    metadata.representation = Some(representation);
+    metadata.width = Some(image.width);
+    metadata.height = Some(image.height);
+    authorized
+        .recheck(&services.state, &services.access)
+        .await?;
+    let bytes = &image.bytes;
     let started = Instant::now();
     let source_bytes = metadata.source_bytes;
     stream
-        .respond_data(200, serde_json::to_value(&metadata)?, Some(bytes.len() as u64))
+        .respond_data(
+            200,
+            serde_json::to_value(&metadata)?,
+            Some(bytes.len() as u64),
+        )
         .await?;
     for chunk in bytes.chunks(PREVIEW_SEND_STEP_BYTES) {
         authorized

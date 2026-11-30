@@ -1225,9 +1225,10 @@ pub(crate) async fn request(
             Some(item) if item.state == AccessState::Granted && item.id != "mac.code-identity" => {
                 (AccessOutcomeKind::Done, "已经允许，无需再申请。")
             }
-            Some(item) if item.action == AccessAction::Command => {
-                (AccessOutcomeKind::NeedsUser, "需要管理员运行页面上给出的命令。")
-            }
+            Some(item) if item.action == AccessAction::Command => (
+                AccessOutcomeKind::NeedsUser,
+                "需要管理员运行页面上给出的命令。",
+            ),
             Some(_) if platform == Platform::Linux => {
                 (AccessOutcomeKind::Skipped, "这个系统没有需要配置的项目。")
             }
@@ -1241,7 +1242,11 @@ pub(crate) async fn request(
             }
         };
         let (kind, message) = status;
-        let outcome = AccessOutcome { id, kind, message: message.into() };
+        let outcome = AccessOutcome {
+            id,
+            kind,
+            message: message.into(),
+        };
         outcomes.push(outcome);
     }
     // Read it back: "asked" must never be shown as "granted".

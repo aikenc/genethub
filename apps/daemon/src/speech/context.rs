@@ -50,18 +50,24 @@ pub async fn compile(
     let mut recent_messages = Vec::new();
     if speech.context_enabled {
         if let Some(session_id) = session_id {
-            let snapshot = state.sessions.snapshot(session_id).await?;
-            if snapshot.summary.workspace_id != workspace_id {
-                anyhow::bail!("session is not a member of this workspace");
-            }
-            let available = snapshot
-                .items
-                .iter()
-                .filter_map(context_message)
-                .collect::<Vec<_>>();
-            let start = available.len().saturating_sub(8);
-            omitted.messages = start as u32;
-            recent_messages.extend(available.into_iter().skip(start));
+            (recent_messages, omitted.messages) = state
+                .sessions
+                .select_workspace_narrative(session_id, workspace_id, |items| {
+                    let mut messages = items.rev().filter_map(context_message);
+                    let mut recent: Vec<_> = messages
+                        .by_ref()
+                        .take(8)
+                        .map(|(role, text)| {
+                            format!(
+                                "{role}：{}",
+                                text.chars().take(MAX_MESSAGE_CHARS).collect::<String>()
+                            )
+                        })
+                        .collect();
+                    recent.reverse();
+                    (recent, messages.count() as u32)
+                })
+                .await?;
         }
 
         let roots = workspace
@@ -116,13 +122,14 @@ pub async fn compile(
     Ok(pack)
 }
 
-fn context_message(item: &TimelineItem) -> Option<String> {
+fn context_message(item: &TimelineItem) -> Option<(&'static str, &str)> {
     let (role, text) = match item {
         TimelineItem::UserMessage { text, .. } => ("用户", text),
         TimelineItem::AssistantMessage { text, .. } => ("Agent", text),
         _ => return None,
     };
-    Some(format!("{role}：{}", normalize_message(text)?))
+    let text = text.trim();
+    (!text.is_empty()).then_some((role, text))
 }
 
 fn normalize_message(text: &str) -> Option<String> {

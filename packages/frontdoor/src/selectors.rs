@@ -112,22 +112,40 @@ pub fn refuse_on_local_verb(
     selection: &Selection,
     command: Option<&str>,
 ) -> Result<(), CliFailure> {
+    enforce(selection, command, Routing::LocalOnly, false)
+}
+
+/// Whether a command has the same meaning on another machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Routing {
+    Routable,
+    LocalOnly,
+    Static,
+}
+
+pub fn enforce(
+    selection: &Selection,
+    command: Option<&str>,
+    routing: Routing,
+    accepts_cwd: bool,
+) -> Result<(), CliFailure> {
     let Some(command) = command else {
         return Ok(());
     };
-    if selection.machine.is_some() {
+    if selection.machine.is_some() && routing != Routing::Routable {
+        let why = match routing {
+            Routing::Static => "it is answered by this binary and never reaches a daemon",
+            _ => "it acts on this machine's own daemon process, which a remote daemon cannot do for you",
+        };
         return Err(CliFailure {
             code: "commandNotRoutable",
-            message: format!(
-                "{command} cannot run on another machine: it acts on this machine's own daemon \
-                 process, which a remote daemon cannot do for you"
-            ),
+            message: format!("{command} cannot run on another machine: {why}"),
             retryable: false,
             details: Some(serde_json::json!({"command": command})),
             exit: EXIT_INVALID_ARGS,
         });
     }
-    if selection.cwd.is_some() {
+    if selection.cwd.is_some() && !accepts_cwd {
         return Err(CliFailure::invalid_args(format!(
             "{command} has no working directory; --cwd applies to commands that run something"
         )));

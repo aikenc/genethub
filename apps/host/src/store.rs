@@ -238,12 +238,19 @@ fn reject_non_file_if_present(path: &Path) -> Result<()> {
     }
 }
 
-fn replace_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn replace_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| ArtifactError::State("update path has no parent".to_string()))?;
     let mut temporary = NamedTempFile::new_in(parent)?;
     temporary.as_file_mut().write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     temporary.as_file_mut().sync_all()?;
     let temporary = temporary.into_temp_path();
     temporary.persist(path).map_err(|error| error.error)?;
@@ -297,13 +304,13 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
 }
 
 #[cfg(any(windows, not(any(unix, windows))))]
-fn sync_directory(_path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(_path: &Path) -> Result<()> {
     Ok(())
 }
 

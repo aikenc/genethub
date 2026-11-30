@@ -4,6 +4,7 @@
 //! mutually authenticated v3 peer link; the peer link then multiplexes all
 //! business exchanges with its own bounded, fair frames.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,7 +22,7 @@ use crate::config::Enrollment;
 use crate::dataplane::{endpoint, handshake};
 use crate::state::Shared;
 use crate::transport::admission::Admission;
-use crate::transport::ws;
+use crate::transport::{ws, AbortOnDrop};
 
 const VERSION: u8 = 2;
 const HEADER_BYTES: usize = 28;
@@ -59,12 +60,6 @@ struct IngressRecord {
     _shared: tokio::sync::OwnedSemaphorePermit,
 }
 
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 #[derive(Default)]
 struct PeerTasks(Mutex<Vec<tokio::task::JoinHandle<()>>>);
 impl Drop for PeerTasks {
@@ -193,6 +188,11 @@ pub struct FabricUplink {
     online: Arc<AtomicBool>,
 }
 
+enum UplinkRoute {
+    Hosted(crate::hub::Client, Enrollment, u8),
+    Rendezvous(String),
+}
+
 impl FabricUplink {
     /// Managed Hub: refresh the one-use endpoint admission before every dial
     /// and redeem every incoming peer capability directly with Control.
@@ -201,39 +201,63 @@ impl FabricUplink {
     }
 
     fn start_hosted_lane(state: Shared, enrollment: Enrollment, lane: u8) -> Self {
+        let client = crate::hub::Client::new(&enrollment.hub_url);
+        Self::start_route(state, UplinkRoute::Hosted(client, enrollment, lane))
+    }
+
+    /// Self-hosted rendezvous: the endpoint admission is reusable routing
+    /// material, while authority remains the daemon's paired-device list.
+    pub fn start_rendezvous(state: Shared, url: String) -> Self {
+        Self::start_route(state, UplinkRoute::Rendezvous(url))
+    }
+
+    fn start_route(state: Shared, route: UplinkRoute) -> Self {
         let online = Arc::new(AtomicBool::new(false));
         let task_online = online.clone();
         let task = tokio::spawn(async move {
-            let client = crate::hub::Client::new(&enrollment.hub_url);
             let mut backoff = UplinkBackoff::default();
-            let mut bulk: Option<FabricUplink> = None;
-            let operation = if lane == 0 {
-                "managed.uplink"
-            } else {
-                "managed.bulk"
+            let mut bulk = None;
+            let (operation, disconnected) = match &route {
+                UplinkRoute::Hosted(_, _, 0) => ("managed.uplink", "Fabric uplink disconnected"),
+                UplinkRoute::Hosted(..) => ("managed.bulk", "Fabric uplink disconnected"),
+                UplinkRoute::Rendezvous(_) => {
+                    ("rendezvous.uplink", "rendezvous Fabric uplink disconnected")
+                }
             };
             loop {
                 let mut connected_at = None;
                 let mut close_reason = None;
                 let result = async {
-                    let admission = client.fabric_admission_lane(&enrollment, lane).await?;
-                    if lane == 0 {
-                        if admission.node_channel_count.is_some_and(|count| count >= 2) {
-                            if bulk.is_none() {
-                                bulk = Some(Self::start_hosted_lane(
-                                    state.clone(),
-                                    enrollment.clone(),
-                                    1,
-                                ));
+                    let (url, source) = match &route {
+                        UplinkRoute::Hosted(client, enrollment, lane) => {
+                            let admission = client.fabric_admission_lane(enrollment, *lane).await?;
+                            if *lane == 0 {
+                                if admission.node_channel_count.is_some_and(|count| count >= 2) {
+                                    bulk.get_or_insert_with(|| {
+                                        Self::start_hosted_lane(
+                                            state.clone(),
+                                            enrollment.clone(),
+                                            1,
+                                        )
+                                    });
+                                } else {
+                                    bulk = None;
+                                }
                             }
-                        } else if let Some(previous) = bulk.take() {
-                            previous.stop();
+                            (
+                                Cow::Owned(admission.url),
+                                PeerAdmissionSource::Hosted(enrollment.clone()),
+                            )
                         }
-                    }
+                        UplinkRoute::Rendezvous(url) => (
+                            Cow::Borrowed(url.as_str()),
+                            PeerAdmissionSource::DeviceRequired,
+                        ),
+                    };
                     run_once(
                         state.clone(),
-                        &admission.url,
-                        PeerAdmissionSource::Hosted(enrollment.clone()),
+                        &url,
+                        source,
                         &task_online,
                         operation,
                         &mut connected_at,
@@ -253,47 +277,7 @@ impl FabricUplink {
                     })),
                 );
                 if let Err(error) = result {
-                    tracing::warn!(%error, "Fabric uplink disconnected");
-                }
-                let delay = backoff.next(connected_at.map(|at: Instant| at.elapsed()));
-                tokio::time::sleep(delay).await;
-            }
-        });
-        Self { task, online }
-    }
-
-    /// Self-hosted rendezvous: the endpoint admission is reusable routing
-    /// material, while authority remains the daemon's paired-device list.
-    pub fn start_rendezvous(state: Shared, url: String) -> Self {
-        let online = Arc::new(AtomicBool::new(false));
-        let task_online = online.clone();
-        let task = tokio::spawn(async move {
-            let mut backoff = UplinkBackoff::default();
-            loop {
-                let mut connected_at = None;
-                let mut close_reason = None;
-                let result = run_once(
-                    state.clone(),
-                    &url,
-                    PeerAdmissionSource::DeviceRequired,
-                    &task_online,
-                    "rendezvous.uplink",
-                    &mut connected_at,
-                    &mut close_reason,
-                )
-                .await;
-                state.diagnostics.record(
-                    "fabric",
-                    "rendezvous.uplink",
-                    "offline",
-                    Some(close_reason.unwrap_or(if result.is_err() {
-                        "connection"
-                    } else {
-                        "closed"
-                    })),
-                );
-                if let Err(error) = result {
-                    tracing::warn!(%error, "rendezvous Fabric uplink disconnected");
+                    tracing::warn!(%error, "{disconnected}");
                 }
                 let delay = backoff.next(connected_at.map(|at: Instant| at.elapsed()));
                 tokio::time::sleep(delay).await;
@@ -1007,13 +991,16 @@ impl Drop for FabricPump {
 /// and retry: a machine that is asleep and a credential that was withdrawn are
 /// both "no", and treating them the same teaches people to retry forever or to
 /// re-pair a machine that was only offline.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DialError {
     /// Something answered, and would not carry this call.
+    #[error("{message}")]
     Refused { reason: Refusal, message: String },
     /// Nothing answered, or the answer never arrived.
+    #[error("{0}")]
     Unavailable(String),
     /// Something answered and did not speak this protocol.
+    #[error("{0}")]
     Protocol(String),
 }
 
@@ -1034,18 +1021,6 @@ pub enum Refusal {
     /// An answer this build does not recognise.
     Other,
 }
-
-impl std::fmt::Display for DialError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            DialError::Refused { message, .. }
-            | DialError::Unavailable(message)
-            | DialError::Protocol(message) => formatter.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for DialError {}
 
 /// Opens the client half of a Fabric route: the same wire the daemon serves on
 /// the other side, driven from the end that placed the call.

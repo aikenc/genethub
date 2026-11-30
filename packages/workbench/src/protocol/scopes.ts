@@ -1,9 +1,12 @@
-import type { BlobPayload, BlobRef, CatalogSessionRow, RoundLayer, RoundSummary, RoundTrunk, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
+import type { BlobPayload, BlobRef, RoundLayer, RoundTrunk, SessionNarrativePage, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
 import type { RegisteredRawScope, RegisteredViews } from "@genehub/proto/sync-types";
 import type { MachineSummary } from "../workspace/directory";
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
-import { reconcileScopeObject, sourceRecords, type ScopeCache } from "./scope-cache";
+import { confirmNarrative, confirmedRoundEntry, historyKey, readCachedRoundLayer, roundLayerKey, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
+export { clearHistory, confirmHistorySnapshot, confirmNarrative, historyFor, readEarlierHistory, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
+import { batchScopePublication, confirmScopeReadBatch, historyPrefix, matchesScopeInstance, readPages, readScopePointObjects, readScopeQuery, reusableScopeRead, sourceScopeCache, scopeQueryCursor, scopeQueryKey, subscribeScopeCache, updateScopeObjects } from "./scope-cache";
+export { readPages } from "./scope-cache";
 
 type Scope = keyof RegisteredViews | RegisteredRawScope;
 type ScopeQuery<Name extends Scope> = Name extends keyof RegisteredViews ? RegisteredViews[Name]["query"] : unknown;
@@ -21,14 +24,28 @@ export function usePageVisible() {
 const absent = {
   snapshot: () => undefined,
   subscribe: () => () => {},
+  refresh: () => Promise.resolve(),
 };
+
+export function useSourceCache<T>(client: Client | null, read: () => T, serverRead = read): T {
+  const cache = sourceScopeCache(client);
+  const subscribe = useCallback((listener: () => void) => subscribeScopeCache(cache, listener), [cache]);
+  return useSyncExternalStore(subscribe, read, serverRead);
+}
+
+export function useScopeHandle<Name extends Scope>(
+  client: Client | null, name: Name, query?: ScopeQuery<Name>, onError?: (message: string) => void,
+) {
+  const key = scopeQueryKey(name, query);
+  const subscription = useMemo(() => client?.watchScope(name, { query: JSON.parse(key)[1], onError }) ?? absent, [client, name, key, onError]);
+  const value = useSyncExternalStore(subscription.subscribe, subscription.snapshot, absent.snapshot);
+  return { value, refresh: subscription.refresh };
+}
 
 export function useScope<Name extends Scope>(
   client: Client | null, name: Name, query?: ScopeQuery<Name>, onError?: (message: string) => void,
 ) {
-  const key = JSON.stringify(query ?? null);
-  const subscription = useMemo(() => client?.watchScope(name, { query: JSON.parse(key), onError }) ?? absent, [client, name, key, onError]);
-  return useSyncExternalStore(subscription.subscribe, subscription.snapshot, absent.snapshot);
+  return useScopeHandle(client, name, query, onError).value;
 }
 
 export async function act<Name extends RegisteredAction>(client: Client | null, name: Name, args: ActionArgs<Name>) {
@@ -40,137 +57,116 @@ export function useAction<Name extends RegisteredAction>(client: Client | null, 
   return useCallback((args: ActionArgs<Name>) => act(client, name, args), [client, name]);
 }
 
-type HistoryObjects = {
-  rounds: RoundSummary[];
-  layers: Record<string, Pick<RoundLayer, "trunks" | "nextCursor">>;
-  trunks: Record<string, RoundTrunk>;
-  blobs: Record<string, BlobPayload>;
-};
-const emptyHistory: HistoryObjects = { rounds: [], layers: {}, trunks: {}, blobs: {} };
-export const historyRecords = sourceRecords<Record<string, HistoryObjects>>({});
-export const historyFor = (client: Client | null, id: string) => historyRecords(client).getState()[id] ?? emptyHistory;
-
-export function publishHistory<K extends Exclude<keyof HistoryObjects, "rounds">>(
-  client: Client, id: string, kind: K, objects: HistoryObjects[K],
-) {
-  const current = historyFor(client, id);
-  historyRecords(client).setState({ [id]: { ...current, [kind]: { ...current[kind], ...objects } } });
+export function usePendingAction() {
+  const [pending, setPending] = useState(0);
+  const run = useCallback(async (action: () => Promise<unknown>) => {
+    setPending(count => count + 1);
+    try { await action(); }
+    finally { setPending(count => count - 1); }
+  }, []);
+  return { busy: pending > 0, run };
 }
 
-function mergeRounds(left: RoundSummary[], right: RoundSummary[], replace = false) {
-  const known = new Map(left.map(round => [round.roundId, round]));
-  const next = replace ? new Map<string, RoundSummary>() : known;
-  for (const round of right) {
-    const prior = known.get(round.roundId);
-    next.set(round.roundId, prior && prior.endedAtMs > round.endedAtMs ? prior : round);
-  }
-  return [...next.values()].sort((a, b) => a.startedAtMs - b.startedAtMs);
+/** A malformed reply returns null. A valid page without the item returns undefined. */
+export async function lookupNarrativeItem(client: Client, sessionId: string, itemId: string | null) {
+  const page = await client.readScope<SessionNarrativePage>("session.history", { layer: "narrative", sessionId, itemId });
+  if (page?.source?.sessionId !== sessionId || !Array.isArray(page.items)) return null;
+  return page.items.find(item => item.id === itemId);
 }
 
-export function confirmHistoryRounds(
-  client: Client, id: string, observed: RoundSummary[], mode: "update" | "earlier" | "replace",
-) {
-  const current = historyFor(client, id);
-  if (observed.length || mode === "replace") historyRecords(client).setState({ [id]: {
-    ...current, rounds: mode === "earlier"
-      ? mergeRounds(observed, current.rounds)
-      : mergeRounds(current.rounds, observed, mode === "replace"),
-  } });
+export function readNarrativeItem(client: Client, id: string, itemId: string, source: () => boolean) {
+  const cache = sourceScopeCache(client);
+  const currentItem = (narrative: TimelineNarrative) => narrative.items.find(item => item.id === itemId);
+  return readScopeQuery(cache, {
+    prefix: historyPrefix(id), source,
+    read: async () => ({
+      before: currentItem(timelineNarrative(client, id)),
+      item: await lookupNarrativeItem(client, id, itemId),
+    }),
+    confirm: ({ before, item }) => {
+      if (item) updateTimelineNarrative(cache, id, current =>
+        currentItem(current) === before ? confirmNarrative(current, { items: [item] }) : current);
+    },
+  });
 }
 
-// Limit history exchange pressure independently for each authenticated source.
-const sourceReads = new WeakMap<Client, Promise<unknown>>();
-function readSourceObjects<T>(client: Client, read: () => Promise<T>): Promise<T> {
-  const pending = (sourceReads.get(client) ?? Promise.resolve()).then(read, read);
-  sourceReads.set(client, pending.catch(() => undefined));
-  return pending;
-}
-
-export function confirmRoundPage(client: Client, sessionId: string, page: RoundLayer, cursor?: string) {
+export function confirmRoundPage(client: Client, sessionId: string, page: RoundLayer, { cursor, instance }: { cursor?: string; instance?: string } = {}) {
   const id = page.round.roundId;
-  const current = historyFor(client, sessionId);
-  const previous = current.layers[id];
-  if (cursor !== undefined && previous?.nextCursor !== cursor) return;
+  const cache = sourceScopeCache(client);
+  if (!matchesScopeInstance(cache, instance)) return;
+  const queryKey = roundLayerKey(sessionId, id);
+  const previous = readCachedRoundLayer(cache, queryKey);
   const prior = previous?.trunks ?? [];
   const ordered = cursor === undefined ? [...prior, ...page.trunks] : [...page.trunks, ...prior];
   const trunks = new Map(ordered.map(trunk => [trunk.index, trunk]));
   const retainCursor = cursor === undefined && prior[0] && prior[0].index < (page.trunks[0]?.index ?? 0);
+  const nextCursor = retainCursor ? previous?.nextCursor : page.nextCursor;
   const body = cursor === undefined && page.expandedTrunk;
-  historyRecords(client).setState({ [sessionId]: {
-    ...current,
-    rounds: cursor === undefined ? mergeRounds(current.rounds, [page.round]) : current.rounds,
-    layers: { ...current.layers, [id]: {
-      trunks: [...trunks.values()].sort((a, b) => a.index - b.index),
-      nextCursor: retainCursor ? previous?.nextCursor : page.nextCursor,
-    } },
-    trunks: body ? { ...current.trunks, [`${id}:${body.summary.index}`]: body } : current.trunks,
-  } });
+  const nextTrunks = [...trunks.values()].sort((a, b) => a.index - b.index);
+  const puts: (readonly [string, unknown])[] = [[queryKey, { trunks: nextTrunks }]];
+  if (cursor === undefined) puts.push(confirmedRoundEntry(cache, sessionId, page.round));
+  if (body) puts.push([historyKey(sessionId, "trunks", `${id}:${body.summary.index}`), body]);
+  updateScopeObjects(cache, puts, [], { key: queryKey, expectedCursor: cursor, nextCursor: nextCursor ?? null });
 }
 
 export function readRoundPage(client: Client, sessionId: string, roundId: string, current: () => boolean, cursor?: string, limit = 20) {
-  return readSourceObjects(client, async () => {
-    if (!current()) return;
-    const before = historyFor(client, sessionId).layers;
-    if (cursor !== undefined && before[roundId]?.nextCursor !== cursor) return;
-    const page = await client.readScope<RoundLayer>("round.trunk.list", { sessionId, roundId, cursor, limit });
-    const id = page.round.roundId;
-    if (current() && (roundId === "latest" || id === roundId) &&
-        (cursor !== undefined || historyFor(client, sessionId).layers[id] === before[id])) {
-      confirmRoundPage(client, sessionId, page, cursor);
-    }
+  const cache = sourceScopeCache(client);
+  return readScopeQuery(cache, {
+    prefix: historyPrefix(sessionId), source: current,
+    continuation: { key: roundLayerKey(sessionId, roundId), expectedCursor: cursor },
+    read: () => client.readScope<RoundLayer>("round.trunk.list", { sessionId, roundId, cursor, limit }),
+    keyOf: page => page && (roundId === "latest" || page.round.roundId === roundId)
+      ? roundLayerKey(sessionId, page.round.roundId) : null,
+    confirm: page => {
+      if (page) confirmRoundPage(client, sessionId, page, { cursor });
+    },
   });
 }
 
+export async function loadRoundTrunks(client: Client, sessionId: string, roundId: string, current: () => boolean) {
+  if (!current()) return;
+  const cache = sourceScopeCache(client);
+  const key = roundLayerKey(sessionId, roundId);
+  const loaded = cache.objects.has(key);
+  const next = loaded ? scopeQueryCursor(cache, key) : undefined;
+  if (loaded && !next) return;
+  for await (const _page of readPages(async cursor => {
+    await readRoundPage(client, sessionId, roundId, current, cursor ?? undefined, 100);
+    if (current() && cache.objects.has(key)) return { nextCursor: scopeQueryCursor(cache, key) };
+  }, false, next)) { /* readRoundPage confirms each page in the source cache. */ }
+}
+
 export function readTrunkObjects(client: Client, id: string, refs: TrunkLocator[], current: () => boolean, missingOnly = false) {
-  return readSourceObjects(client, async () => {
-    if (!current()) return null;
-    const before = historyFor(client, id).trunks;
-    if (missingOnly) refs = refs.filter(ref => !before[`${ref.roundId}:${ref.trunkIndex}`]);
-    if (!refs.length) return [];
-    const read = await client.readScope<RoundTrunk[]>("round.trunk.read", { sessionId: id, refs });
-    if (!current()) return null;
-    if (!Array.isArray(read) || read.length !== refs.length || read.some((trunk, index) => trunk.summary.index !== refs[index]?.trunkIndex)) {
-      throw new Error("设备未返回完整的轮次记录");
-    }
-    const latest = historyFor(client, id).trunks;
-    const entries = read.map((trunk, index) => {
-      const key = `${refs[index]!.roundId}:${trunk.summary.index}`;
-      return [key, latest[key] !== before[key] ? latest[key] ?? trunk : trunk] as const;
-    });
-    publishHistory(client, id, "trunks", Object.fromEntries(entries));
-    return entries.map(([, trunk]) => trunk);
+  const cache = sourceScopeCache(client);
+  const key = ({ roundId, trunkIndex }: TrunkLocator) => historyKey(id, "trunks", `${roundId}:${trunkIndex}`);
+  return readScopePointObjects<RoundTrunk>(cache, historyPrefix(id), current, () => {
+    const selected = missingOnly ? refs.filter(ref => !cache.objects.has(key(ref))) : refs;
+    return {
+      keys: selected.map(key),
+      read: () => client.readScope<RoundTrunk[]>("round.trunk.read", { sessionId: id, refs: selected }),
+      validate: read => {
+        if (!Array.isArray(read) || read.length !== selected.length || read.some((trunk, index) => trunk.summary.index !== selected[index]?.trunkIndex)) {
+          throw new Error("设备未返回完整的轮次记录");
+        }
+      },
+    };
   });
 }
 
 export async function readBlobObjects(client: Client, id: string, refs: BlobRef[], current: () => boolean) {
-  const read = await readBlobs(client, id, refs);
-  if (!current()) return null;
-  publishHistory(client, id, "blobs", Object.fromEntries(read.map(blob => [blob.id, blob])));
-  return read;
-}
-
-/** Advance opaque continuations without permitting a cycle. */
-export async function* readPages<Page extends { nextCursor?: string | null }>(read: (cursor: string | null) => Promise<Page>, stopAtRepeated = false) {
-  const visited = new Set<string>();
-  let cursor: string | null = null;
-  do {
-    const page = await read(cursor);
-    yield page;
-    cursor = page.nextCursor ?? null;
-    if (cursor && visited.has(cursor)) {
-      if (stopAtRepeated) return;
-      throw new Error("会话分页游标未推进。");
-    }
-    if (cursor) visited.add(cursor);
-  } while (cursor);
+  return readScopePointObjects<BlobPayload>(sourceScopeCache(client), historyPrefix(id), current, () => ({
+    keys: refs.map(ref => historyKey(id, "blobs", ref.id)),
+    read: () => readBlobs(client, id, refs),
+  }));
 }
 
 export const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
 
-type PageSource = { cache: ScopeCache; fence(): symbol | false | undefined; accepted(): void };
+type PageSource = { active(): boolean; accepted(continued: boolean): void };
 /** A lease exposes directory observation and finite pages from one source. */
 export interface CatalogSource {
   current?: MachineSummary;
+  onReaderError?: () => void;
   confirm?(summary: SessionSummary, revision: number, version: string): boolean;
   includeArchived?: boolean;
   pages?: PageSource;
@@ -178,59 +174,74 @@ export interface CatalogSource {
 export const catalogSources = new WeakMap<Client, CatalogSource>();
 
 /** Read bounded pages and publish their members through the source's object cache. */
-export async function readSessionPages(
+export function readSessionPages(
   client: Client, requests: SessionPageRequest[], includeArchived: boolean, wanted = () => true,
+  continuation?: { key: string; prefix: string; expectedCursor: string | null },
 ) {
-  const binding = catalogSources.get(client), source = binding?.pages, cache = source?.cache;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const generation = source?.fence(), version = cache?.version;
-    if (binding?.current?.state === "denied" || generation === false || !wanted()) throw new DOMException("Cancelled", "AbortError");
-    const views = requests.map(request => {
-      const key = JSON.stringify([request.workspaceId, request.cursor, request.limit, includeArchived, request.activeOnly ?? false]);
-      const cached = cache?.confirmedReads?.[key];
-      const known = cached?.keys.every(key => cache?.objects.has(key) &&
-        (cache.observed?.get(key)?.revision ?? 0) <= cached.revision) ? cached : undefined;
-      return { key, known, query: known ? { ...request, ifNoneMatch: known.version } : request };
-    });
-    const pages = await client.readScope<SessionPageResult[]>("session.page",
-      { requests: views.map(view => view.query), includeArchived }, { timeoutMs: 30_000 });
-    if (!Array.isArray(pages) || pages.length !== requests.length || pages.some((page, index) =>
-      page.workspaceId !== requests[index]!.workspaceId || !Array.isArray(page.rows) ||
-      page.workspaceId != null && page.rows.some(row => row.summary.workspaceId !== page.workspaceId)
-    )) {
-      throw new Error("目标机器没有返回所需的会话页。");
-    }
-    const current = catalogSources.get(client) === binding ? source?.fence() : false;
-    if (current === false || !wanted()) throw new DOMException("Cancelled", "AbortError");
-    if (!cache || !source) return pages;
-    if (generation !== current || version !== cache.version ||
-        pages.some(page => !page.error && (page.catalogRevision ?? -1) < Number(version ?? 0))) continue;
-    if (pages.some((page, index) => page.notModified && !views[index]?.known)) {
-      throw new Error("会话页缺少已确认的缓存。");
-    }
-
-    const objects = new Map(cache.objects), reads = cache.confirmedReads ??= {};
-    for (const [index, page] of pages.entries()) {
-      if (page.error) continue;
-      const revision = page.catalogRevision ?? 0, { key, known } = views[index]!;
-      const keys = page.notModified ? known!.keys : page.rows.map(item => {
-        const key = sessionObject(item.summary.workspaceId, item.summary.id);
-        const value = reconcileScopeObject(cache, key, revision, item, "page") as CatalogSessionRow;
-        objects.set(key, value);
-        return key;
+  if (continuation && requests.length !== 1) throw new Error("目录续接一次只能确认一页。");
+  const binding = catalogSources.get(client), source = binding?.pages, cache = sourceScopeCache(client);
+  const ownedContinuation = source ? continuation : undefined;
+  const current = () => catalogSources.get(client) === binding &&
+    binding?.current?.state !== "denied" && wanted() && (source?.active() ?? true);
+  return readScopeQuery(cache, {
+    prefix: continuation?.prefix ?? "directory.page", source: current, attempts: 3,
+    continuation: ownedContinuation,
+    read: async () => {
+      const views = requests.map(request => {
+        const key = JSON.stringify([request.workspaceId, request.cursor, request.limit, includeArchived, request.activeOnly ?? false]);
+        const known = reusableScopeRead(cache, key);
+        return { key, query: known ? { ...request, ifNoneMatch: known.version } : request };
       });
-      page.rows = keys.map(key => objects.get(key) as CatalogSessionRow);
-      if (page.etag) reads[key] = { version: page.etag, revision, keys };
-    }
-    cache.objects = objects;
-    source.accepted();
-    return pages;
-  }
-  throw new Error("目录正在变化，请重试此页。");
+      const pages = await client.readScope<SessionPageResult[]>("session.page",
+        { requests: views.map(view => view.query), includeArchived }, { timeoutMs: 30_000 });
+      return { views, pages };
+    },
+    keyOf: () => continuation?.key,
+    confirm: (result, version) => batchScopePublication(cache, () => {
+      const { views, pages } = result;
+      if (pages.length !== requests.length || pages.some((page, index) =>
+        page.workspaceId !== requests[index]!.workspaceId ||
+        page.workspaceId != null && page.rows.some(row => row.summary.workspaceId !== page.workspaceId)
+      )) {
+        throw new Error("目标机器没有返回所需的会话页。");
+      }
+      if (continuation && pages[0]?.error) throw new Error(pages[0].error);
+      const accepted = pages.flatMap((result, index) => result.error ? [] : [{
+        result, key: views[index]!.key,
+        page: {
+          revision: result.catalogRevision ?? 0, etag: result.etag, notModified: result.notModified,
+          requestedEtag: views[index]!.query.ifNoneMatch ?? undefined,
+          rows: result.notModified ? [] : result.rows.map(item => [
+            sessionObject(item.summary.workspaceId, item.summary.id), item,
+          ] as const),
+        },
+      }]);
+      const confirmed = confirmScopeReadBatch(cache, accepted, {
+        version, minimumRevision: Number(version ?? 0),
+        ...(ownedContinuation ? { query: {
+          ...ownedContinuation,
+          nextCursor: pages[0]?.nextCursor ?? null,
+        } } : {}),
+      });
+      if (!confirmed) return null;
+      for (const [index, { result }] of accepted.entries()) {
+        result.rows = confirmed[index]!;
+      }
+      if (accepted.length && current()) source?.accepted(ownedContinuation !== undefined);
+      return pages;
+    }),
+  }).then(pages => {
+    if (pages) return pages;
+    if (!current()) throw new DOMException("Cancelled", "AbortError");
+    throw new Error("目录正在变化，请重试此页。");
+  });
 }
 
-export async function readSessionPage(client: Client, request: SessionPageRequest, archived: boolean, wanted?: () => boolean) {
-  const [page] = await readSessionPages(client, [request], archived, wanted);
+export async function readSessionPage(
+  client: Client, request: SessionPageRequest, archived: boolean, wanted?: () => boolean,
+  continuation?: { key: string; prefix: string; expectedCursor: string | null },
+) {
+  const [page] = await readSessionPages(client, [request], archived, wanted, continuation);
   if (!page || page.error) throw new Error(page?.error ?? "目标机器没有返回会话页。");
   return page;
 }

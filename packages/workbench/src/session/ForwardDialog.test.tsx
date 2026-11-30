@@ -14,7 +14,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Client } from "../protocol/client";
-import { historyFor } from "../protocol/scopes";
+import { clearHistory, historyFor } from "../protocol/scopes";
 import { ForwardDialog } from "./ForwardDialog";
 import type { CapsuleMessage, ForwardSource } from "./forwardCapsule";
 import type { MachineOption } from "./MachineCatalogPicker";
@@ -253,6 +253,81 @@ describe("ForwardDialog", () => {
     expect(onConfirmed).toHaveBeenCalled();
   });
 
+  it.each(["machine switch", "route refresh"])("rejects late catalog and session options after a %s", async change => {
+    const switching = change === "machine switch";
+    const nextMachine = { ...remoteMachine, id: switching ? "m_next" : remoteMachine.id, routeId: "m_next", label: "第二台机器" };
+    const catalog = (name: string) => ({
+      agents: [agent("claude", "Claude Code")],
+      workspaces: [workspace("project", name)],
+      agentPreferences: preferences("claude"),
+    });
+    let finishCatalog!: (value: ReturnType<typeof catalog>) => void;
+    let finishSessions!: (value: SessionSummary[]) => void;
+    const oldCatalog = new Promise<ReturnType<typeof catalog>>(resolve => { finishCatalog = resolve; });
+    const oldSessions = new Promise<SessionSummary[]>(resolve => { finishSessions = resolve; });
+    const deliver = vi.fn(async () => ({ sessionId: "next-session" }));
+    const controller: ForwardController = {
+      sourceMachine,
+      listMachines: async () => switching ? [sourceMachine, remoteMachine, nextMachine] : [sourceMachine, remoteMachine],
+      loadCatalog: async machine => machine.routeId === remoteMachine.routeId ? oldCatalog : catalog("第二台项目"),
+      loadSessions: async machine => machine.routeId === remoteMachine.routeId ? oldSessions
+        : [session("next-session", "正确会话", "claude", "project")],
+      deliver,
+      jumpTo: vi.fn(),
+    };
+    const props = { source: SOURCE, messages: MESSAGES, rounds: [], onClose: vi.fn() };
+    const { rerender } = render(<ForwardDialog {...props} controller={controller} />);
+    await waitForBuilt();
+    await userEvent.click(screen.getByRole("radio", { name: "既有会话" }));
+    await userEvent.click(await screen.findByRole("button", { name: "选择目标机器" }));
+    await userEvent.click(screen.getByRole("radio", { name: "工作机" }));
+    expect(screen.getByRole("button", { name: "直接发送" })).toBeDisabled();
+    if (switching) {
+      await userEvent.click(screen.getByRole("button", { name: "选择目标机器" }));
+      await userEvent.click(screen.getByRole("radio", { name: "第二台机器" }));
+    } else {
+      rerender(<ForwardDialog {...props} controller={{ ...controller, listMachines: async () => [sourceMachine, nextMachine] }} />);
+    }
+    await screen.findByRole("option", { name: /正确会话/ });
+
+    await act(async () => {
+      finishCatalog(catalog("旧项目"));
+      finishSessions([session("old-session", "旧会话", "claude", "project")]);
+    });
+    const option = screen.getByRole("option", { name: /正确会话/ });
+    expect(option).toHaveTextContent("第二台项目");
+    expect(screen.queryByRole("option", { name: /旧会话/ })).not.toBeInTheDocument();
+    await userEvent.click(option);
+    await userEvent.click(screen.getByRole("button", { name: "直接发送" }));
+    expect(deliver).toHaveBeenCalledWith(nextMachine, { kind: "session", sessionId: "next-session" }, expect.any(String));
+  });
+
+  it("clears the remote selection if the target disappears and the local machine has the same session id", async () => {
+    const deliver = vi.fn();
+    const controller: ForwardController = {
+      sourceMachine,
+      listMachines: async () => [sourceMachine, remoteMachine],
+      loadCatalog: async () => ({ agents: [], workspaces: [workspace("rw", "远程项目")], agentPreferences: null }),
+      loadSessions: async () => [session("s2", "远端同 ID", "claude", "rw")],
+      deliver,
+      jumpTo: vi.fn(),
+    };
+    const props = { source: SOURCE, messages: MESSAGES, rounds: [], onClose: vi.fn() };
+    const { rerender } = render(<ForwardDialog {...props} controller={controller} />);
+    await waitForBuilt();
+    await userEvent.click(screen.getByRole("radio", { name: "既有会话" }));
+    await userEvent.click(await screen.findByRole("button", { name: "选择目标机器" }));
+    await userEvent.click(screen.getByRole("radio", { name: "工作机" }));
+    await userEvent.click(await screen.findByRole("option", { name: /远端同 ID/ }));
+    expect(screen.getByRole("button", { name: "直接发送" })).toBeEnabled();
+
+    rerender(<ForwardDialog {...props} controller={{ ...controller, listMachines: async () => [sourceMachine] }} />);
+    const local = await screen.findByRole("option", { name: /既有会话/ });
+    expect(local).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByRole("button", { name: "放入输入框" })).toBeDisabled();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
   it("does not restart the build when re-rendered with equal input under fresh identities", async () => {
     // fb_PjEbBuX4fPjf: store polls re-render the parent every second; if the
     // dialog took prop identity as a build signal, each poll restarted the
@@ -352,6 +427,22 @@ describe("ForwardDialog", () => {
     });
     expect(historyFor(client, SOURCE.sessionId).layers[round.roundId]).toBeUndefined();
     expect(screen.getByRole("button", { name: "放入输入框" })).toBeDisabled();
+  });
+
+  it.each(["daemon replacement", "history eviction"])("refuses to deliver a prepared capsule after %s", async invalidation => {
+    const connection = { ...stubClient(), identity: { daemonInstanceId: "old" } };
+    setAgentFixtureState({
+      client: connection as unknown as Client, connection: "ready",
+      agents: [agent("codex", "Codex")], workspaces: [workspace("w1", "GeneHub")],
+    });
+    const onConfirmed = vi.fn();
+    render(<ForwardDialog source={SOURCE} messages={MESSAGES} rounds={[]} onClose={vi.fn()} onConfirmed={onConfirmed} />);
+    await waitForBuilt();
+    if (invalidation === "daemon replacement") connection.identity.daemonInstanceId = "replacement";
+    else act(() => clearHistory(connection as unknown as Client, [SOURCE.sessionId]));
+    await userEvent.click(screen.getByRole("button", { name: "放入输入框" }));
+    expect(onConfirmed).not.toHaveBeenCalled();
+    expect(useWorkbench.getState().forwardDraft).toBeNull();
   });
 
   it("creates a session on the target machine for a cross-machine new forward", async () => {

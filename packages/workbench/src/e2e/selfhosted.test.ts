@@ -11,11 +11,11 @@ import { WebSocket } from "ws";
 import { claimMachine } from "../devices/claim";
 import type { PairedMachine } from "../devices/machines";
 import { Client, type WebSocketLike } from "../protocol/client";
+import { timelineExecution, timelineNarrative } from "../protocol/history-cache";
 import { assetPreviewUrl, parseAssetPreviewPath } from "../preview/url";
 import {
-  apply,
   assistantText,
-  emptyTimeline,
+  emptyTimelineRuntime,
 } from "../session/timeline";
 import { startMockModel, type MockModel } from "./mock-model";
 import { builtBinary, missingArtifacts, runtimeArtifacts, startListeningDaemon } from "./artifacts";
@@ -242,14 +242,14 @@ describe.skipIf(
 
     // Reduced with the same code the workbench uses, so what is asserted is
     // what someone would have seen on screen.
-    let timeline = emptyTimeline();
+    const execution = () => timelineExecution(guest, sessionId);
+    const timeline = () => ({ ...emptyTimelineRuntime(), ...execution(), ...timelineNarrative(guest, sessionId) });
     let deltas = 0;
     await guest.stream({ method: "live", timeline: { sessionId },
       onEvent: (event) => {
         if (event.event.type === "itemDelta") deltas += 1;
-        timeline = apply(timeline, event.event);
       },
-      onResync: () => {},
+      onSnapshot: () => {},
     });
 
     await guest.act("session.send", {
@@ -258,12 +258,12 @@ describe.skipIf(
         attachments: [],
       });
     await waitFor(
-      () => timeline.status === "idle" && timeline.items.length > 1,
+      () => execution()?.status === "idle" && timeline().items.length > 1,
       30_000,
     );
 
-    expect(timeline.lastError).toBeNull();
-    expect(assistantText(timeline)).toContain(REPLY);
+    expect(execution()?.lastError).toBeNull();
+    expect(assistantText(timeline())).toContain(REPLY);
     // Arriving in pieces is the part a request/response transport would
     // quietly break: it would still "work", just with nothing to watch.
     expect(deltas).toBeGreaterThan(1);
@@ -273,7 +273,7 @@ describe.skipIf(
     const second = await pairedClient("另一台设备");
     const snapshot = await second.stream({ method: "live", timeline: { sessionId },
       onEvent: () => {},
-      onResync: () => {},
+      onSnapshot: () => {},
     });
     const said = JSON.stringify(snapshot);
     expect(said).toContain("这个仓库能编译吗？");

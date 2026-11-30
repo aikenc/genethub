@@ -1,5 +1,5 @@
 import type { ChannelDirection, ChannelSessionKey } from "../devices/proof";
-import { MAX_DATA_FRAME_BYTES, SECURE_RECORD_HEADER_BYTES } from "./frame";
+import { MAX_DATA_FRAME_BYTES, SECURE_RECORD_HEADER_BYTES, SECURE_RECORD_TAG_BYTES } from "./frame";
 import { openDataRecord, sealDataRecord } from "./secure";
 
 export interface RecordCarrier {
@@ -40,7 +40,7 @@ export class AuthenticatedChannel {
 
   send(plaintext: Uint8Array): Promise<void> {
     if (this.closed) return Promise.reject(new Error("authenticated channel is closed"));
-    if (plaintext.byteLength + SECURE_RECORD_HEADER_BYTES + 16 > MAX_DATA_FRAME_BYTES) {
+    if (plaintext.byteLength + SECURE_RECORD_HEADER_BYTES + SECURE_RECORD_TAG_BYTES > MAX_DATA_FRAME_BYTES) {
       return Promise.reject(new RangeError("secure data record exceeds the 16 KiB wire limit"));
     }
     // The queue takes custody before the first await. The owner bounds its
@@ -84,7 +84,7 @@ export class AuthenticatedChannel {
 
   private receive(record: Uint8Array): void | Promise<void> {
     if (this.closed) return;
-    if (record.byteLength < SECURE_RECORD_HEADER_BYTES + 16 || record.byteLength > MAX_DATA_FRAME_BYTES) {
+    if (record.byteLength < SECURE_RECORD_HEADER_BYTES + SECURE_RECORD_TAG_BYTES || record.byteLength > MAX_DATA_FRAME_BYTES) {
       this.fail(new Error("invalid secure data record length"));
       return;
     }

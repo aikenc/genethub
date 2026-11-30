@@ -9,10 +9,14 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use anyhow::Result;
-use genehub_proto::{ErrorCode};
+use genehub_proto::ErrorCode;
 
-use super::endpoint::{send_error, PeerServices, ServerStream};
-use crate::transfer::{digest, wire::{FileIdentity, FileReadHead, FileReadRequest}, READ_STEP_BYTES};
+use super::endpoint::{send_error, send_error_at, PeerServices, ServerStream};
+use crate::transfer::{
+    digest,
+    wire::{FileIdentity, FileReadHead, FileReadRequest},
+    READ_STEP_BYTES,
+};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,7 +30,7 @@ pub(super) async fn git_diff(stream: &mut ServerStream, services: &PeerServices)
     let query: WorkspaceFile = match serde_json::from_value(stream.head.metadata.clone()) {
         Ok(query) => query,
         Err(error) => {
-            return send_error(stream, 400, ErrorCode::BadRequest, error.to_string()).await
+            return send_error(stream, ErrorCode::BadRequest, error.to_string()).await;
         }
     };
     let diff = async {
@@ -34,36 +38,51 @@ pub(super) async fn git_diff(stream: &mut ServerStream, services: &PeerServices)
         crate::git::diff(&workspace.root, query.path.as_deref()).await
     }
     .await;
-    if !services.admission_valid() {
-        return send_error(stream, 401, ErrorCode::Unauthorized, "connection authorization revoked").await;
-    }
-    super::endpoint::send_reply(
-        stream,
-        diff.map(String::into_bytes).map_err(crate::router::protocol_failure),
-    )
-    .await
+    let reply = services
+        .require_admission("connection authorization revoked")
+        .and_then(|()| {
+            diff.map(String::into_bytes)
+                .map_err(crate::router::protocol_failure)
+        });
+    super::endpoint::send_reply(stream, reply).await
 }
 
 pub(super) async fn write(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let (workspace_id, path) = match serde_json::from_value(stream.head.metadata.clone()) {
-        Ok(WorkspaceFile { workspace_id, path: Some(path) }) if stream.head.body_length.is_some() => (workspace_id, path),
-        _ => return send_error(stream, 400, ErrorCode::BadRequest, "invalid file.write target or length").await,
+        Ok(WorkspaceFile {
+            workspace_id,
+            path: Some(path),
+        }) if stream.head.body_length.is_some() => (workspace_id, path),
+        _ => {
+            return send_error(
+                stream,
+                ErrorCode::BadRequest,
+                "invalid file.write target or length",
+            )
+            .await;
+        }
     };
     let bytes = stream.read_body(genehub_proto::MAX_RPC_BODY_BYTES).await?;
     let content = match std::str::from_utf8(&bytes) {
         Ok(content) => content,
-        Err(_) => return send_error(stream, 400, ErrorCode::BadRequest, "file.write requires UTF-8").await,
+        Err(_) => {
+            return send_error(stream, ErrorCode::BadRequest, "file.write requires UTF-8").await;
+        }
     };
     let state = &services.state;
-    let result = match state.workspaces.resolve(&workspace_id, &path).await {
-        Ok(path) if services.admission_valid() => {
+    let result = state
+        .workspaces
+        .resolve(&workspace_id, &path)
+        .await
+        .map_err(crate::router::protocol_failure)
+        .and_then(|path| {
+            services.require_admission("connection authorization revoked")?;
             let result = crate::files::write(&path.root, &path.absolute, content);
-            state.workspaces.views.changed(&workspace_id, false);
-            result.map(|()| Vec::new()).map_err(crate::router::protocol_failure)
-        }
-        Ok(_) => return send_error(stream, 401, ErrorCode::Unauthorized, "connection authorization revoked").await,
-        Err(error) => Err(crate::router::protocol_failure(error)),
-    };
+            state.workspaces.views.files_changed(&workspace_id);
+            result
+                .map(|()| Vec::new())
+                .map_err(crate::router::protocol_failure)
+        });
     super::endpoint::send_reply(stream, result).await
 }
 
@@ -74,17 +93,15 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
         Err(error) => {
             return send_error(
                 stream,
-                400,
                 ErrorCode::BadRequest,
                 format!("invalid file.read: {error}"),
             )
-            .await
+            .await;
         }
     };
     let Some(path) = crate::guest_paths::inbound_absolute(&request.path) else {
         return send_error(
             stream,
-            400,
             ErrorCode::BadRequest,
             "the source path must be absolute",
         )
@@ -95,27 +112,24 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return send_error(
                 stream,
-                404,
                 ErrorCode::NotFound,
                 "the source file does not exist",
             )
-            .await
+            .await;
         }
         Err(error) => {
             return send_error(
                 stream,
-                403,
                 ErrorCode::Forbidden,
                 format!("cannot open the source: {error}"),
             )
-            .await
+            .await;
         }
     };
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return send_error(
             stream,
-            400,
             ErrorCode::BadRequest,
             "the source is not a regular file",
         )
@@ -129,7 +143,6 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
     {
         return send_error(
             stream,
-            409,
             ErrorCode::Conflict,
             "sourceChanged: the source file changed since this transfer began",
         )
@@ -142,7 +155,6 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
         if total != identity.size || after != identity {
             return send_error(
                 stream,
-                409,
                 ErrorCode::Conflict,
                 "sourceChanged: the source file changed while it was hashed",
             )
@@ -151,8 +163,13 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
         (0, Some(digest))
     } else {
         if request.offset > identity.size {
-            return send_error(stream, 416, ErrorCode::BadRequest,
-                "the requested offset is past the end of the source").await;
+            return send_error_at(
+                stream,
+                416,
+                ErrorCode::BadRequest,
+                "the requested offset is past the end of the source",
+            )
+            .await;
         }
         file.seek(SeekFrom::Start(request.offset))?;
         (identity.size - request.offset, None)

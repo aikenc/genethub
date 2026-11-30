@@ -13,25 +13,27 @@ pub struct ProviderOperationArgs {
 
 impl std::fmt::Debug for ProviderOperationArgs {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("ProviderOperationArgs").field("session_id", &self.session_id).finish_non_exhaustive()
+        formatter
+            .debug_struct("ProviderOperationArgs")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export, export_to = "index.ts")]
-pub struct ProviderDraft {
-    pub provider_id: String,
-    pub label: String,
-    pub base_url: String,
-    pub dialect: String,
-    #[serde(default)]
-    pub models: Vec<String>,
-    /// Capability values the Agent proposes per model. Shown to the Human
-    /// before anything is written; once approved they count as user values.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub model_capabilities: Option<std::collections::BTreeMap<String, crate::ModelCapabilities>>,
+wire_types! {
+    #[serde(deny_unknown_fields)]
+    pub struct ProviderDraft {
+        pub provider_id: String,
+        pub label: String,
+        pub base_url: String,
+        pub dialect: String,
+        #[serde(default)]
+        pub models: Vec<String>,
+        #[wire_optional]
+        /// Capability values the Agent proposes per model. Shown to the Human
+        /// before anything is written; once approved they count as user values.
+        pub model_capabilities: Option<std::collections::BTreeMap<String, crate::ModelCapabilities>>,
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -57,45 +59,38 @@ pub enum ProviderOperationCommand {
     Verify { action_id: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct ProviderValidation {
-    /// unverified | missingCredential | authenticationFailed | modelUnavailable |
-    /// unreachable | invalidResponse | thinkingRejected | ready. `thinkingRejected`
-    /// means a plain call worked but the thinking a session would send did not.
-    /// No remote body/credential is returned.
-    pub status: String,
-    pub detail: String,
-    #[ts(optional)]
-    pub model: Option<String>,
-}
+wire_types! {
+    pub struct ProviderValidation {
+        /// unverified | missingCredential | authenticationFailed | modelUnavailable |
+        /// unreachable | invalidResponse | thinkingRejected | ready. `thinkingRejected`
+        /// means a plain call worked but the thinking a session would send did not.
+        /// No remote body/credential is returned.
+        pub status: String,
+        pub detail: String,
+        #[ts(optional)]
+        pub model: Option<String>,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct ProviderOperationReceipt {
-    pub action_id: String,
-    pub session_id: String,
-    pub draft: ProviderDraft,
-    /// pending | applying | saved | rejected | stale | unknown.
-    pub state: String,
-    pub key_required: bool,
-    pub replaces_endpoint: bool,
-    pub validation: ProviderValidation,
-    #[ts(type = "number")]
-    pub updated_at_ms: i64,
-}
+    pub struct ProviderOperationReceipt {
+        pub action_id: String,
+        pub session_id: String,
+        pub draft: ProviderDraft,
+        /// pending | applying | saved | rejected | stale | unknown.
+        pub state: String,
+        pub key_required: bool,
+        pub replaces_endpoint: bool,
+        pub validation: ProviderValidation,
+        #[ts(type = "number")]
+        pub updated_at_ms: i64,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct CallerAuthority {
-    pub principal_type: String,
-    #[ts(optional)]
-    pub session_id: Option<String>,
-    pub provider_operations: bool,
-    pub provider_request_command: String,
+    pub struct CallerAuthority {
+        pub principal_type: String,
+        #[ts(optional)]
+        pub session_id: Option<String>,
+        pub provider_operations: bool,
+        pub provider_request_command: String,
+    }
 }
 
 impl std::fmt::Debug for ProviderOperationCommand {
@@ -146,7 +141,9 @@ mod tests {
         };
         assert!(!format!("{args:?}").contains("fixture-key"));
         assert_eq!(args.session_id, "s1");
-        assert!(matches!(args.operation, ProviderOperationCommand::Submit { action_id, approved: true, .. }
-            if action_id == "approve-1"));
+        assert!(
+            matches!(args.operation, ProviderOperationCommand::Submit { action_id, approved: true, .. }
+            if action_id == "approve-1")
+        );
     }
 }

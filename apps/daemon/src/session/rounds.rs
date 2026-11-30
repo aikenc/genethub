@@ -15,8 +15,8 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 
 use genehub_proto::{
-    BlobKind, BlobOverview, RoundBatch, RoundBatchSummary, RoundTiming, RoundTrunk, RoundTrunkSummary,
-    TimelineItem, ToolCallDetail,
+    BlobKind, BlobOverview, RoundBatch, RoundBatchSummary, RoundTiming, RoundTrunk,
+    RoundTrunkSummary, TimelineItem, ToolCallDetail,
 };
 use serde::{Deserialize, Serialize};
 
@@ -160,7 +160,11 @@ impl ItemTiming {
         self.started_at_ms = self.started_at_ms.or(item.started_at_ms);
         self.finished_at_ms = self.finished_at_ms.max(item.finished_at_ms);
         if let Some(duration) = item.tool_duration_ms {
-            self.tool_duration_ms = Some(self.tool_duration_ms.unwrap_or_default().saturating_add(duration));
+            self.tool_duration_ms = Some(
+                self.tool_duration_ms
+                    .unwrap_or_default()
+                    .saturating_add(duration),
+            );
         }
     }
 
@@ -514,7 +518,11 @@ pub fn item_timing(item: &TimelineItem) -> ItemTiming {
 /// timeline item. Close the last batch at the terminal event rather than at
 /// the first reasoning token, or its displayed duration omits that work.
 pub fn extend_last_span(trunk: &mut RoundTrunk, finished_at_ms: i64) {
-    let last = trunk.batches.iter_mut().rev().find(|batch| batch.summary.marker.is_none());
+    let last = trunk
+        .batches
+        .iter_mut()
+        .rev()
+        .find(|batch| batch.summary.marker.is_none());
     let timing = std::iter::once(&mut trunk.summary.timing)
         .chain(last.map(|batch| &mut batch.summary.timing));
     for section in timing {
@@ -530,10 +538,16 @@ pub fn exclude_blocked(trunk: &mut RoundTrunk, intervals: &[(i64, i64)]) {
     if intervals.is_empty() {
         return;
     }
-    let sections = std::iter::once(&mut trunk.summary.timing)
-        .chain(trunk.batches.iter_mut().map(|batch| &mut batch.summary.timing));
+    let sections = std::iter::once(&mut trunk.summary.timing).chain(
+        trunk
+            .batches
+            .iter_mut()
+            .map(|batch| &mut batch.summary.timing),
+    );
     for section in sections {
-        section.duration_ms = section.started_at_ms.zip(section.duration_ms)
+        section.duration_ms = section
+            .started_at_ms
+            .zip(section.duration_ms)
             .map(|(start, duration)| net_of_blocked(start, duration, intervals));
     }
 }
@@ -564,10 +578,14 @@ pub fn trunks_from_items_with_rounds(
     for (position, item) in items.iter().map(Borrow::borrow).enumerate() {
         let id = item.id();
         let entry = locations.entry(id).or_insert((position, None));
-        if let TimelineItem::AssistantMessage { text, .. } | TimelineItem::Reasoning { text, .. } = item {
+        if let TimelineItem::AssistantMessage { text, .. } | TimelineItem::Reasoning { text, .. } =
+            item
+        {
             entry.1 = Some(text.as_str());
         }
-        let Some(kind) = TrunkItem::from_item(item) else { continue; };
+        let Some(kind) = TrunkItem::from_item(item) else {
+            continue;
+        };
         let rounds = llm_round_deltas.get(id).copied().unwrap_or_default();
         closed.extend(builder.push(id, kind, item_timing(item), rounds));
     }
@@ -579,20 +597,25 @@ pub fn trunks_from_items_with_rounds(
     while let Some((index, trunk)) = closed.next() {
         let mut summary = trunk.into_summary(index as u32, text);
         let start = position(&summary.first_item_id).unwrap_or(0);
-        let end = closed.peek()
+        let end = closed
+            .peek()
             .and_then(|(_, next)| position(&next.first_item_id))
             .unwrap_or(items.len());
         let mut summaries = summary.batches.into_iter().peekable();
         let mut batches = Vec::with_capacity(summaries.len());
         while let Some(batch) = summaries.next() {
             let batch_start = position(&batch.first_item_id).unwrap_or(start).max(start);
-            let batch_end = summaries.peek()
+            let batch_end = summaries
+                .peek()
                 .and_then(|next| position(&next.first_item_id))
                 .unwrap_or(end);
             let slice = items[batch_start.min(items.len())..batch_end.min(items.len())]
-                .iter().map(Borrow::borrow);
+                .iter()
+                .map(Borrow::borrow);
             let monologue = slice.clone().find_map(|item| match item {
-                TimelineItem::AssistantMessage { text, .. } if !text.is_empty() => Some(text.clone()),
+                TimelineItem::AssistantMessage { text, .. } if !text.is_empty() => {
+                    Some(text.clone())
+                }
                 _ => None,
             });
             batches.push(RoundBatch {
@@ -816,7 +839,11 @@ mod tests {
     use super::*;
 
     fn texts<'a>(entries: &'a [(&str, &'a str)]) -> impl Fn(&str) -> Option<&'a str> {
-        move |id| entries.iter().find_map(|(key, text)| (*key == id).then_some(*text))
+        move |id| {
+            entries
+                .iter()
+                .find_map(|(key, text)| (*key == id).then_some(*text))
+        }
     }
 
     fn push(builder: &mut TrunkBuilder, id: &str, item: TrunkItem<'_>) -> Option<ClosedTrunk> {
@@ -889,17 +916,15 @@ mod tests {
         // 64 rounds, each one tool call; the 65th round's first tool call
         // finds the batch at budget and opens a fresh one.
         for index in 0..BATCH_MAX_ROUNDS + 1 {
-            push_rounds(
-                &mut builder,
-                &format!("t{index}"),
-                TrunkItem::ToolCall,
-                1,
-            );
+            push_rounds(&mut builder, &format!("t{index}"), TrunkItem::ToolCall, 1);
         }
         let summary = builder.close().unwrap().into_summary(0, |_| None);
         assert_eq!(summary.batches.len(), 2);
         assert_eq!(summary.batches[0].blob_count, 64);
-        assert_eq!(summary.batches[0].timing.llm_rounds, Some(BATCH_MAX_ROUNDS as u64));
+        assert_eq!(
+            summary.batches[0].timing.llm_rounds,
+            Some(BATCH_MAX_ROUNDS as u64)
+        );
         assert_eq!(summary.batches[0].text, "调用了 64 次工具");
         assert_eq!(summary.batches[1].blob_count, 1);
         assert_eq!(summary.batches[1].timing.llm_rounds, Some(1));
@@ -947,12 +972,7 @@ mod tests {
         // 16 rounds of tool work, then the round-17 reasoning block: the
         // batch already holds 16 rounds, so the reasoning titles a fresh one.
         for index in 0..BATCH_REASONING_ROUND_THRESHOLD {
-            push_rounds(
-                &mut builder,
-                &format!("t{index}"),
-                TrunkItem::ToolCall,
-                1,
-            );
+            push_rounds(&mut builder, &format!("t{index}"), TrunkItem::ToolCall, 1);
         }
         push_rounds(&mut builder, "r1", TrunkItem::Reasoning, 1);
         push_rounds(&mut builder, "t16", TrunkItem::ToolCall, 0);
@@ -978,12 +998,7 @@ mod tests {
     fn reasoning_before_sixteen_rounds_stays_with_the_current_batch() {
         let mut builder = TrunkBuilder::default();
         for index in 0..BATCH_REASONING_ROUND_THRESHOLD - 1 {
-            push_rounds(
-                &mut builder,
-                &format!("t{index}"),
-                TrunkItem::ToolCall,
-                1,
-            );
+            push_rounds(&mut builder, &format!("t{index}"), TrunkItem::ToolCall, 1);
         }
         push_rounds(&mut builder, "r1", TrunkItem::Reasoning, 0);
         let summary = builder
@@ -1059,11 +1074,7 @@ mod tests {
         let mut builder = TrunkBuilder::default();
         let mut closed;
         for index in 0..TRUNK_MAX_BLOBS {
-            closed = push(
-                &mut builder,
-                &format!("t{index}"),
-                TrunkItem::ToolCall,
-            );
+            closed = push(&mut builder, &format!("t{index}"), TrunkItem::ToolCall);
             assert!(closed.is_none());
         }
         // The monologue opens a fresh batch, finds the trunk over the blob
@@ -1083,12 +1094,7 @@ mod tests {
         // 100 rounds of tool work, then the round-101 monologue: it opens a
         // fresh batch, which crosses the threshold and closes the trunk.
         for index in 0..TRUNK_ROUND_THRESHOLD {
-            closed = push_rounds(
-                &mut builder,
-                &format!("t{index}"),
-                TrunkItem::ToolCall,
-                1,
-            );
+            closed = push_rounds(&mut builder, &format!("t{index}"), TrunkItem::ToolCall, 1);
             assert!(closed.is_none());
         }
         closed = push_rounds(&mut builder, "a100", TrunkItem::Monologue, 1);

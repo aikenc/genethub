@@ -12,11 +12,12 @@ import { SessionProcessesDialog } from "./SessionProcessesDialog";
  * is one people stop reading, and then it is not an indicator.
  */
 export function BackgroundBadge({ enabled = true }: { enabled?: boolean }) {
-  const { client, activeSessionId } = useWorkbench();
-  const backgroundProcesses = useProcessObservation(client, enabled && Boolean(activeSessionId));
+  const { client, activeSessionId, activeWorkspaceId } = useWorkbench();
+  const { processes: backgroundProcesses } = useProcessObservation(client, enabled && Boolean(activeSessionId));
   const [open, setOpen] = useState(false);
   const count = activeSessionId
-    ? backgroundProcesses.filter((process) => process.sessionId === activeSessionId).length
+    ? backgroundProcesses.filter(process => process.sessionId === activeSessionId &&
+      (!activeWorkspaceId || !process.workspaceId || process.workspaceId === activeWorkspaceId)).length
     : 0;
   if (!enabled || count === 0 || !activeSessionId) return null;
 

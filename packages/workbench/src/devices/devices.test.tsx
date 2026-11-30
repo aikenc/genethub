@@ -359,17 +359,14 @@ describe("the devices panel", () => {
  */
 describe("opening this machine on a phone", () => {
   it("hands over a link and a code from the devices page", async () => {
-    let minted = 0;
-    useWorkbench.setState({
-      client: stubClient({ state: "paired", hubUrl: "https://hub.example.com", machineId: "m_1", online: true }),
-      claimLink: async () => {
-        minted += 1;
-        useWorkbench.setState({
-          claim: { claimUrl: "https://hub.example.com/claim/xyz", recoveryKey: null },
-        } as never);
-        return null as never;
-      },
-    } as never);
+    const minted = vi.fn(async () => ({
+      claim: { claimUrl: "https://hub.example.com/claim/xyz", expiresAt: "2030-01-01T00:00:00Z" },
+    }));
+    const client = Object.assign(
+      stubClient({ state: "paired", hubUrl: "https://hub.example.com", machineId: "m_1", online: true }),
+      { act: minted },
+    );
+    useWorkbench.setState({ client });
 
     const { DevicesPanel } = await import("./DevicesPanel");
     render(
@@ -384,14 +381,13 @@ describe("opening this machine on a phone", () => {
     await waitFor(() =>
       expect(screen.getByText("https://hub.example.com/claim/xyz")).toBeInTheDocument(),
     );
-    expect(minted).toBe(1);
+    expect(minted).toHaveBeenCalledExactlyOnceWith("hub.claimLink", null);
     expect(screen.getByRole("img", { name: "配对二维码" })).toBeInTheDocument();
   });
 
   it("points at the one missing step instead of a dead button", async () => {
     useWorkbench.setState({
       client: stubClient({ state: "unpaired" }),
-      claim: null,
     } as never);
 
     const { DevicesPanel } = await import("./DevicesPanel");

@@ -1,6 +1,7 @@
 import { fetchPreview } from "../protocol/asset-preview";
 import { openTerminal } from "../terminal/stream";
-import { readSessionPages } from "../protocol/scopes";
+import { readSessionPages, timelineNarrative } from "../protocol/scopes";
+import { timelineExecution } from "../protocol/history-cache";
 import { fileTreeFromSync } from "../protocol/sync";
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
@@ -21,10 +22,8 @@ import { WebSocket } from "ws";
 
 import { Client, type WebSocketLike } from "../protocol/client";
 import {
-  apply,
   assistantText,
-  emptyTimeline,
-  fromSnapshot,
+  emptyTimelineRuntime,
 } from "../session/timeline";
 import { builtBinary, missingArtifacts, runtimeArtifacts, startListeningDaemon } from "./artifacts";
 
@@ -172,14 +171,11 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       if (!session?.id)
         throw new Error("the session would not start");
 
-      let timeline = emptyTimeline();
-      const snapshot = await client.stream({ method: "live", timeline: { sessionId: session.id },
-        onEvent: (event) => {
-          timeline = apply(timeline, event.event);
-        },
-        onResync: () => {},
+      const execution = () => timelineExecution(client, session.id);
+      const timeline = () => ({ ...emptyTimelineRuntime(), ...execution(), ...timelineNarrative(client, session.id) });
+      await client.stream({ method: "live", timeline: { sessionId: session.id },
+        onEvent: () => {},
       });
-      timeline = fromSnapshot(snapshot);
 
       await client.act("session.send", {
           sessionId: session.id,
@@ -188,11 +184,11 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
         });
 
       await waitFor(
-        () => assistantText(timeline).includes("读完了") && timeline.status === "idle",
+        () => assistantText(timeline()).includes("读完了") && execution()?.status === "idle",
         60_000,
       );
-      expect(timeline.status).toBe("idle");
-      expect(timeline.lastError).toBeNull();
+      expect(execution()?.status).toBe("idle");
+      expect(execution()?.lastError).toBeNull();
     }, 90_000);
 
     it("runs a tool the model asks for, and the file really changes", async () => {
@@ -217,12 +213,10 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
       if (!session?.id)
         throw new Error("the session would not start");
 
-      let timeline = emptyTimeline();
+      const execution = () => timelineExecution(client, session.id);
+      const timeline = () => ({ ...emptyTimelineRuntime(), ...execution(), ...timelineNarrative(client, session.id) });
       await client.stream({ method: "live", timeline: { sessionId: session.id },
-        onEvent: (event) => {
-          timeline = apply(timeline, event.event);
-        },
-        onResync: () => {},
+        onEvent: () => {},
       });
 
       await client.act("session.send", {
@@ -231,12 +225,12 @@ describe.skipIf(missingArtifacts(runtimeArtifacts(DAEMON)))(
           attachments: [],
         });
 
-      await waitFor(() => assistantText(timeline).includes("写好了"), 60_000);
+      await waitFor(() => assistantText(timeline()).includes("写好了"), 60_000);
       expect(
         readFileSync(path.join(workspaceDir, "result.txt"), "utf8").trim(),
       ).toBe("DONE");
 
-      const toolCall = timeline.items.find((item) => item.type === "toolCall");
+      const toolCall = timeline().items.find((item) => item.type === "toolCall");
       expect(
         toolCall,
         "the browser should see the tool call, not just its effect",

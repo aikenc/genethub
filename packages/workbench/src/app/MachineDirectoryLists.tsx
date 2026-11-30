@@ -3,12 +3,12 @@ import { ChevronDown, MoreHorizontal, Pin, Plus, Search } from "lucide-react";
 import type { SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import type { Endpoint, Target } from "../host";
 import { MachineConnections } from "../protocol/machine-connections";
-import { MachineSummaryDirectory, pointCheckedAt, type MachineSummary, type SummaryDirectory } from "../workspace/directory";
+import { catalogWorkspaceSessions, machineReady as fresh, MachineSummaryDirectory, pointCheckedAt, type MachineSummary, type SummaryDirectory } from "../workspace/directory";
 import { changeWorkspaceLifecycle, updateSessionMetadata, useWorkbench, workbenchForClient } from "../session/store";
 import { hasUnreadReply, initializeReplyReads, useConversationLocalChanges } from "../session/localConversation";
-import { hasCurrentWork, matchesAttention } from "../session/attention";
+import { attentionFilters, matchesAttention } from "../session/attention";
 import { initialListViews, patchListView, projectFrontTime, projectSearchMatches, type ListViewState, type ListViews } from "../session/project-view";
-import { isDefaultConversationSession } from "../session/conversationFilters";
+import { isDefaultConversationSession, matchesConversationArchive } from "../session/conversationFilters";
 import { sessionPinned, useSessionPreferences } from "../session/session-preferences";
 import { orderSessionRows, sessionLatest as latest, splitPinnedSessions } from "../session/session-order";
 import { SessionActivityIcons, SessionStatusIcon } from "../shell/SessionStatusIcon";
@@ -19,23 +19,7 @@ import { spaceKey as keyOf, memberSource, workspaceMembers } from "../workspace/
 import { ListHeader, ListPane, ListScroll } from "../ui/ListLayout";
 import { relativeTime } from "../ui/relativeTime";
 import { WorkspaceDetailsDialog } from "../workspace/WorkspaceDetailsDialog";
-import { MachineFilter, machineReady as fresh, machineStateLabel as stateLabel } from "./MachineFilter";
-
-const workspaceSessions = new WeakMap<SessionSummary[], Map<string, SessionSummary[]>>();
-function sessionsIn(row: MachineSummary | undefined, workspaceId: string): readonly SessionSummary[] {
-  if (!row) return [];
-  let groups = workspaceSessions.get(row.sessions);
-  if (!groups) {
-    groups = new Map();
-    for (const session of row.sessions) {
-      const group = groups.get(session.workspaceId);
-      if (group) group.push(session);
-      else groups.set(session.workspaceId, [session]);
-    }
-    workspaceSessions.set(row.sessions, groups);
-  }
-  return groups.get(workspaceId) ?? [];
-}
+import { MachineFilter, machineStateLabel as stateLabel } from "./MachineFilter";
 
 /** A shared directory is a navigation surface, never a change to the active execution target. */
 /** `apply` removes projects or (un)archives sessions; the others are project-only. */
@@ -166,7 +150,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   const q = query.trim().toLocaleLowerCase(), narrowed = Boolean(q || filter !== "all");
   const matches = (row: MachineSummary, s: SessionSummary) => {
     const workspace = buildAgentSpaceTree(row.workspaces).byId.get(s.workspaceId);
-    return isDefaultConversationSession(s, workspace) && (Boolean(s.archived) === includeArchived || !includeArchived && hasCurrentWork(s)) && `${s.title} ${s.description ?? ""} ${workspace?.name ?? ""}`.toLocaleLowerCase().includes(q)
+    return isDefaultConversationSession(s, workspace) && matchesConversationArchive(s, includeArchived, !includeArchived) && `${s.title} ${s.description ?? ""} ${workspace?.name ?? ""}`.toLocaleLowerCase().includes(q)
       && matchesAttention(s, filter, hasUnreadReply(row.target.deviceHandle ?? row.target.id, s));
   };
   const rowFor = (id: string) => memberSource(sources, id);
@@ -180,8 +164,8 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
       const key = keyOf(row.target,workspace.id);
       const children = workspaceMembers(sources,row,workspace,{ tree });
       const visibleChildren = children.filter(child => !machineId || child.row?.target.id === machineId);
-      const front = sessionsIn(row, workspace.id);
-      const allSessions = section === "projects" ? [...front, ...children.flatMap(child => sessionsIn(child.row, child.workspaceId))] : [];
+      const front = catalogWorkspaceSessions(row.sessions, workspace.id);
+      const allSessions = section === "projects" ? [...front, ...children.flatMap(child => catalogWorkspaceSessions(child.row?.sessions, child.workspaceId))] : [];
       const matchesProject = section !== "projects" || !q || projectSearchMatches(q, {
         name: workspace.name, root: workspace.root, memberNames: children.map(child => child.name),
         sessionTexts: allSessions.map(s => `${s.title} ${s.description ?? ""}`),
@@ -334,7 +318,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
       </div>
       {expanded && members.length > 0 && <ul aria-label={`${g.workspace.name} 成员`} className="ml-4 border-l border-line/40 pl-2">
         {members.map(space => {
-          const sessions = sessionsIn(space.row, space.workspaceId);
+          const sessions = catalogWorkspaceSessions(space.row?.sessions, space.workspaceId);
           const available = Boolean(space.row && space.workspace);
           return <li key={space.key}>
             <button type="button" disabled={!available} aria-label={`打开成员 ${space.name}`}
@@ -370,7 +354,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
       </div>
       <div className="gh-directory-filters flex min-w-0 items-center" aria-label={section === "sessions" ? "会话状态工具栏" : "项目类型工具栏"}>
         <div className="flex min-w-0 flex-1 flex-wrap items-center">
-          {section === "sessions" ? ([["all", "全部"], ["running", "进行中"], ["unread", "未读"]] as const).map(([id, text]) => <button key={id} aria-pressed={filter === id} onClick={() => patchView({ filter: id })} className={`min-h-9 rounded-lg px-1.5 text-xs ${filter === id ? "bg-accent/10 text-accent" : "text-muted"}`}>{text}</button>)
+          {section === "sessions" ? attentionFilters.map(([id, text]) => <button key={id} aria-pressed={filter === id} onClick={() => patchView({ filter: id })} className={`min-h-9 rounded-lg px-1.5 text-xs ${filter === id ? "bg-accent/10 text-accent" : "text-muted"}`}>{text}</button>)
             : ([["all", "所有"], ["builtin", "内置"], ["team", "团队"]] as const).map(([id, text]) => <button key={id} aria-pressed={projectFilter === id} onClick={() => setProjectFilter(id)} className={`min-h-9 rounded-lg px-1.5 text-xs ${projectFilter === id ? "bg-accent/10 text-accent" : "text-muted"}`}>{text}</button>)}
         </div>
         <div className="flex shrink-0 items-center">

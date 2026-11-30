@@ -11,25 +11,25 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use crate::dataplane::live::{LiveDelta, LiveFeed, LiveReader, SessionPublication};
+use crate::dataplane::object_versions::{object_version, ObjectRows, ObjectView};
+use crate::dataplane::sync::{Projection, SessionPageScope, Snapshot, SourceRead};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
 use genehub_proto::{
-    Attachment, BlobOverview, BlobPayload, BlobRef, Catalog, ForkMethod, ForkTarget, ForkTransfer,
-    HistoryCoverage, ImportContinuation, InputOrigin, ItemDelta, PermissionOptionKind,
-    PermissionOutcome, PermissionRequest, PermissionRequestKind, ProbeState, RetrievalCapability,
-    RoundLayer, RoundLayerOutcome, RoundSummary, RoundTrunk, SessionAgentTarget,
-    SessionArtifactBundle, SessionArtifactFile, SessionArtifactUpload, SessionContext,
-    SessionDraft, SessionDraftEdit, SessionDraftRow, SessionEvent, SessionImportCandidate, SessionImportListing, SessionImportSource,
+    Attachment, BlobOverview, BlobPayload, BlobRef, Catalog, CatalogSessionRef, ForkMethod,
+    ForkTarget, ForkTransfer, HistoryCoverage, ImportContinuation, InputOrigin, ItemDelta,
+    PermissionOptionKind, PermissionOutcome, PermissionRequest, PermissionRequestKind, ProbeState,
+    RetrievalCapability, RoundLayer, RoundLayerOutcome, RoundSummary, RoundTrunk,
+    SessionAgentTarget, SessionContext, SessionDraft, SessionDraftEdit, SessionDraftRow,
+    SessionEvent, SessionImportCandidate, SessionImportListing, SessionImportSource,
     SessionInspection, SessionLineage, SessionMetaPatch, SessionNarrativePage, SessionReadSource,
     SessionRoundPage, SessionRuntimeChange, SessionSnapshot, SessionStatus, SessionSummary,
     TimelineItem, ToolStatus, TrunkLocator, TurnErrorCode, TurnOutcome, TurnStats, Usage,
 };
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use crate::dataplane::live::{LiveDelta, LiveFeed, LiveReader};
-use crate::dataplane::object_versions::{object_version, ObjectRows};
-use crate::dataplane::sync::Projection;
-use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, OnceCell, RwLock};
 
 use super::context_seed::{
     build_context_seed, prompt_with_seed, seed_token_budget, ContextSeedOptions,
@@ -38,14 +38,15 @@ use super::images;
 use super::overview;
 use super::rounds::{self, RoundOutcome, RoundRecord, TrunkBuilder, TrunkItem, TrunkSummary};
 use super::store::{
-    self, agent_title_fits_current, is_catalog_noise_title,
-    normalize_session_title, now_ms, prompt_title, title_from, ChatLog, ContextSeed,
-    ContextSeedState, HumanContinuation, ImportedSessionMeta, OpenTurnMarker, SessionMeta, Store,
-    SESSION_FORMAT,
+    self, agent_title_fits_current, is_catalog_noise_title, normalize_session_title, now_ms,
+    prompt_title, title_from, ChatLog, ContextSeed, ContextSeedState, HumanContinuation,
+    ImportedSessionMeta, OpenTurnMarker, SessionMeta, Store, SESSION_FORMAT,
 };
 use crate::adapter::registry::Registry;
 use crate::adapter::usage::{self as token_usage};
-use crate::adapter::{AgentAdapter, AgentSession, PersistHandle, PromptInput, ProviderMap, SessionConfig};
+use crate::adapter::{
+    AgentAdapter, AgentSession, PersistHandle, PromptInput, ProviderMap, SessionConfig,
+};
 use crate::diagnostics::Diagnostics;
 
 #[path = "activity.rs"]
@@ -62,20 +63,18 @@ const MAX_BATCH_GET: usize = 64;
 /// How often a running session's activity reaches the change log, so a
 /// change cursor sees a fresh `lastActivityAtMs` without one entry per event.
 const ACTIVITY_NOTED_EVERY_MS: i64 = 5_000;
+const DIRECTORY_ACTIVITY: &[SessionStatus] = &[
+    SessionStatus::Running,
+    SessionStatus::Waiting,
+    SessionStatus::Failed,
+];
 
 /// A session id that matches nothing in memory or on disk. The router maps
 /// this typed error to `notFound`; the Display text is user-facing and free
 /// to change without touching the wire classification.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("会话不存在：{0}")]
 pub struct SessionMissing(pub String);
-
-impl std::fmt::Display for SessionMissing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "会话不存在：{}", self.0)
-    }
-}
-
-impl std::error::Error for SessionMissing {}
 
 /// The user terminated the project this would run in (`workspace.terminate`),
 /// or the project it belongs to. The router maps it to `conflict`. The person
@@ -165,46 +164,68 @@ impl LlmRounds {
     }
 }
 
-/// One live session.
-/// Mutably borrowing the live record marks an unconfirmed write. An idle
-/// checkpoint can reuse the last durable metadata without encoding it again.
+/// Mutable execution checkpoints stage edits without replacing the last
+/// installed metadata, even after its directory row is removed.
 struct LiveMeta {
-    value: SessionMeta,
-    dirty: bool,
+    installed: Arc<SessionMeta>,
+    staged: Option<Arc<SessionMeta>>,
 }
 
 impl std::ops::Deref for LiveMeta {
     type Target = SessionMeta;
     fn deref(&self) -> &SessionMeta {
-        &self.value
+        self.staged.as_deref().unwrap_or(&self.installed)
     }
 }
 
 impl std::ops::DerefMut for LiveMeta {
     fn deref_mut(&mut self) -> &mut SessionMeta {
-        self.dirty = true;
-        &mut self.value
+        Arc::make_mut(self.staged.get_or_insert_with(|| self.installed.clone()))
     }
 }
 
 impl LiveMeta {
+    fn confirmed(&self, store: &Store) -> Arc<SessionMeta> {
+        store
+            .confirmed_metadata(&self.installed.catalog_ref())
+            .unwrap_or_else(|| self.installed.clone())
+    }
+
     /// Preserve live execution fields while preparing an edit to durable user facts.
-    fn editing(&self, store: &Store) -> (Option<Arc<SessionMeta>>, SessionMeta) {
-        let published = store.confirmed_metadata(&self.catalog_ref());
-        let confirmed = published.as_deref().unwrap_or(self);
-        let mut next = self.value.clone();
-        next.title.clone_from(&confirmed.title);
-        next.title_locked = confirmed.title_locked;
-        next.archived = confirmed.archived;
-        next.labels.clone_from(&confirmed.labels);
-        next.description.clone_from(&confirmed.description);
-        next.drafts.clone_from(&confirmed.drafts);
+    fn editing(&self, store: &Store) -> (Arc<SessionMeta>, SessionMeta) {
+        let published = self.confirmed(store);
+        let candidate = self.staged.as_ref().unwrap_or(&self.installed);
+        let mut next = (**candidate).clone();
+        if !Arc::ptr_eq(&published, candidate) {
+            next.title.clone_from(&published.title);
+            next.title_locked = published.title_locked;
+            next.archived = published.archived;
+            next.labels.clone_from(&published.labels);
+            next.description.clone_from(&published.description);
+            next.drafts.clone_from(&published.drafts);
+        }
         (published, next)
+    }
+}
+
+struct ExecutionFacts {
+    status: SessionStatus,
+    pending: Vec<PermissionRequest>,
+}
+
+impl ExecutionFacts {
+    fn present_permission(&mut self, request: PermissionRequest) {
+        self.pending = vec![request];
+        self.status = SessionStatus::Waiting;
     }
 }
 
 struct Live {
     projection: Projection,
+    round_records_source: Projection,
+    /// A fork's captured ancestor rounds are immutable for its lifetime. Keep
+    /// their memoization key independent from ordinary metadata changes.
+    inherited_rounds_source: Projection,
     /// The sole execution claim. Round identity is archival and may span many
     /// of these claims. This lock never covers a call into an agent.
     execution: Mutex<Option<Execution>>,
@@ -219,7 +240,7 @@ struct Live {
     /// when a trunk closed.
     store: Store,
     meta: Mutex<LiveMeta>,
-    status: Mutex<SessionStatus>,
+    execution_facts: Mutex<ExecutionFacts>,
     /// The session narrative, plus the work items of the trunk currently being
     /// built. Bounded on both counts: narrative grows with what was said, and
     /// a trunk rolls over at a semantic batch boundary after its tool-call
@@ -227,12 +248,9 @@ struct Live {
     /// as their trunk is written, which is what keeps a round that runs for a
     /// day from keeping a day of tool output resident
     /// (`docs/session-storage.md` §4).
-    items: Mutex<TimelineRows>,
+    items: ObjectView<String, u64, Arc<TimelineItem>>,
     /// Confirmed round records and pending writes share one ledger.
     rounds: Mutex<RoundLedger>,
-    /// Captured ancestor rounds are immutable for this fork. Resolve once per
-    /// loaded session, without retaining ancestor narrative or tool bodies.
-    inherited_rounds: Mutex<Option<Vec<RoundView>>>,
     /// When this session last published anything.
     ///
     /// Reported to clients while a turn is running, and only then, so that a
@@ -249,13 +267,8 @@ struct Live {
     /// is what turns "the agent stopped answering" into "the session stopped
     /// answering": stop, close, and every read of the session queue behind it.
     agent: Mutex<Option<Arc<dyn AgentSession>>>,
-    /// Deployment-aware context supplied by the authenticated UI. It is kept
-    /// for an in-process Agent restart but not persisted: the next browser send
-    /// recomposes domain/channel/workspace from its actual address.
-    additional_system_prompt: Mutex<Option<String>>,
     /// Built-in Skills already pointed at in this process (proposal §6.4).
     reminded_skills: Mutex<HashSet<String>>,
-    pending_permissions: Mutex<Vec<PermissionRequest>>,
     /// Serializes presentation, Human decisions and continuation dispatch.
     interaction_lock: Mutex<()>,
     /// Execution guard only. The decision and delivery obligation live in meta.
@@ -305,6 +318,7 @@ struct Execution {
     input_ids: Vec<String>,
     human_request_id: Option<String>,
     turn_id: Option<String>,
+    turn_observation: TrackedTurn,
     cancel: tokio::sync::watch::Sender<bool>,
     ready: tokio::sync::watch::Sender<bool>,
     terminal: tokio::sync::watch::Sender<bool>,
@@ -320,6 +334,7 @@ impl Execution {
             input_ids: Vec::new(),
             human_request_id: None,
             turn_id: None,
+            turn_observation: TrackedTurn::default(),
             cancel: tokio::sync::watch::channel(false).0,
             ready: tokio::sync::watch::channel(false).0,
             terminal: tokio::sync::watch::channel(false).0,
@@ -333,27 +348,27 @@ impl Execution {
 struct Handover {
     live: Arc<Live>,
     id: u64,
+    cancel: tokio::sync::watch::Receiver<bool>,
     complete: bool,
 }
 
 impl Handover {
     async fn run<T>(
-        live: &Arc<Live>, execution: &Execution,
+        mut self,
         action: impl Future<Output = Result<T>>,
-        stopped: &str, expired: impl FnOnce() -> String,
+        stopped: &str,
+        expired: impl FnOnce() -> String,
     ) -> Result<T> {
-        let mut owner = Self { live: live.clone(), id: execution.id, complete: false };
-        let mut cancel = execution.cancel.subscribe();
         let result = tokio::select! {
             biased;
-            _ = cancel.wait_for(|canceled| *canceled) => Err(anyhow!("{stopped}")),
+            _ = self.cancel.wait_for(|canceled| *canceled) => Err(anyhow!("{stopped}")),
             result = tokio::time::timeout(HANDOVER_BUDGET, action) =>
                 result.unwrap_or_else(|_| Err(anyhow!(expired()))),
         };
         if let Err(error) = &result {
-            retire_execution(live, execution.id, Some(error.to_string()), false).await?;
+            retire_execution(&self.live, self.id, Some(error.to_string()), false).await?;
         }
-        owner.complete = true;
+        self.complete = true;
         result
     }
 }
@@ -423,29 +438,20 @@ struct ActiveRound {
     last_attributed_rounds: u32,
 }
 
-/// One round resolved far enough to answer session-layer questions, without
-/// having touched that round's storage. `trunks` is filled only for the round
-/// a caller actually asked to expand.
+/// A confirmed round with its physical owner. Only selected rounds open trunks.
 #[derive(Debug, Clone)]
 struct RoundView {
-    /// Storage owner for a historical round inherited through a fork.
-    source: Option<(String, String)>,
+    owner: Arc<CatalogSessionRef>,
+    inherited: bool,
     ord: u32,
     summary: RoundSummary,
 }
 
 impl RoundView {
-    async fn origin(&self, live: &Live) -> (String, String) {
-        if let Some(origin) = &self.source {
-            return origin.clone();
-        }
-        let meta = live.meta.lock().await;
-        (meta.workspace_id.clone(), meta.id.clone())
-    }
-
-    fn from_record(record: &RoundRecord) -> Self {
+    fn from_record(record: &RoundRecord, owner: &Arc<CatalogSessionRef>, inherited: bool) -> Self {
         Self {
-            source: None,
+            owner: owner.clone(),
+            inherited,
             ord: record.ord,
             summary: RoundSummary {
                 round_id: record.round_id.clone(),
@@ -463,40 +469,44 @@ impl RoundView {
             },
         }
     }
+
+    fn load_index(&self, store: &Store) -> Result<Vec<TrunkSummary>> {
+        store.load_trunk_index(&self.owner.workspace_id, &self.owner.id, self.ord)
+    }
 }
 
 #[derive(Default)]
 struct RoundLedger {
-    confirmed: ObjectRows<String, (u32, usize), RoundRecord>,
-    pending: BTreeMap<(u32, usize), RoundRecord>,
+    pending: BTreeMap<(u32, String), RoundRecord>,
 }
 
 impl RoundLedger {
-    fn next_ordinal(&self) -> u32 {
-        let durable = self.confirmed.len() as u32;
-        self.pending.last_key_value().map_or(durable, |((ord, _), _)| durable.max(ord.saturating_add(1)))
+    fn next_ordinal(&self, confirmed: Option<u32>) -> Result<u32> {
+        let pending = self.pending.last_key_value().map(|((ord, _), _)| *ord);
+        match confirmed.max(pending) {
+            Some(last) => last.checked_add(1).context("session round limit reached"),
+            None => Ok(0),
+        }
     }
 
     fn stage(&mut self, record: RoundRecord) {
-        let order = self.confirmed.sort_key(&record.round_id).copied()
-            .or_else(|| self.pending.iter().find_map(|(order, pending)|
-                (pending.round_id == record.round_id).then_some(*order)))
-            .unwrap_or((record.ord, self.confirmed.len()));
-        self.pending.insert(order, record);
+        // Starting a round assigns its ordinal once. Retry and settlement
+        // replace the same pending record without changing its position.
+        self.pending
+            .insert((record.ord, record.round_id.clone()), record);
     }
 
     fn flush(&mut self, live: &Live, owner: &genehub_proto::CatalogSessionRef) -> Result<()> {
-        let (pending, confirmed) = (&mut self.pending, &mut self.confirmed);
-        while !pending.is_empty() {
-            live.projection.commit_confirmed(
-                || {
-                    let (_, record) = pending.first_key_value().expect("pending round");
-                    live.store.append_round(&owner.workspace_id, &owner.id, record)?;
-                    Ok(pending.pop_first().expect("the persisted round"))
-                },
-                |(order, record)| confirmed.put(record.round_id.clone(), order, record),
-            )?;
-        }
+        live.store.append_history_confirmed(
+            Some(&live.round_records_source),
+            &owner.workspace_id,
+            &owner.id,
+            self.pending
+                .values()
+                .map(|round| store::ChatRow::Round { round }),
+            || {},
+        )?;
+        self.pending.clear();
         Ok(())
     }
 }
@@ -509,34 +519,99 @@ struct OpenTrunk {
     hints: HashMap<String, rounds::BlobSearchHint>,
 }
 
+fn timeline_rows(items: Vec<TimelineItem>) -> Vec<(String, Arc<TimelineItem>)> {
+    items
+        .into_iter()
+        .map(|item| (item.id().to_owned(), Arc::new(item)))
+        .collect()
+}
+
 type TimelineRows = ObjectRows<String, u64, Arc<TimelineItem>>;
 
-fn timeline_rows(items: Vec<TimelineItem>) -> TimelineRows {
-    let mut rows = TimelineRows::default();
-    for item in items {
-        rows.append(item.id().to_owned(), Arc::new(item));
-    }
-    rows
+fn narrative_window(
+    items: &TimelineRows,
+    before: Option<u64>,
+) -> impl DoubleEndedIterator<Item = &Arc<TimelineItem>> {
+    items
+        .window(before)
+        .filter(|item| !store::is_work_item(item))
+}
+
+/// Reserve a due checkpoint only after the caller has prepared work to save.
+fn checkpoint_slot(clock: &AtomicI64, interval_ms: i64) -> Option<impl FnOnce() -> bool + '_> {
+    let now = now_ms();
+    let last = clock.load(Ordering::SeqCst);
+    (now.saturating_sub(last) >= interval_ms).then_some(move || {
+        clock
+            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HistoryQuery {
+    session_id: String,
+    through_round_id: Option<String>,
+    layer: HistoryLayer,
+    cursor: Option<String>,
+    limit: Option<u32>,
+    item_id: Option<String>,
+    token_budget: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum HistoryLayer {
+    Inspect,
+    Narrative,
+    Rounds,
+    Context,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum HistoryRead {
+    Snapshot(Box<SessionSnapshot>),
+    Inspection(SessionInspection),
+    Narrative(SessionNarrativePage),
+    Rounds(SessionRoundPage),
+    Context(SessionContext),
+}
+
+#[derive(Clone)]
+struct ForkCut {
+    meta: Arc<SessionMeta>,
+    busy: bool,
+    round_id: Option<String>,
+    items: Vec<TimelineItem>,
+    checkpoint: Option<String>,
 }
 
 struct SessionReadView {
-    agent_id: String,
     items: Vec<Arc<TimelineItem>>,
     rounds: Vec<RoundSummary>,
     coverage: HistoryCoverage,
+    summary: SessionSummary,
+    source: OnceCell<SessionReadSource>,
 }
 
 impl SessionReadView {
-    fn source(&self, session_id: &str) -> Result<SessionReadSource> {
-        let mut hasher = Sha256::new();
-        let narrative: Vec<_> = self.items.iter().map(Arc::as_ref).collect();
-        serde_json::to_writer(&mut hasher, &(&narrative, &self.rounds))?;
-        Ok(SessionReadSource {
-            session_id: session_id.to_owned(),
-            through_round_id: self.rounds.last().map(|round| round.round_id.clone()),
-            digest: format!("sha256:{:x}", hasher.finalize()),
-            untrusted: true,
-        })
+    async fn source(&self) -> Result<SessionReadSource> {
+        self.source
+            .get_or_try_init(|| async {
+                let mut hasher = Sha256::new();
+                let narrative: Vec<_> = self.items.iter().map(Arc::as_ref).collect();
+                serde_json::to_writer(&mut hasher, &(&narrative, &self.rounds))?;
+                Ok(SessionReadSource {
+                    session_id: self.summary.id.clone(),
+                    through_round_id: self.rounds.last().map(|round| round.round_id.clone()),
+                    digest: format!("sha256:{:x}", hasher.finalize()),
+                    untrusted: true,
+                })
+            })
+            .await
+            .cloned()
     }
 }
 
@@ -568,7 +643,9 @@ impl ActiveRound {
 
     /// Assigns the newly observed LLM rounds to the item that opened them.
     fn record_trunk_item(
-        &mut self, item: &TimelineItem, cumulative_rounds: u32,
+        &mut self,
+        item: &TimelineItem,
+        cumulative_rounds: u32,
     ) -> Option<rounds::ClosedTrunk> {
         let kind = TrunkItem::from_item(item)?;
         // The rounds this item answers for are the counter's movement since
@@ -606,9 +683,14 @@ async fn open_annotation_source(
     crate::files::preview(fallback_root, virtual_path).await
 }
 
+#[derive(Default)]
+pub(crate) struct CreationContext<'a> {
+    pub(crate) receipt: Option<(&'a str, &'a serde_json::Value)>,
+    pub(crate) started_by_session: bool,
+}
+
 pub struct SessionManager {
     store: Store,
-    page_reads: crate::blocking::InFlightReads<String, genehub_proto::SessionPageResult>,
     registry: Arc<Registry>,
     diagnostics: Arc<Diagnostics>,
     sessions: RwLock<HashMap<String, Arc<Live>>>,
@@ -636,6 +718,17 @@ pub struct SessionManager {
     workspace_config: std::sync::OnceLock<Arc<tokio::sync::RwLock<crate::config::Config>>>,
 }
 
+fn require_openable(meta: &SessionMeta) -> Result<()> {
+    ensure!(
+        meta.openable(),
+        "session {} was written in format {} by a newer version of GeneHub; \
+         this one reads up to format {SESSION_FORMAT}",
+        meta.id,
+        meta.format
+    );
+    Ok(())
+}
+
 fn summary_is_active(s: &SessionSummary) -> bool {
     matches!(
         s.status,
@@ -647,7 +740,11 @@ fn summary_is_active(s: &SessionSummary) -> bool {
 }
 fn lean_summary(summary: &mut SessionSummary) {
     summary.lineage = None;
-    if let Some(preview) = summary.message_preview.as_mut().filter(|preview| preview.text.chars().count() > 200) {
+    if let Some(preview) = summary
+        .message_preview
+        .as_mut()
+        .filter(|preview| preview.text.chars().count() > 200)
+    {
         preview.text = preview.text.chars().take(200).collect::<String>() + "…";
     }
 }
@@ -657,27 +754,19 @@ pub(crate) fn summary_version(summary: &SessionSummary) -> Result<(bool, String)
     let mut stable = summary.clone();
     stable.last_activity_at_ms = None;
     lean_summary(&mut stable);
-    Ok((active, format!("{}:{}", object_version(&stable)?, u8::from(active))))
+    Ok((
+        active,
+        format!("{}:{}", object_version(&stable)?, u8::from(active)),
+    ))
 }
 fn summary_row(summary: SessionSummary) -> Result<genehub_proto::CatalogSessionRow> {
     let (active, version) = summary_version(&summary)?;
-    Ok(genehub_proto::CatalogSessionRow { summary, active, version })
-}
-fn finish_session_page<T>(
-    items: &mut Vec<T>, limit: usize, meta: impl FnOnce(&T) -> &SessionMeta,
-    workspace: Option<String>, archived: bool, active_only: bool, activity_revision: Option<String>,
-) -> Option<String> {
-    let more = items.len() > limit;
-    items.truncate(limit);
-    items.last().filter(|_| more).map(|last| {
-        let last = meta(last);
-        crate::dataplane::sync::encode_cursor(crate::dataplane::sync::SessionPageAnchor {
-            version: 1, workspace, archived, active_only, activity_revision,
-            at: last.updated_at_ms, id: last.id.clone(), owner: last.workspace_id.clone(),
-        })
+    Ok(genehub_proto::CatalogSessionRow {
+        summary,
+        active,
+        version,
     })
 }
-
 impl SessionManager {
     pub fn new(store: Store, registry: Arc<Registry>) -> Self {
         Self::new_with_diagnostics(store, registry, Arc::new(Diagnostics::new()))
@@ -690,7 +779,6 @@ impl SessionManager {
     ) -> Self {
         SessionManager {
             store,
-            page_reads: Default::default(),
             registry,
             diagnostics,
             sessions: RwLock::new(HashMap::new()),
@@ -733,7 +821,7 @@ impl SessionManager {
             .store
             .committed_creation(workspace_id, operation, parameters)?;
         match meta {
-            Some(meta) => Ok(Some(self.project_meta(&meta).await)),
+            Some(meta) => Ok(Some(self.project_meta(&meta, false).await)),
             None => Ok(None),
         }
     }
@@ -745,21 +833,22 @@ impl SessionManager {
         target: SessionAgentTarget,
         title: Option<String>,
         routing: Option<(Vec<String>, Vec<String>)>,
-        receipt: Option<(&str, &serde_json::Value)>,
+        context: CreationContext<'_>,
     ) -> Result<SessionSummary> {
-        let SessionAgentTarget { agent_id, model_id, effort_id, fast, mode_id, runtime_values } = target;
         // Fail before creating anything if the agent is not real.
-        self.registry.require(&agent_id)?;
+        self.registry.require(&target.agent_id)?;
 
-        let _creation = if receipt.is_some() {
+        let _creation = if context.receipt.is_some() {
             Some(self.creation_gate.lock().await)
         } else {
             None
         };
-        let id = if let Some((operation, parameters)) = receipt {
-            let (id, existing) = self.store.reserve_creation(workspace_id, operation, parameters)?;
+        let id = if let Some((operation, parameters)) = context.receipt {
+            let (id, existing) =
+                self.store
+                    .reserve_creation(workspace_id, operation, parameters)?;
             if let Some(meta) = existing {
-                return Ok(self.project_meta(&meta).await);
+                return Ok(self.project_meta(&meta, false).await);
             }
             id
         } else {
@@ -771,19 +860,20 @@ impl SessionManager {
         };
         let now = now_ms();
         let meta = SessionMeta {
-            effort_id,
-            fast,
-            runtime_values,
             tag_routing,
             routing_tags,
             media_tags,
+            labels: if context.started_by_session {
+                vec![store::SESSION_STARTED_LABEL.into()]
+            } else {
+                Vec::new()
+            },
             title,
-            model_id,
-            mode_id,
-            ..SessionMeta::initial(id, workspace_id.to_string(), agent_id, cwd, now)
+            ..SessionMeta::initial(id, workspace_id.to_string(), target, cwd, now)
         };
         let cwd = meta.cwd.to_string_lossy().into_owned();
-        let summary = self.commit_new_session(&mut *self.sessions.write().await, meta, Vec::new())?;
+        let summary =
+            self.commit_new_session(&mut *self.sessions.write().await, meta, Vec::new())?;
         let host = crate::guest_paths::host_form(&cwd);
         // Windows callers sometimes need both spellings to diagnose adapter paths.
         tracing::info!(
@@ -799,7 +889,11 @@ impl SessionManager {
         let Ok(presented) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token) else {
             return false;
         };
-        if self.controller_mac(session_id).verify_slice(&presented).is_err() {
+        if self
+            .controller_mac(session_id)
+            .verify_slice(&presented)
+            .is_err()
+        {
             return false;
         }
         matches!(self.live(session_id).await, Ok(live) if !live.meta.lock().await.history_only)
@@ -838,30 +932,23 @@ impl SessionManager {
         routing: Option<(Vec<String>, Vec<String>)>,
     ) -> Result<SessionSummary> {
         let source = self.live(session_id).await?;
-        let busy = matches!(
-            *source.status.lock().await,
-            SessionStatus::Running | SessionStatus::Waiting
-        );
-        let source_meta = source.meta.lock().await.clone();
+        let ForkCut {
+            meta: source_meta,
+            busy,
+            round_id: source_round_id,
+            items,
+            checkpoint,
+        } = source
+            .read_history(None, || source.fork_cut(turn_id))
+            .await?;
         let source_adapter = self.registry.require(&source_meta.agent_id)?;
-        let source_round_id = source.round_for_turn(turn_id).await;
-
-        let (items, checkpoint) = {
-            let items = source.items.lock().await;
-            fork_history(items.ordered().map(Arc::as_ref), turn_id, busy)?
-        };
-
         let explicit_target = target.is_some() || source_meta.history_only;
-        let ForkTarget { runtime: target, workspace_id } = target.unwrap_or_else(|| ForkTarget {
+        let ForkTarget {
+            runtime: mut target,
+            workspace_id,
+        } = target.unwrap_or_else(|| ForkTarget {
             workspace_id: None,
-            runtime: SessionAgentTarget {
-                agent_id: source_meta.agent_id.clone(),
-                model_id: source_meta.model_id.clone(),
-                mode_id: source_meta.mode_id.clone(),
-                effort_id: source_meta.effort_id.clone(),
-                fast: source_meta.fast,
-                runtime_values: source_meta.runtime_values.clone(),
-            },
+            runtime: source_meta.agent_target(),
         });
         let same_agent = target.agent_id == source_meta.agent_id;
         // A live turn still has usable history, but the agent is mid-prompt.
@@ -911,15 +998,12 @@ impl SessionManager {
             require_available_agent(target_adapter.as_ref(), &target.agent_id).await?;
         }
 
-        let model_id = target
-            .model_id
-            .or_else(|| same_agent.then(|| source_meta.model_id.clone()).flatten());
-        let mode_id = target
-            .mode_id
-            .or_else(|| same_agent.then(|| source_meta.mode_id.clone()).flatten());
-        let effort_id = target
-            .effort_id
-            .or_else(|| same_agent.then(|| source_meta.effort_id.clone()).flatten());
+        if same_agent {
+            target.model_id = target.model_id.or_else(|| source_meta.model_id.clone());
+            target.mode_id = target.mode_id.or_else(|| source_meta.mode_id.clone());
+            target.effort_id = target.effort_id.or_else(|| source_meta.effort_id.clone());
+        }
+        target.fast = target.fast.or(source_meta.fast);
 
         let (persist, method, context_seed, context) = if native {
             self.ensure_started(&source, providers).await?;
@@ -935,7 +1019,10 @@ impl SessionManager {
             (Some(persist), ForkMethod::NativeCheckpoint, None, None)
         } else {
             let catalog = target_adapter.catalog(providers).await;
-            let window = seed_window(&catalog, [model_id.as_deref(), catalog.default_model.as_deref()]);
+            let window = seed_window(
+                &catalog,
+                [target.model_id.as_deref(), catalog.default_model.as_deref()],
+            );
             let built = build_context_seed(
                 session_id,
                 turn_id,
@@ -968,29 +1055,24 @@ impl SessionManager {
             ),
         };
         let meta = SessionMeta {
-            runtime_values: target.runtime_values,
             tag_routing,
             routing_tags,
             media_tags,
             title,
             title_locked: source_meta.title_locked,
-            model_id,
-            mode_id,
-            effort_id,
-            fast: target.fast.or(source_meta.fast),
             persist,
             lineage: Some(SessionLineage {
                 source_session_id: session_id.to_string(),
                 source_turn_id: turn_id.to_string(),
-                source_agent_id: source_meta.agent_id,
+                source_agent_id: source_meta.agent_id.clone(),
                 method,
                 context,
             }),
             ..SessionMeta::initial(
                 format!("s_{}", uuid::Uuid::new_v4().simple()),
-                workspace_id.unwrap_or(source_meta.workspace_id),
-                target.agent_id,
-                source_meta.cwd,
+                workspace_id.unwrap_or_else(|| source_meta.workspace_id.clone()),
+                target,
+                source_meta.cwd.clone(),
                 now,
             )
         };
@@ -1000,16 +1082,22 @@ impl SessionManager {
 
     pub async fn fork_export(&self, session_id: &str, turn_id: &str) -> Result<ForkTransfer> {
         let source = self.live(session_id).await?;
-        let busy = matches!(
-            *source.status.lock().await,
-            SessionStatus::Running | SessionStatus::Waiting
-        );
-        let meta = source.meta.lock().await.clone();
-        let source_round_id = source.round_for_turn(turn_id).await;
-        let items = source.items.lock().await;
-        let (history, _) = fork_history(items.ordered().map(Arc::as_ref), turn_id, busy)?;
-        let through_boundary = history.len();
-        let portable = history.into_iter().map(portable_fork_item).collect();
+        let (
+            ForkCut {
+                meta,
+                round_id,
+                items,
+                ..
+            },
+            refs,
+        ) = source
+            .read_history(None, || async {
+                let cut = source.fork_cut(turn_id).await?;
+                Ok::<_, anyhow::Error>((cut, source.open_trunk.lock().await.refs.clone()))
+            })
+            .await?;
+        let through_boundary = items.len();
+        let portable = items.into_iter().map(portable_fork_item).collect();
         let (selected, omitted, altered) = bound_imported_items(portable);
         let mut coverage = coverage_for_meta(&meta, through_boundary);
         let prior_omitted = coverage.omitted_item_count;
@@ -1029,17 +1117,16 @@ impl SessionManager {
         // Thumbnails and blob references cross; payloads never do. A produced
         // image's original stays in the source session's blob layer and is
         // drilled into through its ref while the source remains reachable.
-        let trunk = source.open_trunk.lock().await;
         let mut blob_appendix: Vec<BlobOverview> =
             selected.iter().flat_map(rounds::blob_overviews).collect();
         for row in &mut blob_appendix {
-            row.blob = trunk.refs.get(&row.item_id).cloned();
+            row.blob = refs.get(&row.item_id).cloned();
         }
         Ok(ForkTransfer {
             source_session_id: session_id.to_string(),
             source_turn_id: turn_id.to_string(),
             source_agent_id: meta.agent_id.clone(),
-            source_round_id,
+            source_round_id: round_id,
             title: meta.title.clone(),
             coverage,
             items: selected,
@@ -1062,7 +1149,7 @@ impl SessionManager {
         if target.workspace_id.as_deref() != Some(workspace_id) {
             anyhow::bail!("the fork target workspace does not match the validated workspace");
         }
-        let target = target.runtime;
+        let mut target = target.runtime;
         if !matches!(
             transfer.items.last(),
             Some(TimelineItem::TurnSummary { stats, .. })
@@ -1101,8 +1188,8 @@ impl SessionManager {
         let adapter = self.registry.require(&target.agent_id)?;
         require_available_agent(adapter.as_ref(), &target.agent_id).await?;
         let catalog = adapter.catalog(providers).await;
-        let model_id = target.model_id.or_else(|| catalog.default_model.clone());
-        let window = seed_window(&catalog, [model_id.as_deref()]);
+        target.model_id = target.model_id.or_else(|| catalog.default_model.clone());
+        let window = seed_window(&catalog, [target.model_id.as_deref()]);
         let built = build_context_seed(
             &transfer.source_session_id,
             &transfer.source_turn_id,
@@ -1119,7 +1206,6 @@ impl SessionManager {
         let tag_routing = routing.is_some();
         let (routing_tags, media_tags) = routing.unwrap_or_default();
         let meta = SessionMeta {
-            runtime_values: target.runtime_values,
             tag_routing,
             routing_tags,
             media_tags,
@@ -1127,10 +1213,6 @@ impl SessionManager {
                 .title
                 .as_deref()
                 .and_then(|title| title_from(&format!("{title} · 分支"))),
-            model_id,
-            mode_id: target.mode_id,
-            effort_id: target.effort_id,
-            fast: target.fast,
             lineage: Some(SessionLineage {
                 source_session_id: transfer.source_session_id,
                 source_turn_id: transfer.source_turn_id,
@@ -1141,7 +1223,7 @@ impl SessionManager {
             ..SessionMeta::initial(
                 format!("s_{}", uuid::Uuid::new_v4().simple()),
                 workspace_id.to_string(),
-                target.agent_id,
+                target,
                 cwd,
                 now,
             )
@@ -1161,13 +1243,7 @@ impl SessionManager {
         let limit = limit.unwrap_or(20).clamp(1, 100) as usize;
         let now = now_ms();
         let expires_at_ms = now.saturating_add(IMPORT_CANDIDATE_TTL_MS);
-        let duplicate_keys: HashSet<String> = self
-            .store
-            .list_meta_for(Some(workspace_id))
-            .await?
-            .into_iter()
-            .filter_map(|meta| meta.imported.map(|imported| imported.source_key))
-            .collect();
+        let duplicate_keys = self.store.imported_source_keys(workspace_id).await?;
         let discovered = self.registry.import_candidates(&cwd, limit).await;
         let mut filtered_duplicates = 0_u32;
         let mut cached = self.import_candidates.lock().await;
@@ -1264,9 +1340,12 @@ impl SessionManager {
         {
             anyhow::bail!("that import candidate expired; refresh the list");
         }
-        if self.store.list_meta_for(Some(workspace_id)).await?.iter().any(|meta| {
-            meta.imported.as_ref().is_some_and(|imported| imported.source_key == candidate.source_key)
-        }) {
+        if self
+            .store
+            .imported_source_keys(workspace_id)
+            .await?
+            .contains(&candidate.source_key)
+        {
             anyhow::bail!("that Agent session has already been imported");
         }
         let mut history = self
@@ -1334,7 +1413,7 @@ impl SessionManager {
             ..SessionMeta::initial(
                 format!("s_{}", uuid::Uuid::new_v4().simple()),
                 workspace_id.to_string(),
-                agent_id,
+                SessionMeta::unconfigured_agent(agent_id),
                 cwd,
                 now,
             )
@@ -1354,12 +1433,14 @@ impl SessionManager {
         let mut sessions = self.sessions.write().await;
         let owner = meta.catalog_ref();
         let result = (|| {
-            self.store.append_chat_items(&owner.workspace_id, &owner.id, &items)?;
+            self.store
+                .append_chat_items(None, &owner.workspace_id, &owner.id, &items)?;
             if let Some(seed) = seed {
-                self.store.save_seed(&owner.workspace_id, &owner.id, seed)?;
+                self.store.save_seed(&owner, seed)?;
             }
             if !blob_appendix.is_empty() {
-                self.store.save_fork_appendix(&owner.workspace_id, &owner.id, blob_appendix)?;
+                self.store
+                    .save_fork_appendix(&owner.workspace_id, &owner.id, blob_appendix)?;
             }
             self.commit_new_session(&mut sessions, meta, items)
         })();
@@ -1372,44 +1453,52 @@ impl SessionManager {
     /// The caller holds the session map write guard through publication,
     /// fencing concurrent rehydration against the new in-memory session.
     fn commit_new_session(
-        &self, sessions: &mut HashMap<String, Arc<Live>>, meta: SessionMeta, items: Vec<TimelineItem>,
+        &self,
+        sessions: &mut HashMap<String, Arc<Live>>,
+        meta: SessionMeta,
+        items: Vec<TimelineItem>,
     ) -> Result<SessionSummary> {
         self.store.save_meta(&meta)?;
         let summary = meta.summary(SessionStatus::Idle);
-        let mut live = Live::new(meta, self.store.clone());
-        *live.items.get_mut() = timeline_rows(items);
+        let chat = ChatLog {
+            items,
+            rounds: Vec::new(),
+        };
+        let live = Live::new_with_history(meta, self.store.clone(), chat, None);
         sessions.insert(summary.id.clone(), Arc::new(live));
         Ok(summary)
     }
 
     async fn live(&self, session_id: &str) -> Result<Arc<Live>> {
-        if let Some(live) = self.sessions.read().await.get(session_id).cloned() {
-            return Ok(live);
+        self.bound_live(session_id, None).await
+    }
+
+    async fn bound_live(
+        &self,
+        session_id: &str,
+        bound: Option<&CatalogSessionRef>,
+    ) -> Result<Arc<Live>> {
+        let known = self.sessions.read().await.get(session_id).cloned();
+        if let Some(live) = known {
+            return self.check_live_binding(live, bound).await;
         }
         // One rehydration at a time, but not under the map's write lock: the
         // metadata lookup and chat read can be slow, and other Session readers must not
         // queue behind them.
         let _loading = self.live_load.lock().await;
-        if let Some(live) = self.sessions.read().await.get(session_id).cloned() {
-            return Ok(live);
+        let known = self.sessions.read().await.get(session_id).cloned();
+        if let Some(live) = known {
+            return self.check_live_binding(live, bound).await;
         }
         // Not in memory: rehydrate from disk so a restart does not lose access
         // to past conversations.
-        let mut meta = self
-            .store
-            .find_meta(session_id)
-            .await
-            .ok_or_else(|| SessionMissing(session_id.to_string()))?;
-        // Reading a layout this build predates would not give a partial view,
-        // it would give a wrong one, and any reply written back would corrupt
-        // the session for the build that can read it.
-        if !meta.openable() {
-            return Err(anyhow!(
-                "session {session_id} was written in format {} by a newer version of GeneHub; \
-                 this one reads up to format {SESSION_FORMAT}",
-                meta.format
-            ));
+        let mut meta = match bound {
+            Some(key) => self.store.find_bound_meta(key).await,
+            None => self.store.find_meta(session_id).await,
         }
+        .ok_or_else(|| SessionMissing(session_id.to_string()))?;
+        require_openable(&meta)?;
+        let observed = self.store.chat_version(&meta.workspace_id, &meta.id);
         let mut chat = self.store.load_chat(&meta.workspace_id, &meta.id)?;
         if let Some(repaired) = self.store.repair_catalog_noise_title(&meta, Some(&chat)) {
             meta = repaired;
@@ -1421,28 +1510,57 @@ impl SessionManager {
                 .map(|record| -> Result<ActiveRound> {
                     let mut record = record.clone();
                     record.outcome = None;
-                    record.trunk_count = self.store.load_trunk_index(&meta.workspace_id, &meta.id, record.ord)?.len() as u32;
+                    record.trunk_count = self
+                        .store
+                        .load_trunk_index(&meta.workspace_id, &meta.id, record.ord)?
+                        .len() as u32;
                     Ok(ActiveRound::new(record, Some(meta.updated_at_ms)))
                 })
                 .transpose()?
         } else {
             None
         };
-        let live = Arc::new(Live::new(meta, self.store.clone()));
-        *live.items.lock().await = timeline_rows(chat.items);
-        {
-            let mut rows = live.rounds.lock().await;
-            for (index, record) in chat.rounds.into_iter().enumerate() {
-                rows.confirmed.put(record.round_id.clone(), (record.ord, index), record);
-            }
-        }
+        // Reuse the decoded rounds only if the log and its append marker still
+        // match the version seen before opening the chat.
+        let version = observed.filter(|tag| {
+            tag.1.is_some()
+                && self
+                    .store
+                    .chat_version(&meta.workspace_id, &meta.id)
+                    .as_ref()
+                    == Some(tag)
+        });
+        let live = Arc::new(Live::new_with_history(
+            meta,
+            self.store.clone(),
+            chat,
+            version,
+        ));
         *live.turn_items.lock().await = unsaved;
         *live.active_round.lock().await = restored_round;
         let mut sessions = self.sessions.write().await;
         if let Some(existing) = sessions.get(session_id) {
-            return Ok(existing.clone());
+            let existing = existing.clone();
+            drop(sessions);
+            return self.check_live_binding(existing, bound).await;
         }
         sessions.insert(session_id.to_string(), live.clone());
+        Ok(live)
+    }
+
+    async fn check_live_binding(
+        &self,
+        live: Arc<Live>,
+        bound: Option<&CatalogSessionRef>,
+    ) -> Result<Arc<Live>> {
+        if let Some(key) = bound {
+            self.store
+                .workspace_root(&key.workspace_id)
+                .map_err(|_| SessionMissing(key.id.clone()))?;
+            if live.meta.lock().await.catalog_ref() != *key {
+                return Err(SessionMissing(key.id.clone()).into());
+            }
+        }
         Ok(live)
     }
 
@@ -1463,8 +1581,17 @@ impl SessionManager {
             return Ok(Vec::new());
         }
         let known: HashSet<_> = chat.items.iter().map(TimelineItem::id).collect();
-        let fresh: Vec<_> = recovered.into_iter().filter(|item| !known.contains(item.id())).collect();
-        let unsaved = match self.store.append_chat_items(&meta.workspace_id, &meta.id, &fresh) {
+        let fresh: Vec<_> = recovered
+            .into_iter()
+            .filter(|item| !known.contains(item.id()))
+            .collect();
+        let source = self.store.metadata_source(meta.catalog_ref());
+        let unsaved = match self.store.append_chat_items(
+            Some(&source),
+            &meta.workspace_id,
+            &meta.id,
+            &fresh,
+        ) {
             Ok(()) => {
                 self.store.clear_open_turn(&meta.workspace_id, &meta.id);
                 Vec::new()
@@ -1479,35 +1606,63 @@ impl SessionManager {
         Ok(unsaved)
     }
 
-    /// Read the existing metadata/state projection without opening chat history.
-    pub async fn metadata_summary(&self, session_id: &str) -> Result<SessionSummary> {
-        let live = self.sessions.read().await.get(session_id).cloned();
-        let meta = match &live {
-            Some(live) => {
-                let key = live.meta.lock().await.catalog_ref();
-                self.store.confirmed_metadata(&key)
-                    .or_else(|| self.store.load_meta(&key.workspace_id, &key.id).ok().map(Arc::new))
+    async fn loaded_binding(&self, session_id: &str) -> Option<(Arc<Live>, CatalogSessionRef)> {
+        let live = self.sessions.read().await.get(session_id).cloned()?;
+        let key = live.meta.lock().await.catalog_ref();
+        Some((live, key))
+    }
+
+    /// Select the same durable owner for metadata views and conversation admission.
+    async fn session_metadata(
+        &self,
+        session_id: &str,
+        bound: Option<&CatalogSessionRef>,
+    ) -> Result<(Option<Arc<Live>>, Arc<SessionMeta>)> {
+        let loaded = self.loaded_binding(session_id).await;
+        let meta = match bound.or(loaded.as_ref().map(|(_, key)| key)) {
+            Some(key) => {
+                if bound.is_some() {
+                    self.store
+                        .workspace_root(&key.workspace_id)
+                        .map_err(|_| SessionMissing(key.id.clone()))?;
+                }
+                match self.store.confirmed_metadata(key) {
+                    Some(meta) => Some(meta),
+                    None if bound.is_some() => self.store.find_bound_meta(key).await.map(Arc::new),
+                    None => self
+                        .store
+                        .load_meta(&key.workspace_id, &key.id)
+                        .ok()
+                        .map(Arc::new),
+                }
             }
             None => self.store.find_meta(session_id).await.map(Arc::new),
-        }.ok_or_else(|| SessionMissing(session_id.to_string()))?;
+        }
+        .ok_or_else(|| SessionMissing(session_id.to_string()))?;
+        let live =
+            loaded.and_then(|(live, key)| bound.is_none_or(|bound| bound == &key).then_some(live));
+        Ok((live, meta))
+    }
+
+    pub(crate) async fn metadata_summary(
+        &self,
+        session_id: &str,
+        bound: Option<&CatalogSessionRef>,
+    ) -> Result<SessionSummary> {
+        let (live, meta) = self.session_metadata(session_id, bound).await?;
         Ok(self.project_summary(&meta, live.as_deref()).await)
     }
 
-    /// Process ownership needs metadata, never a conversation rehydration.
-    pub(crate) async fn workspace_of(&self, session_id: &str) -> Result<Option<String>> {
-        // A watched Agent was started from this Live. Its actual execution
-        // binding is authoritative, including when another project copied
-        // the same durable ID. Do not scan every home for every live process.
-        let live = self.sessions.read().await.get(session_id).cloned();
-        if let Some(live) = live {
-            let workspace = live.meta.lock().await.workspace_id.clone();
-            return Ok(Some(workspace));
+    /// Resolve a session's workspace for CLI project selection without loading its history.
+    pub(crate) async fn workspace_of(&self, session_id: &str) -> Option<String> {
+        // Retain the executing owner's binding when multiple homes have this ID.
+        if let Some((_, key)) = self.loaded_binding(session_id).await {
+            return Some(key.workspace_id);
         }
-        Ok(self
-            .store
+        self.store
             .find_meta(session_id)
             .await
-            .map(|meta| meta.workspace_id))
+            .map(|meta| meta.workspace_id)
     }
 
     /// Returns the durable Human tags plus media requirements observed anywhere
@@ -1519,8 +1674,9 @@ impl SessionManager {
     ) -> Result<(bool, Vec<String>, Vec<String>)> {
         let live = self.live(session_id).await?;
         let meta = live.meta.lock().await.clone();
-        let items = live.items.lock().await;
-        let historical = crate::agent_routing::media_tags_for_timeline(items.ordered().map(Arc::as_ref));
+        let historical = live.items.read(|items| {
+            crate::agent_routing::media_tags_for_timeline(items.ordered().map(Arc::as_ref))
+        });
         let enabled =
             meta.tag_routing || !meta.routing_tags.is_empty() || !meta.media_tags.is_empty();
         let media_tags =
@@ -1532,90 +1688,38 @@ impl SessionManager {
     /// can continue only while a fresh, route-bound history seed is waiting to
     /// be handed to the replacement Agent for the first time.
     fn has_pending_migration_seed(&self, meta: &SessionMeta) -> Result<bool> {
-        Ok(self
-            .store
-            .load_seed(&meta.workspace_id, &meta.id)?
-            .is_some_and(|seed| {
-                seed.state == ContextSeedState::Pending
-                    && seed.target_agent_id.is_some()
-                    && !seed.text.trim().is_empty()
-                    && context_seed_targets_route(&seed, &meta.agent_id, &meta.model_id)
-            }))
+        Ok(self.store.context_seed(meta)?.is_some_and(|seed| {
+            seed.state == ContextSeedState::Pending
+                && seed.target_agent_id.is_some()
+                && !seed.text.trim().is_empty()
+                && context_seed_targets_route(&seed, &meta.agent_id, &meta.model_id)
+        }))
     }
 
-    pub async fn begin_artifact(
+    pub(crate) async fn artifact_storage(
         &self,
         session_id: &str,
-        files: Vec<SessionArtifactFile>,
-        metadata: serde_json::Value,
-    ) -> Result<SessionArtifactUpload> {
+    ) -> Result<super::artifacts::ArtifactStorage> {
         let live = self.live(session_id).await?;
         let workspace_id = live.meta.lock().await.workspace_id.clone();
-        self.store
-            .begin_artifact(&workspace_id, session_id, files, metadata)
-    }
-
-    pub async fn write_artifact_chunk(
-        &self,
-        session_id: &str,
-        upload_id: &str,
-        file_index: u32,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<()> {
-        let live = self.live(session_id).await?;
-        let workspace_id = live.meta.lock().await.workspace_id.clone();
-        self.store.write_artifact_chunk(
-            &workspace_id,
-            session_id,
-            upload_id,
-            file_index,
-            offset,
-            data,
-        )
-    }
-
-    pub async fn finish_artifact(
-        &self,
-        session_id: &str,
-        upload_id: &str,
-    ) -> Result<SessionArtifactBundle> {
-        let live = self.live(session_id).await?;
-        let workspace_id = live.meta.lock().await.workspace_id.clone();
-        self.store
-            .finish_artifact(&workspace_id, session_id, upload_id)
-    }
-
-    pub async fn abort_artifact(&self, session_id: &str, upload_id: &str) -> Result<()> {
-        let live = self.live(session_id).await?;
-        let workspace_id = live.meta.lock().await.workspace_id.clone();
-        self.store
-            .abort_artifact(&workspace_id, session_id, upload_id)
-    }
-
-    /// Loaded Agents remain authoritative even if a damaged or shared project
-    /// home prevented their metadata from appearing in the persisted catalog.
-    pub async fn has_active_sessions(&self, workspace_ids: &[String]) -> bool {
-        let sessions = self.sessions.read().await;
-        for live in sessions.values() {
-            let workspace = live.meta.lock().await.workspace_id.clone();
-            if workspace_ids.contains(&workspace)
-                && matches!(
-                    *live.status.lock().await,
-                    SessionStatus::Running | SessionStatus::Waiting
-                )
-            {
-                return true;
-            }
-        }
-        false
+        self.store.artifact_storage(&workspace_id, session_id)
     }
 
     pub async fn has_blocking_workspace_sessions(&self, workspace_ids: &[String]) -> Result<bool> {
-        if self.has_active_sessions(workspace_ids).await {
+        let active = self
+            .live_session_refs(&[SessionStatus::Running, SessionStatus::Waiting])
+            .await;
+        if active
+            .iter()
+            .any(|session| workspace_ids.contains(&session.workspace_id))
+        {
             return Ok(true);
         }
-        Ok(!self.store.pending_interactions(workspace_ids).await?.is_empty())
+        Ok(!self
+            .store
+            .pending_interactions(workspace_ids)
+            .await?
+            .is_empty())
     }
 
     pub fn follow_workspace_config(&self, config: Arc<tokio::sync::RwLock<crate::config::Config>>) {
@@ -1700,18 +1804,6 @@ impl SessionManager {
         }
     }
 
-    pub(crate) async fn running_in_workspace(&self, workspace_id: &str) -> Vec<String> {
-        let mut ids = Vec::new();
-        for (id, live) in self.sessions.read().await.iter() {
-            if live.meta.lock().await.workspace_id == workspace_id
-                && *live.status.lock().await == SessionStatus::Running
-            {
-                ids.push(id.clone());
-            }
-        }
-        ids
-    }
-
     pub(crate) async fn session_counts(
         &self,
         workspace: &str,
@@ -1719,49 +1811,59 @@ impl SessionManager {
         self.store.session_counts(workspace).await
     }
 
-    async fn project_catalog_row(&self, meta: &SessionMeta, repair_title: bool) -> Result<genehub_proto::CatalogSessionRow> {
-        let repaired = repair_title.then(|| self.store.repair_catalog_noise_title(meta, None)).flatten();
-        let mut summary = self.project_meta(repaired.as_ref().unwrap_or(meta)).await;
-        lean_summary(&mut summary);
-        summary_row(summary)
+    async fn project_catalog_summary(
+        &self,
+        meta: &SessionMeta,
+        repair_title: bool,
+    ) -> SessionSummary {
+        let repaired = repair_title
+            .then(|| self.store.repair_catalog_noise_title(meta, None))
+            .flatten();
+        self.project_meta(repaired.as_ref().unwrap_or(meta), true)
+            .await
     }
 
     /// Project existing execution and collaboration facts without reading message bodies.
-    async fn project_meta(&self, meta: &SessionMeta) -> SessionSummary {
+    async fn project_meta(&self, meta: &SessionMeta, lean: bool) -> SessionSummary {
         let live = self.sessions.read().await.get(&meta.id).cloned();
         let live = match live {
             Some(live) if live.meta.lock().await.workspace_id == meta.workspace_id => Some(live),
             _ => None,
         };
-        self.project_summary(meta, live.as_deref()).await
+        let mut summary = self.project_summary(meta, live.as_deref()).await;
+        if lean {
+            lean_summary(&mut summary);
+        }
+        summary
     }
 
     async fn project_summary(&self, meta: &SessionMeta, live: Option<&Live>) -> SessionSummary {
-        // A suspended approval survives daemon restarts without a live
-        // Agent process or client connection.
-        let (status, activity, pending) = if let Some(live) = live {
-            let status = *live.status.lock().await;
-            (status, live.activity_of(status), Some(live.pending_permissions.lock().await))
-        } else {
-            (meta.restored_status(), None, None)
-        };
-        self.store.published_summary(meta, status, activity, pending.as_deref().map(Vec::as_slice))
+        if let Some(live) = live {
+            return live
+                .with_published_summary(meta, |summary, _| summary)
+                .await;
+        }
+        // A suspended approval survives without a live agent or connection.
+        self.store
+            .published_summary(meta, meta.restored_status(), None, None)
     }
 
     /// `session.changes`: rows that changed in `workspace_ids` after `since`,
     /// each the same summary `session get --summary` returns.
-    pub async fn changes(
+    pub(crate) async fn changes(
         &self,
+        read: &SourceRead<'_>,
         workspace_ids: &[String],
         since: Option<&str>,
         include_archived: bool,
         lean: bool,
         limit: u32,
     ) -> Result<genehub_proto::SessionChangesResult> {
-        let workspaces: HashSet<String> = workspace_ids.iter().cloned().collect();
+        let workspaces = workspace_ids.iter().map(String::as_str).collect();
+        let resumed = read.decode(since).unwrap_or_default();
         let changes = self
             .store
-            .catalog_changes(&workspaces, since, limit as usize)
+            .catalog_changes(&workspaces, resumed.as_deref(), limit as usize)
             .await?;
         let mut removed = changes.removed;
         let mut sessions = Vec::with_capacity(changes.changed.len());
@@ -1774,51 +1876,27 @@ impl SessionManager {
                 }
                 continue;
             }
-            let mut summary = self.project_meta(&indexed).await;
-            if lean {
-                lean_summary(&mut summary);
-            }
-            sessions.push(summary);
+            sessions.push(self.project_meta(&indexed, lean).await);
         }
         Ok(genehub_proto::SessionChangesResult {
             sessions,
             removed,
-            cursor: changes.cursor,
+            cursor: read.encode(&changes.cursor),
             complete: changes.complete,
-            reset: changes.reset,
+            reset: changes.reset || since.is_some() && resumed.is_none(),
         })
     }
 
-    pub async fn page(
+    /// Loaded Agents remain visible even when their durable catalog is unavailable.
+    pub(crate) async fn live_session_refs(
         &self,
-        request: &genehub_proto::SessionPageRequest,
-        include_archived: bool,
-    ) -> Result<genehub_proto::SessionPageResult> {
-        // Overlapping readers of the same page share projection work until
-        // its last reader leaves. The full query keeps cursors, activity,
-        // archives and conditional replies isolated.
-        crate::diagnostics::read::observe(
-            "session_page",
-            request.workspace_id.as_deref(),
-            None,
-            crate::blocking::coalesce(
-                &self.page_reads,
-                serde_json::to_string(&(request, include_archived))?,
-                || Box::pin(self.read_page(request, include_archived)),
-            ),
-        )
-        .await
-    }
-
-    async fn running_sessions(&self) -> Vec<genehub_proto::CatalogSessionRef> {
+        states: &[SessionStatus],
+    ) -> Vec<CatalogSessionRef> {
         let lives: Vec<_> = self.sessions.read().await.values().cloned().collect();
         let mut ids = Vec::new();
         for live in lives {
-            let status = *live.status.lock().await;
-            if matches!(
-                status,
-                SessionStatus::Running | SessionStatus::Waiting | SessionStatus::Failed
-            ) {
+            let status = live.status().await;
+            if states.contains(&status) {
                 ids.push(live.meta.lock().await.catalog_ref());
             }
         }
@@ -1830,27 +1908,32 @@ impl SessionManager {
     }
 
     pub(crate) async fn observe_summary_facts(&self) -> Result<()> {
-        let result = self.store.reconcile_observation(None).await;
-        self.summary_source().invalidate();
-        result
+        self.store.observe_catalog().await
     }
 
-    pub(crate) async fn directory_snapshot(
+    pub(crate) async fn query_directory(
         &self,
-        state: &crate::state::Shared,
+        read: &SourceRead<'_>,
         keys: &crate::dataplane::sync::ConfirmedObjects,
         after: Option<u64>,
         history: Option<bool>,
-    ) -> Result<crate::dataplane::sync::Snapshot> {
-        use genehub_proto::CatalogSessionRef;
-        use crate::dataplane::sync::Snapshot;
+    ) -> Result<Snapshot> {
         let mut known = Vec::new();
         for (raw, version) in keys {
             let parts: Vec<String> = serde_json::from_str(raw)?;
             match parts.as_slice() {
-                [kind, workspace_id, id] if kind == "session" && id.len() <= 200 && workspace_id.len() <= 200 => {
-                    let key = CatalogSessionRef { workspace_id: workspace_id.clone(), id: id.clone() };
-                    known.push((raw.clone(), key, version.version().is_some_and(|value| value.ends_with(":1"))));
+                [kind, workspace_id, id]
+                    if kind == "session" && id.len() <= 200 && workspace_id.len() <= 200 =>
+                {
+                    let key = CatalogSessionRef {
+                        workspace_id: workspace_id.clone(),
+                        id: id.clone(),
+                    };
+                    known.push((
+                        raw.as_str(),
+                        key,
+                        version.version().is_some_and(|value| value.ends_with(":1")),
+                    ));
                 }
                 [kind, id] if kind == "workspace" && id.len() <= 200 => {}
                 [kind] if kind == "errors" || kind == "page" => {}
@@ -1858,173 +1941,114 @@ impl SessionManager {
             }
         }
         const HEAD_LIMIT: usize = 100;
-        let (rows, mut head, errors) =
-            self.store.confirmed_window(after, known, self.running_sessions().await, history, HEAD_LIMIT, keys).await?;
-        let mut selected = Snapshot::indexed(Some(rows.revision));
-        for key in rows.retained { selected.retain(key); }
-        if let Some(include_archived) = history {
-            let page = finish_session_page(&mut head, HEAD_LIMIT, Arc::as_ref, None, include_archived, false, None)
-                .map(|raw| crate::dataplane::sync::SourceTokens::new(&state.machine).encode(&raw));
-            selected.put("[\"page\"]".into(), &page, object_version(&page)?)?;
+        let (rows, head, cursor, errors) = self
+            .store
+            .confirmed_window(
+                after,
+                known,
+                self.live_session_refs(DIRECTORY_ACTIVITY).await,
+                history,
+                HEAD_LIMIT,
+                keys,
+            )
+            .await?;
+        let mut selected = read.directory(rows.revision);
+        for key in rows.retained {
+            selected.retain(key);
         }
-        let head: HashSet<_> = head.iter().map(|meta| meta.catalog_ref()).collect();
+        if history.is_some() {
+            let cursor = cursor.map(|raw| read.encode(&raw));
+            selected.put("[\"page\"]".into(), &cursor, object_version(&cursor)?)?;
+        }
         let mut budget = crate::blocking::WorkBudget::new();
         for meta in rows.rows {
             budget.checkpoint().await;
-            let identity = meta.catalog_ref();
-            let row = self.project_catalog_row(&meta, head.contains(&identity)).await?;
-            let key = serde_json::to_string(&["session", &meta.workspace_id, &meta.id])?;
-            if !self.store.confirmed_metadata(&identity).is_some_and(|current| Arc::ptr_eq(&meta, &current)) {
-                selected.retain(key);
-                continue;
-            }
+            let key = meta.directory_key()?;
+            let row = summary_row(
+                self.project_catalog_summary(&meta, head.contains(&key))
+                    .await,
+            )?;
             selected.put(key, &row, row.version.clone())?;
         }
-        selected.include(state.workspaces.summary_objects(&state.sync_objects).await?.as_ref());
-        selected.put(serde_json::to_string(&["errors"])?, &errors, object_version(&errors)?)?;
+        selected.put(
+            serde_json::to_string(&["errors"])?,
+            &errors,
+            object_version(&errors)?,
+        )?;
         Ok(selected)
     }
 
-    async fn read_page(
+    pub(crate) async fn read_page(
         &self,
+        read: &SourceRead<'_>,
         request: &genehub_proto::SessionPageRequest,
         include_archived: bool,
     ) -> Result<genehub_proto::SessionPageResult> {
-        use crate::dataplane::sync::{decode_cursor, SessionPageAnchor};
-        let catalog_revision = self.summary_source().revision();
         let active_only = request.active_only.unwrap_or(false);
-        let cursor: Option<SessionPageAnchor> = request
-            .cursor
-            .as_ref()
-            .map(|raw| -> Result<SessionPageAnchor> {
-                anyhow::ensure!(raw.len() <= 2048, "invalid page cursor");
-                let cursor: SessionPageAnchor = decode_cursor(raw)?;
-                anyhow::ensure!(
-                    cursor.version == 1
-                        && cursor.workspace == request.workspace_id
-                        && cursor.archived == include_archived
-                        && cursor.active_only == active_only,
-                    "page cursor does not match query"
-                );
-                Ok(cursor)
-            })
-            .transpose()?;
+        let scope =
+            SessionPageScope::new(request.workspace_id.clone(), include_archived, active_only);
+        let cursor = scope.decode(read.decode(request.cursor.as_deref())?.as_deref())?;
         let workspace = request.workspace_id.as_deref();
         let limit = request.limit as usize;
-        let metadata = crate::diagnostics::read::observe("page_metadata", workspace, None, async {
-            if active_only {
-                self.store.activity_metadata(workspace, self.running_sessions().await).await
-            } else {
-                self.store
-                    .metadata_window(
-                        workspace,
-                        include_archived,
-                        cursor
-                            .as_ref()
-                            .map(|c| (c.at, c.id.clone(), c.owner.clone())),
-                        limit + 1,
-                    )
-                    .await
-            }
-        })
-        .await?;
+        let (metadata, next_cursor) =
+            crate::diagnostics::read::observe("page_metadata", workspace, None, async {
+                if active_only {
+                    let active = self
+                        .store
+                        .activity_metadata(&scope, self.live_session_refs(DIRECTORY_ACTIVITY).await)
+                        .await?;
+                    Ok((active, None))
+                } else {
+                    self.store
+                        .metadata_page(&scope, cursor.as_ref(), limit)
+                        .await
+                }
+            })
+            .await?;
         let mut budget = crate::blocking::WorkBudget::new();
-        let mut activity_revision = None;
-        let mut records = if active_only {
-            let mut selected = Vec::new();
-            for meta in metadata
-                .into_iter()
-                .filter(|meta| include_archived || !meta.archived)
-            {
-                budget.checkpoint().await;
-                let summary = self.project_meta(&meta).await;
-                if summary_is_active(&summary) {
-                    selected.push((meta, Some(summary)));
-                }
-            }
-            let digest = object_version(
-                &selected
-                    .iter()
-                    .map(|(meta, _)| (&meta.id, &meta.workspace_id, meta.updated_at_ms))
-                    .collect::<Vec<_>>(),
-            )?;
-            if cursor
-                .as_ref()
-                .is_some_and(|c| c.activity_revision.as_deref() != Some(digest.as_str()))
-            {
-                if crate::diagnostics::read::failure_allowed("activity_page_changed") {
-                    tracing::warn!(
-                        event = "session_activity_page_changed",
-                        scope_key = request
-                            .workspace_id
-                            .as_deref()
-                            .map(crate::diagnostics::read::key),
-                        expected_revision =
-                            cursor.as_ref().and_then(|c| c.activity_revision.as_deref()),
-                        actual_revision = digest.as_str(),
-                        selected_count = selected.len(),
-                        catalog_revision,
-                        "activity changed between pages; restart the complete read"
-                    );
-                }
-                anyhow::bail!("activity changed; restart activity pages");
-            }
-            activity_revision = Some(digest);
-            if let Some(c) = &cursor {
-                selected.retain(|(meta, _)| {
-                    (meta.updated_at_ms, &meta.id, &meta.workspace_id) < (c.at, &c.id, &c.owner)
-                });
-            }
-            selected
-        } else {
-            metadata.into_iter().map(|meta| (meta, None)).collect()
-        };
-        let next_cursor = finish_session_page(
-            &mut records, limit, |(meta, _)| meta, request.workspace_id.clone(),
-            include_archived, active_only, activity_revision,
-        );
-        if active_only {
-            tracing::debug!(
-                event = "session_activity_page_served",
-                continuation = cursor.is_some(),
-                more = next_cursor.is_some(),
-                rows = records.len(),
-                "activity page prepared"
-            );
-        }
-        let mut rows = Vec::with_capacity(records.len());
-        for (meta, summary) in records {
+        let mut selected = Vec::with_capacity(metadata.len());
+        for meta in metadata {
             budget.checkpoint().await;
-            rows.push(match summary {
-                Some(summary) => summary_row(summary)?,
-                None => self.project_catalog_row(&meta, true).await?,
-            });
+            let summary = if active_only {
+                self.project_meta(&meta, false).await
+            } else {
+                self.project_catalog_summary(&meta, true).await
+            };
+            if !active_only || summary_is_active(&summary) {
+                selected.push(summary);
+            }
         }
-        let etag = object_version(&(
-            &request.workspace_id,
-            include_archived,
-            &next_cursor,
-            rows.iter()
-                .map(|row| (&row.summary.id, &row.version))
-                .collect::<Vec<_>>(),
-        ))?;
-        let not_modified = request.if_none_match.as_ref() == Some(&etag);
-        if not_modified {
-            rows.clear();
+        let (records, next_cursor) = if active_only {
+            scope.activity_page(selected, cursor.as_ref(), limit)?
+        } else {
+            (selected, next_cursor)
+        };
+        let mut rows = Vec::with_capacity(records.len());
+        for summary in records {
+            budget.checkpoint().await;
+            rows.push(summary_row(summary)?);
         }
-        Ok(genehub_proto::SessionPageResult {
-            etag: Some(etag),
-            not_modified: Some(not_modified),
-            catalog_revision: Some(catalog_revision),
-            workspace_id: request.workspace_id.clone(),
-            rows,
-            next_cursor,
-            error: None,
-        })
+        read.page(request, include_archived, rows, next_cursor)
     }
 
-    pub async fn snapshot(&self, session_id: &str) -> Result<SessionSnapshot> {
-        self.history_snapshot(session_id, None, None).await
+    pub(crate) async fn select_workspace_narrative<T: Clone + Send + Sync + 'static>(
+        &self,
+        session_id: &str,
+        workspace_id: &str,
+        select: impl Fn(&mut dyn DoubleEndedIterator<Item = &TimelineItem>) -> T,
+    ) -> Result<T> {
+        let live = self.live(session_id).await?;
+        live.read_history(None, || async {
+            let meta = live.meta.lock().await.confirmed(&self.store);
+            ensure!(
+                meta.workspace_id == workspace_id,
+                "session is not a member of this workspace"
+            );
+            Ok(live
+                .items
+                .read(|items| select(&mut items.ordered().map(Arc::as_ref))))
+        })
+        .await
     }
 
     /// The same history cut serves views and live admission.
@@ -2035,20 +2059,23 @@ impl SessionManager {
         before_item_id: Option<&str>,
     ) -> Result<SessionSnapshot> {
         let live = self.live(session_id).await?;
-        let _owner = live.execution.lock().await;
-        let mut snapshot = live.snapshot_fields().await;
-        let Some(limit) = recent_rounds else {
-            snapshot.items = live.items.lock().await.ordered().map(Arc::as_ref).cloned().collect();
-            return Ok(snapshot);
+        let read = || async {
+            let mut snapshot = live.snapshot_fields().await;
+            let Some(limit) = recent_rounds else {
+                snapshot.items = live.items.ordered().map(Arc::unwrap_or_clone).collect();
+                return Ok(snapshot);
+            };
+            // The conversation CLI only needs the current status and live cut.
+            if limit == 0 && before_item_id.is_none() {
+                return Ok(snapshot);
+            }
+            let views = self.round_views(&live).await?;
+            live.items.read(|items| {
+                Self::select_history_window(&mut snapshot, &views, items, limit, before_item_id)
+            })?;
+            Ok(snapshot)
         };
-        // The conversation CLI only needs the current status and live cut.
-        if limit == 0 && before_item_id.is_none() {
-            return Ok(snapshot);
-        }
-        let views = self.round_views(&live).await;
-        let items = live.items.lock().await;
-        Self::select_history_window(&mut snapshot, &views, &items, limit, before_item_id)?;
-        Ok(snapshot)
+        live.read_history(None, read).await
     }
 
     fn select_history_window(
@@ -2063,45 +2090,74 @@ impl SessionManager {
             items.sort_key(id).copied()
         };
         let end = before_item_id
-            .map(|id| position(id).ok_or_else(|| anyhow!("history cursor no longer exists; reopen the session")))
+            .map(|id| position(id).context("history cursor no longer exists; reopen the session"))
             .transpose()?;
-        let mut boundaries = views.iter().rev()
-            .filter_map(|view| view.summary.user_item_id.as_deref().and_then(position))
-            .filter(|pos| end.is_none_or(|end| *pos < end))
+        let mut boundaries = views
+            .iter()
+            .rev()
+            .filter_map(|view| {
+                let id = view.summary.user_item_id.as_deref()?;
+                let position = position(id)?;
+                end.is_none_or(|end| position < end).then_some(id)
+            })
             .peekable();
         let rounds_limit = recent_rounds.clamp(1, 100) as usize;
-        let item_limit = if boundaries.peek().is_none() { (rounds_limit * 4).min(128) } else { 128 };
-        let start = boundaries.nth(rounds_limit - 1).filter(|_| boundaries.next().is_some());
-        let visible = |item: &&TimelineItem| !store::is_work_item(item);
-        let mut page: Vec<_> = items
-            .window(end).map(Arc::as_ref)
-            .filter(visible)
-            .take_while(|item| start.is_none_or(|start| items.sort_key(item.id()).is_some_and(|pos| *pos >= start)))
-            .take(item_limit)
-            .cloned()
+        let item_limit = if boundaries.peek().is_none() {
+            (rounds_limit * 4).min(128)
+        } else {
+            128
+        };
+        let start = boundaries
+            .nth(rounds_limit - 1)
+            .filter(|_| boundaries.next().is_some());
+        let (page, more) = crate::dataplane::sync::take_page(
+            narrative_window(items, end),
+            item_limit,
+            |item| start == Some(item.id()),
+            std::convert::identity,
+        );
+        snapshot.history_before = page
+            .last()
+            .filter(|_| more)
+            .map(|item| item.id().to_owned());
+        let mut page: Vec<_> = page
+            .into_iter()
+            .rev()
+            .map(|item| item.as_ref().clone())
             .collect();
-        page.reverse();
-        snapshot.history_before = page.first().and_then(|item| {
-            let first = position(item.id())?;
-            items.window(Some(first)).map(Arc::as_ref).find(visible).map(|_| item.id().to_owned())
-        });
         let included: HashSet<_> = page.iter().map(TimelineItem::id).collect();
-        snapshot.rounds = Some(views.iter().map(|view| &view.summary)
-            .filter(|round| round.user_item_id.as_deref().is_some_and(|id| included.contains(id)))
-            .cloned().collect());
+        snapshot.rounds = Some(
+            views
+                .iter()
+                .filter_map(|view| {
+                    let round = &view.summary;
+                    included
+                        .contains(round.user_item_id.as_deref()?)
+                        .then(|| round.clone())
+                })
+                .collect(),
+        );
         for item in &mut page {
             if serde_json::to_vec(item)?.len() <= 16 * 1024 {
                 continue;
             }
             let (id, text) = match item {
-                TimelineItem::UserMessage { id, text, attachments, .. } => {
+                TimelineItem::UserMessage {
+                    id,
+                    text,
+                    attachments,
+                    ..
+                } => {
                     attachments.clear();
                     (id, text)
                 }
                 TimelineItem::AssistantMessage { id, text, .. } => (id, text),
                 _ => continue,
             };
-            snapshot.history_excerpt_ids.get_or_insert_with(Vec::new).push(id.clone());
+            snapshot
+                .history_excerpt_ids
+                .get_or_insert_with(Vec::new)
+                .push(id.clone());
             *text = text.chars().take(2048).collect();
         }
         snapshot.items = page;
@@ -2127,200 +2183,228 @@ impl SessionManager {
         &self,
         session_id: &str,
         through_round_id: Option<&str>,
-    ) -> Result<SessionReadView> {
+    ) -> Result<Arc<SessionReadView>> {
         let live = self.live(session_id).await?;
-        let _owner = live.execution.lock().await;
-        let views = self.round_views(&live).await;
-        let through = through_round_id.map(|id| {
-            views.iter().position(|view| view.summary.round_id == id)
-                .map(|index| index + 1).ok_or_else(|| anyhow!("no such round: {id}"))
-        }).transpose()?.unwrap_or(views.len());
-        let rounds: Vec<_> = views[..through].iter().map(|view| view.summary.clone()).collect();
-        // The next round's prompt, rather than the adapter turn count, bounds
-        // historical reads from stitched and imported conversations.
-        let items: Vec<_> = {
-            let items = live.items.lock().await;
-            let end = views.get(through).and_then(|next| items.sort_key(next.summary.user_item_id.as_deref()?)).copied();
-            items.window(end).rev().filter(|item| !store::is_work_item(item)).cloned().collect()
+        let key = serde_json::to_string(&("session.history-facts", through_round_id))?;
+        let read = || async {
+            let views = self.round_views(&live).await?;
+            let through = through_round_id
+                .map(|id| {
+                    views
+                        .iter()
+                        .position(|view| view.summary.round_id == id)
+                        .map(|index| index + 1)
+                        .ok_or_else(|| anyhow!("no such round: {id}"))
+                })
+                .transpose()?
+                .unwrap_or(views.len());
+            let rounds: Vec<_> = views[..through]
+                .iter()
+                .map(|view| view.summary.clone())
+                .collect();
+            // The next round's prompt, rather than the adapter turn count, bounds
+            // historical reads from stitched and imported conversations.
+            let items: Vec<_> = live.items.read(|items| {
+                let end = views.get(through).and_then(|next| {
+                    items
+                        .sort_key(next.summary.user_item_id.as_deref()?)
+                        .copied()
+                });
+                narrative_window(items, end).rev().cloned().collect()
+            });
+            let meta = live.meta.lock().await.confirmed(&self.store);
+            let coverage = coverage_for_meta(&meta, items.len());
+            let summary = self.project_summary(&meta, Some(&live)).await;
+            Ok(Arc::new(SessionReadView {
+                items,
+                coverage,
+                rounds,
+                summary,
+                source: OnceCell::new(),
+            }))
         };
-        let meta = live.meta.lock().await;
-        let agent_id = meta.agent_id.clone();
-        let coverage = coverage_for_meta(&meta, items.len());
-        Ok(SessionReadView { agent_id, items, coverage, rounds })
+        live.read_history(Some(&key), read).await
     }
 
-    pub async fn inspect(
-        &self,
-        session_id: &str,
-        through_round_id: Option<&str>,
-    ) -> Result<SessionInspection> {
-        let view = self.read_view(session_id, through_round_id).await?;
-        let source = view.source(session_id)?;
-        Ok(SessionInspection {
-            summary: self.metadata_summary(session_id).await?,
-            source,
-            narrative_item_count: u64::try_from(view.items.len()).unwrap_or(u64::MAX),
-            round_count: u64::try_from(view.rounds.len()).unwrap_or(u64::MAX),
-            latest_round_id: view.rounds.last().map(|round| round.round_id.clone()),
-            coverage: view.coverage,
-            layers: vec![
-                "narrative".into(),
-                "rounds".into(),
-                "trunks".into(),
-                "blobs".into(),
-                "context".into(),
-            ],
+    pub(crate) async fn read_history_layer(&self, query: HistoryQuery) -> Result<HistoryRead> {
+        use HistoryLayer::*;
+        let view = self
+            .read_view(&query.session_id, query.through_round_id.as_deref())
+            .await?;
+        let limit = query.limit.unwrap_or(20);
+        let cursor = query.cursor.as_deref();
+        Ok(match query.layer {
+            Inspect => HistoryRead::Inspection(SessionInspection {
+                summary: view.summary.clone(),
+                source: view.source().await?,
+                narrative_item_count: u64::try_from(view.items.len()).unwrap_or(u64::MAX),
+                round_count: u64::try_from(view.rounds.len()).unwrap_or(u64::MAX),
+                latest_round_id: view.rounds.last().map(|round| round.round_id.clone()),
+                coverage: view.coverage.clone(),
+                layers: ["narrative", "rounds", "trunks", "blobs", "context"]
+                    .map(String::from)
+                    .into(),
+            }),
+            Narrative => {
+                let source = view.source().await?;
+                let (items, next_cursor) = if let Some(item_id) = query.item_id {
+                    ensure!(cursor.is_none(), "itemId and cursor are mutually exclusive");
+                    let item = view
+                        .items
+                        .iter()
+                        .find(|item| item.id() == item_id)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("no such narrative item: {item_id}"))?;
+                    (vec![item], None)
+                } else {
+                    crate::dataplane::sync::before_page(&view.items, cursor, limit)?
+                };
+                HistoryRead::Narrative(SessionNarrativePage {
+                    source,
+                    items: items.into_iter().map(Arc::unwrap_or_clone).collect(),
+                    next_cursor,
+                })
+            }
+            Rounds => {
+                let source = view.source().await?;
+                let (rounds, next_cursor) =
+                    crate::dataplane::sync::before_page(&view.rounds, cursor, limit)?;
+                HistoryRead::Rounds(SessionRoundPage {
+                    source,
+                    rounds,
+                    next_cursor,
+                })
+            }
+            Context => {
+                let through = view.rounds.last().map(|round| round.round_id.as_str());
+                let built = build_context_seed(
+                    &query.session_id,
+                    through.unwrap_or("latest"),
+                    through,
+                    &view.summary.agent_id,
+                    &view.items.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+                    query
+                        .token_budget
+                        .unwrap_or(super::context_seed::DEFAULT_SEED_TOKEN_BUDGET)
+                        .clamp(2_048, 64_000),
+                    view.coverage.clone().into(),
+                );
+                HistoryRead::Context(built.context)
+            }
         })
-    }
-
-    pub async fn narrative_page(
-        &self,
-        session_id: &str,
-        through_round_id: Option<&str>,
-        item_id: Option<&str>,
-        cursor: Option<&str>,
-        limit: Option<u32>,
-    ) -> Result<SessionNarrativePage> {
-        let view = self.read_view(session_id, through_round_id).await?;
-        let source = view.source(session_id)?;
-        let (items, next_cursor) = if let Some(item_id) = item_id {
-            ensure!(cursor.is_none(), "itemId and cursor are mutually exclusive");
-            let item = view.items.into_iter().find(|item| item.id() == item_id)
-                .ok_or_else(|| anyhow!("no such narrative item: {item_id}"))?;
-            (vec![item], None)
-        } else {
-            crate::dataplane::sync::before_page(view.items, cursor, limit.unwrap_or(20))?
-        };
-        Ok(SessionNarrativePage {
-            source,
-            items: items.into_iter().map(Arc::unwrap_or_clone).collect(),
-            next_cursor,
-        })
-    }
-
-    pub async fn round_page(
-        &self,
-        session_id: &str,
-        through_round_id: Option<&str>,
-        cursor: Option<&str>,
-        limit: Option<u32>,
-    ) -> Result<SessionRoundPage> {
-        let view = self.read_view(session_id, through_round_id).await?;
-        let source = view.source(session_id)?;
-        let (rounds, next_cursor) = crate::dataplane::sync::before_page(view.rounds, cursor, limit.unwrap_or(20))?;
-        Ok(SessionRoundPage {
-            source,
-            rounds,
-            next_cursor,
-        })
-    }
-
-    pub async fn session_context(
-        &self,
-        session_id: &str,
-        through_round_id: Option<&str>,
-        token_budget: Option<u64>,
-    ) -> Result<SessionContext> {
-        let view = self.read_view(session_id, through_round_id).await?;
-        let through = view.rounds.last().map(|round| round.round_id.as_str());
-        let built = build_context_seed(
-            session_id,
-            through.unwrap_or("latest"),
-            through,
-            &view.agent_id,
-            &view.items.iter().map(Arc::as_ref).collect::<Vec<_>>(),
-            token_budget
-                .unwrap_or(super::context_seed::DEFAULT_SEED_TOKEN_BUDGET)
-                .clamp(2_048, 64_000),
-            view.coverage.into(),
-        );
-        Ok(built.context)
     }
 
     /// Read round identities from the confirmed ledger and overlay the active count.
-    async fn round_views(&self, live: &Live) -> Vec<RoundView> {
+    async fn round_views(&self, live: &Live) -> Result<Vec<RoundView>> {
+        let (owner, lineage) = {
+            let meta = live.meta.lock().await;
+            (Arc::new(meta.catalog_ref()), meta.lineage.clone())
+        };
         let has_open_trunk = !live.open_trunk.lock().await.items.is_empty();
+        let records = live.confirmed_round_records().await?;
         let mut views = {
             let active = live.active_round.lock().await;
-            let running = active.as_ref().filter(|round| round.record.outcome.is_none());
+            let running = active
+                .as_ref()
+                .filter(|round| round.record.outcome.is_none());
             // Opening and recovery install the round record before admitting it as active.
-            live.rounds.lock().await.confirmed.ordered().map(|record| {
-                let mut view = RoundView::from_record(record);
-                if let Some(round) = running.filter(|round| round.record.round_id == record.round_id) {
-                    view.summary.outcome = RoundLayerOutcome::Running;
-                    view.summary.trunk_count = round.record.trunk_count + u32::from(has_open_trunk);
-                }
-                view
-            }).collect::<Vec<_>>()
+            records
+                .iter()
+                .map(|record| {
+                    let mut view = RoundView::from_record(record, &owner, false);
+                    if let Some(round) =
+                        running.filter(|round| round.record.round_id == record.round_id)
+                    {
+                        view.summary.outcome = RoundLayerOutcome::Running;
+                        view.summary.trunk_count =
+                            round.record.trunk_count + u32::from(has_open_trunk);
+                    }
+                    view
+                })
+                .collect::<Vec<_>>()
         };
         // A fork owns its new rounds, while its inherited narrative refers to
         // immutable completed turns in its ancestry. Resolve those rounds from
         // their actual storage owner; never widen access beyond captured turns.
-        let (mut lineage, session_id) = {
-            let meta = live.meta.lock().await;
-            (meta.lineage.clone(), meta.id.clone())
-        };
         if lineage.is_some() {
-            let mut cached = live.inherited_rounds.lock().await;
-            if let Some(inherited) = cached.as_ref() {
-                views.extend(inherited.iter().cloned());
-            } else {
-                let mut inherited = Vec::new();
-                let mut known: HashSet<String> = views.iter().map(|view| view.summary.round_id.clone()).collect();
-                let mut complete = true;
-                let captured: HashSet<String> = live
-                    .items
-                    .lock()
-                    .await
-                    .ordered().map(Arc::as_ref)
-                    .filter_map(|item| {
-                        if let TimelineItem::TurnSummary { stats, .. } = item {
-                            Some(stats.turn_id.clone())
-                        } else {
-                            None
+            let inherited = live
+                .inherited_rounds_source
+                .snapshot_if("session.inherited-rounds", || async {
+                    let mut inherited = Vec::new();
+                    let mut known: HashSet<String> = views
+                        .iter()
+                        .map(|view| view.summary.round_id.clone())
+                        .collect();
+                    let mut complete = true;
+                    let captured: HashSet<String> = live.items.read(|rows| {
+                        rows.ordered()
+                            .filter_map(|item| match item.as_ref() {
+                                TimelineItem::TurnSummary { stats, .. } => {
+                                    Some(stats.turn_id.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    });
+                    let mut lineage = lineage.clone();
+                    let mut visited = HashSet::from([owner.id.clone()]);
+                    while let Some(origin) = lineage {
+                        if !visited.insert(origin.source_session_id.clone()) {
+                            break;
                         }
-                    })
-                    .collect();
-                let mut visited = HashSet::from([session_id]);
-                while let Some(origin) = lineage {
-                    if !visited.insert(origin.source_session_id.clone()) {
-                        break;
+                        let Some(parent) =
+                            self.store.find_meta_latest(&origin.source_session_id).await
+                        else {
+                            complete = false;
+                            break;
+                        };
+                        let Ok(rounds) = self
+                            .store
+                            .load_round_records(&parent.workspace_id, &parent.id)
+                        else {
+                            complete = false;
+                            break;
+                        };
+                        let parent_owner = Arc::new(parent.catalog_ref());
+                        inherited.extend(
+                            rounds
+                                .iter()
+                                .filter(|record| {
+                                    record.outcome.is_some()
+                                        && !record.adapter_turn_ids.is_empty()
+                                        && record
+                                            .adapter_turn_ids
+                                            .iter()
+                                            .all(|id| captured.contains(id))
+                                        && known.insert(record.round_id.clone())
+                                })
+                                .map(|record| RoundView::from_record(record, &parent_owner, true)),
+                        );
+                        lineage = parent.lineage;
                     }
-                    let Some(parent) = self.store.find_meta_latest(&origin.source_session_id).await else {
-                        complete = false;
-                        break;
-                    };
-                    let Ok(chat) = self.store.load_chat(&parent.workspace_id, &parent.id) else {
-                        complete = false;
-                        break;
-                    };
-                    inherited.extend(chat.rounds.iter()
-                        .filter(|record| record.outcome.is_some() && !record.adapter_turn_ids.is_empty()
-                            && record.adapter_turn_ids.iter().all(|id| captured.contains(id))
-                            && known.insert(record.round_id.clone()))
-                        .map(|record| {
-                            let mut view = RoundView::from_record(record);
-                            view.source = Some((parent.workspace_id.clone(), parent.id.clone()));
-                            view
-                        }));
-                    lineage = parent.lineage;
-                }
-                if complete {
-                    *cached = Some(inherited.clone());
-                }
-                views.extend(inherited);
-            }
+                    Ok::<_, anyhow::Error>((inherited, complete))
+                })
+                .await?;
+            views.extend(inherited.iter().cloned());
         }
         views.sort_by_key(|view| (view.summary.started_at_ms, view.ord));
-        views
+        Ok(views)
     }
 
-    /// Use the same open body for the index entry and later expansion.
+    /// Overlay the open body and suppress duplicate old display markers.
     async fn trunk_index(
-        &self, live: &Arc<Live>, view: &RoundView, (workspace, session): (&str, &str),
+        &self,
+        live: &Live,
+        view: &RoundView,
     ) -> Result<(Vec<TrunkSummary>, Option<RoundTrunk>)> {
-        let mut summaries = self.store.load_trunk_index(workspace, session, view.ord)?;
-        let open = self.open_trunk(live, view).await;
+        let mut summaries = view.load_index(&self.store)?;
+        let open = if !view.inherited {
+            live.project_open_trunks(&view.summary.round_id, None, false)
+                .await
+                .and_then(|(trunks, _)| trunks.into_iter().next())
+        } else {
+            None
+        };
         if let Some(trunk) = &open {
             let summary = &trunk.summary;
             match summaries.iter_mut().find(|row| row.index == summary.index) {
@@ -2348,87 +2432,92 @@ impl SessionManager {
         Ok((summaries, open))
     }
 
-    /// The trunk currently being built for this round, if this round is the
-    /// open one and it has anything in it yet.
-    async fn open_trunk(&self, live: &Arc<Live>, view: &RoundView) -> Option<RoundTrunk> {
-        if view.source.is_some() {
-            return None;
-        }
-        live.project_open_trunks(&view.summary.round_id, None, false)
-            .await.and_then(|(trunks, _)| trunks.into_iter().next())
-    }
-
-    async fn build_round_layer(
-        &self,
-        live: &Arc<Live>,
-        view: &RoundView,
-        cursor: Option<&str>,
-        limit: u32,
-        expand_last_trunk: bool,
-    ) -> Result<RoundLayer> {
-        let (workspace, session) = view.origin(live).await;
-        let owner = (workspace.as_str(), session.as_str());
-        let (index, open) = self.trunk_index(live, view, owner).await?;
-        let mut round = view.summary.clone();
-        round.trunk_count = index.len() as u32;
-        let (trunks, next_cursor) = crate::dataplane::sync::before_page(index, cursor, limit)?;
-        let expanded_trunk = expand_last_trunk.then(|| trunks.last()).flatten()
-            .map(|summary| self.build_round_trunk(owner, view.ord, summary, open.as_ref()))
-            .transpose()?;
-        Ok(RoundLayer {
-            round,
-            trunks,
-            next_cursor,
-            expanded_trunk,
-        })
-    }
-
     /// One trunk's contents: a single small file, or memory when it is the
     /// trunk still being written.
     fn build_round_trunk(
-        &self, (workspace, session): (&str, &str), ord: u32,
-        summary: &TrunkSummary, open: Option<&RoundTrunk>,
+        &self,
+        view: &RoundView,
+        summary: &TrunkSummary,
+        open: Option<&RoundTrunk>,
     ) -> Result<RoundTrunk> {
+        let CatalogSessionRef {
+            workspace_id: workspace,
+            id: session,
+        } = &*view.owner;
         let mut trunk = match open.filter(|open| open.summary.index == summary.index) {
             Some(open) => open.clone(),
-            None => self.store.load_trunk(workspace, session, ord, summary)?,
+            None => self
+                .store
+                .load_trunk(workspace, session, view.ord, summary)?,
         };
         if let Ok(root) = self.store.workspace_root(workspace) {
-            images::hydrate_produced_images(&root, session,
-                |blob| self.store.get_blob(workspace, session, blob), &mut trunk);
+            images::hydrate_produced_images(
+                &root,
+                session,
+                |blob| self.store.get_blob(workspace, session, blob),
+                &mut trunk,
+            );
         }
         Ok(trunk)
     }
 
-    pub(crate) async fn session_source(&self, session_id: &str) -> Result<Projection> {
-        Ok(self.live(session_id).await?.projection.clone())
+    pub(crate) async fn session_source(
+        &self,
+        session_id: &str,
+    ) -> Result<(CatalogSessionRef, Projection)> {
+        let (_, meta) = self.session_metadata(session_id, None).await?;
+        require_openable(&meta)?;
+        let key = meta.catalog_ref();
+        let source = self.store.metadata_source(key.clone());
+        Ok((key, source))
     }
 
-    pub(crate) async fn observed_latest_round(&self, session_id: &str) -> Result<Option<RoundLayer>> {
-        self.read_round_layer(session_id, "latest", None, 20, true).await
-    }
-
-    pub async fn round_layer(
-        &self, session_id: &str, round_id: &str, cursor: Option<&str>, limit: Option<u32>,
-    ) -> Result<RoundLayer> {
-        self.read_round_layer(session_id, round_id, cursor, limit.unwrap_or(20), false).await?
-            .ok_or_else(|| anyhow!("no such round: {round_id}"))
-    }
-
-    async fn read_round_layer(
-        &self, session_id: &str, round_id: &str, cursor: Option<&str>, limit: u32, expand: bool,
+    pub(crate) async fn read_round_layer(
+        &self,
+        session_id: &str,
+        bound: Option<&CatalogSessionRef>,
+        round_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: Option<u32>,
     ) -> Result<Option<RoundLayer>> {
-        let live = self.live(session_id).await?;
-        let views = self.round_views(&live).await;
-        let view = if round_id == "latest" {
-            views.last()
-        } else {
-            views.iter().find(|view| view.summary.round_id == round_id)
-        };
-        match view {
-            Some(view) => self.build_round_layer(&live, view, cursor, limit, expand).await.map(Some),
-            None => Ok(None),
-        }
+        let expand = round_id.is_none();
+        ensure!(
+            !expand || cursor.is_none() && limit.is_none(),
+            "invalid view query"
+        );
+        let round_id = round_id.unwrap_or("latest");
+        let live = self.bound_live(session_id, bound).await?;
+        live.read_history(None, || async {
+            let views = self.round_views(&live).await?;
+            let Some(view) = (if round_id == "latest" {
+                views.last()
+            } else {
+                views.iter().find(|view| view.summary.round_id == round_id)
+            }) else {
+                ensure!(expand, "no such round: {round_id}");
+                return Ok(None);
+            };
+            let (index, open) = self.trunk_index(&live, view).await?;
+            let mut round = view.summary.clone();
+            round.trunk_count = index.len() as u32;
+            let (mut trunks, next_cursor) =
+                crate::dataplane::sync::before_page(&index, cursor, limit.unwrap_or(20))?;
+            let expanded_trunk = match (expand, trunks.last_mut()) {
+                (true, Some(summary)) => {
+                    let trunk = self.build_round_trunk(view, summary, open.as_ref())?;
+                    *summary = trunk.summary.clone();
+                    Some(trunk)
+                }
+                _ => None,
+            };
+            Ok(Some(RoundLayer {
+                round,
+                trunks,
+                next_cursor,
+                expanded_trunk,
+            }))
+        })
+        .await
     }
 
     /// Reads only visible trunks, in locator order. A missing trunk fails the whole batch.
@@ -2444,78 +2533,99 @@ impl SessionManager {
             return Ok(Vec::new());
         }
         let live = self.live(session_id).await?;
-        let views = self.round_views(&live).await;
-        let mut indexes = HashMap::new();
-        let mut trunks = Vec::with_capacity(refs.len());
-        for locator in refs {
-            let (ord, owner, index, open) = match indexes.entry(&locator.round_id) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let view = views.iter().find(|view| view.summary.round_id == locator.round_id)
-                        .ok_or_else(|| anyhow!("no such round: {}", locator.round_id))?;
-                    let (workspace, session) = view.origin(&live).await;
-                    let (index, open) = self.trunk_index(&live, view, (&workspace, &session)).await?;
-                    entry.insert((view.ord, (workspace, session), index, open))
-                }
-            };
-            let summary = index.iter().find(|summary| summary.index == locator.trunk_index)
-                .ok_or_else(|| anyhow!("no such trunk: {}", locator.trunk_index))?;
-            trunks.push(self.build_round_trunk((&owner.0, &owner.1), *ord, summary, open.as_ref())?);
-        }
-        Ok(trunks)
+        live.read_history(None, || async {
+            let views = self.round_views(&live).await?;
+            let mut indexes = HashMap::new();
+            let mut trunks = Vec::with_capacity(refs.len());
+            for locator in refs {
+                let (view, (index, open)) = match indexes.entry(&locator.round_id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let view = views
+                            .iter()
+                            .find(|view| view.summary.round_id == locator.round_id)
+                            .ok_or_else(|| anyhow!("no such round: {}", locator.round_id))?;
+                        entry.insert((view, self.trunk_index(&live, view).await?))
+                    }
+                };
+                let summary = index
+                    .iter()
+                    .find(|summary| summary.index == locator.trunk_index)
+                    .ok_or_else(|| anyhow!("no such trunk: {}", locator.trunk_index))?;
+                trunks.push(self.build_round_trunk(view, summary, open.as_ref())?);
+            }
+            Ok(trunks)
+        })
+        .await
     }
 
     /// Resolves an ordered set of locators through the session's visible object window.
     pub async fn blobs(&self, session_id: &str, blobs: &[BlobRef]) -> Result<Vec<BlobPayload>> {
-        ensure!(blobs.len() <= MAX_BATCH_GET, "batch too large: {} blobs (max {MAX_BATCH_GET})", blobs.len());
-        if blobs.is_empty() { return Ok(Vec::new()); }
+        ensure!(
+            blobs.len() <= MAX_BATCH_GET,
+            "batch too large: {} blobs (max {MAX_BATCH_GET})",
+            blobs.len()
+        );
+        if blobs.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let live = self.live(session_id).await?;
-        let workspace = live.meta.lock().await.workspace_id.clone();
-        let mut payloads: Vec<_> = blobs.iter()
-            .map(|blob| self.store.get_blob(&workspace, session_id, blob))
-            .collect::<Result<_>>()?;
-        let mut missing = payloads.iter().filter(|payload| payload.is_none()).count();
-        if missing != 0 {
-            // A parent's blob bucket can only supply references in captured rounds.
-            'views: for view in self.round_views(&live).await {
-                let Some((workspace, owner)) = view.source else { continue; };
-                for summary in self.store.load_trunk_index(&workspace, &owner, view.ord)? {
-                    let trunk = self.store.load_trunk(&workspace, &owner, view.ord, &summary)?;
-                    for visible in trunk.batches.iter().flat_map(|batch| &batch.blobs).filter_map(|row| row.blob.as_ref()) {
-                        for (requested, payload) in blobs.iter().zip(&mut payloads) {
-                            if payload.is_some() || visible != requested { continue; }
-                            *payload = Some(self.store.get_blob(&workspace, &owner, visible)?
-                                .ok_or_else(|| anyhow!("no such blob: {}", visible.id))?);
-                            missing -= 1;
+        live.read_history(None, || async {
+            let workspace = live.meta.lock().await.workspace_id.clone();
+            let mut payloads: Vec<_> = blobs
+                .iter()
+                .map(|blob| self.store.get_blob(&workspace, session_id, blob))
+                .collect::<Result<_>>()?;
+            let mut missing = payloads.iter().filter(|payload| payload.is_none()).count();
+            if missing != 0 {
+                // A parent's blob bucket can only supply references in captured rounds.
+                'views: for view in self
+                    .round_views(&live)
+                    .await?
+                    .iter()
+                    .filter(|view| view.inherited)
+                {
+                    let CatalogSessionRef { workspace_id, id } = &*view.owner;
+                    for summary in view.load_index(&self.store)? {
+                        let trunk = self
+                            .store
+                            .load_trunk(workspace_id, id, view.ord, &summary)?;
+                        for visible in trunk
+                            .batches
+                            .iter()
+                            .flat_map(|batch| &batch.blobs)
+                            .filter_map(|row| row.blob.as_ref())
+                        {
+                            for (requested, payload) in blobs.iter().zip(&mut payloads) {
+                                if payload.is_some() || visible != requested {
+                                    continue;
+                                }
+                                *payload = Some(
+                                    self.store
+                                        .get_blob(workspace_id, id, visible)?
+                                        .ok_or_else(|| anyhow!("no such blob: {}", visible.id))?,
+                                );
+                                missing -= 1;
+                            }
+                            if missing == 0 {
+                                break 'views;
+                            }
                         }
-                        if missing == 0 { break 'views; }
                     }
                 }
             }
-        }
-        payloads.into_iter().zip(blobs)
-            .map(|(payload, blob)| payload.ok_or_else(|| anyhow!("no such blob: {}", blob.id)))
-            .collect()
+            payloads
+                .into_iter()
+                .zip(blobs)
+                .map(|(payload, blob)| payload.ok_or_else(|| anyhow!("no such blob: {}", blob.id)))
+                .collect()
+        })
+        .await
     }
 
     pub(crate) async fn open_live(&self, session_id: &str) -> Result<(u64, LiveReader<LiveDelta>)> {
         Ok(self.live(session_id).await?.events.subscribe())
-    }
-
-    /// Hands a prompt to the Agent under the session's execution fence.
-    /// Preserve Agent attribution for direct sends and for restored inputs.
-    pub(crate) async fn send(
-        &self,
-        session_id: &str,
-        text: String,
-        attachments: Vec<Attachment>,
-        providers: &ProviderMap,
-        continues_round: Option<String>,
-        origin: Option<InputOrigin>,
-    ) -> Result<String> {
-        self.send_prepared(session_id, text, attachments, providers, continues_round, None, origin)
-            .await
     }
 
     /// Validates user-supplied attachments before the message is admitted.
@@ -2538,8 +2648,9 @@ impl SessionManager {
         super::chat_files::validate_attachments(attachments, &workspace_root, &session_dir)
     }
 
+    /// Handover for both immediate prompts and durable inbox batches.
     #[allow(clippy::too_many_arguments)]
-    async fn send_prepared(
+    pub(crate) async fn send(
         &self,
         session_id: &str,
         text: String,
@@ -2552,14 +2663,12 @@ impl SessionManager {
         let live = self.live(session_id).await?;
         let workspace_id = live.meta.lock().await.workspace_id.clone();
         self.refuse_if_terminated(&workspace_id).await?;
+        let meta = live.meta.lock().await.clone();
         anyhow::ensure!(
-            !live.meta.lock().await.history_only,
+            !meta.history_only,
             "this is retired execution history; fork to continue"
         );
-        if live
-            .meta
-            .lock()
-            .await
+        if meta
             .imported
             .as_ref()
             .is_some_and(|imported| imported.continuation == ImportContinuation::ReadOnly)
@@ -2568,46 +2677,36 @@ impl SessionManager {
                 "this imported conversation is read-only because its Agent cannot resume it"
             );
         }
-        // Paths inside the guidance are spelled for the consumer: a native
-        // agent opens them on the host (fb_M5CQD86STboK — a Windows codex was
-        // told the CLI lived at /c/... and reported it missing), while the
-        // built-in agent's component child shares this daemon's preopen
-        // namespace and must keep guest form.
-        let host_paths = {
-            let agent_id = live.meta.lock().await.agent_id.clone();
-            self.registry
-                .get(&agent_id)
-                .map(|adapter| adapter.host_form_payloads())
-                .unwrap_or(true)
-        };
-        let additional_system_prompt = crate::skills::session_guidance(
-            self.skills_dir.as_deref(),
-            self.front_door_cli.as_deref(),
-            self.registry.python().as_deref(),
-            host_paths,
+        let input_ids = prepared.as_ref().map(|(_, ids)| ids.clone());
+        let human_request_id = input_ids.as_ref().and_then(|_| {
+            meta.human_continuation
+                .as_ref()
+                .filter(|decision| !decision.completed && decision.grant_recorded)
+                .map(|decision| decision.request.id.clone())
+        });
+        let handover = live
+            .claim_execution(prepared.is_some(), input_ids, human_request_id)
+            .await?;
+        let execution_id = handover.id;
+        let start = self.start_turn(
+            &live,
+            session_id,
+            text,
+            attachments,
+            providers,
+            continues_round,
+            execution_id,
+            prepared,
+            origin,
         );
-        let meta = live.meta.lock().await.clone();
-        let additional_system_prompt = Some(additional_system_prompt);
-        let execution = live.claim_execution(prepared.is_some()).await?;
-        if let Some((_, ids)) = &prepared {
-            let mut owner = live.execution.lock().await;
-            if let Some(current) = owner.as_mut() {
-                current.consultation = !live.pending_permissions.lock().await.is_empty();
-                current.input_ids = ids.clone();
-                current.human_request_id = meta
-                    .human_continuation
-                    .as_ref()
-                    .filter(|decision| !decision.completed && decision.grant_recorded)
-                    .map(|decision| decision.request.id.clone());
-            }
-        }
-        Handover::run(&live, &execution, self.start_turn(
-            &live, session_id, text, attachments, providers,
-            additional_system_prompt, continues_round, execution.id, prepared, origin, host_paths,
-        ), "the execution was stopped during handover", || format!(
-            "the agent did not take this message within {}s; delivery may be unknown",
-            HANDOVER_BUDGET.as_secs()
-        )).await
+        handover
+            .run(start, "the execution was stopped during handover", || {
+                format!(
+                    "the agent did not take this message within {}s; delivery may be unknown",
+                    HANDOVER_BUDGET.as_secs()
+                )
+            })
+            .await
     }
 
     // These are the already-separated protocol fields for one handoff; wrapping
@@ -2620,19 +2719,11 @@ impl SessionManager {
         text: String,
         attachments: Vec<Attachment>,
         providers: &ProviderMap,
-        additional_system_prompt: Option<String>,
         continues_round: Option<String>,
         execution_id: u64,
         prepared: Option<(TimelineItem, Vec<String>)>,
         origin: Option<InputOrigin>,
-        host_paths: bool,
     ) -> Result<String> {
-        // The process is lazy, so this is still before any Agent sees the first
-        // turn. A running Agent retains the exact prefix it started with; if it
-        // has to restart later, the newest validated browser context wins.
-        if live.agent.lock().await.is_none() {
-            *live.additional_system_prompt.lock().await = additional_system_prompt;
-        }
         let human_id = live
             .execution
             .lock()
@@ -2651,20 +2742,23 @@ impl SessionManager {
                 .is_some_and(|continuation| continuation.elevated),
             None => false,
         };
-        self.ensure_started_with_permission(live, providers, elevated).await?;
+        self.ensure_started_with_permission(live, providers, elevated)
+            .await?;
 
-        let seed_owner = {
+        // Use the running session's binding for its seed, route and files.
+        let (owner, agent_id, model_id, cwd, seed) = {
             let meta = live.meta.lock().await;
-            (meta.workspace_id.clone(), meta.id.clone())
+            (
+                meta.catalog_ref(),
+                meta.agent_id.clone(),
+                meta.model_id.clone(),
+                meta.cwd.clone(),
+                self.store.context_seed(&meta)?,
+            )
         };
-        let current_route = {
-            let meta = live.meta.lock().await;
-            (meta.agent_id.clone(), meta.model_id.clone())
-        };
-        let mut applying_seed = match self.store.load_seed(&seed_owner.0, &seed_owner.1)? {
-            Some(seed)
-                if !context_seed_targets_route(&seed, &current_route.0, &current_route.1) =>
-            {
+        let host_paths = self.host_form_payloads(&agent_id);
+        let mut applying_seed = match seed {
+            Some(seed) if !context_seed_targets_route(&seed, &agent_id, &model_id) => {
                 tracing::warn!(
                     session = %session_id,
                     target_agent = ?seed.target_agent_id,
@@ -2674,7 +2768,7 @@ impl SessionManager {
             }
             Some(mut seed) if seed.state == ContextSeedState::Pending => {
                 seed.state = ContextSeedState::Applying;
-                self.store.save_seed(&seed_owner.0, &seed_owner.1, &seed)?;
+                self.store.save_seed(&owner, &seed)?;
                 Some(seed)
             }
             Some(seed) if seed.state == ContextSeedState::Applying => {
@@ -2696,7 +2790,7 @@ impl SessionManager {
         // §6.4: imported history counts, which is why this reads the text
         // with its seed. Only what reaches the Agent carries it; the timeline
         // keeps what the person wrote.
-        if let Some(reminder) = self.skill_reminder(live, &agent_text).await {
+        if let Some(reminder) = self.skill_reminder(live, &agent_text, host_paths).await {
             agent_text = format!("{agent_text}\n\n{reminder}");
         }
         // Media attachments keep the provider's native path. Everything else
@@ -2705,11 +2799,7 @@ impl SessionManager {
         let (agent_attachments, file_attachments) =
             super::chat_files::split_for_agent(&attachments);
         if !file_attachments.is_empty() {
-            let (cwd, workspace_id) = {
-                let meta = live.meta.lock().await;
-                (meta.cwd.clone(), meta.workspace_id.clone())
-            };
-            let workspace_root = self.store.workspace_root(&workspace_id)?;
+            let workspace_root = self.store.workspace_root(&owner.workspace_id)?;
             agent_text.push_str(&super::chat_files::manifest_block(
                 &file_attachments,
                 &cwd,
@@ -2719,7 +2809,8 @@ impl SessionManager {
         }
 
         let item = if let Some((item, ids)) = &prepared {
-            live.mark_inputs(ids, inbox::InputDelivery::Starting).await?;
+            live.mark_inputs(ids, inbox::InputDelivery::Starting)
+                .await?;
             item.clone()
         } else {
             // Record the prompt before handing it over: if the agent dies on the
@@ -2730,13 +2821,7 @@ impl SessionManager {
                 attachments: attachments.clone(),
                 origin: origin.clone(),
             };
-            let saved = {
-                let mut meta = live.meta.lock().await;
-                self.store.append_chat_items(
-                    &meta.workspace_id, session_id, std::slice::from_ref(&item),
-                )?;
-                let (_, mut next) = meta.editing(&self.store);
-                next.message_preview = visible_message_preview(std::slice::from_ref(&item));
+            live.commit_prompt(&item, Some(&live.projection), |next| {
                 let title = match next.title.as_deref() {
                     Some(current) if next.title_locked || !is_catalog_noise_title(current) => None,
                     _ => prompt_title(&text),
@@ -2745,11 +2830,8 @@ impl SessionManager {
                     next.title = Some(title);
                     next.updated_at_ms = now_ms();
                 }
-                live.commit_meta(&mut meta, next)
-            };
-            // The prompt is durable even when publishing its metadata failed.
-            live.items.lock().await.append(item.id().into(), Arc::new(item.clone()));
-            saved?;
+            })
+            .await?;
             item
         };
 
@@ -2771,7 +2853,7 @@ impl SessionManager {
                 if let Some(seed) = &mut applying_seed {
                     seed.state = ContextSeedState::Applied;
                     self.store
-                        .save_seed(&seed_owner.0, &seed_owner.1, seed)
+                        .save_seed(&owner, seed)
                         .context("marking reconstructed history as applied")?;
                 }
                 turn_id
@@ -2805,7 +2887,7 @@ impl SessionManager {
                     superseded.adapter_turn_ids.len(),
                     superseded.blocked_ms
                 );
-                live.record_round(superseded).await;
+                live.record_round(superseded).await?;
             }
         }
         if prepared.is_some() {
@@ -2834,7 +2916,8 @@ impl SessionManager {
     /// Lazily, on first send: creating a session should not cost a process, or
     /// clicking through the sidebar would spawn one per session.
     async fn ensure_started(&self, live: &Arc<Live>, providers: &ProviderMap) -> Result<()> {
-        self.ensure_started_with_permission(live, providers, false).await
+        self.ensure_started_with_permission(live, providers, false)
+            .await
     }
 
     /// The saved handle names a store the current adapter cannot read (Cursor
@@ -2846,22 +2929,29 @@ impl SessionManager {
         meta: &mut SessionMeta,
         catalog: &Catalog,
     ) -> Result<()> {
-        let window = seed_window(catalog, [meta.model_id.as_deref().or(catalog.default_model.as_deref())]);
-        let (seed, item_count) = live.binding_seed(meta, &meta.agent_id, meta.model_id.as_deref(), window).await;
-        if let Some(seed) = seed {
-            self.store.save_seed(&meta.workspace_id, &meta.id, &seed)?;
-        }
+        let window = seed_window(
+            catalog,
+            [meta
+                .model_id
+                .as_deref()
+                .or(catalog.default_model.as_deref())],
+        );
+        let (seed, item_count) = live
+            .binding_seed(meta, &meta.agent_id, meta.model_id.as_deref(), window)
+            .await?;
         tracing::info!(
             agent = %meta.agent_id,
             session = %meta.id,
             items = item_count,
             "saved resume handle is not readable by this adapter; continuing from GeneHub history"
         );
-        *meta = live.edit_meta(|current| {
-            current.persist = None;
-            current.agent_pid = None;
-            current.clone()
-        }).await?;
+        *meta = live
+            .edit_seeded_meta(seed, |current| {
+                current.persist = None;
+                current.agent_pid = None;
+                current.clone()
+            })
+            .await?;
         Ok(())
     }
 
@@ -2883,13 +2973,19 @@ impl SessionManager {
         );
         let adapter = self.registry.require(&meta.agent_id)?;
         let offered = adapter.catalog(providers).await;
-        let mode_override = if elevated { offered.default_mode.clone() } else { None };
+        let mode_override = if elevated {
+            offered.default_mode.clone()
+        } else {
+            None
+        };
         {
             // Pin the selected default unless a seed requires the original binding.
             let mut shared = live.meta.lock().await;
             let mut next = shared.clone();
-            let pinned = !self.has_pending_migration_seed(&next)? && pin_default_model(&mut next, &offered);
-            let normalized = !adapter.owns_runtime_selection() && normalize_runtime_selection(&mut next, &offered);
+            let pinned =
+                !self.has_pending_migration_seed(&next)? && pin_default_model(&mut next, &offered);
+            let normalized = !adapter.owns_runtime_selection()
+                && normalize_runtime_selection(&mut next, &offered);
             if normalized {
                 tracing::warn!(agent = %next.agent_id, session = %next.id, "recovered stale runtime selection against the current Agent catalog");
             }
@@ -2945,20 +3041,12 @@ impl SessionManager {
         }
 
         let scratch = self.store.make_scratch_dir(&meta.workspace_id, &meta.id)?;
-        let additional_system_prompt =
-            live.additional_system_prompt
-                .lock()
-                .await
-                .clone()
-                .or_else(|| {
-                    let guidance = crate::skills::session_guidance(
-                        self.skills_dir.as_deref(),
-                        self.front_door_cli.as_deref(),
-                        self.registry.python().as_deref(),
-                        adapter.host_form_payloads(),
-                    );
-                    Some(guidance)
-                });
+        let additional_system_prompt = Some(crate::skills::session_guidance(
+            self.skills_dir.as_deref(),
+            self.front_door_cli.as_deref(),
+            self.registry.python().as_deref(),
+            adapter.host_form_payloads(),
+        ));
         let config = |resume: Option<PersistHandle>| SessionConfig {
             session_id: meta.id.clone(),
             cwd: meta.cwd.clone(),
@@ -2981,7 +3069,9 @@ impl SessionManager {
             && meta.inbox.has_delivered
             && !self.has_pending_migration_seed(&meta)?
         {
-            bail!("the accepted messages require the original Agent context, but no native resume handle is available");
+            bail!(
+                "the accepted messages require the original Agent context, but no native resume handle is available"
+            );
         }
         // A resume handle points at state the session directory does not own —
         // the agent CLI's own thread store, under the user's home. That store
@@ -3033,7 +3123,7 @@ impl SessionManager {
                 session
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("starting the {} agent", meta.agent_id))
+                return Err(error).with_context(|| format!("starting the {} agent", meta.agent_id));
             }
         };
 
@@ -3054,8 +3144,10 @@ impl SessionManager {
         // Recorded before the pump starts, so that a turn which ends quickly
         // still finds an agent to attribute its leftovers to.
         if let Some(pid) = session.pid().await {
-            let session_id = live.meta.lock().await.id.clone();
-            self.processes.set_owner(&session_id, Some(pid)).await;
+            let owner = live.meta.lock().await.catalog_ref();
+            self.processes
+                .set_owner(&owner.id, Some((&owner.workspace_id, pid)))
+                .await;
             let mut meta = live.meta.lock().await;
             if meta.agent_pid != Some(pid) {
                 meta.agent_pid = Some(pid);
@@ -3101,13 +3193,9 @@ impl SessionManager {
                         .settle_round(Settling::Kernel, RoundOutcome::Canceled)
                         .await?
                     {
-                        live.record_round(round).await;
+                        live.record_round(round).await?;
                     }
-                    *live.status.lock().await = SessionStatus::Idle;
-                    live.publish(SessionEvent::SessionStatusChanged {
-                        status: SessionStatus::Idle,
-                    })
-                    .await;
+                    live.change_status(SessionStatus::Idle).await;
                     return Ok(());
                 }
             }
@@ -3115,16 +3203,15 @@ impl SessionManager {
         self.interrupt_execution(&live).await
     }
 
+    fn host_form_payloads(&self, agent_id: &str) -> bool {
+        self.registry
+            .get(agent_id)
+            .is_none_or(|adapter| adapter.host_form_payloads())
+    }
+
     /// §6.4: a built-in Skill this text names, pointed at once per session.
-    async fn skill_reminder(&self, live: &Live, text: &str) -> Option<String> {
+    async fn skill_reminder(&self, live: &Live, text: &str, host_paths: bool) -> Option<String> {
         let root = self.skills_dir.as_deref()?;
-        let host_paths = {
-            let agent_id = live.meta.lock().await.agent_id.clone();
-            self.registry
-                .get(&agent_id)
-                .map(|adapter| adapter.host_form_payloads())
-                .unwrap_or(true)
-        };
         let mut reminded = live.reminded_skills.lock().await;
         crate::skills::mention_reminder(root, text, &mut reminded, host_paths)
     }
@@ -3173,61 +3260,87 @@ impl SessionManager {
         Ok(adapter.catalog(providers).await)
     }
 
-    pub async fn drafts(&self, session_id: &str) -> Result<Vec<SessionDraftRow>> {
-        let live = self.live(session_id).await?;
-        let meta = live.meta.lock().await;
-        let confirmed = self.store.confirmed_metadata(&meta.catalog_ref());
-        confirmed.as_deref().unwrap_or(&meta).drafts.iter().map(|draft| {
-            Ok(SessionDraftRow { draft: draft.clone(), version: object_version(draft)? })
-        }).collect()
+    pub(crate) async fn drafts(
+        &self,
+        session_id: &str,
+        bound: Option<&CatalogSessionRef>,
+    ) -> Result<Vec<SessionDraftRow>> {
+        let (_, meta) = self.session_metadata(session_id, bound).await?;
+        require_openable(&meta)?;
+        meta.drafts
+            .iter()
+            .map(|draft| {
+                Ok(SessionDraftRow {
+                    draft: draft.clone(),
+                    version: object_version(draft)?,
+                })
+            })
+            .collect()
     }
 
-    pub(crate) async fn edit_drafts(&self, session_id: &str, change: SessionDraftEdit) -> Result<()> {
+    pub(crate) async fn edit_drafts(
+        &self,
+        session_id: &str,
+        change: SessionDraftEdit,
+    ) -> Result<()> {
         let live = self.live(session_id).await?;
-        let mut current = live.meta.lock().await;
-        let (confirmed, mut next) = current.editing(&self.store);
-        let known = confirmed.as_deref().unwrap_or(&current);
-        match change {
-            SessionDraftEdit::Save { draft, version, name_session } => {
+        live.edit_user_meta(|known, next| match change {
+            SessionDraftEdit::Save {
+                draft,
+                version,
+                name_session,
+            } => {
                 ensure!(!draft.id.trim().is_empty(), "draft ids must be non-empty");
-                ensure!(!draft.text.trim().is_empty() || !draft.attachments.is_empty(), "a draft needs text or an attachment");
+                ensure!(
+                    !draft.text.trim().is_empty() || !draft.attachments.is_empty(),
+                    "a draft needs text or an attachment"
+                );
                 if let Some(existing) = next.drafts.iter_mut().find(|row| row.id == draft.id) {
-                    if *existing == draft { return Ok(()); }
-                    if version.as_deref() != Some(object_version(existing)?.as_str()) { return Err(DraftConflict.into()); }
+                    if *existing == draft {
+                        return Ok(false);
+                    }
+                    if version.as_deref() != Some(object_version(existing)?.as_str()) {
+                        return Err(DraftConflict.into());
+                    }
                     *existing = draft;
-                } else {
-                    if version.is_some() { return Err(DraftConflict.into()); }
-                    ensure!(next.drafts.len() < 5, "每个会话最多保存 5 条草稿");
-                    next.drafts.push(draft);
-                    let forward_title = (name_session
-                        && (known.title.is_none() || known.title == draft_title(&known.drafts)))
-                        .then(|| draft_title(&next.drafts)).flatten();
-                    if let Some(title) = forward_title {
+                    return Ok(true);
+                }
+                ensure!(version.is_none(), DraftConflict);
+                ensure!(next.drafts.len() < 5, "每个会话最多保存 5 条草稿");
+                next.drafts.push(draft);
+                if name_session
+                    && (known.title.is_none() || known.title == draft_title(&known.drafts))
+                {
+                    if let Some(title) = draft_title(&next.drafts) {
                         next.title = Some(title);
                         next.title_locked = true;
                     }
                 }
+                Ok(true)
             }
             SessionDraftEdit::Remove { versions } => {
                 for (id, version) in versions {
                     if let Some(index) = next.drafts.iter().position(|draft| draft.id == id) {
-                        if object_version(&next.drafts[index])? != version { return Err(DraftConflict.into()); }
+                        if object_version(&next.drafts[index])? != version {
+                            return Err(DraftConflict.into());
+                        }
                         next.drafts.remove(index);
                     }
                 }
+                Ok(next.drafts.len() != known.drafts.len())
             }
-        }
-        if next.drafts == known.drafts { return Ok(()); }
-        next.updated_at_ms = now_ms();
-        live.commit_meta(&mut current, next)
+        })
+        .await
+        .map(drop)
     }
 
-    pub async fn preview_annotations(
+    pub(crate) async fn preview_annotations(
         &self,
         session_id: &str,
+        bound: Option<&CatalogSessionRef>,
     ) -> Result<genehub_proto::PreviewReviewDraft> {
-        let live = self.live(session_id).await?;
-        let meta = live.meta.lock().await;
+        let (_, meta) = self.session_metadata(session_id, bound).await?;
+        require_openable(&meta)?;
         let dir = self.store.session_dir(&meta.workspace_id, &meta.id)?;
         super::preview_review::read_draft(&dir)
     }
@@ -3244,46 +3357,77 @@ impl SessionManager {
         }
         let live = self.live(session_id).await?;
         match change {
-            Upsert { annotation, expected_revision } => {
+            Upsert {
+                annotation,
+                expected_revision,
+            } => {
                 let workspace_id = live.meta.lock().await.workspace_id.clone();
                 let root = self.store.workspace_root(&workspace_id)?;
                 let preview = open_annotation_source(
-                    workspaces, &workspace_id, &root, &annotation.source.relative_path,
-                ).await.map_err(|error| anyhow!("无法核对预览源文件：{error}"))?;
-                anyhow::ensure!(preview.metadata.version == annotation.source.content_version,
-                    "源文件版本已变化，请重新打开预览后再批注");
+                    workspaces,
+                    &workspace_id,
+                    &root,
+                    &annotation.source.relative_path,
+                )
+                .await
+                .map_err(|error| anyhow!("无法核对预览源文件：{error}"))?;
+                anyhow::ensure!(
+                    preview.metadata.version == annotation.source.content_version,
+                    "源文件版本已变化，请重新打开预览后再批注"
+                );
                 super::preview_review::ensure_kind(&annotation, preview.metadata.kind)?;
                 let (_metadata, mut source, _) = preview.into_parts();
                 self.commit_preview_edit(&live, |meta, dir, stored| {
-                    anyhow::ensure!(meta.workspace_id == workspace_id,
-                        "工作区已变化，请重新打开预览后再批注");
+                    anyhow::ensure!(
+                        meta.workspace_id == workspace_id,
+                        "工作区已变化，请重新打开预览后再批注"
+                    );
                     let evidence = super::preview_review::ensure_image_snapshot(
-                        dir, &meta.id, &annotation, &mut source, stored,
+                        dir,
+                        &meta.id,
+                        &annotation,
+                        &mut source,
+                        stored,
                     )?;
                     let changed = super::preview_review::apply_upsert(
-                        stored, *annotation, expected_revision, now_ms(), evidence,
+                        stored,
+                        *annotation,
+                        expected_revision,
+                        now_ms(),
+                        evidence,
                     )?;
                     Ok((changed, Vec::new()))
-                }).await
+                })
+                .await
             }
-            Remove { ids, expected_revision } => self.commit_preview_edit(&live, |_meta, _dir, stored| {
-                super::preview_review::apply_remove(stored, &ids, expected_revision, now_ms())
-            }).await,
+            Remove {
+                ids,
+                expected_revision,
+            } => {
+                self.commit_preview_edit(&live, |_meta, _dir, stored| {
+                    super::preview_review::apply_remove(stored, &ids, expected_revision, now_ms())
+                })
+                .await
+            }
         }
     }
 
     async fn commit_preview_edit(
         &self,
         live: &Live,
-        apply: impl FnOnce(&SessionMeta, &Path, &mut super::preview_review::StoredReview)
-            -> Result<(bool, Vec<PathBuf>)>,
+        apply: impl FnOnce(
+            &SessionMeta,
+            &Path,
+            &mut super::preview_review::StoredReview,
+        ) -> Result<(bool, Vec<PathBuf>)>,
     ) -> Result<()> {
         let meta = live.meta.lock().await;
         let dir = self.store.session_dir(&meta.workspace_id, &meta.id)?;
         let mut stored = super::preview_review::load(&dir)?;
         let (changed, released) = apply(&meta, &dir, &mut stored)?;
         if changed {
-            live.projection.commit_confirmed(|| super::preview_review::save(&dir, &stored), |_| {})?;
+            live.projection
+                .commit_confirmed(|| super::preview_review::save(&dir, &stored), |_| {})?;
             for relative in released {
                 let path = dir.join(relative);
                 if let Err(error) = std::fs::remove_file(&path) {
@@ -3343,7 +3487,7 @@ impl SessionManager {
                 bail!("wait for the current Agent turn to finish before switching Agent");
             }
         }
-        let status = *live.status.lock().await;
+        let status = live.status().await;
         if !matches!(status, SessionStatus::Idle | SessionStatus::Failed) {
             bail!("this Session cannot switch Agent while it is {status:?}");
         }
@@ -3364,12 +3508,7 @@ impl SessionManager {
             Some((routing_tags, media_tags)) => (true, routing_tags, media_tags),
             None => (false, Vec::new(), source_meta.media_tags.clone()),
         };
-        let same_runtime = source_meta.agent_id == target.agent_id
-            && source_meta.model_id == target.model_id
-            && source_meta.mode_id == target.mode_id
-            && source_meta.effort_id == target.effort_id
-            && source_meta.fast == target.fast
-            && source_meta.runtime_values == target.runtime_values;
+        let same_runtime = source_meta.agent_target() == target;
         if same_runtime
             && source_meta.tag_routing == tag_routing
             && source_meta.routing_tags == routing_tags
@@ -3383,24 +3522,29 @@ impl SessionManager {
         next.media_tags = media_tags;
         // Keep the Agent-native context when only the routing intent changed.
         if same_runtime {
-            return live.commit_agent_binding(next, status, false).await;
+            return live.commit_agent_binding(next, status, None, None).await;
         }
 
         let adapter = self.registry.require(&target.agent_id)?;
         require_available_agent(adapter.as_ref(), &target.agent_id).await?;
         let catalog = adapter.catalog(providers).await;
-        next.agent_id = target.agent_id.clone();
-        next.model_id = target.model_id.clone();
-        next.mode_id = target.mode_id.clone();
-        next.effort_id = target.effort_id.clone();
-        next.fast = target.fast;
-        next.runtime_values = target.runtime_values.clone();
+        next.set_agent_target(target.clone());
         if normalize_runtime_selection(&mut next, &catalog) {
             bail!("the selected Agent runtime is no longer available; refresh the Agent list");
         }
 
-        let window = seed_window(&catalog, [target.model_id.as_deref(), catalog.default_model.as_deref()]);
-        let (target_seed, _) = live.binding_seed(&source_meta, &target.agent_id, target.model_id.as_deref(), window).await;
+        let window = seed_window(
+            &catalog,
+            [target.model_id.as_deref(), catalog.default_model.as_deref()],
+        );
+        let (target_seed, _) = live
+            .binding_seed(
+                &source_meta,
+                &target.agent_id,
+                target.model_id.as_deref(),
+                window,
+            )
+            .await?;
 
         // Stop the event pump before closing the old process so its channel
         // closure cannot be mistaken for a failed turn after the new binding
@@ -3408,22 +3552,9 @@ impl SessionManager {
         live.stop_pump().await?;
         close_current_agent(&live).await?;
 
-        let old_seed = self
-            .store
-            .load_seed(&source_meta.workspace_id, &source_meta.id)?;
-        if let Some(seed) = &target_seed {
-            self.store
-                .save_seed(&source_meta.workspace_id, &source_meta.id, seed)?;
-        }
-        let result = live.commit_agent_binding(next, status, true).await;
-        if result.is_err() {
-            if let Some(seed) = old_seed.as_ref() {
-                let _ = self
-                    .store
-                    .save_seed(&source_meta.workspace_id, &source_meta.id, seed);
-            }
-        }
-        result.context("persisting the new Agent binding")
+        live.commit_agent_binding(next, status, Some(target), target_seed)
+            .await
+            .context("persisting the new Agent binding")
     }
 
     /// Apply an accepted selection to durable metadata before announcing it.
@@ -3434,12 +3565,12 @@ impl SessionManager {
         session_id: &str,
         change: SessionRuntimeChange,
         providers: &ProviderMap,
-    ) -> Result<()> {
+    ) -> Result<SessionSummary> {
         use SessionRuntimeChange::*;
         let live = self.live(session_id).await?;
         if matches!(change, Mode { .. }) {
             ensure!(
-                live.pending_permissions.lock().await.is_empty(),
+                !live.has_pending_permission().await,
                 "answer or cancel the pending Agent interaction before changing mode"
             );
         }
@@ -3484,7 +3615,9 @@ impl SessionManager {
                 listed(
                     "effort level",
                     &effort_id,
-                    models.iter().flat_map(|model| model.efforts.iter().map(String::as_str)),
+                    models
+                        .iter()
+                        .flat_map(|model| model.efforts.iter().map(String::as_str)),
                 )?;
                 if let Some(agent) = &agent {
                     agent.set_effort(&effort_id).await?;
@@ -3535,7 +3668,10 @@ impl SessionManager {
                 SessionEvent::RuntimeAxisChanged { axis_id, value_id }
             }
         };
-        live.confirm_runtime(&event, catalog.as_ref(), Some(now_ms())).await
+        let confirmed = live
+            .confirm_runtime(&event, catalog.as_ref(), Some(now_ms()), SessionMeta::clone)
+            .await?;
+        Ok(self.project_summary(&confirmed, Some(&live)).await)
     }
 
     pub async fn respond_permission(
@@ -3557,47 +3693,51 @@ impl SessionManager {
                     bail!("this interaction already has a different Human decision");
                 }
                 self.record_human_response(&live, &previous).await?;
-                if !previous.completed && *live.status.lock().await == SessionStatus::Failed {
+                if !previous.completed && live.status().await == SessionStatus::Failed {
                     live.edit_meta(|next| {
                         next.inbox.paused = false;
                         next.inbox.error = None;
-                    }).await?;
+                    })
+                    .await?;
                     live.continuation_dispatched.store(false, Ordering::SeqCst);
-                    *live.status.lock().await = SessionStatus::Waiting;
+                    live.execution_facts.lock().await.status = SessionStatus::Waiting;
                 }
                 return Ok(());
             }
         }
         let request = live
-            .pending_permissions
+            .execution_facts
             .lock()
             .await
+            .pending
             .iter()
             .find(|request| request.id == request_id)
             .cloned()
             .ok_or_else(|| anyhow!("no pending interaction called '{request_id}'"))?;
 
-        if matches!(
+        let deferred = matches!(
             request.kind,
             PermissionRequestKind::PlanApproval
                 | PermissionRequestKind::Question
                 | PermissionRequestKind::ProviderConfiguration
-        ) || !live.meta.lock().await.inbox.entries.is_empty()
-        {
-            let decision = HumanContinuation {
-                request: request.clone(),
-                outcome: outcome.clone(),
-                decided_at_ms: now_ms(),
-                grant_recorded: false,
-                completed: false,
-            };
-            // Validate the answer and record it in the trunk before clearing
-            // `pending_permission` in `meta`, so an invalid response or trunk
-            // write failure never leaves `meta` mutated without a recorded event.
-            let has_continuation = continuation_for(&request, &outcome)?.is_some();
-            self.record_human_response(&live, &decision).await?;
+        ) || !live.meta.lock().await.inbox.entries.is_empty();
+        let decision = HumanContinuation {
+            request,
+            outcome: outcome.clone(),
+            decided_at_ms: now_ms(),
+            grant_recorded: false,
+            completed: false,
+        };
+        // Record the validated answer before clearing the pending interaction.
+        let continuation = continuation_for(&decision.request, &outcome)?;
+        self.record_human_response(&live, &decision).await?;
+        let resolved = SessionEvent::PermissionResolved {
+            request_id: request_id.into(),
+            outcome,
+        };
+        if deferred {
             live.edit_meta(|next| {
-                if !has_continuation {
+                if continuation.is_none() {
                     for entry in &mut next.inbox.entries {
                         if entry.state == "sent" {
                             entry.state = "handled".into();
@@ -3610,17 +3750,9 @@ impl SessionManager {
             })
             .await?;
             live.continuation_dispatched.store(false, Ordering::SeqCst);
-            let resolved = SessionEvent::PermissionResolved {
-                request_id: request_id.into(),
-                outcome,
-            };
             live.apply_update(resolved).await;
             if live.execution.lock().await.is_none() {
-                *live.status.lock().await = SessionStatus::Waiting;
-                live.publish(SessionEvent::SessionStatusChanged {
-                    status: SessionStatus::Waiting,
-                })
-                .await;
+                live.change_status(SessionStatus::Waiting).await;
             }
             tracing::info!(
                 event = "human_continuation_queued",
@@ -3630,39 +3762,27 @@ impl SessionManager {
             return Ok(());
         }
 
-        let continuation = continuation_for(&request, &outcome)?;
-        self.record_human_response(
-            &live,
-            &HumanContinuation {
-                request: request.clone(),
-                outcome: outcome.clone(),
-                decided_at_ms: now_ms(),
-                grant_recorded: false,
-                completed: false,
-            },
-        )
-        .await?;
         let canceled = continuation.is_none();
         if let Some(continuation) = continuation {
-            self.continue_after_human_response(&live, providers, continuation, None).await?;
+            self.continue_after_human_response(&live, providers, continuation, None)
+                .await?;
         }
         let _owner = live.execution.lock().await;
         if canceled {
-            if let Some(round) = live.settle_round(Settling::Kernel, RoundOutcome::Canceled).await? {
-                live.record_round(round).await;
+            if let Some(round) = live
+                .settle_round(Settling::Kernel, RoundOutcome::Canceled)
+                .await?
+            {
+                live.record_round(round).await?;
             }
         }
         live.edit_meta(|meta| {
             meta.pending_permission = None;
             meta.updated_at_ms = now_ms();
-        }).await?;
-        live.pending_permissions.lock().await.retain(|request| request.id != request_id);
-        let resolved = SessionEvent::PermissionResolved {
-            request_id: request_id.to_string(),
-            outcome,
-        };
+        })
+        .await?;
         live.apply_update(resolved).await;
-        if *live.status.lock().await == SessionStatus::Idle {
+        if live.status().await == SessionStatus::Idle {
             live.publish(SessionEvent::SessionStatusChanged {
                 status: SessionStatus::Idle,
             })
@@ -3703,8 +3823,9 @@ impl SessionManager {
             let meta = live.meta.lock().await;
             (meta.workspace_id.clone(), meta.id.clone())
         };
-        self.store.ensure_chat_item(&workspace, &session, &item)?;
-        let missing = live.items.lock().await.get(item.id()).is_none();
+        self.store
+            .confirm_chat_item(&workspace, &session, &item, None, || {})?;
+        let missing = live.items.get(item.id()).is_none();
         if missing {
             let event = SessionEvent::Item {
                 turn_id: String::new(),
@@ -3725,12 +3846,11 @@ impl SessionManager {
     ) -> Result<bool> {
         let workspace_id = live.meta.lock().await.workspace_id.clone();
         self.refuse_if_terminated(&workspace_id).await?;
-        let execution = live.claim_execution(true).await?;
-        if let Some(current) = live.execution.lock().await.as_mut() {
-            current.human_request_id = human_request_id;
-        }
-        let handover = async {
-            self.ensure_started_with_permission(live, providers, continuation.elevated).await?;
+        let claim = live.claim_execution(true, None, human_request_id).await?;
+        let execution_id = claim.id;
+        let continue_turn = async {
+            self.ensure_started_with_permission(live, providers, continuation.elevated)
+                .await?;
             let agent = live
                 .agent()
                 .await
@@ -3744,20 +3864,31 @@ impl SessionManager {
             let mut owner = live.execution.lock().await;
             let current = owner
                 .as_mut()
-                .filter(|current| current.id == execution.id)
+                .filter(|current| current.id == execution_id)
                 .ok_or_else(|| anyhow!("this continuation no longer owns the session"))?;
             live.continue_round(&turn_id).await;
-            if let Some(record) = live.active_round.lock().await.as_ref().map(|round| round.record.clone()) {
-                live.record_round(record).await;
+            if let Some(record) = live
+                .active_round
+                .lock()
+                .await
+                .as_ref()
+                .map(|round| round.record.clone())
+            {
+                live.record_round(record).await?;
             }
             current.turn_id = Some(turn_id);
             current.phase = ExecutionPhase::Running;
             current.ready.send_replace(true);
             Ok::<_, anyhow::Error>(())
         };
-        Handover::run(live, &execution, handover, "continuation stopped during handover",
-            || "continuation handover timed out; delivery may be unknown".into(),
-        ).await.map(|()| true)
+        claim
+            .run(
+                continue_turn,
+                "continuation stopped during handover",
+                || "continuation handover timed out; delivery may be unknown".into(),
+            )
+            .await
+            .map(|()| true)
     }
 
     /// Persist and stop before exposing the Human card. The CLI is a submission,
@@ -3818,12 +3949,12 @@ impl SessionManager {
         let live = self.live(session_id).await?;
         let _interaction = live.interaction_lock.lock().await;
         {
-            let pending = live.pending_permissions.lock().await;
-            if let Some(existing) = pending.iter().find(|item| item.id == request.id) {
+            let facts = live.execution_facts.lock().await;
+            if let Some(existing) = facts.pending.iter().find(|item| item.id == request.id) {
                 anyhow::ensure!(*existing == request, "同一请求标识不能改写问题");
                 return Ok(());
             }
-            if !pending.is_empty() {
+            if !facts.pending.is_empty() {
                 bail!("answer the current Human interaction before asking another question");
             }
         }
@@ -3889,11 +4020,14 @@ impl SessionManager {
             Ok(Some((decision.request.id, continuation)))
         } else {
             let _owner = live.execution.lock().await;
-            if let Some(round) = live.settle_round(Settling::Kernel, RoundOutcome::Canceled).await? {
-                live.record_round(round).await;
+            if let Some(round) = live
+                .settle_round(Settling::Kernel, RoundOutcome::Canceled)
+                .await?
+            {
+                live.record_round(round).await?;
             }
             finish_human_continuation(live, &decision.request.id).await?;
-            *live.status.lock().await = SessionStatus::Idle;
+            live.execution_facts.lock().await.status = SessionStatus::Idle;
             Ok(None)
         }
     }
@@ -3903,35 +4037,31 @@ impl SessionManager {
         let Ok(_interaction) = live.interaction_lock.try_lock() else {
             return;
         };
-        if *live.status.lock().await == SessionStatus::Closed {
-            return;
-        }
-        let Some(decision) = live
-            .meta
-            .lock()
-            .await
-            .human_continuation
-            .clone()
-            .filter(|c| !c.completed)
-        else {
-            return;
-        };
-        if live.execution.lock().await.is_some() || live.meta.lock().await.inbox.paused {
+        let status = live.status().await;
+        if status == SessionStatus::Closed || live.execution.lock().await.is_some() {
             return;
         }
         // The common input batch includes the accepted decision. Starting
         // a separate continuation here would starve or repeatedly preempt it.
-        if live
-            .meta
-            .lock()
-            .await
-            .inbox
-            .entries
-            .iter()
-            .any(|entry| matches!(entry.state.as_str(), "queued" | "sent"))
-        {
+        let decision = {
+            let meta = live.meta.lock().await;
+            if meta.inbox.paused
+                || meta
+                    .inbox
+                    .entries
+                    .iter()
+                    .any(|entry| matches!(entry.state.as_str(), "queued" | "sent"))
+            {
+                return;
+            }
+            meta.human_continuation
+                .as_ref()
+                .filter(|decision| !decision.completed)
+                .cloned()
+        };
+        let Some(decision) = decision else {
             return;
-        }
+        };
         if live.continuation_dispatched.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -3948,11 +4078,7 @@ impl SessionManager {
             tracing::error!(event = "human_continuation_failed", session = %id, request = %decision.request.id, %error);
             // No hot retry loop, no lost decision. A restart retries the
             // durable obligation; the failure remains visible meanwhile.
-            *live.status.lock().await = SessionStatus::Failed;
-            live.publish(SessionEvent::SessionStatusChanged {
-                status: SessionStatus::Failed,
-            })
-            .await;
+            live.change_status(SessionStatus::Failed).await;
             let event = SessionEvent::Item {
                 turn_id: String::new(),
                 item: TimelineItem::Error {
@@ -3986,9 +4112,10 @@ impl SessionManager {
             "original Session was explicitly stopped; submit a new goal before configuring it"
         );
         anyhow::ensure!(
-            live.pending_permissions
+            live.execution_facts
                 .lock()
                 .await
+                .pending
                 .iter()
                 .any(|request| request.id == request_id
                     && request.kind == PermissionRequestKind::ProviderConfiguration),
@@ -4024,8 +4151,8 @@ impl SessionManager {
         session_id: &str,
     ) -> Result<Vec<PermissionRequest>> {
         let live = self.live(session_id).await?;
-        let requests = live.pending_permissions.lock().await;
-        Ok(requests.iter().take(16).cloned().collect())
+        let facts = live.execution_facts.lock().await;
+        Ok(facts.pending.iter().take(16).cloned().collect())
     }
 
     pub async fn pending_permission_kind(
@@ -4035,9 +4162,10 @@ impl SessionManager {
     ) -> Result<Option<PermissionRequestKind>> {
         let live = self.live(session_id).await?;
         let kind = live
-            .pending_permissions
+            .execution_facts
             .lock()
             .await
+            .pending
             .iter()
             .find(|request| request.id == request_id)
             .map(|request| request.kind);
@@ -4063,41 +4191,40 @@ impl SessionManager {
                 normalize_session_title(&title).ok_or_else(|| anyhow!("a session needs a name"))
             })
             .transpose()?;
-        let description = patch.text.as_deref().map(super::store::normalize_session_description)
-            .transpose().map_err(|error| anyhow!("invalid session description: {error}"))?;
+        let description = patch
+            .text
+            .as_deref()
+            .map(super::store::normalize_session_description)
+            .transpose()
+            .map_err(|error| anyhow!("invalid session description: {error}"))?;
         let live = self.live(session_id).await?;
-        Ok({
-            let mut meta = live.meta.lock().await;
-            let (confirmed, mut next) = meta.editing(&self.store);
-            let known = confirmed.as_deref().unwrap_or(&meta);
-            if patch.add.is_some() || patch.remove.is_some() {
-                next.labels = super::store::apply_session_labels(
-                    &next.labels,
-                    patch.add.as_deref().unwrap_or_default(),
-                    patch.remove.as_deref().unwrap_or_default(),
-                )
-                .map_err(|error| anyhow!("invalid session label: {error}"))?;
-            }
-            if let Some(description) = description {
-                next.description = description;
-            }
-            if let Some(title) = title {
-                next.title = Some(title);
-                next.title_locked = true;
-            }
-            if let Some(archived) = patch.archived {
-                next.archived = archived;
-            }
-            if known.title != next.title || known.title_locked != next.title_locked
-                || known.archived != next.archived || known.labels != next.labels
-                || known.description != next.description {
-                next.updated_at_ms = now_ms();
-                live.commit_meta(&mut meta, next)?;
-                meta.summary(*live.status.lock().await)
-            } else {
-                known.summary(*live.status.lock().await)
-            }
-        })
+        let meta = live
+            .edit_user_meta(|known, next| {
+                if patch.add.is_some() || patch.remove.is_some() {
+                    next.labels = super::store::apply_session_labels(
+                        &next.labels,
+                        patch.add.as_deref().unwrap_or_default(),
+                        patch.remove.as_deref().unwrap_or_default(),
+                    )
+                    .map_err(|error| anyhow!("invalid session label: {error}"))?;
+                }
+                if let Some(description) = description {
+                    next.description = description;
+                }
+                if let Some(title) = title {
+                    next.title = Some(title);
+                    next.title_locked = true;
+                }
+                next.archived = patch.archived.unwrap_or(next.archived);
+                Ok(known.title != next.title
+                    || known.title_locked != next.title_locked
+                    || known.archived != next.archived
+                    || known.labels != next.labels
+                    || known.description != next.description)
+            })
+            .await?;
+        let status = live.status().await;
+        Ok(meta.summary(status))
     }
 
     /// Erases a session: timeline, metadata and scratch space.
@@ -4291,7 +4418,9 @@ async fn require_available_agent(adapter: &dyn AgentAdapter, agent_id: &str) -> 
     match adapter.probe().await {
         ProbeState::Ready => Ok(()),
         ProbeState::NotInstalled => bail!("the {agent_id} agent is not installed"),
-        ProbeState::Unavailable { reason } => bail!("the {agent_id} agent is unavailable: {reason}"),
+        ProbeState::Unavailable { reason } => {
+            bail!("the {agent_id} agent is unavailable: {reason}")
+        }
     }
 }
 
@@ -4311,14 +4440,16 @@ fn fork_history<'a>(
     turn_id: &str,
     allow_in_progress: bool,
 ) -> Result<(Vec<TimelineItem>, Option<String>)> {
-    if let Some((at, checkpoint)) = items.clone().enumerate().find_map(|(index, item)| {
-        match item {
+    if let Some((at, checkpoint)) = items
+        .clone()
+        .enumerate()
+        .find_map(|(index, item)| match item {
             TimelineItem::TurnSummary { stats, .. } if stats.turn_id == turn_id => {
                 Some((index, stats.fork_checkpoint.clone()))
             }
             _ => None,
-        }
-    }) {
+        })
+    {
         return Ok((items.take(at + 1).cloned().collect(), checkpoint));
     }
     if allow_in_progress && items.clone().next().is_some() {
@@ -4442,7 +4573,8 @@ fn context_seed_targets_route(
 /// yet been handed to an Agent. They must be the next current prompt, not also
 /// quoted inside the reconstructed history that precedes that prompt.
 fn migration_seed_history<'a, T: std::borrow::Borrow<TimelineItem> + Clone + 'a>(
-    meta: &SessionMeta, items: impl IntoIterator<Item = &'a T>,
+    meta: &SessionMeta,
+    items: impl IntoIterator<Item = &'a T>,
 ) -> Vec<T> {
     let pending = meta
         .inbox
@@ -4451,14 +4583,20 @@ fn migration_seed_history<'a, T: std::borrow::Borrow<TimelineItem> + Clone + 'a>
         .filter(|entry| entry.state != "handled")
         .map(|entry| entry.message_id.as_str())
         .collect::<HashSet<_>>();
-    items.into_iter()
+    items
+        .into_iter()
         .filter(|item| !pending.contains(item.borrow().id()))
         .cloned()
         .collect()
 }
 
-fn seed_window<'a>(catalog: &Catalog, choices: impl IntoIterator<Item = Option<&'a str>>) -> Option<u64> {
-    choices.into_iter().flatten()
+fn seed_window<'a>(
+    catalog: &Catalog,
+    choices: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<u64> {
+    choices
+        .into_iter()
+        .flatten()
         .find_map(|id| catalog.models.iter().find(|model| model.id == id))
         .and_then(|model| model.context_window)
 }
@@ -4481,17 +4619,28 @@ fn coverage_for_meta(meta: &SessionMeta, retained_items: usize) -> HistoryCovera
 pub(crate) struct DraftConflict;
 
 fn draft_title(drafts: &[SessionDraft]) -> Option<String> {
-    let names = drafts.iter().filter_map(|draft| draft.forward.as_ref()).map(|source| {
-        source.source_title.as_deref().filter(|title| !title.trim().is_empty()).unwrap_or(&source.source_session_id)
-    });
+    let names = drafts
+        .iter()
+        .filter_map(|draft| draft.forward.as_ref())
+        .map(|source| {
+            source
+                .source_title
+                .as_deref()
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or(&source.source_session_id)
+        });
     store::forwarded_title(names).and_then(|title| normalize_session_title(&title))
 }
 
 impl Live {
     fn commit_meta(&self, published: &mut LiveMeta, next: SessionMeta) -> Result<()> {
-        self.store.save_meta(&next)?;
-        *published = LiveMeta { value: next, dirty: false };
-        Ok(())
+        self.store
+            .save_live_meta_confirmed(next, &self.projection, |confirmed| {
+                *published = LiveMeta {
+                    installed: confirmed,
+                    staged: None,
+                };
+            })
     }
 
     fn checkpoint_meta(&self, current: &mut LiveMeta) -> Result<()> {
@@ -4499,32 +4648,90 @@ impl Live {
         self.commit_meta(current, next)
     }
 
+    async fn commit_prompt(
+        &self,
+        item: &TimelineItem,
+        fresh_source: Option<&Projection>,
+        update: impl FnOnce(&mut SessionMeta),
+    ) -> Result<()> {
+        let mut meta = self.meta.lock().await;
+        self.store
+            .confirm_chat_item(&meta.workspace_id, &meta.id, item, fresh_source, || {
+                if self.items.get(item.id()).is_none() {
+                    self.items.append(item.id().into(), Arc::new(item.clone()));
+                }
+            })?;
+        // The prompt remains durable when the later title or receipt write fails.
+        let (_, mut next) = meta.editing(&self.store);
+        next.message_preview = visible_message_preview(std::slice::from_ref(item));
+        update(&mut next);
+        self.commit_meta(&mut meta, next)
+    }
+
     /// Edit the currently published metadata under its write lock. The
     /// staged fields become visible only after the durable write succeeds.
     async fn edit_meta<T>(&self, edit: impl FnOnce(&mut SessionMeta) -> T) -> Result<T> {
+        self.edit_seeded_meta(None, edit).await
+    }
+
+    async fn edit_seeded_meta<T>(
+        &self,
+        seed: Option<ContextSeed>,
+        edit: impl FnOnce(&mut SessionMeta) -> T,
+    ) -> Result<T> {
         let mut current = self.meta.lock().await;
         let (_, mut next) = current.editing(&self.store);
+        if let Some(seed) = seed {
+            self.store.stage_context_seed(&mut next, seed)?;
+        }
         let result = edit(&mut next);
         self.commit_meta(&mut current, next)?;
         Ok(result)
     }
 
-    /// User controls and native observations install the same durable binding.
-    async fn confirm_runtime(
-        &self, event: &SessionEvent, catalog: Option<&Catalog>, confirmed_at: Option<i64>,
-    ) -> Result<()> {
+    /// Check and publish a user-facing metadata edit against one confirmed value.
+    async fn edit_user_meta(
+        &self,
+        edit: impl FnOnce(&SessionMeta, &mut SessionMeta) -> Result<bool>,
+    ) -> Result<Arc<SessionMeta>> {
         let mut current = self.meta.lock().await;
-        let (_, mut next) = current.editing(&self.store);
+        let (known, mut next) = current.editing(&self.store);
+        if !edit(&known, &mut next)? {
+            return Ok(known);
+        }
+        next.updated_at_ms = now_ms();
+        self.commit_meta(&mut current, next)?;
+        Ok(current.installed.clone())
+    }
+
+    /// User controls and native observations install the same durable binding.
+    async fn confirm_runtime<T>(
+        &self,
+        event: &SessionEvent,
+        catalog: Option<&Catalog>,
+        confirmed_at: Option<i64>,
+        receipt: impl FnOnce(&SessionMeta) -> T,
+    ) -> Result<T> {
+        let mut current = self.meta.lock().await;
+        let (published, mut next) = current.editing(&self.store);
         match event {
             SessionEvent::ModelChanged { model_id } => {
                 next.model_id = Some(model_id.clone());
                 if let Some((catalog, model)) = catalog.and_then(|catalog| {
-                    catalog.models.iter().find(|model| &model.id == model_id).map(|model| (catalog, model))
+                    catalog
+                        .models
+                        .iter()
+                        .find(|model| &model.id == model_id)
+                        .map(|model| (catalog, model))
                 }) {
                     if !model.supports_fast && next.fast == Some(true) {
                         next.fast = Some(false);
                     }
-                    if next.effort_id.as_ref().is_some_and(|level| !model.efforts.contains(level)) {
+                    if next
+                        .effort_id
+                        .as_ref()
+                        .is_some_and(|level| !model.efforts.contains(level))
+                    {
                         next.effort_id.clone_from(&catalog.default_effort);
                     }
                 }
@@ -4533,76 +4740,84 @@ impl Live {
             SessionEvent::EffortChanged { effort_id } => next.effort_id = Some(effort_id.clone()),
             SessionEvent::FastChanged { fast } => next.fast = Some(*fast),
             SessionEvent::RuntimeAxisChanged { axis_id, value_id } => {
-                next.runtime_values.insert(axis_id.clone(), value_id.clone());
+                next.runtime_values
+                    .insert(axis_id.clone(), value_id.clone());
             }
-            _ => return Ok(()),
+            _ => return Ok(receipt(&published)),
         }
         if next != **current {
             if let Some(at) = confirmed_at {
                 next.updated_at_ms = at;
             }
             self.commit_meta(&mut current, next)?;
+            return Ok(receipt(&current));
         }
-        Ok(())
+        Ok(receipt(&published))
     }
 
     async fn commit_agent_binding(
         &self,
         proposed: SessionMeta,
         status: SessionStatus,
-        migrated: bool,
+        target: Option<SessionAgentTarget>,
+        seed: Option<ContextSeed>,
     ) -> Result<SessionSummary> {
         // An independently accepted edit may have committed during target
         // discovery or native Agent shutdown. Replace only binding facts.
-        let summary = self
-            .edit_meta(|next| {
-                next.tag_routing = proposed.tag_routing;
-                next.routing_tags = proposed.routing_tags;
-                next.media_tags = proposed.media_tags;
-                if migrated {
-                    next.agent_id = proposed.agent_id;
-                    next.model_id = proposed.model_id;
-                    next.mode_id = proposed.mode_id;
-                    next.effort_id = proposed.effort_id;
-                    next.fast = proposed.fast;
-                    next.runtime_values = proposed.runtime_values;
-                    next.persist = None;
-                    next.agent_pid = None;
-                }
-                next.updated_at_ms = now_ms();
-                next.summary(status)
-            })
-            .await?;
-        if migrated {
-            *self.additional_system_prompt.lock().await = None;
-        }
-        Ok(summary)
+        self.edit_seeded_meta(seed, |next| {
+            next.tag_routing = proposed.tag_routing;
+            next.routing_tags = proposed.routing_tags;
+            next.media_tags = proposed.media_tags;
+            if let Some(target) = target {
+                next.set_agent_target(target);
+                next.persist = None;
+                next.agent_pid = None;
+            }
+            next.updated_at_ms = now_ms();
+            next.summary(status)
+        })
+        .await
     }
 
-    async fn claim_execution(&self, resume: bool) -> Result<Execution> {
+    async fn claim_execution(
+        self: &Arc<Self>,
+        resume: bool,
+        input_ids: Option<Vec<String>>,
+        human_request_id: Option<String>,
+    ) -> Result<Handover> {
         let mut owner = self.execution.lock().await;
         if self.closing.load(Ordering::SeqCst) {
             bail!("this session is closing");
         }
         self.retry_execution_save(&mut owner).await?;
-        let waiting = !resume && *self.status.lock().await == SessionStatus::Waiting;
+        let waiting = !resume && self.status().await == SessionStatus::Waiting;
         if owner.is_some() || waiting {
             bail!("a turn is already running or awaiting a response in this session");
         }
         // Recovered data must reach the log before a new turn can replace its checkpoint.
         flush_turn(self, true).await?;
-        let execution = Execution::new(self.next_execution.fetch_add(1, Ordering::SeqCst));
-        *owner = Some(execution.clone());
-        *self.status.lock().await = SessionStatus::Running;
-        self.publish(SessionEvent::SessionStatusChanged {
-            status: SessionStatus::Running,
-        })
-        .await;
-        Ok(execution)
+        let mut execution = Execution::new(self.next_execution.fetch_add(1, Ordering::SeqCst));
+        if let Some(ids) = input_ids {
+            execution.consultation = self.has_pending_permission().await;
+            execution.input_ids = ids;
+        }
+        execution.human_request_id = human_request_id;
+        let handover = Handover {
+            live: self.clone(),
+            id: execution.id,
+            cancel: execution.cancel.subscribe(),
+            complete: false,
+        };
+        *owner = Some(execution);
+        self.change_status(SessionStatus::Running).await;
+        Ok(handover)
     }
 
     async fn retry_execution_save(&self, owner: &mut Option<Execution>) -> Result<()> {
-        if let Some((event, closed)) = owner.as_ref().and_then(|execution| execution.pending_finish.clone()) {
+        if let Some((event, closed)) = owner
+            .as_ref()
+            .and_then(|execution| execution.pending_finish.clone())
+        {
             self.finish_execution(owner, event, closed).await?;
         }
         Ok(())
@@ -4616,8 +4831,12 @@ impl Live {
         event: SessionEvent,
         closed: bool,
     ) -> Result<()> {
-        let (event, closed) = owner.as_ref().and_then(|execution| execution.pending_finish.clone())
-            .map_or((event, closed), |(event, prior_close)| (event, prior_close || closed));
+        let (event, closed) = owner
+            .as_ref()
+            .and_then(|execution| execution.pending_finish.clone())
+            .map_or((event, closed), |(event, prior_close)| {
+                (event, prior_close || closed)
+            });
         if let Some(execution) = owner.as_mut() {
             execution.phase = ExecutionPhase::Saving;
             execution.ready.send_replace(true);
@@ -4639,14 +4858,17 @@ impl Live {
                 let by = if closed {
                     Settling::Kernel
                 } else {
-                    event_turn_id(&event).map(Settling::Turn).unwrap_or(Settling::Kernel)
+                    event_turn_id(&event)
+                        .map(Settling::Turn)
+                        .unwrap_or(Settling::Kernel)
                 };
                 if let Some(round) = self.settle_round(by, outcome).await? {
-                    self.record_round(round).await;
+                    self.record_round(round).await?;
                 }
             }
             flush_turn(self, true).await
-        }.await;
+        }
+        .await;
         if let Err(error) = saved {
             let notice = SessionEvent::Item {
                 turn_id: owner
@@ -4664,11 +4886,7 @@ impl Live {
                 },
             };
             self.apply_update(notice).await;
-            *self.status.lock().await = SessionStatus::Failed;
-            self.publish(SessionEvent::SessionStatusChanged {
-                status: SessionStatus::Failed,
-            })
-            .await;
+            self.change_status(SessionStatus::Failed).await;
             return Err(error)
                 .context("the answer remains pending on disk; a new send will retry saving it");
         }
@@ -4686,37 +4904,53 @@ impl Live {
                 if matches!(event, SessionEvent::TurnFailed { .. }) {
                     self.edit_meta(|next| {
                         next.inbox.paused = true;
-                        next.inbox.error =
-                            Some("Human 决定已保存，PM 继续执行失败；发送新消息后核对并继续。".into());
-                    }).await?;
+                        next.inbox.error = Some(
+                            "Human 决定已保存，PM 继续执行失败；发送新消息后核对并继续。".into(),
+                        );
+                    })
+                    .await?;
                 }
             }
         }
         self.apply_update(event).await;
-        if consultation && !self.pending_permissions.lock().await.is_empty() && !closed {
+        if consultation && self.has_pending_permission().await && !closed {
             self.round_blocked().await;
-            *self.status.lock().await = SessionStatus::Waiting;
-            self.publish(SessionEvent::SessionStatusChanged {
-                status: SessionStatus::Waiting,
-            })
-            .await;
+            self.change_status(SessionStatus::Waiting).await;
         }
         if closed {
-            *self.status.lock().await = SessionStatus::Closed;
-            self.publish(SessionEvent::SessionStatusChanged {
-                status: SessionStatus::Closed,
-            })
-            .await;
+            self.change_status(SessionStatus::Closed).await;
         }
         owner.take();
         Ok(())
     }
 
+    #[cfg(test)]
     fn new(meta: SessionMeta, store: Store) -> Self {
+        Self::new_with_history(meta, store, ChatLog::default(), None)
+    }
+
+    fn new_with_history(
+        meta: SessionMeta,
+        store: Store,
+        chat: ChatLog,
+        version: Option<store::ChatVersion>,
+    ) -> Self {
         let pending = meta.pending_permission.clone();
         let status = meta.restored_status();
+        let key = meta.catalog_ref();
+        let projection = store.metadata_source(key.clone());
+        let meta = store
+            .confirmed_metadata(&key)
+            .filter(|confirmed| confirmed.as_ref() == &meta)
+            .unwrap_or_else(|| Arc::new(meta));
+        let items = projection.object_rows("session.timeline");
+        items.replace_all(timeline_rows(chat.items));
+        let round_records_source = Projection::with_dependent(&projection);
+        round_records_source.seed_snapshot("session.rounds", chat.rounds, version);
         Live {
-            projection: store.metadata_source(meta.catalog_ref()),
+            projection,
+            round_records_source,
+            inherited_rounds_source: Projection::default(),
             execution: Mutex::new(None),
             next_execution: AtomicU64::new(1),
             inbox_lock: Mutex::new(()),
@@ -4725,18 +4959,21 @@ impl Live {
             retirement: Mutex::new(()),
             cleanup: crate::adapter::SessionTasks::default(),
             store,
-            meta: Mutex::new(LiveMeta { value: meta, dirty: true }),
-            status: Mutex::new(status),
-            items: Mutex::default(),
+            meta: Mutex::new(LiveMeta {
+                installed: meta.clone(),
+                staged: Some(meta),
+            }),
+            execution_facts: Mutex::new(ExecutionFacts {
+                status,
+                pending: pending.into_iter().collect(),
+            }),
+            items,
             rounds: Mutex::default(),
-            inherited_rounds: Mutex::new(None),
             last_activity_ms: AtomicI64::new(0),
             activity_noted_ms: AtomicI64::new(0),
             events: LiveFeed::new(1024),
             agent: Mutex::new(None),
-            additional_system_prompt: Mutex::new(None),
             reminded_skills: Mutex::new(HashSet::new()),
-            pending_permissions: Mutex::new(pending.into_iter().collect()),
             interaction_lock: Mutex::new(()),
             continuation_dispatched: std::sync::atomic::AtomicBool::new(false),
             update_waiting: AtomicBool::new(false),
@@ -4765,24 +5002,65 @@ impl Live {
         (at > 0).then_some(at)
     }
 
-    async fn snapshot_fields(&self) -> SessionSnapshot {
-        let status = *self.status.lock().await;
-        let pending_permissions = self.pending_permissions.lock().await.clone();
-        let meta = self.meta.lock().await;
-        let confirmed = self.store.confirmed_metadata(&meta.catalog_ref());
+    /// Read an execution cut without exposing an in-flight history commit.
+    async fn read_history<T, Fut: std::future::Future<Output = Result<T>>>(
+        &self,
+        key: Option<&str>,
+        read: impl Fn() -> Fut,
+    ) -> Result<T>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.projection
+            .query(key, |_| async {
+                let _owner = self.execution.lock().await;
+                read().await
+            })
+            .await
+    }
+
+    async fn with_published_summary<T>(
+        &self,
+        meta: &SessionMeta,
+        select: impl FnOnce(SessionSummary, &[PermissionRequest]) -> T,
+    ) -> T {
+        let facts = self.execution_facts.lock().await;
+        let status = facts.status;
         let summary = self.store.published_summary(
-            confirmed.as_deref().unwrap_or(&meta), status, self.activity_of(status), Some(&pending_permissions),
+            meta,
+            status,
+            self.activity_of(status),
+            Some(&facts.pending),
         );
-        SessionSnapshot {
+        select(summary, &facts.pending)
+    }
+
+    async fn snapshot_fields(&self) -> SessionSnapshot {
+        let confirmed = self.meta.lock().await.confirmed(&self.store);
+        self.with_published_summary(&confirmed, |summary, pending| SessionSnapshot {
             summary,
             items: Vec::new(),
             seq: self.events.revision(),
-            pending_permissions,
+            pending_permissions: pending.to_vec(),
             rounds: None,
             history_before: None,
             history_windowed: None,
             history_excerpt_ids: None,
-        }
+        })
+        .await
+    }
+
+    async fn status(&self) -> SessionStatus {
+        self.execution_facts.lock().await.status
+    }
+
+    async fn has_pending_permission(&self) -> bool {
+        !self.execution_facts.lock().await.pending.is_empty()
+    }
+
+    async fn change_status(&self, status: SessionStatus) {
+        self.apply_update(SessionEvent::SessionStatusChanged { status })
+            .await;
     }
 
     async fn apply_update(&self, event: SessionEvent) {
@@ -4793,38 +5071,45 @@ impl Live {
 
     /// Order transient updates on the live connection.
     async fn publish(&self, event: SessionEvent) {
-        // Every kind of event counts, deltas included: the question this
+        let Some(publication) = SessionPublication::for_event(&event) else {
+            return;
+        };
+        // Every live event counts, deltas included: the question this
         // answers is "is anything still coming out of it", not "has it made
         // progress", which nobody outside the agent can judge.
         let now = now_ms();
         self.last_activity_ms.fetch_max(now, Ordering::SeqCst);
-        let visible_activity = matches!(
-            &event,
-            SessionEvent::SessionStatusChanged { .. }
-                | SessionEvent::TurnStarted { .. }
-                | SessionEvent::TurnCompleted { .. }
-                | SessionEvent::TurnFailed { .. }
-                | SessionEvent::TurnCanceled { .. }
-                | SessionEvent::PermissionRequested { .. }
-                | SessionEvent::PermissionResolved { .. }
-        );
-        if self.activity_noted_ms.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
-            (visible_activity || now - previous >= ACTIVITY_NOTED_EVERY_MS).then_some(now.max(previous))
-        }).is_ok() {
+        let visible_activity = publication == SessionPublication::Activity;
+        let refresh_session = publication != SessionPublication::LiveOnly;
+        if self
+            .activity_noted_ms
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+                (visible_activity || now - previous >= ACTIVITY_NOTED_EVERY_MS)
+                    .then_some(now.max(previous))
+            })
+            .is_ok()
+        {
             let session = self.meta.lock().await.catalog_ref();
-            self.store.note_activity(session, visible_activity);
-        }
-        if !matches!(&event, SessionEvent::ItemDelta { .. } | SessionEvent::TurnProgress { .. }) {
+            self.store
+                .note_activity(session, &self.projection, visible_activity, refresh_session);
+        } else if refresh_session {
             self.projection.invalidate();
         }
         let turn_model_id = match &event {
-            SessionEvent::TurnStarted { turn_id, .. } => self.meta.lock().await.open_turn.as_ref()
-                .filter(|open| &open.turn_id == turn_id).map(|open| open.model_id.clone()),
+            SessionEvent::TurnStarted { turn_id, .. } => self
+                .meta
+                .lock()
+                .await
+                .open_turn
+                .as_ref()
+                .filter(|open| &open.turn_id == turn_id)
+                .map(|open| open.model_id.clone()),
             _ => None,
         };
-        if let Some(delta) = LiveDelta::from_event(event, turn_model_id) {
-            let _ = self.events.send(delta);
-        }
+        let _ = self.events.send(LiveDelta {
+            event,
+            turn_model_id,
+        });
     }
 
     /// Opens or continues a round for a fresh `session.send`.
@@ -4843,13 +5128,25 @@ impl Live {
     /// the adapter re-sends a full `Item` event for it — this is also what
     /// keeps trunk boundaries from double-counting a re-sent item.
     async fn record_round_item(&self, item: &TimelineItem) {
-        if self.open_trunk.lock().await.items.iter().any(|id| id == item.id()) {
+        if self
+            .open_trunk
+            .lock()
+            .await
+            .items
+            .iter()
+            .any(|id| id == item.id())
+        {
             return;
         }
         let llm_rounds = self.llm_rounds.lock().await.cumulative();
-        let closed = self.active_round.lock().await.as_mut()
+        let closed = self
+            .active_round
+            .lock()
+            .await
+            .as_mut()
             .filter(|round| round.record.outcome.is_none())
-            .and_then(|round| round.record_trunk_item(item, llm_rounds)).is_some();
+            .and_then(|round| round.record_trunk_item(item, llm_rounds))
+            .is_some();
         // Size boundaries close before the trigger; a compaction closes after it.
         let compaction = matches!(item, TimelineItem::Compaction { .. });
         if closed && !compaction {
@@ -4857,7 +5154,11 @@ impl Live {
                 tracing::error!(%error, "could not write closed trunk; retaining it for retry");
             }
         }
-        self.open_trunk.lock().await.items.push(item.id().to_string());
+        self.open_trunk
+            .lock()
+            .await
+            .items
+            .push(item.id().to_string());
         if closed && compaction {
             if let Err(error) = self.finish_trunk(None).await {
                 tracing::error!(%error, "could not write closed trunk; retaining it for retry");
@@ -4866,19 +5167,23 @@ impl Live {
     }
 
     async fn project_open_trunks(
-        &self, expected_round: &str, finished_at_ms: Option<i64>, include_hints: bool,
+        &self,
+        expected_round: &str,
+        finished_at_ms: Option<i64>,
+        include_hints: bool,
     ) -> Option<(Vec<RoundTrunk>, HashMap<String, rounds::BlobSearchHint>)> {
         let active = self.active_round.lock().await;
-        let round = active.as_ref().filter(|round| round.record.round_id == expected_round)?;
-        let items = self.items.lock().await;
+        let round = active
+            .as_ref()
+            .filter(|round| round.record.round_id == expected_round)?;
         let open = self.open_trunk.lock().await;
-        let projected: Vec<_> = open.items.iter().filter_map(|id| items.get(id).cloned()).collect();
+        let projected = self.items.select(&open.items, |_| true);
         if projected.is_empty() {
             return None;
         }
-        drop(items);
         let index = round.record.trunk_count;
-        let (round_deltas, blocked_intervals) = (round.round_deltas.clone(), round.blocked_intervals.clone());
+        let (round_deltas, blocked_intervals) =
+            (round.round_deltas.clone(), round.blocked_intervals.clone());
         drop(active);
         let mut trunks = rounds::trunks_from_items_with_rounds(&projected, &round_deltas);
         if let Some((finished, trunk)) = finished_at_ms.zip(trunks.last_mut()) {
@@ -4916,7 +5221,9 @@ impl Live {
     /// closed trunk, which is what the round layer pages over.
     async fn finish_trunk(&self, finished_at_ms: Option<i64>) -> Result<()> {
         let saved = self.write_current_trunk(finished_at_ms).await?;
-        if saved == 0 { return Ok(()); }
+        if saved == 0 {
+            return Ok(());
+        }
         let ids = {
             let mut open = self.open_trunk.lock().await;
             let ids = std::mem::take(&mut open.items);
@@ -4926,12 +5233,13 @@ impl Live {
             }
             ids
         };
-        {
-            let mut items = self.items.lock().await;
-            for id in &ids {
-                if items.get(id).is_some_and(|item| store::is_work_item(item)) {
-                    items.evict(id);
-                }
+        for id in &ids {
+            if self
+                .items
+                .get(id)
+                .is_some_and(|item| store::is_work_item(&item))
+            {
+                self.items.evict(id);
             }
         }
         if let Some(round) = self.active_round.lock().await.as_mut() {
@@ -4949,13 +5257,11 @@ impl Live {
     /// items because they belong to the round's trunk. Shared by the write
     /// that happens while the turn runs and the one that ends it, so the two
     /// cannot disagree about what a turn's narrative is.
-    async fn turn_narrative(&self, ids: &[String]) -> Vec<TimelineItem> {
-        let items = self.items.lock().await;
-        ids.iter()
-            .filter_map(|id| items.get(id).map(Arc::as_ref))
-            .filter(|item| !matches!(item, TimelineItem::UserMessage { .. }))
-            .cloned()
-            .collect()
+    fn turn_narrative(&self, ids: &[String]) -> Vec<TimelineItem> {
+        let selected = self.items.select(ids, |item| {
+            !matches!(item.as_ref(), TimelineItem::UserMessage { .. }) && !store::is_work_item(item)
+        });
+        selected.into_iter().map(Arc::unwrap_or_clone).collect()
     }
 
     /// Writes the turn in progress, at most once a second.
@@ -4974,28 +5280,16 @@ impl Live {
             return;
         }
 
-        let now = now_ms();
-        let last = self.open_turn_written_ms.load(Ordering::SeqCst);
-        if now - last < AT_MOST_EVERY_MS {
+        let Some(claim) = checkpoint_slot(&self.open_turn_written_ms, AT_MOST_EVERY_MS) else {
             return;
-        }
+        };
         // Emptiness is settled before the slot is claimed, not after. A turn
         // whose only item so far is the prompt has nothing to write, and
         // stamping the clock for it would delay the first real write by the
         // full interval — which is exactly the moment worth not losing.
         let ids: Vec<String> = self.turn_items.lock().await.clone();
-        let narrative = self.turn_narrative(&ids).await;
-        if narrative.is_empty() {
-            return;
-        }
-        // Two pump-adjacent callers arriving together would otherwise both
-        // write the same content; whoever loses the exchange lets the other
-        // one do it.
-        if self
-            .open_turn_written_ms
-            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        let narrative = self.turn_narrative(&ids);
+        if narrative.is_empty() || !claim() {
             return;
         }
         let meta = self.meta.lock().await.clone();
@@ -5011,20 +5305,59 @@ impl Live {
 
     /// Confirm either a checkpoint or the final revision of the same trunk.
     async fn write_current_trunk(&self, finished_at_ms: Option<i64>) -> Result<u32> {
-        let (ord, round_id) = {
-            let active = self.active_round.lock().await;
-            let Some(round) = active.as_ref() else { return Ok(0); };
-            (round.record.ord, round.record.round_id.clone())
-        };
-        let Some((trunks, hints)) = self.project_open_trunks(&round_id, finished_at_ms, true).await else {
-            return Ok(0);
-        };
-        let key = self.meta.lock().await.catalog_ref();
-        for trunk in &trunks {
-            self.store.write_trunk_for_round(&key.workspace_id, &key.id, ord, Some(&round_id), &hints, trunk)
-                .with_context(|| format!("writing trunk {} of session {}", trunk.summary.index, key.id))?;
+        'current: loop {
+            let mut revision = self.projection.revision();
+            let (ord, round_id) = {
+                let active = self.active_round.lock().await;
+                let Some(round) = active.as_ref() else {
+                    return Ok(0);
+                };
+                (round.record.ord, round.record.round_id.clone())
+            };
+            let Some((trunks, hints)) = self
+                .project_open_trunks(&round_id, finished_at_ms, true)
+                .await
+            else {
+                return Ok(0);
+            };
+            let Some(first) = trunks.first() else {
+                return Ok(0);
+            };
+            let meta = self.meta.lock().await;
+            let key = meta.catalog_ref();
+            let dir = self
+                .store
+                .prepare_round_trunk(&key.workspace_id, &key.id, ord)
+                .with_context(|| {
+                    format!(
+                        "writing trunk {} of session {}",
+                        first.summary.index, key.id
+                    )
+                })?;
+            drop(meta);
+            for trunk in &trunks {
+                let Some(committed) = self.projection.commit_if_current(
+                    revision,
+                    || {
+                        Store::write_trunk(&dir, Some(&round_id), &hints, trunk).with_context(
+                            || {
+                                format!(
+                                    "writing trunk {} of session {}",
+                                    trunk.summary.index, key.id
+                                )
+                            },
+                        )
+                    },
+                    |_| {},
+                )?
+                else {
+                    tokio::task::yield_now().await;
+                    continue 'current;
+                };
+                revision = committed;
+            }
+            return Ok(trunks.len() as u32);
         }
-        Ok(trunks.len() as u32)
     }
 
     /// Rewrites the open trunk at most every thirty seconds.
@@ -5034,14 +5367,7 @@ impl Live {
     /// long enough that the rewrite stays cheap and short enough that the
     /// lost window is visible rather than a whole round.
     async fn persist_open_trunk_if_due(&self) {
-        let now = now_ms();
-        if self
-            .open_trunk_written_ms
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
-                (now.saturating_sub(last) >= 30_000).then_some(now)
-            })
-            .is_ok()
-        {
+        if checkpoint_slot(&self.open_trunk_written_ms, 30_000).is_some_and(|claim| claim()) {
             if let Err(error) = self.write_current_trunk(None).await {
                 tracing::warn!(error = %format_args!("{error:#}"), "could not persist the open trunk");
             }
@@ -5061,43 +5387,59 @@ impl Live {
         {
             let mut active = self.active_round.lock().await;
             if let Some(current) = active.as_mut() {
-                if current.record.outcome.is_none() && continues_round == Some(current.record.round_id.as_str()) {
+                if current.record.outcome.is_none()
+                    && continues_round == Some(current.record.round_id.as_str())
+                {
                     current.include_turn(turn_id);
                     return Ok(None);
                 }
             }
         }
-        let superseded = self.settle_round(Settling::Kernel, RoundOutcome::Superseded).await?;
+        let superseded = self
+            .settle_round(Settling::Kernel, RoundOutcome::Superseded)
+            .await?;
         if superseded.is_none() {
             *self.open_trunk.lock().await = OpenTrunk::default();
             self.llm_rounds.lock().await.clear();
         }
-        let round = ActiveRound::new(RoundRecord {
-            schema_version: rounds::SCHEMA_VERSION,
-            round_id: format!("r_{}", uuid::Uuid::new_v4().simple()),
-            ord: self.rounds.lock().await.next_ordinal(),
-            user_item_id: Some(user_item_id.to_owned()),
-            adapter_turn_ids: vec![turn_id.to_owned()],
-            started_at_ms: now_ms(),
-            ended_at_ms: 0,
-            blocked_ms: 0,
-            outcome: None,
-            synthesized: false,
-            trunk_count: 0,
-            user_preview: None,
-        }, None);
+        let confirmed = self
+            .confirmed_round_records()
+            .await?
+            .last()
+            .map(|round| round.ord);
+        let next_ordinal = self.rounds.lock().await.next_ordinal(confirmed)?;
+        let owner = self.meta.lock().await.catalog_ref();
+        let next_ordinal = self.store.unused_round_ordinal(&owner, next_ordinal)?;
+        let round = ActiveRound::new(
+            RoundRecord {
+                schema_version: rounds::SCHEMA_VERSION,
+                round_id: format!("r_{}", uuid::Uuid::new_v4().simple()),
+                ord: next_ordinal,
+                user_item_id: Some(user_item_id.to_owned()),
+                adapter_turn_ids: vec![turn_id.to_owned()],
+                started_at_ms: now_ms(),
+                ended_at_ms: 0,
+                blocked_ms: 0,
+                outcome: None,
+                synthesized: false,
+                trunk_count: 0,
+                user_preview: None,
+            },
+            None,
+        );
         // Recorded before the agent runs, so a daemon that dies mid-request
         // still leaves proof the request happened.
-        self.record_round(round.record.clone()).await;
+        self.record_round(round.record.clone()).await?;
         *self.active_round.lock().await = Some(round);
         Ok(superseded)
     }
 
     /// Writes a round's current state to `chat.jsonl` and to the in-memory
-    /// list the session layer answers from. Last write per round wins in both.
-    async fn record_round(&self, mut record: RoundRecord) {
+    /// list the session layer answers from. Last write per round wins in both;
+    /// a failed durable write stays an error so execution cannot outrun its ledger.
+    async fn record_round(&self, mut record: RoundRecord) -> Result<()> {
         let user_preview = if let Some(user_id) = record.user_item_id.as_deref() {
-            match self.items.lock().await.get(user_id).map(Arc::as_ref) {
+            match self.items.get(user_id).as_deref() {
                 Some(TimelineItem::UserMessage { text, .. }) => {
                     let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
                     (!single.is_empty()).then(|| overview::clip(&single, 100))
@@ -5109,20 +5451,59 @@ impl Live {
         };
         record.schema_version = rounds::SCHEMA_VERSION;
         record.synthesized = false;
-        record.ended_at_ms = if record.outcome.is_some() { now_ms() } else { 0 };
+        record.ended_at_ms = if record.outcome.is_some() {
+            now_ms()
+        } else {
+            0
+        };
         record.user_preview = user_preview;
         let owner = self.meta.lock().await.catalog_ref();
         let mut ledger = self.rounds.lock().await;
         ledger.stage(record);
-        if let Err(error) = ledger.flush(self, &owner) {
-            tracing::error!(%error, session = %owner.id, "could not commit the round ledger");
-        }
+        ledger.flush(self, &owner)
     }
 
-    async fn round_for_turn(&self, turn_id: &str) -> Option<String> {
-        self.rounds.lock().await.confirmed.ordered()
+    async fn confirmed_round_records(&self) -> Result<Arc<Vec<RoundRecord>>> {
+        let (workspace_id, session_id) = {
+            let meta = self.meta.lock().await;
+            (meta.workspace_id.clone(), meta.id.clone())
+        };
+        self.round_records_source
+            .snapshot_versioned(
+                "session.rounds",
+                || async { self.store.chat_version(&workspace_id, &session_id) },
+                || async { self.store.load_round_records(&workspace_id, &session_id) },
+            )
+            .await
+    }
+
+    async fn round_for_turn(&self, turn_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .confirmed_round_records()
+            .await?
+            .iter()
             .find(|round| round.adapter_turn_ids.iter().any(|id| id == turn_id))
-            .map(|round| round.round_id.clone())
+            .map(|round| round.round_id.clone()))
+    }
+
+    /// Resolve local and portable forks from inside a confirmed history read.
+    async fn fork_cut(&self, turn_id: &str) -> Result<ForkCut> {
+        let busy = matches!(
+            self.status().await,
+            SessionStatus::Running | SessionStatus::Waiting
+        );
+        let meta = self.meta.lock().await.confirmed(&self.store);
+        let round_id = self.round_for_turn(turn_id).await?;
+        let (items, checkpoint) = self
+            .items
+            .read(|rows| fork_history(rows.ordered().map(Arc::as_ref), turn_id, busy))?;
+        Ok(ForkCut {
+            meta,
+            busy,
+            round_id,
+            items,
+            checkpoint,
+        })
     }
 
     async fn binding_seed(
@@ -5131,17 +5512,18 @@ impl Live {
         agent_id: &str,
         model_id: Option<&str>,
         window: Option<u64>,
-    ) -> (Option<ContextSeed>, usize) {
-        let items = migration_seed_history(source, self.items.lock().await.ordered());
+    ) -> Result<(Option<ContextSeed>, usize)> {
+        let ordered = self.items.ordered().collect::<Vec<_>>();
+        let items = migration_seed_history(source, ordered.iter().map(Arc::as_ref));
         if items.is_empty() {
-            return (None, 0);
+            return Ok((None, 0));
         }
-        let turn = items.iter().rev().find_map(|item| match item.as_ref() {
+        let turn = items.iter().rev().find_map(|item| match item {
             TimelineItem::TurnSummary { stats, .. } => Some(stats.turn_id.as_str()),
             _ => None,
         });
         let round = match turn {
-            Some(id) => self.round_for_turn(id).await,
+            Some(id) => self.round_for_turn(id).await?,
             None => None,
         };
         let mut seed = build_context_seed(
@@ -5149,13 +5531,14 @@ impl Live {
             turn.unwrap_or("latest"),
             round.as_deref(),
             &source.agent_id,
-            &items.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+            &items.iter().collect::<Vec<_>>(),
             seed_token_budget(window),
             coverage_for_meta(source, items.len()).into(),
-        ).seed;
+        )
+        .seed;
         seed.target_agent_id = Some(agent_id.to_owned());
         seed.target_model_id = model_id.map(str::to_owned);
-        (Some(seed), items.len())
+        Ok((Some(seed), items.len()))
     }
 
     /// Folds a daemon-initiated continuation (approval granted, guidance
@@ -5163,7 +5546,13 @@ impl Live {
     /// started — never mints a new round, since the daemon itself decided to
     /// resume rather than being told to by the client.
     async fn continue_round(&self, turn_id: &str) {
-        if let Some(round) = self.active_round.lock().await.as_mut().filter(|round| round.record.outcome.is_none()) {
+        if let Some(round) = self
+            .active_round
+            .lock()
+            .await
+            .as_mut()
+            .filter(|round| round.record.outcome.is_none())
+        {
             round.resume_clock();
             round.include_turn(turn_id);
         }
@@ -5202,10 +5591,16 @@ impl Live {
     /// so the adapter stamps whichever turn is current when the frame arrives,
     /// and genet's `agent_end` does the same. Whatever they stamp, the kernel
     /// knows which turn it is actually waiting on.
-    async fn settle_round(&self, by: Settling<'_>, outcome: RoundOutcome) -> Result<Option<RoundRecord>> {
+    async fn settle_round(
+        &self,
+        by: Settling<'_>,
+        outcome: RoundOutcome,
+    ) -> Result<Option<RoundRecord>> {
         let round_id = {
             let mut active = self.active_round.lock().await;
-            let Some(round) = active.as_mut() else { return Ok(None); };
+            let Some(round) = active.as_mut() else {
+                return Ok(None);
+            };
             if round.record.outcome.is_some() {
                 return Ok(None);
             }
@@ -5222,13 +5617,20 @@ impl Live {
                     return Ok(None);
                 }
             }
-            if outcome != RoundOutcome::Superseded { round.resume_clock(); }
+            if outcome != RoundOutcome::Superseded {
+                round.resume_clock();
+            }
             round.record.round_id.clone()
         };
-        self.finish_trunk((outcome != RoundOutcome::Superseded).then(now_ms)).await?;
+        self.finish_trunk((outcome != RoundOutcome::Superseded).then(now_ms))
+            .await?;
         *self.open_trunk.lock().await = OpenTrunk::default();
         self.llm_rounds.lock().await.clear();
-        Ok(self.active_round.lock().await.as_mut()
+        Ok(self
+            .active_round
+            .lock()
+            .await
+            .as_mut()
             .filter(|round| round.record.round_id == round_id)
             .map(|round| {
                 round.current_trunk = TrunkBuilder::default();
@@ -5380,7 +5782,15 @@ fn continuation_for(
             };
             Ok(Some(Continuation {
                 elevated: false,
-                prompt: format!("GeneHub provider operation {} was {}. The daemon has the durable receipt. Inspect it through provider get using the original Session and action ID before reporting success. Secrets were submitted directly to the daemon and are not part of this conversation. Do not repeat the mutation. Continue the original goal with the unchanged permission mode.", request.id, if option.kind == PermissionOptionKind::Reject { "rejected" } else { "saved; verification must be checked" }),
+                prompt: format!(
+                    "GeneHub provider operation {} was {}. The daemon has the durable receipt. Inspect it through provider get using the original Session and action ID before reporting success. Secrets were submitted directly to the daemon and are not part of this conversation. Do not repeat the mutation. Continue the original goal with the unchanged permission mode.",
+                    request.id,
+                    if option.kind == PermissionOptionKind::Reject {
+                        "rejected"
+                    } else {
+                        "saved; verification must be checked"
+                    }
+                ),
             }))
         }
         PermissionRequestKind::Question => {
@@ -5623,11 +6033,7 @@ async fn report_cleanup_failure(live: &Arc<Live>, error: &anyhow::Error) {
     }
     // Keep Stop available. A cleanup error is not permission to send
     // another prompt into an execution whose process is still owned.
-    *live.status.lock().await = SessionStatus::Running;
-    live.publish(SessionEvent::SessionStatusChanged {
-        status: SessionStatus::Running,
-    })
-    .await;
+    live.change_status(SessionStatus::Running).await;
     live.publish(SessionEvent::Item {
         turn_id: owner
             .as_ref()
@@ -5642,20 +6048,18 @@ async fn report_cleanup_failure(live: &Arc<Live>, error: &anyhow::Error) {
 }
 
 async fn cancel_open_tools(live: &Arc<Live>) {
-    let tools: Vec<_> = live
-        .items
-        .lock()
-        .await
-        .ordered()
-        .filter_map(|item| match item.as_ref() {
-            TimelineItem::ToolCall {
-                id,
-                status: ToolStatus::Pending | ToolStatus::Running,
-                ..
-            } => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
+    let tools: Vec<_> = live.items.read(|rows| {
+        rows.ordered()
+            .filter_map(|item| match item.as_ref() {
+                TimelineItem::ToolCall {
+                    id,
+                    status: ToolStatus::Pending | ToolStatus::Running,
+                    ..
+                } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    });
     for item_id in tools {
         let event = SessionEvent::ItemDelta {
             turn_id: String::new(),
@@ -5698,7 +6102,7 @@ async fn stop_agent_for_interaction(live: &Arc<Live>, request: &PermissionReques
     live.round_blocked().await;
     // Set Waiting before interrupt so a terminal event cannot complete the
     // business round while its Human interaction is being installed.
-    *live.status.lock().await = SessionStatus::Waiting;
+    live.execution_facts.lock().await.status = SessionStatus::Waiting;
     if let Some(execution) = live.execution.lock().await.as_mut() {
         execution.phase = ExecutionPhase::Stopping;
     }
@@ -5709,8 +6113,10 @@ async fn stop_agent_for_interaction(live: &Arc<Live>, request: &PermissionReques
     cancel_open_tools(live).await;
     // The durable request above fences the retiring turn. Expose its card
     // only after the Agent process is gone, including to snapshot readers.
-    *live.pending_permissions.lock().await = vec![request.clone()];
-    *live.status.lock().await = SessionStatus::Waiting;
+    live.execution_facts
+        .lock()
+        .await
+        .present_permission(request.clone());
     tracing::info!(event = "human_interaction_stopped", request = %request.id);
     Ok(())
 }
@@ -5725,7 +6131,7 @@ async fn cancel_human_continuation(live: &Arc<Live>) -> Result<()> {
         })
         .await?;
     live.continuation_dispatched.store(true, Ordering::SeqCst);
-    live.pending_permissions.lock().await.clear();
+    live.execution_facts.lock().await.pending.clear();
     if let Some(request) = pending {
         let event = SessionEvent::PermissionResolved {
             request_id: request.id,
@@ -5773,12 +6179,27 @@ async fn finish_human_continuation(live: &Live, request_id: &str) -> Result<()> 
     .await
 }
 
+/// Serialized payload awaiting a content address for its timeline item.
+pub(super) struct BlobPut {
+    pub item_id: String,
+    pub value: serde_json::Value,
+}
+
 enum BlobWrite {
-    Put {
-        item_id: String,
-        value: serde_json::Value,
-    },
+    Put(BlobPut),
     Flush(oneshot::Sender<()>),
+}
+
+impl BlobWrite {
+    fn item(sender: &mpsc::UnboundedSender<Self>, item: &TimelineItem) {
+        if let Ok(value) = serde_json::to_value(item) {
+            let put = BlobPut {
+                item_id: item.id().into(),
+                value,
+            };
+            let _ = sender.send(Self::Put(put));
+        }
+    }
 }
 
 fn flush_reasoning_blobs(
@@ -5786,27 +6207,25 @@ fn flush_reasoning_blobs(
     raw: &mut HashMap<String, String>,
 ) {
     for (id, text) in raw.drain() {
-        let value = serde_json::to_value(TimelineItem::Reasoning {
-            id: id.clone(),
+        let item = TimelineItem::Reasoning {
+            id,
             text,
             received_at_ms: None,
-        });
-        if let Ok(value) = value {
-            let _ = sender.send(BlobWrite::Put { item_id: id, value });
-        }
+        };
+        BlobWrite::item(sender, &item);
     }
 }
 
 async fn preserve_tool_blob(
-    live: &Live, sender: &mpsc::UnboundedSender<BlobWrite>, item: &TimelineItem,
+    live: &Live,
+    sender: &mpsc::UnboundedSender<BlobWrite>,
+    item: &TimelineItem,
 ) {
     let id = item.id();
     if let Some(hint) = rounds::blob_search_hint(item) {
         live.open_trunk.lock().await.hints.insert(id.into(), hint);
     }
-    if let Ok(value) = serde_json::to_value(item) {
-        let _ = sender.send(BlobWrite::Put { item_id: id.into(), value });
-    }
+    BlobWrite::item(sender, item);
 }
 
 fn apply_item_delta(item: &mut TimelineItem, delta: &ItemDelta) {
@@ -5814,10 +6233,18 @@ fn apply_item_delta(item: &mut TimelineItem, delta: &ItemDelta) {
         ItemDelta::Text { delta } => {
             item.append_text(delta);
         }
-        ItemDelta::ToolStatus { status, detail, images } => {
+        ItemDelta::ToolStatus {
+            status,
+            detail,
+            images,
+        } => {
             if let TimelineItem::ToolCall {
-                status: current, detail: prior_detail, images: prior_images, ..
-            } = item {
+                status: current,
+                detail: prior_detail,
+                images: prior_images,
+                ..
+            } = item
+            {
                 *current = *status;
                 if let Some(detail) = detail {
                     *prior_detail = detail.clone();
@@ -5837,17 +6264,34 @@ async fn flush_blob_writer(sender: &mpsc::UnboundedSender<BlobWrite>) {
     }
 }
 
-/// Folds adapter events into session state, then republishes them.
-///
-/// Everything passes through `overview` first: the daemon's answer to "what
-/// is the agent doing" is one sentence per tool call or thinking block, not
-/// the payload that sentence summarizes. Shedding it here — the one place
-/// every agent's events converge — lightens the wire, snapshot and on-disk log.
-struct TrackedTurn {
+#[derive(Clone)]
+struct TurnStart {
     started_at_ms: i64,
-    tools: HashSet<String>,
     agent_id: String,
     model_id: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct TrackedTurn {
+    start: Option<TurnStart>,
+    tools: HashSet<String>,
+    usage: Option<Usage>,
+}
+
+impl TrackedTurn {
+    fn usage(&mut self) -> &mut Usage {
+        self.usage.get_or_insert_with(Usage::default)
+    }
+
+    fn start(&mut self, at: i64, meta: &SessionMeta) {
+        self.start
+            .get_or_insert_with(|| TurnStart {
+                started_at_ms: at,
+                agent_id: meta.agent_id.clone(),
+                model_id: meta.model_id.clone(),
+            })
+            .started_at_ms = at;
+    }
 }
 
 /// The turn an event is about, when it names one. The ledger follows only
@@ -5867,6 +6311,12 @@ fn event_turn_id(event: &SessionEvent) -> Option<&str> {
     Some(turn_id.as_str())
 }
 
+/// Folds adapter events into session state, then republishes them.
+///
+/// Everything passes through `overview` first: the daemon's answer to "what
+/// is the agent doing" is one sentence per tool call or thinking block, not
+/// the payload that sentence summarizes. Shedding it here — the one place
+/// every agent's events converge — lightens the wire, snapshot and on-disk log.
 async fn pump_events(
     live: Arc<Live>,
     mut receiver: LiveReader,
@@ -5886,11 +6336,14 @@ async fn pump_events(
     let blob_writer = tokio::spawn(async move {
         while let Some(write) = blob_receiver.recv().await {
             match write {
-                BlobWrite::Put { item_id, value } => {
+                BlobWrite::Put(BlobPut { item_id, value }) => {
                     let store = blob_store.clone();
                     let (workspace_id, session_id) = blob_home.clone();
                     let put = move || store.put_blob(&workspace_id, &session_id, value);
-                    match crate::blocking::run(put).await.and_then(std::convert::identity) {
+                    match crate::blocking::run(put)
+                        .await
+                        .and_then(std::convert::identity)
+                    {
                         Ok(blob) => {
                             blob_live.open_trunk.lock().await.refs.insert(item_id, blob);
                         }
@@ -5909,8 +6362,6 @@ async fn pump_events(
     let mut thinking: HashMap<String, String> = HashMap::new();
     let mut raw_thinking: HashMap<String, String> = HashMap::new();
     let mut raw_tools: HashMap<String, TimelineItem> = HashMap::new();
-    let mut turns: HashMap<String, TrackedTurn> = HashMap::new();
-    let mut live_usage: HashMap<String, Usage> = HashMap::new();
     let mut counted_tools: HashSet<String> = HashSet::new();
     let mut channel_closed = false;
     let mut stopping = live.pump_stop.subscribe();
@@ -5942,15 +6393,15 @@ async fn pump_events(
                 if let Some(pid) = changed_pid {
                     meta.agent_pid = Some(pid);
                 }
-                if meta.dirty {
+                if meta.staged.is_some() {
                     if let Err(error) = live.checkpoint_meta(&mut meta) {
                         tracing::error!(%error, "persisting execution checkpoint");
                     }
                 }
                 if let Some(pid) = changed_pid {
-                    let session_id = meta.id.clone();
+                    let owner = meta.catalog_ref();
                     drop(meta);
-                    processes.set_owner(&session_id, Some(pid)).await;
+                    processes.set_owner(&owner.id, Some((&owner.workspace_id, pid))).await;
                 }
                 continue;
             }
@@ -6026,14 +6477,27 @@ async fn pump_events(
         }
 
         activity::observe(&live, &event).await;
+        let mut tracked = owner
+            .as_mut()
+            .map(|execution| &mut execution.turn_observation);
         if let SessionEvent::TurnProgress { turn_id, usage } = &mut event {
-            let merged = live_usage.entry(turn_id.clone()).or_default();
+            let merged = tracked.as_deref_mut().expect("admitted turn").usage();
             token_usage::merge_progress(merged, usage);
-            live.llm_rounds.lock().await.observe(turn_id, merged.llm_rounds as u32);
+            live.llm_rounds
+                .lock()
+                .await
+                .observe(turn_id, merged.llm_rounds as u32);
             *usage = merged.clone();
         }
         let tool_progress =
-            token_usage::record_tool_output(&event, &mut live_usage, &mut counted_tools);
+            token_usage::count_tool_output(&event, &mut counted_tools).map(|(turn_id, tokens)| {
+                let usage = tracked.as_deref_mut().expect("admitted tool turn").usage();
+                usage.tool_output_tokens += tokens;
+                SessionEvent::TurnProgress {
+                    turn_id,
+                    usage: usage.clone(),
+                }
+            });
 
         // Shed tool-result images before anything persists, condenses or
         // publishes the event: thumbnails are generated here, produced-image
@@ -6057,7 +6521,8 @@ async fn pump_events(
             };
             if let Some((item_id, images)) = images {
                 let cwd = live.meta.lock().await.cwd.clone();
-                let workspace_root = live.store
+                let workspace_root = live
+                    .store
                     .workspace_root(&workspace_id)
                     .unwrap_or_else(|_| cwd.clone());
                 let mut taken = std::mem::take(images);
@@ -6080,10 +6545,7 @@ async fn pump_events(
                     Ok((shed_images, puts)) => {
                         *images = shed_images;
                         for put in puts {
-                            let _ = blob_sender.send(BlobWrite::Put {
-                                item_id: put.item_id,
-                                value: put.value,
-                            });
+                            let _ = blob_sender.send(BlobWrite::Put(put));
                         }
                     }
                     Err(error) => {
@@ -6094,20 +6556,19 @@ async fn pump_events(
         }
 
         let terminal = match &mut event {
-            SessionEvent::TurnStarted { turn_id, started_at_ms } => {
+            SessionEvent::TurnStarted {
+                turn_id,
+                started_at_ms,
+            } => {
                 diagnostics.record("agent", "turn", "started", None);
                 if *started_at_ms <= 0 {
                     *started_at_ms = now_ms();
                 }
                 let mut meta = live.meta.lock().await;
-                turns.entry(turn_id.clone())
-                    .and_modify(|turn| turn.started_at_ms = *started_at_ms)
-                    .or_insert_with(|| TrackedTurn {
-                        started_at_ms: *started_at_ms,
-                        tools: HashSet::new(),
-                        agent_id: meta.agent_id.clone(),
-                        model_id: meta.model_id.clone(),
-                    });
+                tracked
+                    .as_deref_mut()
+                    .expect("admitted turn")
+                    .start(*started_at_ms, &meta);
                 meta.open_turn = Some(OpenTurnMarker {
                     turn_id: turn_id.clone(),
                     agent_id: meta.agent_id.clone(),
@@ -6136,60 +6597,68 @@ async fn pump_events(
         };
         let responds = matches!(
             event,
-            SessionEvent::Item { .. } | SessionEvent::ItemDelta { .. } | SessionEvent::TurnProgress { .. }
+            SessionEvent::Item { .. }
+                | SessionEvent::ItemDelta { .. }
+                | SessionEvent::TurnProgress { .. }
         );
         if let Some(turn_id) = event_turn_id(&event).filter(|_| responds) {
             let mut meta = live.meta.lock().await;
-            if meta.open_turn.as_ref().is_some_and(|open| {
-                open.turn_id == turn_id && open.first_event_at_ms.is_none()
-            }) {
-                meta.open_turn.as_mut().expect("matching open turn").first_event_at_ms =
-                    Some(now_ms());
+            if meta
+                .open_turn
+                .as_ref()
+                .is_some_and(|open| open.turn_id == turn_id && open.first_event_at_ms.is_none())
+            {
+                meta.open_turn
+                    .as_mut()
+                    .expect("matching open turn")
+                    .first_event_at_ms = Some(now_ms());
                 if let Err(error) = live.checkpoint_meta(&mut meta) {
                     tracing::warn!("could not record the first response of {turn_id}: {error}");
                 }
             }
         }
-        if let SessionEvent::Item { turn_id, item } = &event {
-            use std::collections::hash_map::Entry;
-            let entry = match turns.entry(turn_id.clone()) {
-                Entry::Occupied(tracked) => tracked.into_mut(),
-                Entry::Vacant(entry) => {
-                    let meta = live.meta.lock().await;
-                    entry.insert(TrackedTurn {
-                        started_at_ms: now_ms(),
-                        tools: HashSet::new(),
-                        agent_id: meta.agent_id.clone(),
-                        model_id: meta.model_id.clone(),
-                    })
-                }
-            };
-            collect_tool_ids(item, &mut entry.tools);
+        if let SessionEvent::Item { item, .. } = &event {
+            let tracked = tracked.as_deref_mut().expect("admitted item");
+            if tracked.start.is_none() {
+                let meta = live.meta.lock().await;
+                tracked.start(now_ms(), &meta);
+            }
+            collect_tool_ids(item, &mut tracked.tools);
         }
 
         let reasoning = match &event {
             SessionEvent::Item {
-                item: TimelineItem::Reasoning { id, text, received_at_ms: None },
+                item:
+                    TimelineItem::Reasoning {
+                        id,
+                        text,
+                        received_at_ms: None,
+                    },
                 ..
             } => {
                 raw_thinking.insert(id.clone(), text.clone());
                 Some((id, text.as_str()))
             }
-            SessionEvent::ItemDelta { item_id, delta: ItemDelta::Text { delta }, .. } => {
-                raw_thinking.get_mut(item_id).map(|text| {
-                    text.push_str(delta);
-                    (item_id, text.as_str())
-                })
-            }
+            SessionEvent::ItemDelta {
+                item_id,
+                delta: ItemDelta::Text { delta },
+                ..
+            } => raw_thinking.get_mut(item_id).map(|text| {
+                text.push_str(delta);
+                (item_id, text.as_str())
+            }),
             _ => None,
         };
         if let Some((id, text)) = reasoning {
             let shortened = overview::shorten(text, overview::TRUNK_REASONING_CHARS);
             if !shortened.is_empty() {
-                live.open_trunk.lock().await.hints.insert(id.clone(), rounds::BlobSearchHint {
-                    overview: Some(shortened),
-                    ..Default::default()
-                });
+                live.open_trunk.lock().await.hints.insert(
+                    id.clone(),
+                    rounds::BlobSearchHint {
+                        overview: Some(shortened),
+                        ..Default::default()
+                    },
+                );
             }
         } else {
             flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
@@ -6203,7 +6672,9 @@ async fn pump_events(
                 preserve_tool_blob(&live, &blob_sender, item).await;
             }
             SessionEvent::ItemDelta {
-                item_id, delta: delta @ ItemDelta::ToolStatus { status, .. }, ..
+                item_id,
+                delta: delta @ ItemDelta::ToolStatus { status, .. },
+                ..
             } => {
                 if let Some(item) = raw_tools.get_mut(item_id) {
                     apply_item_delta(item, delta);
@@ -6215,7 +6686,15 @@ async fn pump_events(
             }
             _ => {}
         }
-        if terminal || matches!(event, SessionEvent::Item { item: TimelineItem::Compaction { .. }, .. }) {
+        if terminal
+            || matches!(
+                event,
+                SessionEvent::Item {
+                    item: TimelineItem::Compaction { .. },
+                    ..
+                }
+            )
+        {
             // A compaction persists and releases its closing trunk immediately.
             // Its blob references must already be durable, just as at turn end.
             flush_blob_writer(&blob_sender).await;
@@ -6253,6 +6732,7 @@ async fn pump_events(
                 }
             }
             event => {
+                let event = overview::condense_event(event);
                 if let SessionEvent::Item {
                     item:
                         TimelineItem::Reasoning {
@@ -6265,13 +6745,12 @@ async fn pump_events(
                 {
                     // An Item frame carries the block's text so far, whole —
                     // it replaces rather than extends what deltas built up.
-                    let sentence = overview::shorten(text, overview::REASONING_CHARS);
-                    thinking.insert(id.clone(), sentence.clone());
-                    if sentence.is_empty() {
+                    thinking.insert(id.clone(), text.clone());
+                    if text.is_empty() {
                         continue;
                     }
                 }
-                overview::condense_event(&event)
+                event
             }
         };
 
@@ -6290,16 +6769,20 @@ async fn pump_events(
                 fail_human_pause(&live, error).await;
                 break;
             }
-            flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
             flush_blob_writer(&blob_sender).await;
             let mut owner = live.execution.lock().await;
 
             // End the old turn before exposing the request. Approval later
             // starts a new native turn from the Agent's persisted session.
-            if let Some(turn_id) = turns.keys().next().cloned() {
-                let canceled = SessionEvent::TurnCanceled { turn_id };
-                publish_turn_summary(&live, &canceled, &mut turns, &mut live_usage).await;
-                live.publish(canceled).await;
+            if let Some(execution) = owner
+                .as_mut()
+                .filter(|execution| execution.turn_observation.start.is_some())
+            {
+                if let Some(turn_id) = execution.turn_id.clone() {
+                    let canceled = SessionEvent::TurnCanceled { turn_id };
+                    publish_turn_summary(&live, &canceled, execution).await;
+                    live.publish(canceled).await;
+                }
             }
 
             if let Err(error) = live.finish_execution(&mut owner, event, false).await {
@@ -6330,7 +6813,12 @@ async fn pump_events(
                 *round.round_deltas.entry(id).or_default() += delta;
                 round.last_attributed_rounds = cumulative;
             }
-            publish_turn_summary(&live, &event, &mut turns, &mut live_usage).await;
+            publish_turn_summary(
+                &live,
+                &event,
+                owner.as_mut().expect("admitted terminal turn"),
+            )
+            .await;
         }
 
         // A consultation stays open across the events of its turn. Retiring on
@@ -6419,16 +6907,21 @@ fn collect_tool_ids(item: &TimelineItem, ids: &mut HashSet<String>) {
     }
 }
 
-async fn publish_turn_summary(
-    live: &Live,
-    event: &SessionEvent,
-    turns: &mut HashMap<String, TrackedTurn>,
-    usage: &mut HashMap<String, Usage>,
-) {
+async fn publish_turn_summary(live: &Live, event: &SessionEvent, execution: &mut Execution) {
     let meta = live.meta.lock().await;
     let (agent, model) = (Some(meta.agent_id.clone()), meta.model_id.clone());
     drop(meta);
-    let stats = turn_summary(event, turns, usage, live.items.lock().await.ordered().map(Arc::as_ref), agent, model);
+    let stats = turn_summary(
+        event,
+        std::mem::take(&mut execution.turn_observation),
+        live.items
+            .ordered()
+            .collect::<Vec<_>>()
+            .iter()
+            .map(Arc::as_ref),
+        agent,
+        model,
+    );
     if let Some(stats) = stats {
         let summary = SessionEvent::Item {
             turn_id: stats.turn_id.clone(),
@@ -6443,67 +6936,64 @@ async fn publish_turn_summary(
 
 fn turn_summary<'a>(
     event: &SessionEvent,
-    turns: &mut HashMap<String, TrackedTurn>,
-    live_usage: &mut HashMap<String, Usage>,
+    observed: TrackedTurn,
     items: impl DoubleEndedIterator<Item = &'a TimelineItem>,
     fallback_agent_id: Option<String>,
     fallback_model_id: Option<String>,
 ) -> Option<TurnStats> {
-    let (turn_id, outcome, mut usage, fork_checkpoint) = match event {
+    let (turn_id, outcome, reported, fork_checkpoint) = match event {
         SessionEvent::TurnCompleted {
             turn_id,
             usage,
             fork_checkpoint,
-        } => {
-            let mut usage = usage.clone();
-            if let Some(tracked) = live_usage.remove(turn_id) {
-                if usage.tool_output_tokens == 0 {
-                    usage.tool_output_tokens = tracked.tool_output_tokens;
-                }
-                if usage.llm_rounds == 0 {
-                    usage.llm_rounds = tracked.llm_rounds;
-                }
-                if usage.token_status() == genehub_proto::TokenUsageStatus::Unavailable {
-                    usage.input_tokens = tracked.input_tokens;
-                    usage.output_tokens = tracked.output_tokens;
-                    usage.cache_read_tokens = tracked.cache_read_tokens;
-                    usage.cache_write_tokens = tracked.cache_write_tokens;
-                    usage.cost_usd = tracked.cost_usd.or(usage.cost_usd);
-                    if tracked.token_status() != genehub_proto::TokenUsageStatus::Unavailable {
-                        usage.token_usage_status = Some(genehub_proto::TokenUsageStatus::Partial);
-                    }
-                }
-                // The adapter's final event is authoritative for the rate
-                // stats, but a provider that reports usage only in a trailing
-                // event can replace the usage wholesale and drop them; backfill
-                // from the live track so the footer does not lose TTFT/rate.
-                if usage.avg_ttft_ms.is_none() {
-                    usage.avg_ttft_ms = tracked.avg_ttft_ms;
-                }
-                if usage.avg_output_rate_tps.is_none() {
-                    usage.avg_output_rate_tps = tracked.avg_output_rate_tps;
+        } => (
+            turn_id,
+            TurnOutcome::Completed,
+            Some(usage),
+            fork_checkpoint.clone(),
+        ),
+        SessionEvent::TurnFailed { turn_id, .. } => (turn_id, TurnOutcome::Failed, None, None),
+        SessionEvent::TurnCanceled { turn_id } => (turn_id, TurnOutcome::Canceled, None, None),
+        _ => return None,
+    };
+    let TrackedTurn {
+        start,
+        tools,
+        usage: observed,
+    } = observed;
+    let mut usage = if let Some(reported) = reported {
+        let mut usage = reported.clone();
+        if let Some(tracked) = observed {
+            if usage.tool_output_tokens == 0 {
+                usage.tool_output_tokens = tracked.tool_output_tokens;
+            }
+            if usage.llm_rounds == 0 {
+                usage.llm_rounds = tracked.llm_rounds;
+            }
+            if usage.token_status() == genehub_proto::TokenUsageStatus::Unavailable {
+                usage.input_tokens = tracked.input_tokens;
+                usage.output_tokens = tracked.output_tokens;
+                usage.cache_read_tokens = tracked.cache_read_tokens;
+                usage.cache_write_tokens = tracked.cache_write_tokens;
+                usage.cost_usd = tracked.cost_usd.or(usage.cost_usd);
+                if tracked.token_status() != genehub_proto::TokenUsageStatus::Unavailable {
+                    usage.token_usage_status = Some(genehub_proto::TokenUsageStatus::Partial);
                 }
             }
-            (
-                turn_id,
-                TurnOutcome::Completed,
-                usage,
-                fork_checkpoint.clone(),
-            )
+            // The adapter's final event is authoritative for the rate
+            // stats, but a provider that reports usage only in a trailing
+            // event can replace the usage wholesale and drop them; backfill
+            // from the live track so the footer does not lose TTFT/rate.
+            if usage.avg_ttft_ms.is_none() {
+                usage.avg_ttft_ms = tracked.avg_ttft_ms;
+            }
+            if usage.avg_output_rate_tps.is_none() {
+                usage.avg_output_rate_tps = tracked.avg_output_rate_tps;
+            }
         }
-        SessionEvent::TurnFailed { turn_id, .. } => (
-            turn_id,
-            TurnOutcome::Failed,
-            live_usage.remove(turn_id).unwrap_or_default(),
-            None,
-        ),
-        SessionEvent::TurnCanceled { turn_id } => (
-            turn_id,
-            TurnOutcome::Canceled,
-            live_usage.remove(turn_id).unwrap_or_default(),
-            None,
-        ),
-        _ => return None,
+        usage
+    } else {
+        observed.unwrap_or_default()
     };
     usage.token_usage_status = Some(match (outcome, usage.token_status()) {
         (
@@ -6512,24 +7002,20 @@ fn turn_summary<'a>(
         ) => genehub_proto::TokenUsageStatus::Partial,
         (_, status) => status,
     });
-    token_usage::fill_usage_from_items(&mut usage, items.rev().take_while(|item| {
-        !matches!(item, TimelineItem::UserMessage { .. } | TimelineItem::TurnSummary { .. })
-    }));
+    token_usage::fill_usage_from_items(
+        &mut usage,
+        items.rev().take_while(|item| {
+            !matches!(
+                item,
+                TimelineItem::UserMessage { .. } | TimelineItem::TurnSummary { .. }
+            )
+        }),
+    );
     let finished_at_ms = now_ms();
-    let (started_at_ms, tools, agent_id, model_id) = match turns.remove(turn_id) {
-        Some(tracked) => (
-            tracked.started_at_ms,
-            tracked.tools,
-            Some(tracked.agent_id),
-            tracked.model_id,
-        ),
-        None => (
-            finished_at_ms,
-            HashSet::new(),
-            fallback_agent_id,
-            fallback_model_id,
-        ),
-    };
+    let (started_at_ms, agent_id, model_id) = start.map_or(
+        (finished_at_ms, fallback_agent_id, fallback_model_id),
+        |start| (start.started_at_ms, Some(start.agent_id), start.model_id),
+    );
     Some(TurnStats {
         turn_id: turn_id.clone(),
         outcome,
@@ -6548,17 +7034,10 @@ fn turn_summary<'a>(
 async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
     match &mut event {
         SessionEvent::Item { item, .. } => {
-            let mut items = live.items.lock().await;
-            let previous = items.get(item.id()).map(Arc::as_ref);
-            item.merge_tool_update(previous);
-            item.observe_times(previous, now_ms());
-            items.append(item.id().into(), Arc::new(item.clone()));
-            // Dropped explicitly, not just left to fall out of scope at the
-            // end of this match arm: `record_round_item` can re-lock
-            // `live.items` itself (`resolve_monologue_text`), and
-            // `tokio::sync::Mutex` is not reentrant — holding this guard
-            // across that call would deadlock the pump task.
-            drop(items);
+            let previous = live.items.get(item.id());
+            item.merge_tool_update(previous.as_deref());
+            item.observe_times(previous.as_deref(), now_ms());
+            live.items.append(item.id().into(), Arc::new(item.clone()));
             let mut turn_items = live.turn_items.lock().await;
             if !turn_items.iter().any(|id| id == item.id()) {
                 turn_items.push(item.id().to_string());
@@ -6569,38 +7048,35 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             live.persist_open_turn_if_due().await;
         }
         SessionEvent::ItemDelta { item_id, delta, .. } => {
-            let mut items = live.items.lock().await;
-            let Some(item) = items.edit(item_id) else {
+            let Some(()) = live.items.edit(item_id, |item| {
+                let item = Arc::make_mut(item);
+                apply_item_delta(item, delta);
+                if matches!(delta, ItemDelta::ToolStatus { .. })
+                    && matches!(item, TimelineItem::ToolCall { .. })
+                {
+                    item.observe_times(None, now_ms());
+                }
+            }) else {
                 return Some(event);
             };
-            let item = Arc::make_mut(item);
-            apply_item_delta(item, delta);
-            if matches!(delta, ItemDelta::ToolStatus { .. }) && matches!(item, TimelineItem::ToolCall { .. }) {
-                item.observe_times(None, now_ms());
-            }
-            // Released before the write, which locks `items` itself to read
-            // the narrative back: `tokio::sync::Mutex` is not reentrant.
-            drop(items);
             live.open_turn_dirty.store(true, Ordering::SeqCst);
             live.persist_open_turn_if_due().await;
         }
         SessionEvent::PermissionRequested { request } => {
-            *live.pending_permissions.lock().await = vec![request.clone()];
-            *live.status.lock().await = SessionStatus::Waiting;
+            live.execution_facts
+                .lock()
+                .await
+                .present_permission(request.clone());
         }
         SessionEvent::PermissionResolved { request_id, .. } => {
-            let all_resolved = {
-                let mut pending = live.pending_permissions.lock().await;
-                pending.retain(|request| &request.id != request_id);
-                pending.is_empty()
-            };
-            let mut status = live.status.lock().await;
-            if all_resolved && *status == SessionStatus::Waiting {
-                *status = SessionStatus::Idle;
+            let mut facts = live.execution_facts.lock().await;
+            facts.pending.retain(|request| &request.id != request_id);
+            if facts.pending.is_empty() && facts.status == SessionStatus::Waiting {
+                facts.status = SessionStatus::Idle;
             }
         }
         SessionEvent::TurnStarted { .. } => {
-            *live.status.lock().await = SessionStatus::Running;
+            live.execution_facts.lock().await.status = SessionStatus::Running;
         }
         SessionEvent::TurnProgress { .. } => {}
         SessionEvent::TurnCompleted { .. }
@@ -6610,44 +7086,52 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
                 let meta = live.meta.lock().await;
                 tracing::warn!(
                     "turn failed in {} ({}): {:?} {}",
-                    meta.id, meta.agent_id, error.code, error.message
+                    meta.id,
+                    meta.agent_id,
+                    error.code,
+                    error.message
                 );
                 SessionStatus::Failed
             } else {
                 SessionStatus::Idle
             };
-            let pending = !live.pending_permissions.lock().await.is_empty();
-            *live.status.lock().await = if pending { SessionStatus::Waiting } else { terminal };
+            let mut facts = live.execution_facts.lock().await;
+            facts.status = if facts.pending.is_empty() {
+                terminal
+            } else {
+                SessionStatus::Waiting
+            };
         }
         SessionEvent::ModelChanged { .. }
         | SessionEvent::ModeChanged { .. }
         | SessionEvent::EffortChanged { .. }
         | SessionEvent::FastChanged { .. }
         | SessionEvent::RuntimeAxisChanged { .. } => {
-            if let Err(error) = live.confirm_runtime(&event, None, None).await {
+            if let Err(error) = live.confirm_runtime(&event, None, None, |_| ()).await {
                 tracing::warn!(%error, "failed to persist Agent runtime selection");
             }
             return None;
         }
-        // The mutation writes metadata before publishing. Subscribers use this
-        // event as invalidation and read the committed metadata.
+        // Adapter observations and execution commands use the same transition.
         SessionEvent::SessionStatusChanged { status } => {
-            *live.status.lock().await = *status;
+            live.execution_facts.lock().await.status = *status;
         }
         SessionEvent::TitleChanged { title } => {
             let title = normalize_session_title(title)?;
-            let mut meta = live.meta.lock().await;
-            let (_, mut next) = meta.editing(&live.store);
-            if next.title_locked
-                || next.title.as_deref() == Some(title.as_str())
-                || is_catalog_noise_title(&title)
-                || !agent_title_fits_current(next.title.as_deref(), &title)
-            {
-                return None;
-            }
-            next.title = Some(title);
-            next.updated_at_ms = now_ms();
-            if let Err(error) = live.commit_meta(&mut meta, next) {
+            let saved = live
+                .edit_user_meta(|_, next| {
+                    if next.title_locked
+                        || next.title.as_deref() == Some(title.as_str())
+                        || is_catalog_noise_title(&title)
+                        || !agent_title_fits_current(next.title.as_deref(), &title)
+                    {
+                        return Ok(false);
+                    }
+                    next.title = Some(title);
+                    Ok(true)
+                })
+                .await;
+            if let Err(error) = saved {
                 tracing::warn!(error = %error, "failed to persist an agent title");
             }
             return None;
@@ -6662,10 +7146,11 @@ async fn finalize_after_channel_closed(live: &Arc<Live>) {
         return;
     }
     let mut owner = live.execution.lock().await;
-    let turn = owner.as_ref().map(|execution| execution.turn_id.clone().unwrap_or_default());
-    let execution = owner.get_or_insert_with(|| {
-        Execution::new(live.next_execution.fetch_add(1, Ordering::SeqCst))
-    });
+    let turn = owner
+        .as_ref()
+        .map(|execution| execution.turn_id.clone().unwrap_or_default());
+    let execution = owner
+        .get_or_insert_with(|| Execution::new(live.next_execution.fetch_add(1, Ordering::SeqCst)));
     if execution.phase == ExecutionPhase::Stopping {
         execution.terminal.send_replace(true);
         return;
@@ -6753,9 +7238,9 @@ async fn flush_turn(live: &Live, close_marker: bool) -> Result<()> {
     if ids.is_empty() {
         meta = live.meta.lock().await;
     } else {
-        let settled = live.turn_narrative(&ids).await;
+        let settled = live.turn_narrative(&ids);
         live.write_current_trunk(None).await?;
-        store.append_chat_items(&workspace_id, &session_id, &settled)?;
+        store.append_chat_items(Some(&live.projection), &workspace_id, &session_id, &settled)?;
         live.turn_items.lock().await.retain(|id| !ids.contains(id));
         meta = live.meta.lock().await;
         meta.updated_at_ms = now_ms();
@@ -6769,7 +7254,7 @@ async fn flush_turn(live: &Live, close_marker: bool) -> Result<()> {
     if close_marker && meta.open_turn.is_some() {
         meta.open_turn = None;
     }
-    if meta.dirty {
+    if meta.staged.is_some() {
         live.checkpoint_meta(&mut meta)?;
     }
     if live.open_turn_written_ms.swap(0, Ordering::SeqCst) != 0 || !ids.is_empty() {
@@ -6817,7 +7302,9 @@ fn repair_runtime_choice<'a>(
     preferred: Option<&'a String>,
     offered: impl Iterator<Item = &'a String> + Clone,
 ) -> bool {
-    let Some(first) = offered.clone().next() else { return false; };
+    let Some(first) = offered.clone().next() else {
+        return false;
+    };
     let contains = |choice: &String| offered.clone().any(|id| id == choice);
     if current.as_ref().is_none_or(contains) {
         return false;
@@ -6830,10 +7317,14 @@ fn repair_runtime_choice<'a>(
 /// Catalog-less Agents remain opaque; declared catalogs are authoritative.
 fn normalize_runtime_selection(meta: &mut SessionMeta, catalog: &Catalog) -> bool {
     let mut changed = repair_runtime_choice(
-        &mut meta.model_id, catalog.default_model.as_ref(), catalog.models.iter().map(|model| &model.id),
+        &mut meta.model_id,
+        catalog.default_model.as_ref(),
+        catalog.models.iter().map(|model| &model.id),
     );
     changed |= repair_runtime_choice(
-        &mut meta.mode_id, catalog.default_mode.as_ref(), catalog.modes.iter().map(|mode| &mode.id),
+        &mut meta.mode_id,
+        catalog.default_mode.as_ref(),
+        catalog.modes.iter().map(|mode| &mode.id),
     );
 
     if !catalog.models.is_empty() {
@@ -6911,6 +7402,7 @@ mod tests {
             updated_at_ms: 0,
             archived: false,
             persist: None,
+            context_seed_generation: None,
             agent_pid: None,
             pending_permission: None,
             human_continuation: None,
@@ -6975,6 +7467,7 @@ mod tests {
     fn migration_seed_target_distinguishes_an_explicit_default_model() {
         let legacy = ContextSeed {
             state: ContextSeedState::Pending,
+            generation: None,
             text: "legacy".into(),
             target_agent_id: None,
             target_model_id: None,
@@ -6987,6 +7480,7 @@ mod tests {
 
         let routed_default = ContextSeed {
             state: ContextSeedState::Pending,
+            generation: None,
             text: "routed".into(),
             target_agent_id: Some("target".into()),
             target_model_id: None,
@@ -7001,7 +7495,11 @@ mod tests {
 
     fn test_target(agent_id: &str, model_id: Option<String>) -> SessionAgentTarget {
         SessionAgentTarget {
-            agent_id: agent_id.into(), model_id, mode_id: None, effort_id: None, fast: None,
+            agent_id: agent_id.into(),
+            model_id,
+            mode_id: None,
+            effort_id: None,
+            fast: None,
             runtime_values: Default::default(),
         }
     }
@@ -7023,21 +7521,77 @@ mod tests {
     async fn restored_history_is_not_published_before_its_body_is_writable() {
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(dir.path());
-        let meta = SessionMeta::initial("s_restored".into(), "w1".into(), "genet".into(), dir.path().into(), 1);
+        let meta = SessionMeta::initial(
+            "s_restored".into(),
+            "w1".into(),
+            test_target("genet", None),
+            dir.path().into(),
+            1,
+        );
         let session_dir = manager.store.session_dir("w1", &meta.id).unwrap();
         std::fs::create_dir_all(session_dir.join("chat.jsonl")).unwrap();
         let before = manager.summary_source().revision();
         let items = vec![TimelineItem::UserMessage {
-            id: "u_restored".into(), text: "original".into(), attachments: vec![], origin: None,
+            id: "u_restored".into(),
+            text: "original".into(),
+            attachments: vec![],
+            origin: None,
         }];
 
-        assert!(manager.commit_restored_session(meta, items, None, &[]).await.is_err());
-        assert_eq!(manager.summary_source().revision(), before + 1, "only the cleanup tombstone may publish");
-        assert!(manager.store.confirmed_metadata(&genehub_proto::CatalogSessionRef {
-            workspace_id: "w1".into(), id: "s_restored".into(),
-        }).is_none());
+        assert!(manager
+            .commit_restored_session(meta, items, None, &[])
+            .await
+            .is_err());
+        assert_eq!(
+            manager.summary_source().revision(),
+            before + 1,
+            "only the cleanup tombstone may publish"
+        );
+        assert!(manager
+            .store
+            .confirmed_metadata(&genehub_proto::CatalogSessionRef {
+                workspace_id: "w1".into(),
+                id: "s_restored".into(),
+            })
+            .is_none());
         assert!(manager.sessions.read().await.is_empty());
         assert!(!session_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn restored_history_recovers_a_confirmed_append_before_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path());
+        let meta = SessionMeta::initial(
+            "s_restored".into(),
+            "w1".into(),
+            test_target("genet", None),
+            dir.path().into(),
+            1,
+        );
+        let history = manager
+            .store
+            .session_dir("w1", &meta.id)
+            .unwrap()
+            .join("chat.jsonl");
+        let before = manager.summary_source().revision();
+        let items = vec![TimelineItem::UserMessage {
+            id: "u_restored".into(),
+            text: "original".into(),
+            attachments: vec![],
+            origin: None,
+        }];
+
+        Store::fail_next_chat_append_after_sync(&history);
+        let published = manager
+            .commit_restored_session(meta, items.clone(), None, &[])
+            .await
+            .unwrap();
+        assert_eq!(manager.summary_source().revision(), before + 1);
+        assert_eq!(
+            manager.store.load_chat("w1", &published.id).unwrap().items,
+            items
+        );
     }
 
     #[tokio::test]
@@ -7050,15 +7604,23 @@ mod tests {
         let mut state = live.meta.lock().await;
         live.checkpoint_meta(&mut state).unwrap();
         assert_eq!(state.id, "s1");
-        assert!(!state.dirty);
+        assert!(state.staged.is_none());
+        let committed = store.confirmed_metadata(&state.catalog_ref()).unwrap();
+        assert!(Arc::ptr_eq(&state.installed, &committed));
         let mut other = store.load_meta("w1", "s1").unwrap();
         other.title = Some("Confirmed while the Agent was running".into());
         other.title_locked = true;
         store.save_meta(&other).unwrap();
         state.mode_id = Some("planning".into());
-        assert!(state.dirty);
+        assert!(Arc::ptr_eq(&state.installed, &committed));
+        assert!(!Arc::ptr_eq(state.staged.as_ref().unwrap(), &committed));
+        assert_ne!(state.mode_id, committed.mode_id);
         live.checkpoint_meta(&mut state).unwrap();
-        assert!(!state.dirty);
+        assert!(state.staged.is_none());
+        assert!(Arc::ptr_eq(
+            &state.installed,
+            &store.confirmed_metadata(&state.catalog_ref()).unwrap(),
+        ));
         let saved = store.load_meta("w1", "s1").unwrap();
         assert_eq!(saved.mode_id.as_deref(), Some("planning"));
         assert_eq!(saved.title, other.title);
@@ -7068,7 +7630,8 @@ mod tests {
         store.delete("w1", "s1").unwrap();
         state.mode_id = Some("read-only".into());
         assert!(live.checkpoint_meta(&mut state).is_err());
-        assert!(state.dirty);
+        assert_eq!(state.mode_id.as_deref(), Some("read-only"));
+        assert_eq!(state.confirmed(&store).mode_id.as_deref(), Some("planning"));
     }
 
     #[tokio::test]
@@ -7079,13 +7642,77 @@ mod tests {
         saved.cwd = dir.path().to_path_buf();
         saved.title = Some("initial".into());
         sessions.store.save_meta(&saved).unwrap();
-        assert_eq!(sessions.snapshot(&saved.id).await.unwrap().summary.title, saved.title);
+        assert_eq!(
+            sessions
+                .history_snapshot(&saved.id, None, None)
+                .await
+                .unwrap()
+                .summary
+                .title,
+            saved.title
+        );
 
         saved.title = Some("confirmed later".into());
         sessions.store.save_meta(&saved).unwrap();
-        let inspect = sessions.inspect(&saved.id, None).await.unwrap();
+        let HistoryRead::Inspection(inspect) = sessions
+            .read_history_layer(
+                serde_json::from_value(
+                    serde_json::json!({"sessionId": saved.id, "layer": "inspect"}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected inspect history layer");
+        };
         assert_eq!(inspect.summary.title, saved.title);
-        assert_eq!(inspect.summary, sessions.metadata_summary(&saved.id).await.unwrap());
+        assert_eq!(
+            inspect.summary,
+            sessions.metadata_summary(&saved.id, None).await.unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_prompt_retains_the_confirmed_body_when_metadata_save_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let meta = meta();
+        store.save_meta(&meta).unwrap();
+        let path = store.session_dir(&meta.workspace_id, &meta.id).unwrap();
+        let live = Live::new(meta.clone(), store.clone());
+        let message = TimelineItem::UserMessage {
+            id: "u_confirmed".into(),
+            text: "body".into(),
+            attachments: Vec::new(),
+            origin: None,
+        };
+        let mut revisions = live.projection.subscribe();
+
+        Store::fail_next_chat_append(&path.join("chat.jsonl"), store::ChatAppendPoint::BeforeSync);
+        assert!(live
+            .commit_prompt(&message, Some(&live.projection), |_| {})
+            .await
+            .is_err());
+        assert!(!revisions.has_changed().unwrap());
+        assert!(live.items.get(message.id()).is_none());
+
+        Store::fail_next_chat_append_after_sync(&path.join("chat.jsonl"));
+        crate::config::fail_next_private_save(&path.join("meta.json"));
+        assert!(live
+            .commit_prompt(&message, Some(&live.projection), |next| {
+                next.title = Some("unconfirmed".into());
+            })
+            .await
+            .is_err());
+        assert_eq!(*revisions.borrow_and_update(), 1);
+        assert_eq!(live.items.get(message.id()).as_deref(), Some(&message));
+        let confirmed = store.load_chat(&meta.workspace_id, &meta.id).unwrap();
+        assert_eq!(confirmed.items, [message]);
+        assert_eq!(
+            store.load_meta(&meta.workspace_id, &meta.id).unwrap().title,
+            meta.title
+        );
     }
 
     #[tokio::test]
@@ -7112,8 +7739,15 @@ mod tests {
     async fn runtime_acknowledgments_and_agent_reports_publish_one_confirmed_edit() {
         for report_first in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let sessions = SessionManager::new(test_store(root.path()), Arc::new(Registry::of(vec![Arc::new(Amnesiac)])));
-            let saved = SessionMeta { agent_id: "amnesiac".into(), cwd: root.path().into(), ..meta() };
+            let sessions = SessionManager::new(
+                test_store(root.path()),
+                Arc::new(Registry::of(vec![Arc::new(Amnesiac)])),
+            );
+            let saved = SessionMeta {
+                agent_id: "amnesiac".into(),
+                cwd: root.path().into(),
+                ..meta()
+            };
             sessions.store.save_meta(&saved).unwrap();
             let owner = saved.catalog_ref();
             let live = sessions.live(&owner.id).await.unwrap();
@@ -7122,11 +7756,18 @@ mod tests {
             let event = || SessionEvent::FastChanged { fast: false };
             let original = projection.revision();
 
-            let path = sessions.store.session_dir(&owner.workspace_id, &owner.id).unwrap().join("meta.json");
+            let path = sessions
+                .store
+                .session_dir(&owner.workspace_id, &owner.id)
+                .unwrap()
+                .join("meta.json");
             let backup = path.with_extension("saved");
             std::fs::rename(&path, &backup).unwrap();
             std::fs::create_dir(&path).unwrap();
-            assert!(sessions.configure_runtime(&owner.id, change(), &ProviderMap::new()).await.is_err());
+            assert!(sessions
+                .configure_runtime(&owner.id, change(), &ProviderMap::new())
+                .await
+                .is_err());
             assert_eq!(projection.revision(), original);
             assert_eq!(live.meta.lock().await.fast, None);
             std::fs::remove_dir(&path).unwrap();
@@ -7135,17 +7776,32 @@ mod tests {
             if report_first {
                 live.apply_update(event()).await;
             } else {
-                sessions.configure_runtime(&owner.id, change(), &ProviderMap::new()).await.unwrap();
+                sessions
+                    .configure_runtime(&owner.id, change(), &ProviderMap::new())
+                    .await
+                    .unwrap();
             }
             let revision = projection.revision();
-            assert_ne!(revision, original);
-            let confirmed = sessions.store.load_meta(&owner.workspace_id, &owner.id).unwrap();
+            assert_eq!(revision, original + 1);
+            let confirmed = sessions
+                .store
+                .load_meta(&owner.workspace_id, &owner.id)
+                .unwrap();
             assert_eq!(confirmed.fast, Some(false));
 
             live.apply_update(event()).await;
-            sessions.configure_runtime(&owner.id, change(), &ProviderMap::new()).await.unwrap();
+            sessions
+                .configure_runtime(&owner.id, change(), &ProviderMap::new())
+                .await
+                .unwrap();
             assert_eq!(projection.revision(), revision);
-            assert_eq!(sessions.store.load_meta(&owner.workspace_id, &owner.id).unwrap(), confirmed);
+            assert_eq!(
+                sessions
+                    .store
+                    .load_meta(&owner.workspace_id, &owner.id)
+                    .unwrap(),
+                confirmed
+            );
         }
     }
 
@@ -7168,7 +7824,7 @@ mod tests {
             live.commit_meta(&mut latest, edited).unwrap();
         }
         let summary = live
-            .commit_agent_binding(proposal.clone(), SessionStatus::Idle, false)
+            .commit_agent_binding(proposal.clone(), SessionStatus::Idle, None, None)
             .await
             .unwrap();
         assert_eq!(summary.mode_id.as_deref(), Some("read-only"));
@@ -7176,7 +7832,8 @@ mod tests {
 
         proposal.agent_id = "other".into();
         proposal.mode_id = Some("planning".into());
-        live.commit_agent_binding(proposal, SessionStatus::Idle, true)
+        let target = proposal.agent_target();
+        live.commit_agent_binding(proposal, SessionStatus::Idle, Some(target), None)
             .await
             .unwrap();
         let saved = store.load_meta("w1", "s1").unwrap();
@@ -7186,6 +7843,222 @@ mod tests {
             saved.title.as_deref(),
             Some("title edited while choosing an Agent")
         );
+    }
+
+    #[tokio::test]
+    async fn seeded_binding_publishes_only_the_confirmed_generation() {
+        use crate::config::tests::file_replace_test_hooks::{
+            fail_next_file_replace_at, pause_next_file_replace_at, Step,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let mut before = meta();
+        before.mode_id = Some("original".into());
+        store.save_meta(&before).unwrap();
+        let context = |text: &str| ContextSeed {
+            state: ContextSeedState::Pending,
+            generation: None,
+            text: text.into(),
+            target_agent_id: Some(before.agent_id.clone()),
+            target_model_id: before.model_id.clone(),
+        };
+        store
+            .save_seed(&before.catalog_ref(), &context("original"))
+            .unwrap();
+        let live = Arc::new(Live::new(before.clone(), store.clone()));
+        let revision = live.projection.revision();
+        let catalog_revision = store.summary_source.revision();
+        let meta_path = store.session_dir("w1", "s1").unwrap().join("meta.json");
+
+        let proposal = |mode: &str| SessionMeta {
+            mode_id: Some(mode.into()),
+            ..before.clone()
+        };
+        let next = proposal("accepted");
+        let seed = context("accepted");
+        fail_next_file_replace_at(&meta_path, Step::BeforeReplace);
+        let reached = Arc::new(std::sync::Barrier::new(2));
+        let proceed = Arc::new(std::sync::Barrier::new(2));
+        pause_next_file_replace_at(
+            &meta_path,
+            Step::BeforeReplace,
+            reached.clone(),
+            proceed.clone(),
+        );
+        let writer = {
+            let live = live.clone();
+            let next = next.clone();
+            let target = next.agent_target();
+            let seed = seed.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(live.commit_agent_binding(
+                        next,
+                        SessionStatus::Idle,
+                        Some(target),
+                        Some(seed),
+                    ))
+            })
+        };
+        reached.wait();
+        let reopened = test_store(dir.path());
+        let observed = reopened.load_meta("w1", "s1");
+        let visible_seed = reopened.load_seed("w1", "s1");
+        proceed.wait();
+        assert!(writer.join().unwrap().is_err());
+        assert_eq!(observed.unwrap().mode_id.as_deref(), Some("original"));
+        assert_eq!(visible_seed.unwrap(), Some(context("original")));
+        assert_eq!(live.projection.revision(), revision);
+        assert_eq!(store.summary_source.revision(), catalog_revision);
+        assert_eq!(
+            reopened.load_seed("w1", "s1").unwrap(),
+            Some(context("original"))
+        );
+
+        // An ambiguous error after the rename still confirms the complete pair.
+        fail_next_file_replace_at(&meta_path, Step::Replaced);
+        let target = next.agent_target();
+        live.commit_agent_binding(next, SessionStatus::Idle, Some(target), Some(seed))
+            .await
+            .unwrap();
+        let first = reopened.load_meta("w1", "s1").unwrap();
+        assert_eq!(first.mode_id.as_deref(), Some("accepted"));
+        assert_eq!(
+            reopened.context_seed(&first).unwrap().unwrap().text,
+            "accepted"
+        );
+        assert_eq!(live.projection.revision(), revision + 1);
+        assert_eq!(store.summary_source.revision(), catalog_revision + 1);
+
+        for mode in ["next", "latest"] {
+            let next = proposal(mode);
+            let target = next.agent_target();
+            live.commit_agent_binding(next, SessionStatus::Idle, Some(target), Some(context(mode)))
+                .await
+                .unwrap();
+            let committed = reopened.load_meta("w1", "s1").unwrap();
+            assert_eq!(committed.mode_id.as_deref(), Some(mode));
+            assert_eq!(
+                reopened.context_seed(&committed).unwrap().unwrap().text,
+                mode
+            );
+        }
+        // The first metadata read outlived two confirmations and its slot was reused.
+        assert!(reopened.context_seed(&first).is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn binding_seed_and_metadata_survive_writer_exit_between_replacements() {
+        use crate::config::tests::file_replace_test_hooks::{pause_next_file_replace_at, Step};
+        use std::process::{Command, Stdio};
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        const ROOT: &str = "GENET_TEST_BINDING_SEED_CRASH_ROOT";
+        const AFTER: &str = "GENET_TEST_BINDING_SEED_CRASH_AFTER";
+        let make_seed = |text: &str| ContextSeed {
+            generation: None,
+            state: ContextSeedState::Pending,
+            text: text.into(),
+            target_agent_id: None,
+            target_model_id: None,
+        };
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let store = test_store(&root);
+            let old = store.load_meta("w1", "s1").unwrap();
+            let path = store.session_dir("w1", "s1").unwrap().join("meta.json");
+            let at = if std::env::var_os(AFTER).is_some() {
+                Step::Replaced
+            } else {
+                Step::BeforeReplace
+            };
+            let reached = Arc::new(Barrier::new(2));
+            pause_next_file_replace_at(&path, at, reached.clone(), Arc::new(Barrier::new(2)));
+            let failed = root.join("binding-writer-failed");
+            std::thread::spawn(move || {
+                let live = Live::new(old.clone(), store);
+                let mut target = old.agent_target();
+                target.mode_id = Some("new".into());
+                let seed = make_seed("new");
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(live.commit_agent_binding(
+                        old,
+                        SessionStatus::Idle,
+                        Some(target),
+                        Some(seed),
+                    ));
+                std::fs::write(
+                    failed,
+                    format!("writer returned before its pause: {result:?}"),
+                )
+                .unwrap();
+            });
+            reached.wait();
+            std::fs::write(root.join("binding-writer-paused"), b"ready").unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+
+        for after in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = test_store(dir.path());
+            let mut old = meta();
+            old.mode_id = Some("old".into());
+            store.save_meta(&old).unwrap();
+            store
+                .save_seed(&old.catalog_ref(), &make_seed("old"))
+                .unwrap();
+            drop(store);
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "session::manager::tests::binding_seed_and_metadata_survive_writer_exit_between_replacements"])
+                .env(ROOT, dir.path()).env_remove(AFTER).stdout(Stdio::null());
+            if after {
+                command.env(AFTER, "1");
+            }
+            let mut writer = command.spawn().unwrap();
+            let paused = dir.path().join("binding-writer-paused");
+            let failed = dir.path().join("binding-writer-failed");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !paused.is_file()
+                && !failed.is_file()
+                && Instant::now() < deadline
+                && writer.try_wait().unwrap().is_none()
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let observe = || -> Result<(Option<String>, String)> {
+                let reader = test_store(dir.path());
+                let meta = reader.load_meta("w1", "s1")?;
+                let seed = reader
+                    .context_seed(&meta)?
+                    .context("missing committed seed")?;
+                Ok((meta.mode_id, seed.text))
+            };
+            let during = paused.is_file().then(observe);
+            let killed = writer.kill();
+            let status = writer.wait().unwrap();
+            assert!(
+                during.is_some(),
+                "writer failed to pause: {status} {}",
+                std::fs::read_to_string(failed).unwrap_or_default()
+            );
+            killed.unwrap();
+            assert!(!status.success());
+            let expected = if after { "new" } else { "old" };
+            let expected = (Some(expected.to_owned()), expected.to_owned());
+            assert_eq!(during.unwrap().unwrap(), expected);
+            assert_eq!(observe().unwrap(), expected);
+        }
     }
 
     async fn listed_sessions(
@@ -7199,10 +8072,24 @@ mod tests {
             active_only: None,
             if_none_match: None,
         };
-        Box::pin(manager.page(&request, false))
+        let machine = crate::config::MachineState {
+            machine_id: "test".into(),
+            secret: "test".into(),
+            rendezvous: None,
+            enrollment: None,
+        };
+        let request = &request;
+        manager
+            .summary_source()
+            .query_source(&machine, None, |read| async move {
+                manager.read_page(&read, request, false).await
+            })
             .await
             .unwrap()
-            .rows.into_iter().map(|row| row.summary).collect()
+            .rows
+            .into_iter()
+            .map(|row| row.summary)
+            .collect()
     }
 
     #[tokio::test]
@@ -7213,6 +8100,12 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let sessions = manager(workspace.path());
         sessions.store.save_meta(&meta()).unwrap();
+        let chat_path = sessions
+            .store
+            .session_dir("w1", "s1")
+            .unwrap()
+            .join("chat.jsonl");
+        Store::fail_next_chat_append_after_sync(&chat_path);
         sessions
             .accept_input(
                 "s1",
@@ -7258,6 +8151,18 @@ mod tests {
         let entries = restarted.store.load_meta("w1", "s1").unwrap().inbox.entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].source, "user");
+        let chat = restarted.store.load_chat("w1", "s1").unwrap();
+        assert_eq!(
+            chat.items.iter().map(TimelineItem::id).collect::<Vec<_>>(),
+            ["m_retry"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(chat_path)
+                .unwrap()
+                .matches("\"id\":\"m_retry\"")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -7266,30 +8171,117 @@ mod tests {
         let sessions = manager(workspace.path());
         sessions.store.save_meta(&meta()).unwrap();
         let live = sessions.live("s1").await.unwrap();
-        assert_ne!(live.meta.lock().await.title.as_deref(), Some("Externally renamed"));
+        assert_ne!(
+            live.meta.lock().await.title.as_deref(),
+            Some("Externally renamed")
+        );
 
         let mut saved = sessions.store.load_meta("w1", "s1").unwrap();
         saved.title = Some("Externally renamed".into());
         saved.title_locked = true;
         sessions.store.save_meta(&saved).unwrap();
         let draft = SessionDraft {
-            id: "draft-1".into(), text: "First draft".into(), attachments: vec![], forward: None,
+            id: "draft-1".into(),
+            text: "First draft".into(),
+            attachments: vec![],
+            forward: None,
         };
-        sessions.edit_drafts("s1", SessionDraftEdit::Save {
-            draft, version: None, name_session: false,
-        }).await.unwrap();
+        sessions
+            .edit_drafts(
+                "s1",
+                SessionDraftEdit::Save {
+                    draft,
+                    version: None,
+                    name_session: false,
+                },
+            )
+            .await
+            .unwrap();
         let mut saved = sessions.store.load_meta("w1", "s1").unwrap();
         assert_eq!(saved.title.as_deref(), Some("Externally renamed"));
         assert!(saved.title_locked);
 
         saved.drafts[0].text = "Externally revised".into();
         sessions.store.save_meta(&saved).unwrap();
-        sessions.update_meta("s1", SessionMetaPatch {
-            archived: Some(true), ..Default::default()
-        }).await.unwrap();
+        sessions
+            .update_meta(
+                "s1",
+                SessionMetaPatch {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         let confirmed = sessions.store.load_meta("w1", "s1").unwrap();
         assert_eq!(confirmed.drafts, saved.drafts);
         assert!(confirmed.archived);
+    }
+
+    #[tokio::test]
+    async fn cold_session_watches_stay_on_the_admitted_workspace() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let homes = crate::session::WorkspaceHomes::default();
+        homes.attach_project("w1", "first", first.path());
+        homes.attach_project("w2", "second", second.path());
+        let store = Store::new(homes.clone());
+        let selected = SessionMeta {
+            title: Some("first copy".into()),
+            updated_at_ms: 2,
+            cwd: first.path().into(),
+            drafts: vec![SessionDraft {
+                id: "first-draft".into(),
+                text: "only in the admitted workspace".into(),
+                attachments: vec![],
+                forward: None,
+            }],
+            ..meta()
+        };
+        let replacement = SessionMeta {
+            workspace_id: "w2".into(),
+            updated_at_ms: 1,
+            title: Some("second copy".into()),
+            cwd: second.path().into(),
+            ..meta()
+        };
+        store.save_meta(&selected).unwrap();
+        store.save_meta(&replacement).unwrap();
+        let sessions = SessionManager::new(store, Arc::new(Registry::builtin_only()));
+        let (bound, source) = sessions.session_source("s1").await.unwrap();
+        assert_eq!(bound, selected.catalog_ref());
+        assert_eq!(
+            sessions
+                .metadata_summary("s1", Some(&bound))
+                .await
+                .unwrap()
+                .title,
+            selected.title
+        );
+        assert_eq!(
+            sessions.drafts("s1", Some(&bound)).await.unwrap()[0].draft,
+            selected.drafts[0]
+        );
+        assert!(sessions.sessions.read().await.is_empty());
+
+        homes.detach("w1");
+        let revision = source.revision();
+        assert!(sessions.metadata_summary("s1", Some(&bound)).await.is_err());
+        assert!(sessions.drafts("s1", Some(&bound)).await.is_err());
+        assert!(sessions
+            .read_round_layer("s1", Some(&bound), None, None, None)
+            .await
+            .is_err());
+        assert!(sessions.sessions.read().await.is_empty());
+        assert_eq!(source.revision(), revision);
+        assert_eq!(
+            sessions
+                .metadata_summary("s1", None)
+                .await
+                .unwrap()
+                .workspace_id,
+            replacement.workspace_id
+        );
     }
 
     #[tokio::test]
@@ -7304,13 +8296,28 @@ mod tests {
             forward: None,
         };
 
-        let save = |draft| SessionDraftEdit::Save { draft, version: None, name_session: false };
-        sessions.edit_drafts("s1", save(draft.clone())).await.unwrap();
-        assert_eq!(sessions.metadata_summary("s1").await.unwrap().draft_count, Some(1));
+        let save = |draft| SessionDraftEdit::Save {
+            draft,
+            version: None,
+            name_session: false,
+        };
+        sessions
+            .edit_drafts("s1", save(draft.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions
+                .metadata_summary("s1", None)
+                .await
+                .unwrap()
+                .draft_count,
+            Some(1)
+        );
         sessions.close("s1").await.unwrap();
         drop(sessions);
         let restarted = manager(workspace.path());
-        assert_eq!(restarted.drafts("s1").await.unwrap()[0].draft, draft);
+        assert_eq!(restarted.drafts("s1", None).await.unwrap()[0].draft, draft);
+        assert!(restarted.sessions.read().await.is_empty());
         for index in 2..=5 {
             let mut row = draft.clone();
             row.id = format!("draft-{index}");
@@ -7323,6 +8330,8 @@ mod tests {
 
     #[tokio::test]
     async fn preview_annotations_check_the_file_version_and_survive_restart() {
+        use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
+
         let workspace = tempfile::tempdir().unwrap();
         std::fs::create_dir(workspace.path().join("docs")).unwrap();
         std::fs::write(workspace.path().join("docs/note.md"), b"alpha\nbeta\n").unwrap();
@@ -7353,27 +8362,71 @@ mod tests {
             .await
             .is_err());
 
-        sessions
-            .edit_preview_annotations(
-                None,
-                "s1",
-                preview_upsert(preview_note("ann-md", "docs/note.md", &markdown.metadata.version, "行"), 0),
+        let live = sessions.live("s1").await.unwrap();
+        let version = live.projection.revision();
+        let path = sessions
+            .store
+            .session_dir("w1", "s1")
+            .unwrap()
+            .join("preview-review.json");
+        let edit = || {
+            preview_upsert(
+                preview_note("ann-md", "docs/note.md", &markdown.metadata.version, "行"),
+                0,
             )
+        };
+        fail_next_file_replace_at(&path, Step::BeforeReplace);
+        assert!(sessions
+            .edit_preview_annotations(None, "s1", edit())
+            .await
+            .is_err());
+        assert_eq!(live.projection.revision(), version);
+        assert!(!path.exists());
+        fail_next_file_replace_at(&path, Step::Replaced);
+        sessions
+            .edit_preview_annotations(None, "s1", edit())
             .await
             .unwrap();
+        assert_eq!(live.projection.revision(), version + 1);
         assert_eq!(
-            sessions.preview_annotations("s1").await.unwrap().revision,
+            sessions
+                .preview_annotations("s1", None)
+                .await
+                .unwrap()
+                .revision,
+            1
+        );
+        let evidence_file = path
+            .parent()
+            .unwrap()
+            .join("preview-review-images")
+            .join(format!("{}-dot.png", image.metadata.version));
+        let image_edit = || {
+            preview_upsert(
+                preview_image("ann-img", "design/dot.png", &image.metadata.version),
+                1,
+            )
+        };
+        fail_next_file_replace_at(&evidence_file, Step::BeforeReplace);
+        assert!(sessions
+            .edit_preview_annotations(None, "s1", image_edit())
+            .await
+            .is_err());
+        assert!(!evidence_file.exists());
+        assert_eq!(live.projection.revision(), version + 1);
+        assert_eq!(
+            sessions
+                .preview_annotations("s1", None)
+                .await
+                .unwrap()
+                .revision,
             1
         );
         sessions
-            .edit_preview_annotations(
-                None,
-                "s1",
-                preview_upsert(preview_image("ann-img", "design/dot.png", &image.metadata.version), 1),
-            )
+            .edit_preview_annotations(None, "s1", image_edit())
             .await
             .unwrap();
-        let with_image = sessions.preview_annotations("s1").await.unwrap();
+        let with_image = sessions.preview_annotations("s1", None).await.unwrap();
         assert_eq!(with_image.annotations[1].marker_no, Some(1));
         assert!(with_image.annotations[1]
             .evidence_path
@@ -7386,16 +8439,26 @@ mod tests {
             .is_file());
 
         let restarted = manager(workspace.path());
-        let loaded = restarted.preview_annotations("s1").await.unwrap();
+        let loaded = restarted.preview_annotations("s1", None).await.unwrap();
+        assert!(restarted.sessions.read().await.is_empty());
         assert_eq!(loaded, with_image);
-        assert_eq!(restarted.drafts("s1").await.unwrap(), Vec::new());
+        assert_eq!(
+            std::fs::read(&evidence_file).unwrap(),
+            std::fs::read(workspace.path().join("design/dot.png")).unwrap()
+        );
+        assert_eq!(restarted.drafts("s1", None).await.unwrap(), Vec::new());
         restarted
-            .edit_preview_annotations(None, "s1", genehub_proto::PreviewAnnotationEdit::Remove {
-                ids: vec!["ann-md".into()], expected_revision: None,
-            })
+            .edit_preview_annotations(
+                None,
+                "s1",
+                genehub_proto::PreviewAnnotationEdit::Remove {
+                    ids: vec!["ann-md".into()],
+                    expected_revision: None,
+                },
+            )
             .await
             .unwrap();
-        let kept = restarted.preview_annotations("s1").await.unwrap();
+        let kept = restarted.preview_annotations("s1", None).await.unwrap();
         assert_eq!(kept.annotations.len(), 1);
         assert_eq!(kept.annotations[0].id, "ann-img");
     }
@@ -7413,8 +8476,7 @@ mod tests {
             homes.clone(),
         );
         let info = spaces.open(&project, None).await.unwrap();
-        let sessions =
-            SessionManager::new(Store::new(homes), Arc::new(Registry::builtin_only()));
+        let sessions = SessionManager::new(Store::new(homes), Arc::new(Registry::builtin_only()));
         let mut owned = meta();
         owned.workspace_id = info.id.clone();
         sessions.store.save_meta(&owned).unwrap();
@@ -7429,13 +8491,16 @@ mod tests {
             .edit_preview_annotations(
                 Some(&spaces),
                 "s1",
-                preview_upsert(preview_note("ann-zh", &virtual_path, &version, "中文路径"), 0),
+                preview_upsert(
+                    preview_note("ann-zh", &virtual_path, &version, "中文路径"),
+                    0,
+                ),
             )
             .await
             .unwrap();
         assert_eq!(
             sessions
-                .preview_annotations("s1")
+                .preview_annotations("s1", None)
                 .await
                 .unwrap()
                 .annotations[0]
@@ -7447,15 +8512,23 @@ mod tests {
             .edit_preview_annotations(
                 None,
                 "s1",
-                preview_upsert(preview_note("ann-miss", &virtual_path, &version, "找不到"), 1),
+                preview_upsert(
+                    preview_note("ann-miss", &virtual_path, &version, "找不到"),
+                    1
+                ),
             )
             .await
             .is_err());
     }
 
-    fn preview_upsert(annotation: genehub_proto::PreviewAnnotation, expected_revision: u64)
-        -> genehub_proto::PreviewAnnotationEdit {
-        genehub_proto::PreviewAnnotationEdit::Upsert { annotation: Box::new(annotation), expected_revision }
+    fn preview_upsert(
+        annotation: genehub_proto::PreviewAnnotation,
+        expected_revision: u64,
+    ) -> genehub_proto::PreviewAnnotationEdit {
+        genehub_proto::PreviewAnnotationEdit::Upsert {
+            annotation: Box::new(annotation),
+            expected_revision,
+        }
     }
 
     fn preview_note(
@@ -7514,13 +8587,17 @@ mod tests {
 
         let token = sessions.controller_token("s1");
         assert!(!sessions.authenticate_controller("s1", "not-a-proof").await);
-        assert!(!sessions.authenticate_controller("s1", &sessions.controller_token("missing")).await);
+        assert!(
+            !sessions
+                .authenticate_controller("s1", &sessions.controller_token("missing"))
+                .await
+        );
         assert!(sessions.sessions.read().await.is_empty());
         assert!(!sessions.authenticate_controller("missing", &token).await);
         assert!(sessions.authenticate_controller("s1", &token).await);
 
         let restarted = manager(workspace.path());
-        assert!(restarted.metadata_summary("s1").await.is_ok());
+        assert!(restarted.metadata_summary("s1", None).await.is_ok());
         assert!(
             !restarted.authenticate_controller("s1", &token).await,
             "controller proof must not become durable project authority"
@@ -7868,6 +8945,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_sessions_publish_their_origin_in_the_first_confirmed_row() {
+        let workspace = tempfile::tempdir().unwrap();
+        let sessions = SessionManager::new(
+            test_store(workspace.path()),
+            Arc::new(Registry::of(vec![Arc::new(ImportHarness)])),
+        );
+        for started_by_session in [true, false] {
+            let revision = sessions.summary_source().revision();
+            let created = sessions
+                .create_durable(
+                    "w1",
+                    workspace.path().to_path_buf(),
+                    test_target("historian", None),
+                    None,
+                    None,
+                    CreationContext {
+                        started_by_session,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let expected = if started_by_session {
+                vec![store::SESSION_STARTED_LABEL.to_owned()]
+            } else {
+                Vec::new()
+            };
+            let stored = sessions.store.load_meta("w1", &created.id).unwrap();
+            let observed = sessions
+                .store
+                .confirmed_metadata(&stored.catalog_ref())
+                .unwrap();
+            assert_eq!(created.labels, expected);
+            assert_eq!(stored.labels, expected);
+            assert_eq!(observed.labels, expected);
+            assert_eq!(sessions.summary_source().revision(), revision + 1);
+        }
+    }
+
+    #[tokio::test]
     async fn routing_metadata_change_keeps_the_same_agent_context() {
         let workspace = tempfile::tempdir().unwrap();
         let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -7887,11 +9004,16 @@ mod tests {
                 test_target("source", Some("model".into())),
                 None,
                 Some((vec!["Flash".into()], Vec::new())),
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
-        *sessions.live(&created.id).await.unwrap().items.lock().await = timeline_rows(completed_turn(None));
+        sessions
+            .live(&created.id)
+            .await
+            .unwrap()
+            .items
+            .replace_all(timeline_rows(completed_turn(None)));
 
         let updated = sessions
             .switch_agent_routed(
@@ -7976,13 +9098,13 @@ mod tests {
                 test_target("cursor", Some("model".into())),
                 None,
                 Some((Vec::new(), Vec::new())),
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
         {
             let live = sessions.live(&created.id).await.unwrap();
-            *live.items.lock().await = timeline_rows(completed_turn(None));
+            live.items.replace_all(timeline_rows(completed_turn(None)));
             let mut meta = live.meta.lock().await;
             meta.persist = Some(PersistHandle {
                 agent_id: "cursor".into(),
@@ -8003,6 +9125,7 @@ mod tests {
                 "Continue the investigation".into(),
                 Vec::new(),
                 &ProviderMap::new(),
+                None,
                 None,
                 None,
             )
@@ -8056,7 +9179,7 @@ mod tests {
                 test_target("source", None),
                 None,
                 None,
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
@@ -8090,13 +9213,17 @@ mod tests {
                 finished_at_ms: None,
             },
         );
-        *live.items.lock().await = timeline_rows(items);
+        live.items.replace_all(timeline_rows(items));
         let blob_ref = BlobRef {
             id: "ab".repeat(32),
             bytes: 48,
             at: "ab:0:48".into(),
         };
-        live.open_trunk.lock().await.refs.insert("tool-1".into(), blob_ref.clone());
+        live.open_trunk
+            .lock()
+            .await
+            .refs
+            .insert("tool-1".into(), blob_ref.clone());
 
         let transfer = source
             .fork_export(&summary.id, "source-turn")
@@ -8145,7 +9272,10 @@ mod tests {
                 "target-workspace",
                 target_dir.path().to_path_buf(),
                 transfer,
-                ForkTarget { workspace_id: Some("target-workspace".into()), runtime: test_target("target", None) },
+                ForkTarget {
+                    workspace_id: Some("target-workspace".into()),
+                    runtime: test_target("target", None),
+                },
                 &ProviderMap::new(),
                 false,
                 None,
@@ -8192,35 +9322,81 @@ mod tests {
                 test_target("source", None),
                 Some("Deploy".into()),
                 None,
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
         let inherited = completed_turn(Some("native-checkpoint"));
-        *source_live.items.lock().await = timeline_rows(inherited.clone());
+        source_live
+            .items
+            .replace_all(timeline_rows(inherited.clone()));
         sessions
             .store
-            .append_chat_items("w1", &source.id, &inherited)
+            .append_chat_items(None, "w1", &source.id, &inherited)
             .unwrap();
 
-        let inspection = sessions.inspect(&source.id, None).await.unwrap();
+        let HistoryRead::Inspection(inspection) = sessions
+            .read_history_layer(
+                serde_json::from_value(
+                    serde_json::json!({"sessionId": source.id, "layer": "inspect"}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected inspect history layer");
+        };
+        assert_eq!(inspection.summary.title, source.title);
         assert_eq!(inspection.narrative_item_count, 3);
         assert_eq!(inspection.coverage.omitted_item_count, 0);
         assert!(inspection.layers.iter().any(|layer| layer == "blobs"));
-        let exact = sessions
-            .narrative_page(&source.id, None, Some("assistant-1"), None, Some(1))
+        let HistoryRead::Narrative(exact) = sessions
+            .read_history_layer(serde_json::from_value(serde_json::json!({"sessionId": source.id, "layer": "narrative", "itemId": "assistant-1", "limit": 1})).unwrap())
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected narrative history layer");
+        };
         assert_eq!(exact.items.len(), 1);
-        let narrative: Vec<_> = inherited.iter().filter(|item| !store::is_work_item(item)).collect();
-        let rounds = sessions.round_views(&source_live).await.into_iter().map(|view| view.summary).collect::<Vec<_>>();
-        let original = serde_json::to_vec(&(&narrative, &rounds)).unwrap();
-        assert_eq!(exact.source.digest, format!("sha256:{:x}", Sha256::digest(original)));
-        let context = sessions
-            .session_context(&source.id, None, Some(2_048))
+        let HistoryRead::Rounds(round_page) = sessions
+            .read_history_layer(
+                serde_json::from_value(
+                    serde_json::json!({"sessionId": source.id, "layer": "rounds", "limit": 1}),
+                )
+                .unwrap(),
+            )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected rounds history layer");
+        };
+        assert_eq!(inspection.source, exact.source);
+        assert_eq!(inspection.source, round_page.source);
+        let narrative: Vec<_> = inherited
+            .iter()
+            .filter(|item| !store::is_work_item(item))
+            .collect();
+        let rounds = sessions
+            .round_views(&source_live)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|view| view.summary)
+            .collect::<Vec<_>>();
+        let original = serde_json::to_vec(&(&narrative, &rounds)).unwrap();
+        assert_eq!(
+            exact.source.digest,
+            format!("sha256:{:x}", Sha256::digest(original))
+        );
+        let HistoryRead::Context(context) = sessions
+            .read_history_layer(serde_json::from_value(serde_json::json!({"sessionId": source.id, "layer": "context", "tokenBudget": 2_048})).unwrap())
+            .await
+            .unwrap()
+        else {
+            panic!("expected context history layer");
+        };
         assert!(context.text.contains("ghref:item"));
         assert!(context
             .retrieval_commands
@@ -8232,7 +9408,10 @@ mod tests {
             .fork(
                 &source.id,
                 "source-turn",
-                Some(ForkTarget { workspace_id: None, runtime: test_target("target", None) }),
+                Some(ForkTarget {
+                    workspace_id: None,
+                    runtime: test_target("target", None),
+                }),
                 &ProviderMap::new(),
             )
             .await
@@ -8262,6 +9441,7 @@ mod tests {
                 "Continue with the fix".into(),
                 Vec::new(),
                 &ProviderMap::new(),
+                None,
                 None,
                 None,
             )
@@ -8324,6 +9504,7 @@ mod tests {
                 &ProviderMap::new(),
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -8351,7 +9532,7 @@ mod tests {
                 test_target("source", None),
                 Some("Portable".into()),
                 None,
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
@@ -8366,12 +9547,14 @@ mod tests {
                 bytes: None,
             });
         }
-        *live.items.lock().await = timeline_rows(source_items);
+        live.items.replace_all(timeline_rows(source_items));
 
+        live.meta.lock().await.title = Some("unconfirmed title".into());
         let transfer = source
             .fork_export(&summary.id, "source-turn")
             .await
             .unwrap();
+        assert_eq!(transfer.title.as_deref(), Some("Portable"));
         assert!(matches!(
             transfer.items.last(),
             Some(TimelineItem::TurnSummary { stats, .. }) if stats.fork_checkpoint.is_none()
@@ -8399,7 +9582,10 @@ mod tests {
                 "other-workspace",
                 target_dir.path().to_path_buf(),
                 transfer.clone(),
-                ForkTarget { workspace_id: Some("target-workspace".into()), runtime: test_target("target", None) },
+                ForkTarget {
+                    workspace_id: Some("target-workspace".into()),
+                    runtime: test_target("target", None),
+                },
                 &ProviderMap::new(),
                 false,
                 None,
@@ -8413,7 +9599,10 @@ mod tests {
                 "target-workspace",
                 target_dir.path().to_path_buf(),
                 transfer,
-                ForkTarget { workspace_id: Some("target-workspace".into()), runtime: test_target("target", None) },
+                ForkTarget {
+                    workspace_id: Some("target-workspace".into()),
+                    runtime: test_target("target", None),
+                },
                 &ProviderMap::new(),
                 false,
                 None,
@@ -8470,18 +9659,23 @@ mod tests {
                 test_target("source", Some("model".into())),
                 None,
                 None,
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
-        *source_live.items.lock().await = timeline_rows(completed_turn(Some("native-checkpoint")));
+        source_live
+            .items
+            .replace_all(timeline_rows(completed_turn(Some("native-checkpoint"))));
 
         let fork = sessions
             .fork(
                 &source.id,
                 "source-turn",
-                Some(ForkTarget { workspace_id: None, runtime: test_target("source", None) }),
+                Some(ForkTarget {
+                    workspace_id: None,
+                    runtime: test_target("source", None),
+                }),
                 &ProviderMap::new(),
             )
             .await
@@ -8512,14 +9706,14 @@ mod tests {
                 test_target("source", Some("model".into())),
                 None,
                 None,
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
         let inherited = completed_turn(Some("native-checkpoint"));
         holder
             .store
-            .append_chat_items("w1", &source.id, &inherited)
+            .append_chat_items(None, "w1", &source.id, &inherited)
             .unwrap();
 
         let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -8569,18 +9763,23 @@ mod tests {
                 test_target("source", Some("model".into())),
                 None,
                 None,
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
-        *source_live.items.lock().await = timeline_rows(completed_turn(None));
+        source_live
+            .items
+            .replace_all(timeline_rows(completed_turn(None)));
 
         let fork = sessions
             .fork(
                 &source.id,
                 "source-turn",
-                Some(ForkTarget { workspace_id: None, runtime: test_target("source", None) }),
+                Some(ForkTarget {
+                    workspace_id: None,
+                    runtime: test_target("source", None),
+                }),
                 &ProviderMap::new(),
             )
             .await
@@ -8619,18 +9818,23 @@ mod tests {
                 test_target("cursor", Some("model".into())),
                 None,
                 None,
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
-        *source_live.items.lock().await = timeline_rows(completed_turn(None));
+        source_live
+            .items
+            .replace_all(timeline_rows(completed_turn(None)));
 
         let fork = sessions
             .fork(
                 &source.id,
                 "source-turn",
-                Some(ForkTarget { workspace_id: Some("w1".into()), runtime: test_target("cursor", None) }),
+                Some(ForkTarget {
+                    workspace_id: Some("w1".into()),
+                    runtime: test_target("cursor", None),
+                }),
                 &ProviderMap::new(),
             )
             .await
@@ -8671,19 +9875,24 @@ mod tests {
                 test_target("source", Some("model".into())),
                 None,
                 None,
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
-        *source_live.items.lock().await = timeline_rows(completed_turn(Some("native-checkpoint")));
-        *source_live.status.lock().await = SessionStatus::Running;
+        source_live
+            .items
+            .replace_all(timeline_rows(completed_turn(Some("native-checkpoint"))));
+        source_live.execution_facts.lock().await.status = SessionStatus::Running;
 
         let fork = sessions
             .fork(
                 &source.id,
                 "source-turn",
-                Some(ForkTarget { workspace_id: None, runtime: test_target("source", None) }),
+                Some(ForkTarget {
+                    workspace_id: None,
+                    runtime: test_target("source", None),
+                }),
                 &ProviderMap::new(),
             )
             .await
@@ -8700,10 +9909,7 @@ mod tests {
             .persist
             .is_none());
         assert!(starts.lock().unwrap().is_empty());
-        assert!(matches!(
-            *source_live.status.lock().await,
-            SessionStatus::Running
-        ));
+        assert!(matches!(source_live.status().await, SessionStatus::Running));
     }
 
     #[tokio::test]
@@ -8725,12 +9931,12 @@ mod tests {
                 test_target("cursor", Some("model".into())),
                 None,
                 None,
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
         let source_live = sessions.live(&source.id).await.unwrap();
-        *source_live.items.lock().await = timeline_rows(vec![
+        source_live.items.replace_all(timeline_rows(vec![
             TimelineItem::UserMessage {
                 origin: None,
                 id: "user-live".into(),
@@ -8742,14 +9948,17 @@ mod tests {
                 text: "I can investigate errors".into(),
                 received_at_ms: None,
             },
-        ]);
-        *source_live.status.lock().await = SessionStatus::Waiting;
+        ]));
+        source_live.execution_facts.lock().await.status = SessionStatus::Waiting;
 
         let fork = sessions
             .fork(
                 &source.id,
                 "live-turn",
-                Some(ForkTarget { workspace_id: Some("w1".into()), runtime: test_target("cursor", None) }),
+                Some(ForkTarget {
+                    workspace_id: Some("w1".into()),
+                    runtime: test_target("cursor", None),
+                }),
                 &ProviderMap::new(),
             )
             .await
@@ -8810,7 +10019,12 @@ mod tests {
         assert_eq!(coverage.omitted_item_count, 0);
         assert_eq!(coverage.retrieval, RetrievalCapability::Genehub);
         assert_eq!(
-            sessions.snapshot(&imported.id).await.unwrap().items.len(),
+            sessions
+                .history_snapshot(&imported.id, None, None)
+                .await
+                .unwrap()
+                .items
+                .len(),
             1
         );
 
@@ -8905,8 +10119,6 @@ mod tests {
 
         let told = live
             .items
-            .lock()
-            .await
             .ordered()
             .any(|item| matches!(item.as_ref(), TimelineItem::Error { message, .. } if message.contains("Amnesiac")));
         assert!(
@@ -8952,6 +10164,7 @@ mod tests {
                 "生成报告".into(),
                 vec![],
                 &ProviderMap::new(),
+                None,
                 None,
                 None,
             )
@@ -9010,6 +10223,7 @@ mod tests {
                 &ProviderMap::new(),
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -9035,6 +10249,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_recovers_only_sent_inputs_with_a_completed_durable_turn() {
+        let mut initial = meta();
+        for (id, turn) in [("user-1", "source-turn"), ("pending", "unfinished")] {
+            initial.inbox.entries.push(store::InboxEntry {
+                message_id: id.into(),
+                received_at_ms: 1,
+                digest: String::new(),
+                source: "user".into(),
+                task_run_id: None,
+                state: "sent".into(),
+                turn_id: Some(turn.into()),
+            });
+        }
+        let (live, _store_dir) = live_session(initial);
+        let mut current = live.meta.lock().await;
+        live.checkpoint_meta(&mut current).unwrap();
+        drop(current);
+        live.store
+            .append_chat_items(Some(&live.projection), "w1", "s1", &completed_turn(None))
+            .unwrap();
+        let revision = live.projection.revision();
+
+        live.recover_input_receipts(false).await.unwrap();
+        assert_eq!(live.projection.revision(), revision);
+        live.recover_input_receipts(true).await.unwrap();
+        assert_eq!(live.projection.revision(), revision + 1);
+        let saved = live.store.load_meta("w1", "s1").unwrap();
+        assert_eq!(saved.inbox.entries[0].state, "handled");
+        assert_eq!(saved.inbox.entries[1].state, "sent");
+
+        live.recover_input_receipts(true).await.unwrap();
+        assert_eq!(live.projection.revision(), revision + 1);
+    }
+
+    async fn claim_test_execution(live: &Arc<Live>) -> Execution {
+        let mut handover = live.claim_execution(false, None, None).await.unwrap();
+        handover.complete = true;
+        live.execution.lock().await.as_ref().unwrap().clone()
+    }
+
+    #[tokio::test]
     async fn active_execution_is_projected_only_in_its_own_workspace() {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
@@ -9052,12 +10307,32 @@ mod tests {
         store.save_meta(&copy).unwrap();
         let sessions = SessionManager::new(store.clone(), Arc::new(Registry::builtin_only()));
         let live = Arc::new(Live::new(meta, store));
-        *live.status.lock().await = SessionStatus::Running;
-        sessions.sessions.write().await.insert(copy.id.clone(), live);
+        live.execution_facts.lock().await.status = SessionStatus::Running;
+        sessions
+            .sessions
+            .write()
+            .await
+            .insert(copy.id.clone(), live);
 
-        let active = sessions.store.activity_metadata(None, sessions.running_sessions().await).await.unwrap();
-        assert_eq!(active.iter().map(|meta| meta.workspace_id.as_str()).collect::<Vec<_>>(), ["w1"]);
-        assert_eq!(sessions.project_meta(&copy).await.status, SessionStatus::Idle);
+        let active = sessions
+            .store
+            .activity_metadata(
+                &SessionPageScope::new(None, false, true),
+                sessions.live_session_refs(DIRECTORY_ACTIVITY).await,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            active
+                .iter()
+                .map(|meta| meta.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            ["w1"]
+        );
+        assert_eq!(
+            sessions.project_meta(&copy, false).await.status,
+            SessionStatus::Idle
+        );
     }
 
     #[tokio::test]
@@ -9067,13 +10342,25 @@ mod tests {
         homes.attach_project("w1", "owner", home.path());
         homes.attach_project("w2", "neighbor", home.path());
         let store = Store::new(homes);
-        store.save_meta(&SessionMeta {
-            pending_permission: Some(interaction(PermissionRequestKind::Permission)),
-            ..meta()
-        }).unwrap();
+        store
+            .save_meta(&SessionMeta {
+                pending_permission: Some(interaction(PermissionRequestKind::Permission)),
+                ..meta()
+            })
+            .unwrap();
 
-        assert!(store.pending_interactions(&["w2".into()]).await.unwrap().is_empty());
-        assert_eq!(store.pending_interactions(&["w1".into(), "w2".into()]).await.unwrap(), ["s1"]);
+        assert!(store
+            .pending_interactions(&["w2".into()])
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .pending_interactions(&["w1".into(), "w2".into()])
+                .await
+                .unwrap(),
+            ["s1"]
+        );
     }
 
     #[tokio::test]
@@ -9179,7 +10466,7 @@ mod tests {
             .await
             .is_err());
         assert_eq!(
-            sessions.metadata_summary("s1").await.unwrap().labels,
+            sessions.metadata_summary("s1", None).await.unwrap().labels,
             words(&["pm", "评审", "4090"]),
             "a refused change must leave the labels untouched"
         );
@@ -9223,8 +10510,12 @@ mod tests {
         let (_, mut updates) = live.events.subscribe();
         live.apply_update(SessionEvent::TitleChanged {
             title: "  修复登录跳转  ".into(),
-        }).await;
-        assert!(updates.try_recv().is_none(), "metadata entered the live turn stream");
+        })
+        .await;
+        assert!(
+            updates.try_recv().is_none(),
+            "metadata entered the live turn stream"
+        );
         assert_eq!(
             live.meta.lock().await.title.as_deref(),
             Some("修复登录跳转")
@@ -9247,10 +10538,16 @@ mod tests {
         live.store.save_meta(&renamed).unwrap();
         live.apply_update(SessionEvent::TitleChanged {
             title: "新的自动标题".into(),
-        }).await;
-        assert_eq!(live.store.load_meta("w1", "s1").unwrap().title, renamed.title);
+        })
+        .await;
+        assert_eq!(
+            live.store.load_meta("w1", "s1").unwrap().title,
+            renamed.title
+        );
 
-        live.edit_meta(|next| next.effort_id = Some("high".into())).await.unwrap();
+        live.edit_meta(|next| next.effort_id = Some("high".into()))
+            .await
+            .unwrap();
         let saved = live.store.load_meta("w1", "s1").unwrap();
         assert_eq!(saved.title, renamed.title);
         assert!(saved.title_locked);
@@ -9284,28 +10581,52 @@ mod tests {
         let meta = meta();
         store.save_meta(&meta).unwrap();
         let message = |id: &str, text: &str| TimelineItem::UserMessage {
-            id: id.into(), text: text.into(), origin: None, attachments: Vec::new(),
+            id: id.into(),
+            text: text.into(),
+            origin: None,
+            attachments: Vec::new(),
         };
         let settled = message("u1", "durable");
         let pending = message("u2", "interrupted");
-        store.append_chat_items("w1", "s1", std::slice::from_ref(&settled)).unwrap();
-        store.write_open_turn("w1", "s1", &[message("u1", "old checkpoint"), pending.clone()]).unwrap();
+        store
+            .append_chat_items(None, "w1", "s1", std::slice::from_ref(&settled))
+            .unwrap();
+        store
+            .write_open_turn(
+                "w1",
+                "s1",
+                &[message("u1", "old checkpoint"), pending.clone()],
+            )
+            .unwrap();
 
         let mut chat = store.load_chat("w1", "s1").unwrap();
         let path = store.session_dir("w1", "s1").unwrap().join("chat.jsonl");
         let saved = path.with_extension("saved");
         std::fs::rename(&path, &saved).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert_eq!(sessions.recover_interrupted_turn(&meta, &mut chat).await.unwrap(), ["u2"]);
+        assert_eq!(
+            sessions
+                .recover_interrupted_turn(&meta, &mut chat)
+                .await
+                .unwrap(),
+            ["u2"]
+        );
         assert_eq!(chat.items, [settled.clone(), pending.clone()]);
         assert_eq!(store.load_open_turn("w1", "s1").unwrap().len(), 2);
 
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(saved, &path).unwrap();
         let mut chat = store.load_chat("w1", "s1").unwrap();
-        assert!(sessions.recover_interrupted_turn(&meta, &mut chat).await.unwrap().is_empty());
+        assert!(sessions
+            .recover_interrupted_turn(&meta, &mut chat)
+            .await
+            .unwrap()
+            .is_empty());
         assert!(store.load_open_turn("w1", "s1").unwrap().is_empty());
-        assert_eq!(store.load_chat("w1", "s1").unwrap().items, [settled, pending]);
+        assert_eq!(
+            store.load_chat("w1", "s1").unwrap().items,
+            [settled, pending]
+        );
     }
 
     #[tokio::test]
@@ -9318,34 +10639,204 @@ mod tests {
         let live = Live::new(meta, store.clone());
         let mut ledger = live.rounds.lock().await;
         let record = RoundRecord {
-            schema_version: rounds::SCHEMA_VERSION, round_id: "r1".into(), ord: 0,
-            user_item_id: None, started_at_ms: 1, ended_at_ms: 0, outcome: None,
-            adapter_turn_ids: vec!["t1".into()], blocked_ms: 0, synthesized: false,
-            trunk_count: 0, user_preview: None,
+            schema_version: rounds::SCHEMA_VERSION,
+            round_id: "r1".into(),
+            ord: 0,
+            user_item_id: None,
+            started_at_ms: 1,
+            ended_at_ms: 0,
+            outcome: None,
+            adapter_turn_ids: vec!["t1".into()],
+            blocked_ms: 0,
+            synthesized: false,
+            trunk_count: 0,
+            user_preview: None,
         };
         ledger.stage(record.clone());
         ledger.flush(&live, &owner).unwrap();
+        assert_eq!(
+            live.confirmed_round_records().await.unwrap().as_slice(),
+            [record.clone()]
+        );
+        let next = item("between-rounds", "confirmed narrative");
+        store
+            .append_chat_items(
+                Some(&live.projection),
+                &owner.workspace_id,
+                &owner.id,
+                &[next],
+            )
+            .unwrap();
+        assert_eq!(live.round_records_source.revision(), 1);
         let revision = live.projection.revision();
-        let path = store.session_dir(&owner.workspace_id, &owner.id).unwrap().join("chat.jsonl");
+        assert_eq!(revision, 2);
+        let path = store
+            .session_dir(&owner.workspace_id, &owner.id)
+            .unwrap()
+            .join("chat.jsonl");
         let backup = path.with_extension("saved");
         std::fs::rename(&path, &backup).unwrap();
         std::fs::create_dir(&path).unwrap();
 
-        ledger.stage(RoundRecord { outcome: Some(RoundOutcome::Completed), ended_at_ms: 2, ..record });
+        ledger.stage(RoundRecord {
+            outcome: Some(RoundOutcome::Completed),
+            ended_at_ms: 2,
+            ..record
+        });
         assert!(ledger.flush(&live, &owner).is_err());
-        assert_eq!(ledger.confirmed.get("r1").unwrap().outcome, None);
+        assert_eq!(
+            live.confirmed_round_records().await.unwrap()[0].outcome,
+            None
+        );
         assert_eq!(live.projection.revision(), revision);
-        assert_eq!(ledger.next_ordinal(), 1);
+        assert_eq!(ledger.next_ordinal(None).unwrap(), 1);
 
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&backup, &path).unwrap();
         ledger.flush(&live, &owner).unwrap();
         assert!(ledger.pending.is_empty());
         assert_eq!(live.projection.revision(), revision + 1);
-        assert_eq!(ledger.confirmed.get("r1").unwrap().outcome, Some(RoundOutcome::Completed));
+        assert_eq!(
+            live.confirmed_round_records().await.unwrap()[0].outcome,
+            Some(RoundOutcome::Completed)
+        );
         let persisted = store.load_chat(&owner.workspace_id, &owner.id).unwrap();
         assert_eq!(persisted.rounds.len(), 1);
         assert_eq!(persisted.rounds[0].outcome, Some(RoundOutcome::Completed));
+    }
+
+    #[tokio::test]
+    async fn begin_round_does_not_start_an_unconfirmed_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let meta = meta();
+        store.save_meta(&meta).unwrap();
+        let live = Live::new(meta.clone(), store.clone());
+        let chat = store
+            .session_dir(&meta.workspace_id, &meta.id)
+            .unwrap()
+            .join("chat.jsonl");
+        std::fs::create_dir(&chat).unwrap();
+
+        assert!(live.confirmed_round_records().await.unwrap().is_empty());
+        live.begin_round(None, "t1", "u1").await.unwrap_err();
+        assert!(live.active_round.lock().await.is_none());
+        let ledger = live.rounds.lock().await;
+        assert_eq!(
+            ledger.pending.len(),
+            1,
+            "failed durable intent remains retryable"
+        );
+        assert_eq!(
+            live.projection.revision(),
+            0,
+            "failed writes are not published"
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_round_preserves_earlier_trunk_directories_when_ledger_has_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let meta = meta();
+        store.save_meta(&meta).unwrap();
+        let owner = meta.catalog_ref();
+        let earlier = RoundRecord {
+            schema_version: rounds::SCHEMA_VERSION,
+            round_id: "earlier".into(),
+            ord: 2,
+            user_item_id: None,
+            started_at_ms: 1,
+            ended_at_ms: 2,
+            outcome: Some(RoundOutcome::Completed),
+            adapter_turn_ids: vec!["t0".into()],
+            blocked_ms: 0,
+            synthesized: false,
+            trunk_count: 0,
+            user_preview: None,
+        };
+        store
+            .append_round(&owner.workspace_id, &owner.id, &earlier)
+            .unwrap();
+        let missing_record = store
+            .session_dir(&owner.workspace_id, &owner.id)
+            .unwrap()
+            .join("rounds/r-003");
+        std::fs::create_dir_all(&missing_record).unwrap();
+        let prior_trunk = missing_record.join("t-0000.jsonl");
+        std::fs::write(&prior_trunk, b"retained trunk").unwrap();
+        let live = Live::new(meta, store);
+        live.begin_round(None, "t1", "u1").await.unwrap();
+        let rounds = live.confirmed_round_records().await.unwrap();
+        assert_eq!(rounds[0], earlier);
+        assert_eq!(rounds[1].ord, 4);
+        assert_eq!(std::fs::read(prior_trunk).unwrap(), b"retained trunk");
+    }
+
+    #[tokio::test]
+    async fn round_ledger_confirms_an_append_reported_failed_after_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let meta = meta();
+        store.save_meta(&meta).unwrap();
+        let owner = meta.catalog_ref();
+        let live = Live::new(meta, store.clone());
+        let mut ledger = live.rounds.lock().await;
+        let record = RoundRecord {
+            schema_version: rounds::SCHEMA_VERSION,
+            round_id: "r1".into(),
+            ord: 0,
+            user_item_id: None,
+            started_at_ms: 1,
+            ended_at_ms: 2,
+            outcome: Some(RoundOutcome::Completed),
+            adapter_turn_ids: vec!["t1".into()],
+            blocked_ms: 0,
+            synthesized: false,
+            trunk_count: 0,
+            user_preview: None,
+        };
+        let path = store
+            .session_dir(&owner.workspace_id, &owner.id)
+            .unwrap()
+            .join("chat.jsonl");
+        let following = RoundRecord {
+            round_id: "r2".into(),
+            ord: 1,
+            adapter_turn_ids: vec!["t2".into()],
+            ..record.clone()
+        };
+        ledger.stage(RoundRecord {
+            outcome: None,
+            ended_at_ms: 0,
+            ..record.clone()
+        });
+        ledger.stage(following.clone());
+        ledger.stage(record.clone());
+        Store::fail_next_chat_append(&path, store::ChatAppendPoint::BeforeSync);
+        assert!(ledger.flush(&live, &owner).is_err());
+        assert_eq!(ledger.pending.len(), 2);
+        assert_eq!(live.projection.revision(), 0);
+        assert_eq!(live.round_records_source.revision(), 0);
+        assert!(live.confirmed_round_records().await.unwrap().is_empty());
+
+        Store::fail_next_chat_append_after_sync(&path);
+        ledger.flush(&live, &owner).unwrap();
+
+        assert!(ledger.pending.is_empty());
+        assert_eq!(live.projection.revision(), 1);
+        assert_eq!(live.round_records_source.revision(), 1);
+        assert_eq!(
+            live.confirmed_round_records().await.unwrap().as_slice(),
+            [record.clone(), following.clone()]
+        );
+        assert_eq!(
+            store
+                .load_chat(&owner.workspace_id, &owner.id)
+                .unwrap()
+                .rounds,
+            [record, following]
+        );
     }
 
     #[tokio::test]
@@ -9358,6 +10849,7 @@ mod tests {
         sessions
             .store
             .append_chat_items(
+                None,
                 "w1",
                 "s1",
                 &[TimelineItem::UserMessage {
@@ -9490,14 +10982,19 @@ mod tests {
         sessions.store.save_meta(&meta()).unwrap();
         sessions
             .store
-            .append_chat_items("w1", "s1", &[item("a", "hi")])
+            .append_chat_items(None, "w1", "s1", &[item("a", "hi")])
             .unwrap();
         let scratch = sessions.store.scratch_dir("w1", "s1").unwrap();
         std::fs::create_dir_all(&scratch).unwrap();
 
         sessions.delete("s1").await.unwrap();
 
-        assert!(sessions.store.list_meta_for(None).await.unwrap().is_empty());
+        assert!(sessions
+            .store
+            .list_meta_for_recovery()
+            .await
+            .unwrap()
+            .is_empty());
         assert!(sessions.store.load_chat("w1", "s1").is_err());
         assert!(
             !scratch.exists(),
@@ -9630,9 +11127,9 @@ mod tests {
         )
         .await;
 
-        let items = live.items.lock().await;
+        let items: Vec<_> = live.items.ordered().collect();
         assert_eq!(items.len(), 1);
-        match items.ordered().next().unwrap().as_ref() {
+        match items[0].as_ref() {
             TimelineItem::AssistantMessage {
                 id,
                 text,
@@ -9694,9 +11191,9 @@ mod tests {
         )
         .await;
 
-        let items = live.items.lock().await;
+        let items: Vec<_> = live.items.ordered().collect();
         assert_eq!(items.len(), 1);
-        match items.ordered().next().unwrap().as_ref() {
+        match items[0].as_ref() {
             TimelineItem::ToolCall { name, detail, .. } => {
                 assert_eq!(name, "Read File");
                 assert_eq!(
@@ -9736,8 +11233,8 @@ mod tests {
             )
             .await;
         }
-        let items = live.items.lock().await;
-        match items.ordered().next().unwrap().as_ref() {
+        let items: Vec<_> = live.items.ordered().collect();
+        match items[0].as_ref() {
             TimelineItem::AssistantMessage {
                 id,
                 text,
@@ -9763,7 +11260,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(live.items.lock().await.len(), 0);
+        assert_eq!(live.items.read(ObjectRows::len), 0);
     }
 
     #[tokio::test]
@@ -9802,8 +11299,8 @@ mod tests {
             },
         )
         .await;
-        let settled = live.items.lock().await.ordered().next().unwrap().as_ref().clone();
-        match &settled {
+        let settled = live.items.ordered().next().unwrap();
+        match settled.as_ref() {
             TimelineItem::ToolCall { status, detail, .. } => {
                 assert_eq!(*status, ToolStatus::Running);
                 assert!(matches!(detail, ToolCallDetail::Shell { command, .. } if command == "ls"));
@@ -9817,8 +11314,15 @@ mod tests {
         let (live, _store_dir) = live_session(meta());
         let (_, mut events) = live.events.subscribe();
         for index in 1..=3 {
-            live.publish(SessionEvent::TurnStarted { turn_id: "t".into(), started_at_ms: 1 }).await;
-            assert!(matches!(events.recv().await.unwrap().event, SessionEvent::TurnStarted { .. }));
+            live.publish(SessionEvent::TurnStarted {
+                turn_id: "t".into(),
+                started_at_ms: 1,
+            })
+            .await;
+            assert!(matches!(
+                events.recv().await.unwrap().event,
+                SessionEvent::TurnStarted { .. }
+            ));
             assert_eq!(live.events.revision(), index);
         }
     }
@@ -9842,8 +11346,10 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(live.snapshot_fields().await.pending_permissions.len(), 1);
-        assert_eq!(*live.status.lock().await, SessionStatus::Waiting);
+        let waiting = live.snapshot_fields().await;
+        assert_eq!(waiting.pending_permissions.len(), 1);
+        assert_eq!(waiting.summary.status, SessionStatus::Waiting);
+        assert_eq!(live.status().await, SessionStatus::Waiting);
 
         let _ = apply(
             &live,
@@ -9853,8 +11359,10 @@ mod tests {
             },
         )
         .await;
-        assert!(live.snapshot_fields().await.pending_permissions.is_empty());
-        assert_eq!(*live.status.lock().await, SessionStatus::Idle);
+        let answered = live.snapshot_fields().await;
+        assert!(answered.pending_permissions.is_empty());
+        assert_eq!(answered.summary.status, SessionStatus::Idle);
+        assert_eq!(live.status().await, SessionStatus::Idle);
     }
 
     /// Regression for the detached CLI: delivery is driven by the persisted
@@ -9865,7 +11373,9 @@ mod tests {
         let sessions = manager(workspace.path());
         sessions.store.save_meta(&meta()).unwrap();
         let live = sessions.live("s1").await.unwrap();
-        live.begin_round(None, "t-original", "u-original").await.unwrap();
+        live.begin_round(None, "t-original", "u-original")
+            .await
+            .unwrap();
         let request = interaction(PermissionRequestKind::PlanApproval);
         stop_agent_for_interaction(&live, &request).await.unwrap();
         let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -9903,8 +11413,56 @@ mod tests {
             .await;
         assert_eq!(prompts.lock().unwrap().len(), 1);
         let round = live.active_round.lock().await.as_ref().unwrap().clone();
-        assert_eq!(round.record.adapter_turn_ids, vec!["t-original", "t-resumed"]);
+        assert_eq!(
+            round.record.adapter_turn_ids,
+            vec!["t-original", "t-resumed"]
+        );
         assert!(round.record.outcome.is_none());
+    }
+
+    #[tokio::test]
+    async fn admitted_input_joins_the_decision_while_delivery_waits_for_execution() {
+        let workspace = tempfile::tempdir().unwrap();
+        let sessions = manager(workspace.path());
+        sessions.store.save_meta(&meta()).unwrap();
+        let live = sessions.live("s1").await.unwrap();
+        let request = interaction(PermissionRequestKind::PlanApproval);
+        stop_agent_for_interaction(&live, &request).await.unwrap();
+        let providers = ProviderMap::new();
+        sessions
+            .respond_permission(
+                "s1",
+                &request.id,
+                PermissionOutcome::Selected {
+                    option_id: "yes".into(),
+                },
+                &providers,
+            )
+            .await
+            .unwrap();
+
+        let execution = live.execution.lock().await;
+        let mut delivery = std::pin::pin!(sessions.deliver_human_continuation(&live, &providers));
+        assert!(futures_util::poll!(delivery.as_mut()).is_pending());
+        sessions
+            .accept_input(
+                "s1",
+                "arrived-during-delivery".into(),
+                "Continue with this input".into(),
+                Vec::new(),
+                None,
+                "user",
+                None,
+            )
+            .await
+            .unwrap();
+        drop(execution);
+        delivery.await;
+
+        assert!(!live.continuation_dispatched.load(Ordering::SeqCst));
+        let meta = live.meta.lock().await;
+        assert_eq!(meta.inbox.entries[0].state, "queued");
+        assert!(!meta.human_continuation.as_ref().unwrap().grant_recorded);
     }
 
     #[tokio::test]
@@ -9940,7 +11498,7 @@ mod tests {
         let snapshot = live.snapshot_fields().await;
         assert_eq!(snapshot.pending_permissions.len(), 1);
         assert_eq!(snapshot.pending_permissions[0].id, "p2");
-        assert_eq!(*live.status.lock().await, SessionStatus::Waiting);
+        assert_eq!(live.status().await, SessionStatus::Waiting);
     }
 
     fn interaction(kind: PermissionRequestKind) -> PermissionRequest {
@@ -10127,13 +11685,16 @@ mod tests {
                 });
             sessions.store.save_meta(&record).unwrap();
             let live = Arc::new(Live::new(record, sessions.store.clone()));
-            live.items.lock().await.append("m_more".into(), Arc::new(TimelineItem::UserMessage {
-                origin: None,
-                id: "m_more".into(),
-                text: "also cover the docs".into(),
-                attachments: Vec::new(),
-            }));
-            let mut execution = live.claim_execution(false).await.unwrap();
+            live.items.append(
+                "m_more".into(),
+                Arc::new(TimelineItem::UserMessage {
+                    origin: None,
+                    id: "m_more".into(),
+                    text: "also cover the docs".into(),
+                    attachments: Vec::new(),
+                }),
+            );
+            let mut execution = claim_test_execution(&live).await;
             execution.turn_id = Some("t_running".into());
             execution.phase = ExecutionPhase::Running;
             *live.execution.lock().await = Some(execution);
@@ -10383,9 +11944,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (sessions, _, _) = wired(dir.path()).await;
         let live = sessions.live("s1").await.unwrap();
-        live.pending_permissions
+        live.execution_facts
             .lock()
             .await
+            .pending
             .push(interaction(PermissionRequestKind::Question));
 
         let error = sessions
@@ -10427,7 +11989,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(*live.status.lock().await, SessionStatus::Failed);
+        assert_eq!(live.status().await, SessionStatus::Failed);
     }
 
     #[tokio::test]
@@ -10468,13 +12030,27 @@ mod tests {
         crate::config::fail_next_private_save(&path.join("meta.json"));
         assert!(flush_turn(&live, true).await.is_err());
         assert!(store.load_meta("w1", "s1").unwrap().open_turn.is_some());
-        assert!(store.load_open_turn("w1", "s1").unwrap().iter().any(|row| row.id() == "a"));
-        assert!(live.turn_items.lock().await.is_empty(), "durable chat was already appended");
+        assert!(store
+            .load_open_turn("w1", "s1")
+            .unwrap()
+            .iter()
+            .any(|row| row.id() == "a"));
+        assert!(
+            live.turn_items.lock().await.is_empty(),
+            "durable chat was already appended"
+        );
         let before_retry = std::fs::read(path.join("chat.jsonl")).unwrap();
+        crate::config::tests::file_replace_test_hooks::fail_next_file_replace_at(
+            &path.join("meta.json"),
+            crate::config::tests::file_replace_test_hooks::Step::Replaced,
+        );
         flush_turn(&live, true).await.unwrap();
         assert!(store.load_meta("w1", "s1").unwrap().open_turn.is_none());
         assert!(store.load_open_turn("w1", "s1").unwrap().is_empty());
-        assert_eq!(std::fs::read(path.join("chat.jsonl")).unwrap(), before_retry);
+        assert_eq!(
+            std::fs::read(path.join("chat.jsonl")).unwrap(),
+            before_retry
+        );
 
         let written = store.load_chat("w1", "s1").unwrap().items;
         assert_eq!(written.len(), 1, "the prompt was persisted on arrival");
@@ -10485,45 +12061,100 @@ mod tests {
     async fn a_failed_terminal_trunk_is_not_reported_as_saved() {
         let mut initial = meta();
         initial.inbox.entries.push(store::InboxEntry {
-            message_id: "accepted".into(), digest: "durable".into(), source: "user".into(),
-            received_at_ms: 0, task_run_id: None, state: "sent".into(), turn_id: Some("terminal".into()),
+            message_id: "accepted".into(),
+            digest: "durable".into(),
+            source: "user".into(),
+            received_at_ms: 0,
+            task_run_id: None,
+            state: "sent".into(),
+            turn_id: Some("terminal".into()),
         });
         let (live, _root) = live_session(initial.clone());
         let store = &live.store;
         store.save_meta(&initial).unwrap();
-        let first = live.claim_execution(false).await.unwrap().id;
+        let first = claim_test_execution(&live).await.id;
         live.begin_round(None, "terminal", "u0").await.unwrap();
-        for item in [tool_call("closed-tool", "test"), item("closed-answer", "answer")] {
-            let _ = apply(&live, SessionEvent::Item { item, turn_id: "terminal".into() }).await;
+        for item in [
+            tool_call("closed-tool", "test"),
+            item("closed-answer", "answer"),
+        ] {
+            let _ = apply(
+                &live,
+                SessionEvent::Item {
+                    item,
+                    turn_id: "terminal".into(),
+                },
+            )
+            .await;
         }
-        let path = store.session_dir("w1", "s1").unwrap().join("rounds/r-000/t-0000.jsonl");
+        let path = store
+            .session_dir("w1", "s1")
+            .unwrap()
+            .join("rounds/r-000/t-0000.jsonl");
         crate::config::fail_next_private_save(&path);
         {
             let mut owner = live.execution.lock().await;
             owner.as_mut().unwrap().input_ids.push("accepted".into());
-            let result = live.finish_execution(&mut owner, SessionEvent::TurnCompleted {
-                turn_id: "terminal".into(), usage: Usage::default(), fork_checkpoint: None,
-            }, false).await;
-            assert!(result.is_err(), "a failed durable trunk must not confirm the terminal round");
+            let result = live
+                .finish_execution(
+                    &mut owner,
+                    SessionEvent::TurnCompleted {
+                        turn_id: "terminal".into(),
+                        usage: Usage::default(),
+                        fork_checkpoint: None,
+                    },
+                    false,
+                )
+                .await;
+            assert!(
+                result.is_err(),
+                "a failed durable trunk must not confirm the terminal round"
+            );
             assert_eq!(owner.as_ref().unwrap().id, first);
         }
-        assert!(live.items.lock().await.get("closed-tool").is_some());
+        assert!(live.items.get("closed-tool").is_some());
         assert!(store.load_trunk_index("w1", "s1", 0).unwrap().is_empty());
-        assert_eq!(store.load_chat("w1", "s1").unwrap().rounds.last().unwrap().outcome, None);
-        assert_eq!(store.load_meta("w1", "s1").unwrap().inbox.entries[0].state, "sent");
+        assert_eq!(
+            store
+                .load_chat("w1", "s1")
+                .unwrap()
+                .rounds
+                .last()
+                .unwrap()
+                .outcome,
+            None
+        );
+        assert_eq!(
+            store.load_meta("w1", "s1").unwrap().inbox.entries[0].state,
+            "sent"
+        );
 
-        let next = live.claim_execution(false).await.unwrap();
+        let next = claim_test_execution(&live).await;
         assert_ne!(next.id, first);
-        assert_eq!(store.load_meta("w1", "s1").unwrap().inbox.entries[0].state, "handled");
+        assert_eq!(
+            store.load_meta("w1", "s1").unwrap().inbox.entries[0].state,
+            "handled"
+        );
         let stored = store.load_chat("w1", "s1").unwrap();
         let round = stored.rounds.last().unwrap();
         assert_eq!(round.outcome, Some(RoundOutcome::Completed));
         assert_eq!(round.trunk_count, 1);
-        assert_eq!(stored.items.iter().filter(|item| item.id() == "closed-answer").count(), 1);
+        assert_eq!(
+            stored
+                .items
+                .iter()
+                .filter(|item| item.id() == "closed-answer")
+                .count(),
+            1
+        );
         let summaries = store.load_trunk_index("w1", "s1", 0).unwrap();
         assert_eq!(summaries.len(), 1);
         let trunk = store.load_trunk("w1", "s1", 0, &summaries[0]).unwrap();
-        assert!(trunk.batches.iter().flat_map(|batch| &batch.blobs).any(|blob| blob.item_id == "closed-tool"));
+        assert!(trunk
+            .batches
+            .iter()
+            .flat_map(|batch| &batch.blobs)
+            .any(|blob| blob.item_id == "closed-tool"));
     }
 
     #[tokio::test]
@@ -10532,23 +12163,59 @@ mod tests {
         let store = &live.store;
         store.save_meta(&meta()).unwrap();
         live.begin_round(None, "t", "u0").await.unwrap();
-        let path = store.session_dir("w1", "s1").unwrap().join("rounds/r-000/t-0000.jsonl");
+        let path = store
+            .session_dir("w1", "s1")
+            .unwrap()
+            .join("rounds/r-000/t-0000.jsonl");
         crate::config::fail_next_private_save(&path);
         for item in [
             tool_call("before", "test"),
-            TimelineItem::Compaction { id: "split".into(), reason: "window".into(), received_at_ms: None },
+            TimelineItem::Compaction {
+                id: "split".into(),
+                reason: "window".into(),
+                received_at_ms: None,
+            },
         ] {
-            let _ = apply(&live, SessionEvent::Item { item, turn_id: "t".into() }).await;
+            let _ = apply(
+                &live,
+                SessionEvent::Item {
+                    item,
+                    turn_id: "t".into(),
+                },
+            )
+            .await;
         }
         assert!(store.load_trunk_index("w1", "s1", 0).unwrap().is_empty());
-        let _ = apply(&live, SessionEvent::Item { item: tool_call("after", "test"), turn_id: "t".into() }).await;
-        let round = live.settle_round(Settling::Turn("t"), RoundOutcome::Completed).await.unwrap().unwrap();
+        let _ = apply(
+            &live,
+            SessionEvent::Item {
+                item: tool_call("after", "test"),
+                turn_id: "t".into(),
+            },
+        )
+        .await;
+        let round = live
+            .settle_round(Settling::Turn("t"), RoundOutcome::Completed)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(round.trunk_count, 2);
         let summaries = store.load_trunk_index("w1", "s1", 0).unwrap();
-        assert_eq!(summaries.iter().map(|trunk| trunk.index).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|trunk| trunk.index)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
         for (summary, expected) in summaries.iter().zip(["before", "after"]) {
             let trunk = store.load_trunk("w1", "s1", 0, summary).unwrap();
-            let ids: Vec<_> = trunk.batches.iter().flat_map(|batch| &batch.blobs).map(|blob| blob.item_id.as_str()).collect();
+            let ids: Vec<_> = trunk
+                .batches
+                .iter()
+                .flat_map(|batch| &batch.blobs)
+                .map(|blob| blob.item_id.as_str())
+                .collect();
             assert_eq!(ids, [expected]);
         }
     }
@@ -10560,9 +12227,19 @@ mod tests {
         store.save_meta(&meta()).unwrap();
         live.begin_round(None, "t", "u0").await.unwrap();
         for item in [tool_call("call", "test"), item("a", "answer")] {
-            let _ = apply(&live, SessionEvent::Item { item, turn_id: "t".into() }).await;
+            let _ = apply(
+                &live,
+                SessionEvent::Item {
+                    item,
+                    turn_id: "t".into(),
+                },
+            )
+            .await;
         }
-        let path = store.session_dir("w1", "s1").unwrap().join("rounds/r-000/t-0000.jsonl");
+        let path = store
+            .session_dir("w1", "s1")
+            .unwrap()
+            .join("rounds/r-000/t-0000.jsonl");
         crate::config::fail_next_private_save(&path);
         assert!(flush_turn(&live, true).await.is_err());
         assert!(!live.turn_items.lock().await.is_empty());
@@ -10575,7 +12252,229 @@ mod tests {
         let summaries = store.load_trunk_index("w1", "s1", 0).unwrap();
         assert_eq!(summaries.len(), 1);
         let durable = store.load_trunk("w1", "s1", 0, &summaries[0]).unwrap();
-        assert!(durable.batches.iter().flat_map(|batch| &batch.blobs).any(|blob| blob.item_id == "call"));
+        assert!(durable
+            .batches
+            .iter()
+            .flat_map(|batch| &batch.blobs)
+            .any(|blob| blob.item_id == "call"));
+    }
+
+    #[tokio::test]
+    async fn legacy_trunk_metadata_upgrade_does_not_hold_the_history_commit_lock() {
+        use crate::config::tests::file_replace_test_hooks::{pause_next_file_replace_at, Step};
+
+        let (live, _dir) = live_session(meta());
+        live.store.save_meta(&meta()).unwrap();
+        live.begin_round(None, "t", "u0").await.unwrap();
+        let _ = apply(
+            &live,
+            SessionEvent::Item {
+                item: tool_call("call", "test"),
+                turn_id: "t".into(),
+            },
+        )
+        .await;
+        let path = live
+            .store
+            .session_dir("w1", "s1")
+            .unwrap()
+            .join("meta.json");
+        let mut previous: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        previous["format"] = serde_json::json!(SESSION_FORMAT - 1);
+        std::fs::write(&path, serde_json::to_vec(&previous).unwrap()).unwrap();
+
+        let reached = Arc::new(std::sync::Barrier::new(2));
+        let proceed = Arc::new(std::sync::Barrier::new(2));
+        pause_next_file_replace_at(&path, Step::BeforeReplace, reached.clone(), proceed.clone());
+        let writer = {
+            let live = live.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(live.write_current_trunk(None))
+            })
+        };
+        reached.wait();
+        let (done, admitted) = std::sync::mpsc::channel();
+        let contender = {
+            let source = live.projection.clone();
+            std::thread::spawn(move || {
+                let committed = source
+                    .commit_if_current(source.revision(), || Ok(()), |_| {})
+                    .unwrap();
+                let _ = done.send(committed);
+            })
+        };
+        let concurrent = admitted.recv_timeout(Duration::from_secs(2));
+        proceed.wait();
+        contender.join().unwrap();
+        assert_eq!(writer.join().unwrap().unwrap(), 1);
+        assert!(
+            concurrent.unwrap().is_some(),
+            "metadata upgrade held the history commit lock"
+        );
+        let rows = live.store.load_trunk_index("w1", "s1", 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        let confirmed = live.store.load_trunk("w1", "s1", 0, &rows[0]).unwrap();
+        assert_eq!(confirmed.summary, rows[0]);
+    }
+
+    #[tokio::test]
+    async fn reopening_after_an_open_trunk_failure_sees_an_unsettled_round() {
+        use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
+
+        let (live, root) = live_session(meta());
+        live.store.save_meta(&meta()).unwrap();
+        live.begin_round(None, "t", "u0").await.unwrap();
+        for item in [tool_call("call", "test"), item("answer", "hello")] {
+            let work = store::is_work_item(&item);
+            let _ = apply(
+                &live,
+                SessionEvent::Item {
+                    item,
+                    turn_id: "t".into(),
+                },
+            )
+            .await;
+            if work {
+                assert_eq!(
+                    live.open_turn_written_ms.load(Ordering::SeqCst),
+                    0,
+                    "trunk-only activity must not delay the first narrative checkpoint"
+                );
+            }
+        }
+        // The live stream normally checkpoints at most once a second. Force
+        // that existing checkpoint path here so this test covers a restart
+        // after the open-turn copy has become durable, independent of test
+        // execution speed.
+        live.open_turn_written_ms.store(0, Ordering::SeqCst);
+        live.open_turn_dirty.store(true, Ordering::SeqCst);
+        let checkpoint = live
+            .store
+            .session_dir("w1", "s1")
+            .unwrap()
+            .join("open-turn.jsonl");
+        fail_next_file_replace_at(&checkpoint, Step::Replaced);
+        live.persist_open_turn_if_due().await;
+        assert!(!live.open_turn_dirty.load(Ordering::SeqCst));
+        assert_eq!(
+            live.store
+                .load_open_turn("w1", "s1")
+                .unwrap()
+                .iter()
+                .map(TimelineItem::id)
+                .collect::<Vec<_>>(),
+            ["answer"]
+        );
+        let trunk_path = live
+            .store
+            .session_dir("w1", "s1")
+            .unwrap()
+            .join("rounds/r-000/t-0000.jsonl");
+        crate::config::fail_next_private_save(&trunk_path);
+        assert!(flush_turn(&live, false).await.is_err());
+        drop(live);
+
+        let reopened = test_store(root.path());
+        let durable = reopened.load_chat("w1", "s1").unwrap();
+        assert!(
+            durable.items.is_empty(),
+            "narrative must not pass a failed trunk commit"
+        );
+        assert_eq!(durable.rounds.len(), 1);
+        assert!(
+            durable.rounds[0].outcome.is_none(),
+            "the durable round remains retryable"
+        );
+        assert!(reopened.load_trunk_index("w1", "s1", 0).unwrap().is_empty());
+        let interrupted = reopened.load_open_turn("w1", "s1").unwrap();
+        assert_eq!(
+            interrupted.iter().map(TimelineItem::id).collect::<Vec<_>>(),
+            ["answer"],
+            "the unconfirmed turn remains recoverable after Store reopen"
+        );
+
+        let sessions = manager(root.path());
+        let mut recovered = sessions.store.load_chat("w1", "s1").unwrap();
+        assert!(sessions
+            .recover_interrupted_turn(&meta(), &mut recovered)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            sessions
+                .store
+                .load_chat("w1", "s1")
+                .unwrap()
+                .items
+                .iter()
+                .map(TimelineItem::id)
+                .collect::<Vec<_>>(),
+            ["answer"]
+        );
+        assert!(sessions
+            .store
+            .load_open_turn("w1", "s1")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_round_trunk_and_narrative_survive_an_append_error_after_sync() {
+        let (live, root) = live_session(meta());
+        live.store.save_meta(&meta()).unwrap();
+        live.begin_round(None, "t", "u0").await.unwrap();
+        for item in [tool_call("call", "test"), item("answer", "hello")] {
+            let _ = apply(
+                &live,
+                SessionEvent::Item {
+                    item,
+                    turn_id: "t".into(),
+                },
+            )
+            .await;
+        }
+        let round = live
+            .settle_round(Settling::Turn("t"), RoundOutcome::Completed)
+            .await
+            .unwrap()
+            .unwrap();
+        live.record_round(round).await.unwrap();
+        let chat_path = live
+            .store
+            .session_dir("w1", "s1")
+            .unwrap()
+            .join("chat.jsonl");
+        Store::fail_next_chat_append_after_sync(&chat_path);
+
+        flush_turn(&live, true).await.unwrap();
+        drop(live);
+
+        let reopened = test_store(root.path());
+        let durable = reopened.load_chat("w1", "s1").unwrap();
+        assert_eq!(
+            durable
+                .items
+                .iter()
+                .map(TimelineItem::id)
+                .collect::<Vec<_>>(),
+            ["answer"]
+        );
+        assert_eq!(durable.rounds.len(), 1);
+        assert_eq!(durable.rounds[0].outcome, Some(RoundOutcome::Completed));
+        assert_eq!(durable.rounds[0].trunk_count, 1);
+        let summaries = reopened.load_trunk_index("w1", "s1", 0).unwrap();
+        assert_eq!(summaries.len(), 1);
+        let trunk = reopened.load_trunk("w1", "s1", 0, &summaries[0]).unwrap();
+        assert!(trunk
+            .batches
+            .iter()
+            .flat_map(|batch| &batch.blobs)
+            .any(|blob| blob.item_id == "call"));
     }
 
     #[tokio::test]
@@ -10595,8 +12494,29 @@ mod tests {
             started_at_ms: 2,
         })
         .await;
-        assert!(matches!(&events.recv().await.unwrap().event, SessionEvent::TurnStarted { turn_id, .. } if turn_id == "current"));
+        assert!(
+            matches!(&events.recv().await.unwrap().event, SessionEvent::TurnStarted { turn_id, .. } if turn_id == "current")
+        );
         assert_eq!(live.events.revision(), 2);
+        let revision = live.projection.revision();
+        let catalog_revision = live.store.summary_source.revision();
+        live.apply_update(SessionEvent::ModelChanged {
+            model_id: "selected".into(),
+        })
+        .await;
+        assert_eq!(live.projection.revision(), revision + 1);
+        assert_eq!(live.store.summary_source.revision(), catalog_revision + 1);
+        let meta = live.store.load_meta("w1", "s1").unwrap();
+        assert_eq!(meta.model_id.as_deref(), Some("selected"));
+
+        live.publish(SessionEvent::ModelChanged {
+            model_id: "unconfirmed".into(),
+        })
+        .await;
+        assert_eq!(live.projection.revision(), revision + 1);
+        assert_eq!(live.store.summary_source.revision(), catalog_revision + 1);
+        assert_eq!(live.events.revision(), 2);
+        assert!(events.try_recv().is_none());
     }
 
     #[tokio::test]
@@ -10604,14 +12524,14 @@ mod tests {
         let (live, _store_dir) = live_session(meta());
         let (_, mut events) = live.events.subscribe();
         live.publish(SessionEvent::TurnCompleted {
-                turn_id: "t".into(),
-                usage: Usage {
-                    input_tokens: 10,
-                    ..Usage::default()
-                },
-                fork_checkpoint: None,
-            })
-            .await;
+            turn_id: "t".into(),
+            usage: Usage {
+                input_tokens: 10,
+                ..Usage::default()
+            },
+            fork_checkpoint: None,
+        })
+        .await;
         match &events.recv().await.unwrap().event {
             SessionEvent::TurnCompleted { usage, .. } => assert_eq!(usage.input_tokens, 10),
             other => panic!("unexpected {other:?}"),
@@ -10636,7 +12556,7 @@ mod tests {
         // Work only reaches disk through a round's trunk files, and in
         // production `session.send` always opens one before the agent runs.
         live.begin_round(None, "t", "u0").await.unwrap();
-        let mut execution = live.claim_execution(false).await.unwrap();
+        let mut execution = claim_test_execution(&live).await;
         execution.turn_id = Some("t".into());
         execution.phase = ExecutionPhase::Running;
         execution.ready.send_replace(true);
@@ -10654,7 +12574,12 @@ mod tests {
         }
         let mut wire = Vec::new();
         loop {
-            let event = seen.recv().await.expect("the pump is running").event.clone();
+            let event = seen
+                .recv()
+                .await
+                .expect("the pump is running")
+                .event
+                .clone();
             let ended = matches!(event, SessionEvent::TurnCompleted { .. });
             wire.push(event);
             if ended {
@@ -10905,12 +12830,15 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .unwrap().record.round_id
+            .unwrap()
+            .record
+            .round_id
             .clone();
 
         let superseded = live
             .begin_round(None, "t1", "u1")
-            .await.unwrap()
+            .await
+            .unwrap()
             .expect("the dangling round was cut short");
         assert_eq!(superseded.round_id, first_round_id);
         assert_eq!(superseded.outcome, Some(RoundOutcome::Superseded));
@@ -10938,7 +12866,9 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .unwrap().record.round_id
+            .unwrap()
+            .record
+            .round_id
             .clone();
 
         let superseded = live.begin_round(Some(&round_id), "t1", "u1").await.unwrap();
@@ -10948,7 +12878,10 @@ mod tests {
         );
 
         let round = live.active_round.lock().await.as_ref().unwrap().clone();
-        assert_eq!(round.record.round_id, round_id, "the round id must not change");
+        assert_eq!(
+            round.record.round_id, round_id,
+            "the round id must not change"
+        );
         assert_eq!(
             round.record.adapter_turn_ids,
             vec!["t0".to_string(), "t1".to_string()],
@@ -10974,12 +12907,15 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .unwrap().record.round_id
+            .unwrap()
+            .record
+            .round_id
             .clone();
 
         let superseded = live
             .begin_round(Some("r_does_not_exist"), "t1", "u1")
-            .await.unwrap()
+            .await
+            .unwrap()
             .expect("the real dangling round is still cut short");
         assert_eq!(superseded.round_id, real_round_id);
         assert_eq!(superseded.user_item_id.as_deref(), Some("u0"));
@@ -11001,11 +12937,14 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .unwrap().record.round_id
+            .unwrap()
+            .record
+            .round_id
             .clone();
         assert!(live
             .settle_round(Settling::Kernel, RoundOutcome::Completed)
-            .await.unwrap()
+            .await
+            .unwrap()
             .is_some());
 
         // A stale continuesRound for a round that already finished on its own
@@ -11050,12 +12989,14 @@ mod tests {
                 publisher.await.expect("a publisher panicked");
             }
 
-            let updates: HashSet<_> = (0..256).map(|_| {
-                match &events.try_recv().expect("live update missing").event {
-                    SessionEvent::TurnProgress { turn_id, .. } => turn_id.clone(),
-                    other => panic!("unexpected update {other:?}"),
-                }
-            }).collect();
+            let updates: HashSet<_> = (0..256)
+                .map(
+                    |_| match &events.try_recv().expect("live update missing").event {
+                        SessionEvent::TurnProgress { turn_id, .. } => turn_id.clone(),
+                        other => panic!("unexpected update {other:?}"),
+                    },
+                )
+                .collect();
             assert_eq!(updates.len(), 256);
             assert_eq!(live.events.revision(), 256);
         });
@@ -11077,7 +13018,8 @@ mod tests {
 
         assert!(
             live.settle_round(Settling::Turn("t0"), RoundOutcome::Completed)
-                .await.unwrap()
+                .await
+                .unwrap()
                 .is_none(),
             "a terminal naming the superseded turn settled the round"
         );
@@ -11086,7 +13028,9 @@ mod tests {
                 .lock()
                 .await
                 .as_ref()
-                .expect("the round is still there").record.outcome
+                .expect("the round is still there")
+                .record
+                .outcome
                 .is_none(),
             "the round was closed by a turn it is no longer running"
         );
@@ -11095,7 +13039,8 @@ mod tests {
         // freeze of its own.
         let settled = live
             .settle_round(Settling::Turn("t1"), RoundOutcome::Completed)
-            .await.unwrap()
+            .await
+            .unwrap()
             .expect("the running turn must still be able to end its round");
         assert_eq!(settled.outcome, Some(RoundOutcome::Completed));
     }
@@ -11107,12 +13052,14 @@ mod tests {
 
         let settled = live
             .settle_round(Settling::Kernel, RoundOutcome::Completed)
-            .await.unwrap()
+            .await
+            .unwrap()
             .expect("the round was open");
         assert_eq!(settled.user_item_id.as_deref(), Some("u0"));
         assert!(
             live.settle_round(Settling::Kernel, RoundOutcome::Failed)
-                .await.unwrap()
+                .await
+                .unwrap()
                 .is_none(),
             "a round cannot be settled twice"
         );
@@ -11168,7 +13115,8 @@ mod tests {
         live.round_blocked().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         live.settle_round(Settling::Kernel, RoundOutcome::Canceled)
-            .await.unwrap();
+            .await
+            .unwrap();
         let round = live.active_round.lock().await.as_ref().unwrap().clone();
         assert!(
             round.record.blocked_ms >= 30,
@@ -11252,13 +13200,7 @@ mod tests {
     /// `FakeSession` in place of a real adapter and its pump already
     /// running — so `SessionManager::send` and `respond_permission` run
     /// their real logic end to end, only the process at the bottom is fake.
-    async fn wired(
-        root: &std::path::Path,
-    ) -> (
-        SessionManager,
-        LiveFeed,
-        Arc<AtomicU64>,
-    ) {
+    async fn wired(root: &std::path::Path) -> (SessionManager, LiveFeed, Arc<AtomicU64>) {
         let sessions = manager(root);
         sessions.store.save_meta(&meta()).unwrap();
         let live = sessions.live("s1").await.unwrap();
@@ -11325,7 +13267,7 @@ mod tests {
         let (_, mut seen) = live.events.subscribe();
 
         sessions
-            .send("s1", "hello".into(), vec![], &providers, None, None)
+            .send("s1", "hello".into(), vec![], &providers, None, None, None)
             .await
             .expect("accepted");
 
@@ -11362,6 +13304,49 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn dropping_a_claim_during_running_publication_retires_its_execution() {
+        let mut initial = meta();
+        initial.inbox.entries.push(store::InboxEntry {
+            message_id: "queued-input".into(),
+            digest: "durable".into(),
+            source: "user".into(),
+            received_at_ms: 0,
+            task_run_id: None,
+            state: "queued".into(),
+            turn_id: None,
+        });
+        let (live, _root) = live_session(initial.clone());
+        live.store.save_meta(&initial).unwrap();
+        let facts = live.execution_facts.lock().await;
+        let next = live.next_execution.load(Ordering::SeqCst);
+        let mut claim =
+            Box::pin(live.claim_execution(true, Some(vec!["queued-input".into()]), None));
+        let poll = std::future::poll_fn(|cx| std::task::Poll::Ready(claim.as_mut().poll(cx))).await;
+        assert!(poll.is_pending());
+        assert_eq!(live.next_execution.load(Ordering::SeqCst), next + 1);
+        assert!(
+            live.execution.try_lock().is_err(),
+            "pending publication owns the claim"
+        );
+        drop(claim);
+        drop(facts);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while live.execution.lock().await.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("an abandoned claim is retired");
+        assert_ne!(live.status().await, SessionStatus::Running);
+        let confirmed = live.store.load_meta("w1", "s1").unwrap();
+        assert_eq!(confirmed.inbox.entries[0].state, "queued");
+        assert!(confirmed.inbox.entries[0].turn_id.is_none());
+        let successor = claim_test_execution(&live).await;
+        assert!(successor.input_ids.is_empty() && successor.human_request_id.is_none());
+    }
+
     /// And withdrawn when it turns out nothing is running after all, or every
     /// client keeps a busy session that will never finish.
     #[tokio::test]
@@ -11374,7 +13359,7 @@ mod tests {
         let (_, mut seen) = live.events.subscribe();
 
         sessions
-            .send("s1", "hello".into(), vec![], &providers, None, None)
+            .send("s1", "hello".into(), vec![], &providers, None, None, None)
             .await
             .expect_err("the handover failed");
 
@@ -11382,7 +13367,7 @@ mod tests {
             statuses(&mut seen),
             vec![SessionStatus::Running, SessionStatus::Failed]
         );
-        assert_eq!(*live.status.lock().await, SessionStatus::Failed);
+        assert_eq!(live.status().await, SessionStatus::Failed);
     }
 
     #[tokio::test]
@@ -11392,7 +13377,7 @@ mod tests {
         let providers = ProviderMap::new();
 
         let turn_id = sessions
-            .send("s1", "hello".into(), vec![], &providers, None, None)
+            .send("s1", "hello".into(), vec![], &providers, None, None, None)
             .await
             .expect("accepted");
         events
@@ -11480,6 +13465,7 @@ mod tests {
                 &providers,
                 None,
                 None,
+                None,
             )
             .await
             .expect("accepted");
@@ -11563,6 +13549,7 @@ mod tests {
                 "run a lot of tools".into(),
                 vec![],
                 &providers,
+                None,
                 None,
                 None,
             )
@@ -11684,7 +13671,7 @@ mod tests {
         let providers = ProviderMap::new();
 
         let turn1 = sessions
-            .send("s1", "start".into(), vec![], &providers, None, None)
+            .send("s1", "start".into(), vec![], &providers, None, None, None)
             .await
             .expect("accepted");
         events
@@ -11719,7 +13706,7 @@ mod tests {
             .unwrap();
         let live = sessions.live("s1").await.unwrap();
         eventually("released the interrupted turn", async || {
-            *live.status.lock().await == genehub_proto::SessionStatus::Idle
+            live.status().await == genehub_proto::SessionStatus::Idle
         })
         .await;
         let round_id = live
@@ -11727,7 +13714,9 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .expect("the interrupted round is left dangling").record.round_id
+            .expect("the interrupted round is left dangling")
+            .record
+            .round_id
             .clone();
         // The cancel retired the agent together with its pump — the interrupt
         // teardown owns both now. A continued round would start a fresh agent
@@ -11751,6 +13740,7 @@ mod tests {
                 vec![],
                 &providers,
                 Some(round_id),
+                None,
                 None,
             )
             .await
@@ -11828,7 +13818,7 @@ mod tests {
         let (sessions, events, _) = wired(dir.path()).await;
         let providers = ProviderMap::new();
         let turn_id = sessions
-            .send("s1", "inspect".into(), vec![], &providers, None, None)
+            .send("s1", "inspect".into(), vec![], &providers, None, None, None)
             .await
             .unwrap();
         events
@@ -11886,14 +13876,20 @@ mod tests {
         })
         .await;
 
-        let snapshot = sessions.history_snapshot("s1", Some(10), None).await.unwrap();
+        let snapshot = sessions
+            .history_snapshot("s1", Some(10), None)
+            .await
+            .unwrap();
         assert!(snapshot.items.iter().all(|item| !matches!(
             item,
             TimelineItem::ToolCall { .. } | TimelineItem::Reasoning { .. }
         )));
         let rounds = snapshot.rounds.expect("session layer includes rounds");
         assert_eq!(rounds.len(), 1);
-        let expanded = sessions.observed_latest_round("s1").await.unwrap()
+        let expanded = sessions
+            .read_round_layer("s1", None, None, None, None)
+            .await
+            .unwrap()
             .expect("the confirmed last round has its recent trunk and detail");
         assert_eq!(expanded.trunks.len(), 1);
         assert_eq!(expanded.trunks[0].batches.len(), 1);
@@ -11967,19 +13963,66 @@ mod tests {
         // rather than the empty one it has in memory.
         sessions.sessions.write().await.clear();
         let recent = sessions
-            .round_layer("s1", "r-many", None, Some(20))
+            .read_round_layer("s1", None, Some("r-many"), None, Some(20))
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(recent.trunks.first().unwrap().index, 5);
         assert_eq!(recent.trunks.last().unwrap().index, 24);
         assert_eq!(recent.next_cursor.as_deref(), Some("before:5"));
         let older = sessions
-            .round_layer("s1", "r-many", recent.next_cursor.as_deref(), Some(20))
+            .read_round_layer(
+                "s1",
+                None,
+                Some("r-many"),
+                recent.next_cursor.as_deref(),
+                Some(20),
+            )
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(older.trunks.len(), 5);
         assert_eq!(older.trunks.first().unwrap().index, 0);
         assert!(older.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn expanded_trunk_reads_summary_and_body_from_one_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, _events, _) = wired(dir.path()).await;
+        let trunk = |title: &str| RoundTrunk {
+            summary: TrunkSummary {
+                index: 0,
+                first_item_id: "item".into(),
+                blob_count: 0,
+                title: title.into(),
+                batches: vec![],
+                timing: Default::default(),
+            },
+            batches: vec![],
+        };
+
+        let live = sessions.live("s1").await.unwrap();
+        live.begin_round(None, "turn", "prompt").await.unwrap();
+        let views = sessions.round_views(&live).await.unwrap();
+        sessions
+            .store
+            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &trunk("old"))
+            .unwrap();
+        let old_summary = sessions
+            .store
+            .load_trunk_index("w1", "s1", 0)
+            .unwrap()
+            .remove(0);
+        sessions
+            .store
+            .write_trunk_for_round("w1", "s1", 0, None, &HashMap::new(), &trunk("new"))
+            .unwrap();
+
+        let current = sessions
+            .build_round_trunk(&views[0], &old_summary, None)
+            .unwrap();
+        assert_eq!(current.summary.title, "new");
     }
 
     #[tokio::test]
@@ -12117,9 +14160,13 @@ mod tests {
         let (sessions, _events, _) = wired(dir.path()).await;
         let store = &sessions.store;
         let write_parent = |ord, turn: &str| {
-            let blob = store.put_blob("w1", "s1", serde_json::json!({ "turn": turn })).unwrap();
+            let blob = store
+                .put_blob("w1", "s1", serde_json::json!({ "turn": turn }))
+                .unwrap();
             let item = TimelineItem::Reasoning {
-                id: format!("work-{ord}"), text: "Read configuration".into(), received_at_ms: None,
+                id: format!("work-{ord}"),
+                text: "Read configuration".into(),
+                received_at_ms: None,
             };
             let mut trunk = rounds::trunks_from_items(&[item]).pop().unwrap();
             trunk.batches[0].blobs[0].blob = Some(blob.clone());
@@ -12138,7 +14185,16 @@ mod tests {
                 user_preview: None,
             };
             store.append_round("w1", "s1", &round).unwrap();
-            store.write_trunk_for_round("w1", "s1", ord, Some(&round.round_id), &HashMap::new(), &trunk).unwrap();
+            store
+                .write_trunk_for_round(
+                    "w1",
+                    "s1",
+                    ord,
+                    Some(&round.round_id),
+                    &HashMap::new(),
+                    &trunk,
+                )
+                .unwrap();
             blob
         };
         let inherited = write_parent(0, "source-turn");
@@ -12155,19 +14211,32 @@ mod tests {
             ..meta()
         };
         store.save_meta(&child).unwrap();
-        store.append_chat_items("w1", &child.id, &completed_turn(None)).unwrap();
-        let local = store.put_blob("w1", &child.id, serde_json::json!({ "child": true })).unwrap();
+        store
+            .append_chat_items(None, "w1", &child.id, &completed_turn(None))
+            .unwrap();
+        let local = store
+            .put_blob("w1", &child.id, serde_json::json!({ "child": true }))
+            .unwrap();
 
         // A transiently unavailable parent's metadata must not permanently
         // cache a partial round set on the already selected fork.
         let meta_path = store.session_dir("w1", "s1").unwrap().join("meta.json");
         let withheld = meta_path.with_extension("withheld");
         std::fs::rename(&meta_path, &withheld).unwrap();
-        assert!(sessions.blobs(&child.id, std::slice::from_ref(&inherited)).await.is_err());
+        assert!(sessions
+            .blobs(&child.id, std::slice::from_ref(&inherited))
+            .await
+            .is_err());
         std::fs::rename(withheld, meta_path).unwrap();
 
-        let payloads = sessions.blobs(&child.id, &[inherited.clone(), local.clone(), inherited]).await.unwrap();
-        assert_eq!(payloads[0].value, serde_json::json!({ "turn": "source-turn" }));
+        let payloads = sessions
+            .blobs(&child.id, &[inherited.clone(), local.clone(), inherited])
+            .await
+            .unwrap();
+        assert_eq!(
+            payloads[0].value,
+            serde_json::json!({ "turn": "source-turn" })
+        );
         assert_eq!(payloads[1].value, serde_json::json!({ "child": true }));
         assert_eq!(payloads[2], payloads[0]);
         assert!(sessions.blobs(&child.id, &[local, hidden]).await.is_err());
@@ -12183,7 +14252,15 @@ mod tests {
         let providers = ProviderMap::new();
 
         let first_turn = sessions
-            .send("s1", "do the thing".into(), vec![], &providers, None, None)
+            .send(
+                "s1",
+                "do the thing".into(),
+                vec![],
+                &providers,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("accepted");
         events
@@ -12201,7 +14278,7 @@ mod tests {
             .unwrap();
         let live = sessions.live("s1").await.unwrap();
         eventually("recorded the permission request", async || {
-            !live.pending_permissions.lock().await.is_empty()
+            live.has_pending_permission().await
         })
         .await;
 
@@ -12307,7 +14384,15 @@ mod tests {
         let providers = ProviderMap::new();
 
         let turn_id = sessions
-            .send("s1", "do the thing".into(), vec![], &providers, None, None)
+            .send(
+                "s1",
+                "do the thing".into(),
+                vec![],
+                &providers,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("accepted");
         events
@@ -12324,7 +14409,7 @@ mod tests {
             .unwrap();
         let live = sessions.live("s1").await.unwrap();
         eventually("recorded the permission request", async || {
-            !live.pending_permissions.lock().await.is_empty()
+            live.has_pending_permission().await
         })
         .await;
 
@@ -12333,13 +14418,24 @@ mod tests {
         renamed.title_locked = true;
         sessions.store.save_meta(&renamed).unwrap();
 
-        let respond = || sessions.respond_permission(
-            "s1", &request.id, PermissionOutcome::Selected { option_id: "no".into() }, &providers,
-        );
-        let meta_path = sessions.store.session_dir("w1", "s1").unwrap().join("meta.json");
+        let respond = || {
+            sessions.respond_permission(
+                "s1",
+                &request.id,
+                PermissionOutcome::Selected {
+                    option_id: "no".into(),
+                },
+                &providers,
+            )
+        };
+        let meta_path = sessions
+            .store
+            .session_dir("w1", "s1")
+            .unwrap()
+            .join("meta.json");
         crate::config::fail_next_private_save(&meta_path);
         assert!(respond().await.is_err());
-        assert_eq!(live.pending_permissions.lock().await[0].id, request.id);
+        assert_eq!(live.execution_facts.lock().await.pending[0].id, request.id);
         let previous = sessions.store.load_meta("w1", "s1").unwrap();
         assert_eq!(previous.title, renamed.title);
         assert_eq!(previous.pending_permission.unwrap().id, request.id);
@@ -12357,7 +14453,7 @@ mod tests {
         assert_eq!(settled.title, renamed.title);
         assert!(settled.title_locked);
         assert!(settled.pending_permission.is_none());
-        assert!(live.pending_permissions.lock().await.is_empty());
+        assert!(!live.has_pending_permission().await);
 
         let rounds = sessions.store.load_chat("w1", "s1").unwrap().rounds;
         assert_eq!(rounds.len(), 1);
@@ -12374,7 +14470,15 @@ mod tests {
         let providers = ProviderMap::new();
 
         let first_turn = sessions
-            .send("s1", "count to 500".into(), vec![], &providers, None, None)
+            .send(
+                "s1",
+                "count to 500".into(),
+                vec![],
+                &providers,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("accepted");
         events
@@ -12390,12 +14494,12 @@ mod tests {
             .unwrap();
         let live = sessions.live("s1").await.unwrap();
         eventually("released the interrupted turn", async || {
-            *live.status.lock().await == genehub_proto::SessionStatus::Idle
+            live.status().await == genehub_proto::SessionStatus::Idle
         })
         .await;
 
         assert_eq!(
-            *live.status.lock().await,
+            live.status().await,
             genehub_proto::SessionStatus::Idle,
             "interrupted, so usable again"
         );
@@ -12404,7 +14508,9 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .expect("the round from the interrupted turn is left dangling").record.round_id
+            .expect("the round from the interrupted turn is left dangling")
+            .record
+            .round_id
             .clone();
 
         // Cancellation retires the process. Install the next fake instance,
@@ -12417,6 +14523,7 @@ mod tests {
                 vec![],
                 &providers,
                 Some(dangling_round_id.clone()),
+                None,
                 None,
             )
             .await
@@ -12452,7 +14559,15 @@ mod tests {
         let providers = ProviderMap::new();
 
         let first_turn = sessions
-            .send("s1", "count to 500".into(), vec![], &providers, None, None)
+            .send(
+                "s1",
+                "count to 500".into(),
+                vec![],
+                &providers,
+                None,
+                None,
+                None,
+            )
             .await
             .expect("accepted");
         events
@@ -12468,7 +14583,7 @@ mod tests {
             .unwrap();
         let live = sessions.live("s1").await.unwrap();
         eventually("released the interrupted turn", async || {
-            *live.status.lock().await == genehub_proto::SessionStatus::Idle
+            live.status().await == genehub_proto::SessionStatus::Idle
         })
         .await;
 
@@ -12477,7 +14592,9 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .unwrap().record.round_id
+            .unwrap()
+            .record
+            .round_id
             .clone();
 
         // Cancellation retires the process. Install the next fake instance,
@@ -12489,6 +14606,7 @@ mod tests {
                 "what's the weather".into(),
                 vec![],
                 &providers,
+                None,
                 None,
                 None,
             )
@@ -12532,7 +14650,7 @@ mod tests {
         let live = sessions.live("s1").await.unwrap();
 
         let turn_id = sessions
-            .send("s1", "hello".into(), vec![], &providers, None, None)
+            .send("s1", "hello".into(), vec![], &providers, None, None, None)
             .await
             .expect("accepted");
         events
@@ -12564,7 +14682,7 @@ mod tests {
             .expect("the round from `send` is still there");
         assert_eq!(round.record.outcome, Some(RoundOutcome::Failed));
         assert_eq!(
-            *live.status.lock().await,
+            live.status().await,
             genehub_proto::SessionStatus::Failed,
             "a session must not stay stuck on Running with no process left"
         );
@@ -12593,7 +14711,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (sessions, events, _) = wired(dir.path()).await;
         let turn_id = sessions
-            .send("s1", "keep the execution fenced".into(), vec![], &ProviderMap::new(), None, None)
+            .send(
+                "s1",
+                "keep the execution fenced".into(),
+                vec![],
+                &ProviderMap::new(),
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
         let live = sessions.live("s1").await.unwrap();
@@ -12606,18 +14732,21 @@ mod tests {
 
         let fence = live.execution.lock().await;
         let detached = (0..2048).any(|_| {
-            events.send(SessionEvent::TurnProgress {
-                turn_id: turn_id.clone(),
-                usage: Usage::default(),
-            }).is_none()
+            events
+                .send(SessionEvent::TurnProgress {
+                    turn_id: turn_id.clone(),
+                    usage: Usage::default(),
+                })
+                .is_none()
         });
         assert!(detached, "the adapter reader must enforce its bound");
         assert!(!closed.load(Ordering::SeqCst));
         drop(fence);
 
         eventually("retired an overloaded producer", async || {
-            *live.status.lock().await == SessionStatus::Failed
-        }).await;
+            live.status().await == SessionStatus::Failed
+        })
+        .await;
         assert!(closed.load(Ordering::SeqCst));
         assert!(live.agent.lock().await.is_none());
         assert!(live.execution.lock().await.is_none());
@@ -12634,7 +14763,7 @@ mod tests {
         sessions.store.save_meta(&meta()).unwrap();
         sessions
             .store
-            .append_chat_items("w1", "s1", &[item("a", "hi")])
+            .append_chat_items(None, "w1", "s1", &[item("a", "hi")])
             .unwrap();
 
         let home = workspace.path().join(".genethub");
@@ -12672,7 +14801,7 @@ mod tests {
         let beta = manager(workspace.path());
         beta.store.save_meta(&meta()).unwrap();
         beta.store
-            .append_chat_items("w1", "s1", &[item("a", "hi")])
+            .append_chat_items(None, "w1", "s1", &[item("a", "hi")])
             .unwrap();
 
         let written = std::fs::read_to_string(
@@ -12709,7 +14838,12 @@ mod tests {
             "a conversation stored in the project was invisible to the other build"
         );
         assert_eq!(
-            release.snapshot("s1").await.unwrap().items.len(),
+            release
+                .history_snapshot("s1", None, None)
+                .await
+                .unwrap()
+                .items
+                .len(),
             1,
             "the other build listed the conversation but could not read it"
         );
@@ -12746,7 +14880,11 @@ mod tests {
             "the row gives the user no way to tell why it will not open"
         );
 
-        let refused = sessions.snapshot("s1").await.unwrap_err().to_string();
+        let refused = sessions
+            .history_snapshot("s1", None, None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
             refused.contains(&written.to_string()),
             "reading a layout this build predates would show the wrong thing: {refused}"
@@ -12937,7 +15075,7 @@ mod tests {
                 test_target("amnesiac", None),
                 None,
                 None,
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
@@ -12960,7 +15098,7 @@ mod tests {
         let store = test_store(dir.path());
         let live = Arc::new(Live::new(meta(), store.clone()));
         live.begin_round(None, "t", "u0").await.unwrap();
-        let mut execution = live.claim_execution(false).await.unwrap();
+        let mut execution = claim_test_execution(&live).await;
         execution.turn_id = Some("t".into());
         execution.phase = ExecutionPhase::Running;
         execution.ready.send_replace(true);
@@ -13029,7 +15167,7 @@ mod tests {
         session_meta.model_id = Some("model-a".into());
         let live = Arc::new(Live::new(session_meta, store.clone()));
         live.begin_round(None, "t1", "u0").await.unwrap();
-        let mut execution = live.claim_execution(false).await.unwrap();
+        let mut execution = claim_test_execution(&live).await;
         execution.turn_id = Some("t1".into());
         execution.phase = ExecutionPhase::Running;
         execution.ready.send_replace(true);
@@ -13057,7 +15195,13 @@ mod tests {
         loop {
             let update = seen.recv().await.unwrap();
             if matches!(update.event, SessionEvent::TurnStarted { .. }) {
-                assert_eq!(update.turn_model_id.as_ref().and_then(|model| model.as_deref()), Some("model-a"));
+                assert_eq!(
+                    update
+                        .turn_model_id
+                        .as_ref()
+                        .and_then(|model| model.as_deref()),
+                    Some("model-a")
+                );
                 break;
             }
         }
@@ -13129,11 +15273,16 @@ mod tests {
                 test_target("source", Some("model".into())),
                 None,
                 Some((vec!["Flash".into()], Vec::new())),
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
-        *sessions.live(&created.id).await.unwrap().items.lock().await = timeline_rows(completed_turn(None));
+        sessions
+            .live(&created.id)
+            .await
+            .unwrap()
+            .items
+            .replace_all(timeline_rows(completed_turn(None)));
         {
             let live = sessions.live(&created.id).await.unwrap();
             let mut meta = live.meta.lock().await;
@@ -13176,6 +15325,7 @@ mod tests {
                 "Continue the investigation".into(),
                 Vec::new(),
                 &ProviderMap::new(),
+                None,
                 None,
                 None,
             )
@@ -13223,12 +15373,12 @@ mod tests {
                 test_target("source", Some("model".into())),
                 None,
                 Some((vec!["Flash".into()], Vec::new())),
-                None,
+                CreationContext::default(),
             )
             .await
             .unwrap();
         let live = sessions.live(&created.id).await.unwrap();
-        *live.items.lock().await = timeline_rows(completed_turn(None));
+        live.items.replace_all(timeline_rows(completed_turn(None)));
         {
             let mut meta = live.meta.lock().await;
             meta.inbox.has_delivered = true;
@@ -13260,6 +15410,7 @@ mod tests {
                 "Continue on the new model".into(),
                 Vec::new(),
                 &ProviderMap::new(),
+                None,
                 None,
                 None,
             )

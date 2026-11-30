@@ -14,9 +14,9 @@ const syncReads = [
   "session.drafts", "session.previewAnnotations.get", "agentSpace.children", "agent.list",
   "agent.requests", "provider.list", "settings.get", "device.list", "access.list",
   "fileAccess.list", "hub.status", "process.list", "process.workspaceList",
-  "speech.capabilities", "session.components", "session.rounds", "session.context",
+  "speech.capabilities", "session.components", "session.history",
   "git.status", "file.tree", "hub.machines",
-  "session.inspect", "session.narrative", "round.trunk.list", "round.trunk.get", "round.trunk.batchGet",
+  "round.trunk.list", "round.trunk.get", "round.trunk.batchGet",
 ];
 
 const removedRequests = [
@@ -85,7 +85,7 @@ export function checkSyncContract(input) {
   if (/\benum\s+ServerFrame\b/.test(input.requests)) findings.push("legacy ServerFrame was restored");
 
   for (const dispatch of [
-    bodyOf(input.streamMethods, "pub fn parse(method: &str)"),
+    bodyOf(input.streamMethods, "impl StreamMethod {"),
     bodyOf(input.endpoint, "async fn serve_stream("),
   ]) {
     for (const method of ["rpc", "events"]) {
@@ -93,8 +93,8 @@ export function checkSyncContract(input) {
     }
   }
 
-  const start = input.router.indexOf("features: Some(vec![");
-  const end = input.router.indexOf(".collect())", start);
+  const start = input.router.indexOf("features: Some(");
+  const end = input.router.indexOf(".collect()", start);
   if (start < 0 || end < 0) throw Error("mechanism inventory cannot find the connection feature advertisement");
   const advertised = [];
   for (const [, feature] of input.router.slice(start, end).matchAll(/"([^"]+)"/g)) {
@@ -117,11 +117,8 @@ export function checkSyncContract(input) {
   };
 }
 
-export function readSyncContractSources() {
-  const root = new URL("../", import.meta.url);
-  return Object.fromEntries(Object.entries(sources).map(([key, path]) =>
-    [key, readFileSync(new URL(path, root), "utf8")],
-  ));
+export function readSyncContractSources(read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8")) {
+  return Object.fromEntries(Object.entries(sources).map(([key, path]) => [key, read(path)]));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -1,50 +1,71 @@
 import type { CallerAuthority, PermissionRequest, ProviderOperationReceipt } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
-import { useWorkbench } from "../session/store";
+import { useSourceCache } from "../protocol/scopes";
+import { historySource, useWorkbench, useWorkbenchAction } from "../session/store";
+
+type ConfirmedRequest = {
+  actionId: string;
+  operation: ProviderOperationReceipt;
+  principal: CallerAuthority["principalType"];
+  current(): boolean;
+};
 
 /** The secret belongs to this component until submitted directly to daemon. */
 export function ProviderConfigurationCard({ request, sessionId }: { request: PermissionRequest; sessionId: string }) {
   const client = useWorkbench(state => state.client);
-  const submit = useWorkbench(state => state.submitProviderConfiguration);
-  const [operation, setOperation] = useState<ProviderOperationReceipt | null>(null);
-  const [authority, setAuthority] = useState<CallerAuthority | null>(null);
+  const submit = useWorkbenchAction("provider.operation", receipt => {
+    if (receipt.state === "saved") return receipt.validation.status === "ready"
+      ? "模型服务已保存，认证与模型调用已验证。" : `模型服务已保存；${receipt.validation.detail}`;
+  });
+  const [requestView, setRequestView] = useState<ConfirmedRequest | null>(null);
   const [key, setKey] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
   const actionId = request.id.slice("provider-".length);
+  const instance = client?.identity?.daemonInstanceId;
+  const confirmed = () => requestView?.actionId === actionId && requestView.current() ? requestView : null;
+  const visible = useSourceCache(client, confirmed, () => null);
+  const operation = visible?.operation;
+  const canSubmit = visible != null && authorized(visible.principal);
   useEffect(() => {
+    setKey(""); setRequestView(null); setError(null);
+    if (!client) return;
     let disposed = false;
-    setKey(""); setOperation(null); setAuthority(null); setError(null);
-    if (client) void Promise.all([
+    const current = historySource(useWorkbench.getState, client, sessionId, () => !disposed);
+    void Promise.all([
       client.act("provider.operation", { sessionId, type: "get", actionId }),
       client.readScope<CallerAuthority>("caller.authority"),
     ])
-      .then(([reply, access]) => {
-        if (disposed) return;
-        setOperation(reply);
-        setAuthority(access);
+      .then(([operation, access]) => {
+        if (current()) setRequestView({ actionId, operation, principal: access.principalType, current });
       })
-      .catch(() => { if (!disposed) setError("无法读取配置请求，请重新连接后再试。"); });
+      .catch(() => { if (current()) setError("无法读取配置请求，请重新连接后再试。"); });
     return () => { disposed = true; };
-  }, [client, sessionId, actionId]);
+  }, [client, instance, sessionId, actionId]);
   const answer = async (approved: boolean) => {
-    if (inFlight.current) return;
+    const pending = confirmed();
+    if (inFlight.current || !pending || !authorized(pending.principal)) return;
+    const { operation, current } = pending;
+    if (approved && (operation.state !== "pending" || (operation.keyRequired && !key))) return;
     inFlight.current = true; setBusy(true); setError(null);
     const credential = key || undefined;
     setKey("");
     try {
-      if (!approved && operation && ["unknown", "applying", "saved"].includes(operation.state)) {
+      if (!approved && ["unknown", "applying", "saved"].includes(operation.state)) {
         await client?.act("session.respondPermission", { sessionId, requestId: request.id, outcome: { outcome: "canceled" } });
         return;
       }
-      const receipt = await submit(sessionId, actionId, approved, approved ? credential : undefined);
-      if (receipt) setOperation(receipt);
+      const receipt = await submit({
+        sessionId, type: "submit", actionId, approved, ...(approved && credential ? { apiKey: credential } : {}),
+      });
+      if (!current()) return;
+      if (receipt) setRequestView({ ...pending, operation: receipt });
       else setError("未完成提交。请查看上方错误；需要时重新输入密钥。");
-    } catch { setError("未完成操作，请重新连接并检查原配置回执。"); }
-    finally { inFlight.current = false; setBusy(false); }
+    } catch {
+      if (current()) setError("未完成操作，请重新连接并检查原配置回执。");
+    } finally { inFlight.current = false; setBusy(false); }
   };
-  const canSubmit = authority != null && ["localUser", "pairedDevice", "channel"].includes(authority.principalType);
   return <section className="rounded-xl border border-accent/60 bg-raised px-4 py-4" aria-label="模型服务配置确认">
     <h2 className="text-base font-semibold">{request.title}</h2>
     <p className="mt-1 text-sm text-muted">确认后保存到当前连接的机器，并验证模型调用；原会话会自动继续。</p>
@@ -57,7 +78,7 @@ export function ProviderConfigurationCard({ request, sessionId }: { request: Per
           className="mt-1 block w-full rounded border border-line bg-surface px-3 py-2" />
       </label>
       <p className="text-xs text-muted">密钥直接交给机器保存，不发送给 Agent，也不写入对话记录。</p>
-      {authority && !canSubmit && <p role="status" className="text-sm text-muted">请在用户界面确认模型配置。</p>}
+      {visible && !canSubmit && <p role="status" className="text-sm text-muted">请在用户界面确认模型配置。</p>}
       {operation?.state === "unknown" && <p role="alert" className="text-sm text-muted">保存结果不确定，请核查机器配置；本请求不会重复执行。</p>}
       {error && <p role="alert" className="text-sm text-danger">{error}</p>}
       <div className="flex gap-3">
@@ -68,4 +89,8 @@ export function ProviderConfigurationCard({ request, sessionId }: { request: Per
       </div>
     </form>
   </section>;
+}
+
+function authorized(principal: CallerAuthority["principalType"]): boolean {
+  return principal === "localUser" || principal === "pairedDevice" || principal === "channel";
 }

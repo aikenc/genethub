@@ -19,12 +19,14 @@ defineSpecialty({
   const endpoint = path.join(t.env.data, "endpoint.json");
   const original = await readFile(endpoint);
   const facts = JSON.parse(original.toString("utf8"));
-  const target = path.join(t.env.workspace, "delayed-open");
+  const name = "延迟打开";
+  const target = path.join(t.env.workspace, name);
   const lost = path.join(t.env.workspace, "lost-reply-open");
   const denied = path.join(t.env.workspace, "identity-denied-open");
   await mkdir(target); await mkdir(lost); await mkdir(denied);
   let calls = 0, delayFirst = true, dropReply = false;
   let actualAdmissionRefusal = false, absentBeforeRetry = false;
+  let splitRead = false, splitSent = false;
   const errors: string[] = [];
   const workspaces = async () => {
     const reply = await opened.client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list");
@@ -48,12 +50,29 @@ defineSpecialty({
     if (delayed) delayFirst = false;
     const dropping = business && dropReply;
     if (dropping) dropReply = false;
+    const splitting = splitRead && argv?.length === 2 && argv[0] === "workspace" && argv[1] === "list";
+    if (splitting) splitRead = false;
     if (delayed) await new Promise(resolve => setTimeout(resolve, 18_000));
     const upstream = request({ hostname: "127.0.0.1", port: facts.port,
       method: incoming.method, path: incoming.url, headers: incoming.headers }, response => {
       if (dropping) {
         response.resume();
         response.once("end", () => outgoing.destroy());
+        return;
+      }
+      if (splitting) {
+        void (async () => {
+          const parts: Buffer[] = [];
+          for await (const part of response) parts.push(Buffer.from(part));
+          const bytes = Buffer.concat(parts);
+          const at = bytes.indexOf(Buffer.from(name));
+          if (at < 0) throw Error("the daemon did not send the original project name");
+          outgoing.writeHead(response.statusCode!, response.headers);
+          outgoing.write(bytes.subarray(0, at + 1));
+          await new Promise(resolve => setTimeout(resolve, 100));
+          splitSent = true;
+          outgoing.end(bytes.subarray(at + 1));
+        })().catch(error => { errors.push(String(error)); outgoing.destroy(); });
         return;
       }
       if (delayed) {
@@ -81,6 +100,10 @@ defineSpecialty({
     t.assertions.assert(actualAdmissionRefusal && absentBeforeRetry, "expired proof reached the workspace handler or was not genuinely refused");
     t.assertions.assert(recovered.code === 0 && calls === 2, `expired admission did not recover once: code=${recovered.code} calls=${calls}; ${recovered.stderr.slice(-400)}`);
     t.assertions.assert((parseJson(recovered.stdout).data as any)?.workspace?.root === target, "CLI registered a different workspace");
+    splitRead = true;
+    const listed = await command(["workspace", "list"]);
+    t.assertions.assert(splitSent && listed.code === 0 && listed.stdout.includes(target) && !listed.stdout.includes("\uFFFD"),
+      "a valid project name was corrupted when a /cli chunk split its UTF-8 character");
     const beforeIdentity = calls;
     const refused = await command(["workspace", "open", denied], { ...opened.daemon.env,
       GENEHUB_SESSION_ID: "s_missing", GENEHUB_CONTROLLER_TOKEN: "invalid" });

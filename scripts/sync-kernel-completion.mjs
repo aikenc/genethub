@@ -4,7 +4,7 @@ import { basename, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkSyncContract, readSyncContractSources } from "./ci-sync-contract.mjs";
 
-const policyUrl = new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url);
+const policyPath = "docs/proposals/sync-kernel-acceptance.json";
 const runtimeArtifacts = ["genehub-host-local", "genehub_guest.wasm"];
 // v9 and the landing plan define the required scope. Removing a verifier or a
 // row from the editable policy cannot reduce that scope.
@@ -53,6 +53,24 @@ const ownershipCases = {
   "draft-keyed-commit": [
     "journey.session.drafts-survive-restart",
     "specialty.page-experience.session-consumer-lifecycle",
+  ],
+  "workbench-source-lifecycle": [
+    "specialty.contracts.workbench-baseline",
+    "specialty.connectivity.directory-confirmation-before-history",
+    "specialty.connectivity.retired-directory-page-recovery",
+    "specialty.team-summary.confirmed-denial",
+    "journey.session.reconnect-replays-gap",
+    "journey.session.gap-older-than-window",
+    "journey.authorization.revoke-stops-acting",
+  ],
+  "daemon-catalog-query": [
+    "specialty.daemon.catalog-sync.conditional-and-restart",
+    "specialty.daemon.activity-pages.complete-and-recovery",
+    "specialty.cli.usability.paged-history-summary",
+    "specialty.daemon.fs-change-discovery.scale-steady-state",
+    "specialty.session-catalog.thousand-session-parallel-reads",
+    "specialty.daemon.catalog-io.project-descriptors",
+    "specialty.filesystem.saved-workspace-add-root",
   ],
 };
 const requiredOwnershipCases = [...new Set(Object.values(ownershipCases).flat())];
@@ -150,6 +168,7 @@ function validArtifactSignature(bundle, primary) {
 }
 
 function acceptedEvidence(run, candidate) {
+  if (!candidate.clean) return { reason: "整案验收需要干净的双仓提交" };
   const { manifest, results, directoryName } = run;
   const { inputsAtStart: inputs, qualification, inputObservation } = manifest;
   if (manifest.schema !== "genehub.test-run.v1" || manifest.runId !== directoryName ||
@@ -253,12 +272,23 @@ function requiredJson(name, args, cwd) {
   return JSON.parse(result.stdout);
 }
 
-function revision(root) {
+function revision(root, staged) {
   const head = command("git", ["rev-parse", "HEAD"], root);
   const state = command("git", ["status", "--porcelain"], root);
+  const index = staged ? command("git", ["write-tree"], root) : head;
   const sha = head.stdout.trim();
-  if (!head.ok || !state.ok || !/^[0-9a-f]{40}$/.test(sha)) throw Error("cannot read repository revision");
-  return { sha, clean: !state.stdout.trim() };
+  const source = index.stdout.trim();
+  if (!head.ok || !state.ok || !index.ok || !/^[0-9a-f]{40}$/.test(sha) ||
+      !/^[0-9a-f]{40}$/.test(source)) throw Error("cannot read repository revision");
+  return { sha, source, clean: !state.stdout.trim() };
+}
+
+function sourceReader(root, revision) {
+  return path => {
+    const result = command("git", ["show", `${revision}:${path}`], root);
+    if (!result.ok) throw Error(`cannot read ${path} from ${revision}`);
+    return result.stdout;
+  };
 }
 
 function verifyDelivery(space, candidate) {
@@ -313,37 +343,53 @@ function loadRun(space, id) {
 }
 
 function main(args) {
-  const policy = readJson(policyUrl);
-  const checks = checksFromPolicy(policy);
   const local = args.includes("--local");
-  args = args.filter(arg => arg !== "--local");
+  const staged = args.includes("--staged");
+  if (staged && !local) throw Error("--staged requires --local");
+  args = args.filter(arg => arg !== "--local" && arg !== "--staged");
+  const plan = args.length === 1 && args[0] === "--plan";
+  const openRoot = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
+  const open = revision(openRoot, staged);
+  const read = sourceReader(openRoot, open.source);
+  const policy = JSON.parse(read(policyPath));
+  const checks = checksFromPolicy(policy);
   const localCases = policy.localEngineeringCases;
   if (!Array.isArray(localCases) || localCases.length < 57 || new Set(localCases).size !== localCases.length
       || localCases.some(id => typeof id !== "string" || !id)) {
     throw Error("invalid local engineering regression inventory");
   }
-  if (args.length === 1 && args[0] === "--plan") {
+  if (plan) {
     const required = checks.filter(item => item.check === "cases").flatMap(item => item.cases);
     const cases = [...new Set(local ? [...required, ...localCases] : required)];
     console.log(JSON.stringify({ cases, requirements: checks.length, unwired: checks.filter(item => item.check === "unwired").map(item => item.id) }, null, 2));
     return;
   }
-  if (args[0] !== "--space" || !args[1]) throw Error("usage: node scripts/sync-kernel-completion.mjs [--local] --space <dev-3 Space> [test run IDs...]");
+  if (args[0] !== "--space" || !args[1]) throw Error("usage: node scripts/sync-kernel-completion.mjs [--local [--staged]] --space <dev-3 Space> [test run IDs...]");
   const space = realpathSync(args[1]);
   const ctx = requiredJson("python3", [".agents/skills/genethub-dev-development/scripts/dev-context.py"], space);
-  const openRoot = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
   if (ctx.slot !== "dev-3" || realpathSync(ctx.open) !== openRoot) throw Error("completion gate must run against its managed dev-3 product pair");
-  const open = revision(openRoot), cloud = revision(ctx.cloud);
-  const candidate = { clean: open.clean && cloud.clean, open: open.sha, cloud: cloud.sha };
+  const cloud = revision(ctx.cloud, staged);
+  const candidate = { clean: !staged && open.clean && cloud.clean, open: open.sha, cloud: cloud.sha,
+    ...(staged ? { index: { open: open.source, cloud: cloud.source } } : {}) };
+  const simplicityReport = simplicityGate(openRoot, staged ? "INDEX" : open.source);
+  if (simplicityReport.revision && simplicityReport.revision !== open.source) {
+    throw Error("the simplicity report measured a different Open source");
+  }
   const report = evaluateCompletion(checks, {
     candidate,
-    staticReport: checkSyncContract(readSyncContractSources()),
-    simplicityReport: simplicityGate(openRoot, open.sha),
+    staticReport: checkSyncContract(readSyncContractSources(read)),
+    simplicityReport,
     runs: args.slice(2).map(id => loadRun(space, id)),
     guideAudit: auditGuideRevision(openRoot, open.sha, checks.find(item => item.id === "S-guide").auditRevision),
     localCases,
     delivery: local ? { state: "待验", reason: "本地工程运行不探测共享入口" } : verifyDelivery(space, candidate),
   });
+  for (const [root, before] of [[openRoot, open], [ctx.cloud, cloud]]) {
+    const after = revision(root, staged);
+    if (after.sha !== before.sha || after.source !== before.source || after.clean !== before.clean) {
+      throw Error("the repository identity changed while evaluating completion");
+    }
+  }
   console.log(JSON.stringify(report, null, 2));
   if (!(local ? report.local.ok : report.ok)) process.exitCode = 1;
 }

@@ -181,7 +181,7 @@ fn set_systemd_env(command: &mut Command, paths: &Paths, cli: &Path) {
 }
 pub(super) fn launch(paths: &Paths, id: &str) -> Result<()> {
     let dir = records::job(&paths.root, id)?;
-    let request: Request = records::read(&dir.join("request.json"))?;
+    let request = records::read_request(&dir)?;
     let worker = dir.join(exe_name("worker"));
     #[cfg(target_os = "macos")]
     return launchd(

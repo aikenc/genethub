@@ -1,7 +1,7 @@
 import { setAgentFixtureState } from "../fixtures/agent-inventory";
 import type { FileNode, GitStatus, NativeAction, UpdateComponent, UpdateStatus } from "@genehub/proto";
 import type { ProviderInfo } from "@genehub/proto";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -10,7 +10,8 @@ import { ChangesPanel } from "../changes/ChangesPanel";
 import { FilesPanel } from "../files/FilesPanel";
 import { LogsPanel } from "../logs/LogsPanel";
 import { fileViewObjects } from "../protocol/fake-socket";
-import type { Client } from "../protocol/client";
+import type { Client, RtcState } from "../protocol/client";
+import { clearSourceScopeCache } from "../protocol/scope-cache";
 import { SettingsPanel } from "../settings/SettingsPanel";
 import { CHANNEL, type BuildIdentity } from "../channel";
 import { PROVIDERS_TARGET, useWorkbench } from "../session/store";
@@ -174,9 +175,6 @@ function install(client: Client) {
 beforeEach(() => {
   useWorkbench.setState({
     preferenceEdit: null,
-    log: null,
-    update: null,
-    updating: false,
     previewFloat: null,
   });
 });
@@ -237,6 +235,34 @@ describe("the log panel", () => {
     const asked = calls.filter((call) => call.type === "log.tail");
     expect(asked.length).toBe(2);
     expect((asked[1] as { payload: { name: string | null } }).payload.name).toBe("startup.log");
+  });
+
+  it("keeps a newer file selection when the previous log arrives late", async () => {
+    const { client } = stubDaemon({
+      "log.tail": payload => {
+        const name = (payload as { name: string | null }).name ?? "daemon.log";
+        return { type: "log", data: {
+          name, path: name, text: name === "startup.log" ? "Startup output" : "Daemon output",
+          files: ["daemon.log", "startup.log"].map(name => ({ name, bytes: 100 })),
+        } };
+      },
+    });
+    install(client);
+    useWorkbench.setState({ notice: null });
+    render(<LogsPanel />);
+    await waitFor(() => expect(screen.getByTestId("log-text")).toHaveTextContent("Daemon output"));
+
+    let rejectOld: (cause: Error) => void = () => {};
+    const previous = new Promise<never>((_, reject) => { rejectOld = reject; });
+    const read = vi.spyOn(client, "readScope").mockImplementationOnce(() => previous);
+    await userEvent.click(screen.getByTestId("refresh-log"));
+    await userEvent.click(screen.getByRole("button", { name: /startup\.log/ }));
+    await waitFor(() => expect(screen.getByTestId("log-text")).toHaveTextContent("Startup output"));
+    expect(read).toHaveBeenNthCalledWith(2, "log.tail", { name: "startup.log" });
+
+    await act(async () => rejectOld(new Error("old file read failed")));
+    expect(screen.getByTestId("log-text")).toHaveTextContent("Startup output");
+    expect(useWorkbench.getState().notice).toBeNull();
   });
 
   /// Desktop only. In a browser the button would do nothing, and a control that
@@ -759,6 +785,38 @@ describe("the settings panel", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("EEEE-FFFF");
   });
 
+  it("tracks RTC readiness and fallback on the current connection only", () => {
+    const { client } = stubDaemon({});
+    const { client: next } = stubDaemon({});
+    let notify: () => void = () => {};
+    const unsubscribe = vi.fn();
+    Object.assign(client, {
+      rtcState: "connecting",
+      onRtcStateChange(listener: () => void) {
+        notify = listener;
+        return unsubscribe;
+      },
+    });
+    Object.assign(next, { rtcState: "unavailable" });
+    const publish = (rtcState: RtcState) => act(() => {
+      Object.assign(client, { rtcState });
+      notify();
+    });
+    install(client);
+
+    render(<SettingsPanel host={browserHost()} />);
+    const status = screen.getByTestId("rtc-status");
+    expect(status).toHaveTextContent("正在建立 RTC");
+    publish("connected");
+    expect(status).toHaveTextContent("RTC 已直连");
+    publish("standby");
+    expect(status).toHaveTextContent("等待可升级的远程连接");
+    act(() => install(next));
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    publish("connected");
+    expect(status).toHaveTextContent("当前客户端或 daemon 不支持 RTC");
+  });
+
   it("shows the RTC failure phase instead of a single 直连失败 sentence", async () => {
     const { client } = stubDaemon({
       "settings": () => ({ type: "settings", data: { lanEnabled: false, presets: PRESETS, providers: [] } }),
@@ -967,6 +1025,36 @@ describe("the version section", () => {
     await userEvent.click(screen.getByTestId("manual-update-link"));
     expect(opened).toEqual(["https://github.com/aikenc/genethub/releases"]);
     confirm.mockRestore();
+  });
+
+  it("shares an ongoing update check and drops its receipt when the source resets", async () => {
+    const { client, calls } = connected({
+      "update.check": component => component === "daemon" ? {
+        type: "update", data: { current: "0.1.17", latest: "0.1.17", newer: false },
+      } : undefined,
+    });
+    let rejectOld: (cause: Error) => void = () => {};
+    const previous = new Promise<never>((_, reject) => { rejectOld = reject; });
+    const realAct = client.act.bind(client);
+    const actions = vi.spyOn(client, "act").mockImplementation((name, args) =>
+      name === "update.check" && args === "app" ? previous : realAct(name, args));
+    render(<SettingsPanel host={desktopish("0.1.17")} />);
+
+    await userEvent.click(screen.getByTestId("check-update"));
+    expect(await screen.findByText("daemon 已经是最新的了。")).toBeTruthy();
+    expect(screen.getByTestId("check-update")).toBeDisabled();
+    await useWorkbench.getState().checkUpdates();
+    expect(actions.mock.calls.filter(([name]) => name === "update.check")).toHaveLength(2);
+
+    act(() => clearSourceScopeCache(client));
+    expect(screen.queryByText("daemon 已经是最新的了。")).toBeNull();
+    actions.mockRestore();
+    await userEvent.click(screen.getByTestId("check-update"));
+    expect(await screen.findByText("daemon 已经是最新的了。")).toBeTruthy();
+    expect(calls.filter(call => call.type === "update.check")).toHaveLength(3);
+    await act(async () => rejectOld(new Error("obsolete update result")));
+    expect(useWorkbench.getState().notice).toBeNull();
+    expect(screen.getByTestId("check-update")).toBeEnabled();
   });
 
   it("does not apply a signed guest update when the confirm is cancelled", async () => {

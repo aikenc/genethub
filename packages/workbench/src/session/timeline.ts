@@ -1,15 +1,13 @@
+import { idleTimelineExecution, type TimelineExecution } from "../protocol/history-cache";
 import type { TimelineEvent } from "../protocol/client";
+import type { TimelineNarrative } from "../protocol/scopes";
 import type {
   Attachment,
   PermissionRequest,
   SessionAgentTarget,
   SessionEvent,
-  SessionSnapshot,
   SessionSummary,
-  SessionStatus,
   TimelineItem,
-  TurnError,
-  Usage,
 } from "@genehub/proto";
 
 import { definedRuntimeValues } from "./capability-preferences";
@@ -45,43 +43,31 @@ export interface PermissionProgress {
   message: string;
 }
 
-export interface TimelineState {
-  items: TimelineItem[];
-  status: SessionStatus;
-  /** The turn currently in flight, if any. */
-  activeTurn: string | null;
-  activeTurnStartedAtMs?: number | null;
-  activeTurnModelId?: string | null;
-  pendingPermission: PermissionRequest | null;
+export interface TimelineControls {
   /** Human-visible acknowledgement between answering a card and turn end. */
   permissionProgress: PermissionProgress | null;
   /** The message this client has sent and not seen come back, if any. */
   pending: PendingMessage | null;
   inputOutbox?: PendingMessage[];
-  lastError: TurnError | null;
-  usage: Usage | null;
   modelId: string | null;
   modeId: string | null;
   effortId: string | null;
   fast: boolean | null;
   runtimeValues: Record<string, string>;
-  historyBefore?: string | null;
-  historyWindowed?: boolean;
-  historyExcerptIds?: string[];
 }
 
+export type TimelineRuntime = TimelineExecution & TimelineControls;
+export type TimelineState = TimelineRuntime & TimelineNarrative;
+
 export function emptyTimeline(): TimelineState {
+  return { ...emptyTimelineRuntime(), items: [] };
+}
+
+export function emptyTimelineRuntime(): TimelineRuntime {
   return {
-    items: [],
-    status: "idle",
-    activeTurn: null,
-    activeTurnStartedAtMs: null,
-    activeTurnModelId: undefined,
-    pendingPermission: null,
+    ...idleTimelineExecution,
     permissionProgress: null,
     pending: null,
-    lastError: null,
-    usage: null,
     modelId: null,
     modeId: null,
     effortId: null,
@@ -113,131 +99,34 @@ export function runtimeFields(summary: Pick<SessionSummary, keyof Runtime> | Run
   };
 }
 
-/**
- * A snapshot replaces the timeline, but it cannot speak for a message this
- * client is still holding: `pending` is ours, the daemon has never heard of it,
- * and dropping it on a resync would take the bubble away again mid-wait.
- *
- * Process cards already on screen are kept unless the snapshot itself expands
- * the same round or trunk. A reset that starts from `emptyTimeline()` would
- * otherwise blank the only view a running turn has.
- */
-export function fromSnapshot(
-  snapshot: SessionSnapshot,
-  pending: PendingMessage | null = null,
-  previous: TimelineState | null = null,
-  runtime = runtimeFields(snapshot.summary),
-): TimelineState {
-  const pendingPermission = snapshot.pendingPermissions?.[0] ?? null;
-  const incoming = new Set(snapshot.items.map(item => item.id));
-  const history = confirmNarrative(previous, snapshot, Boolean(snapshot.historyWindowed));
-  const retainWindow = snapshot.historyWindowed && previous;
-  return {
-    ...emptyTimeline(),
-    pending,
-    inputOutbox: previous?.inputOutbox?.filter(input => !input.messageId || !incoming.has(input.messageId)),
-    ...history,
-    historyBefore: retainWindow && previous.historyWindowed && previous.items.some(item => incoming.has(item.id))
-      ? previous.historyBefore : snapshot.historyBefore,
-    historyWindowed: snapshot.historyWindowed,
-    // Old daemon snapshots may still say `running`; the durable interaction is
-    // authoritative because there is deliberately no live turn behind it.
-    status: pendingPermission && !snapshot.summary.inputSummary ? "waiting" : snapshot.summary.status,
-    // The request the agent is waiting on. Dropping it was a hang the user could
-    // not get out of: after a reconnect too old to replay, the snapshot is all
-    // there is, so a session paused for approval came back with no card to
-    // approve and a turn that would never move again. There is at most one at a
-    // time today; the first is taken rather than asserted about, because the
-    // wrong one on screen is better than none.
-    // Optional access: an older daemon, or a hand-built snapshot, simply has
-    // no such array — and losing the whole session view over a missing field
-    // is worse than the hang this fixes.
-    pendingPermission,
-    ...runtime,
-  };
+export function unconfirmedInputs(inputs: Iterable<PendingMessage>, confirmed: ReadonlySet<string>): PendingMessage[] {
+  return Array.from(inputs).filter(input => !input.messageId || !confirmed.has(input.messageId));
 }
 
-/**
- * Applies one event.
- *
- * Two rules the daemon guarantees and this relies on:
- *
- * `Item` is an upsert, not an append — an assistant message arrives empty when
- * it starts and again complete when it ends, under the same id. Appending both
- * would show the reply twice.
- *
- * `ItemDelta` only ever touches an item that already arrived. A delta for an
- * unknown id is ignored. A closed live stream is recovered from the latest
- * confirmed history before the client accepts new updates.
- */
-export function apply(state: TimelineState, event: TimelineEvent): TimelineState {
+export function timelineControlChanges(
+  state: Partial<TimelineControls>, event: TimelineEvent, before?: TimelineExecution,
+): Partial<TimelineControls> | undefined {
   switch (event.type) {
-    case "turnStarted":
-      return {
-        ...state,
-        activeTurn: event.turnId,
-        activeTurnStartedAtMs: event.startedAtMs || Date.now(),
-        activeTurnModelId: event.turnModelId !== undefined ? event.turnModelId : state.modelId,
-        status: "running",
-        lastError: null,
-        usage: null,
-      };
-
     case "item":
-      return {
-        ...state,
-        items: updateItem(state.items, event.item.id, existing => mergeItem(existing, event.item), event.item),
-        pending: event.item.type === "userMessage" && (!state.pending?.messageId || state.pending.messageId === event.item.id) ? null : state.pending,
-        inputOutbox: event.item.type === "userMessage" ? state.inputOutbox?.filter(input => input.messageId !== event.item.id) : state.inputOutbox,
-        // A durable admission is a session item, with no adapter turn yet.
-        status: event.item.type === "userMessage" && event.turnId && state.status === "idle" ? "running" : state.status,
+      if (event.item.type === "userMessage") return {
+        pending: !state.pending?.messageId || state.pending.messageId === event.item.id ? null : state.pending,
+        inputOutbox: state.inputOutbox?.filter(input => input.messageId !== event.item.id),
       };
-
-    case "itemDelta":
-      if (state.historyExcerptIds?.includes(event.itemId)) return state;
-      return { ...state, items: updateItem(state.items, event.itemId, item => withDelta(item, event.delta)) };
-
-    case "turnProgress":
-      return { ...state, usage: event.usage };
-
+      break;
     case "turnCompleted":
     case "turnFailed":
     case "turnCanceled":
-      return {
-        ...state,
-        activeTurn: null,
-        activeTurnStartedAtMs: null,
-        activeTurnModelId: undefined,
-        status: event.type === "turnFailed" ? "failed" : "idle",
-        usage: event.type === "turnCompleted" ? event.usage : state.usage,
-        lastError: event.type === "turnFailed" ? event.error : state.lastError,
-        permissionProgress: null,
-      };
-
     case "permissionRequested":
-      return {
-        ...state,
-        status: "waiting",
-        pendingPermission: event.request,
-        permissionProgress: null,
-      };
-
+      return { permissionProgress: null };
     case "permissionResolved":
-      return state.pendingPermission?.id === event.requestId
-        ? {
-            ...state,
-            status: state.activeTurn ? "running" : "idle",
-            pendingPermission: null,
-            permissionProgress: {
-              requestId: event.requestId,
-              stage: "continuing",
-              message: permissionResolutionMessage(state.pendingPermission, event.outcome),
-            },
-          }
-        : state;
-
-    case "sessionStatusChanged":
-      return { ...state, status: event.status };
+      if (before?.pendingPermission?.id === event.requestId) return {
+        permissionProgress: {
+          requestId: event.requestId,
+          stage: "continuing",
+          message: permissionResolutionMessage(before.pendingPermission, event.outcome),
+        },
+      };
+      break;
   }
 }
 
@@ -258,59 +147,6 @@ function permissionResolutionMessage(
   return "授权已接受，Agent 正在继续执行。";
 }
 
-function earlierMs(left?: number, right?: number): number | undefined {
-  if (left == null) return right;
-  if (right == null) return left;
-  return Math.min(left, right);
-}
-
-function mergeItem(existing: TimelineItem, item: TimelineItem): TimelineItem {
-  if (item.type !== "toolCall" || existing.type !== "toolCall") return item;
-  return {
-    ...item,
-    startedAtMs: earlierMs(item.startedAtMs, existing.startedAtMs),
-    finishedAtMs: earlierMs(item.finishedAtMs, existing.finishedAtMs),
-  };
-}
-
-function updateItem(
-  items: TimelineItem[], id: string, update: (item: TimelineItem) => TimelineItem, insert?: TimelineItem,
-): TimelineItem[] {
-  const index = items.findIndex(item => item.id === id);
-  if (index === -1) return insert ? [...items, insert] : items;
-  const item = items[index]!, updated = update(item);
-  if (updated === item) return items;
-  const next = items.slice();
-  next[index] = updated;
-  return next;
-}
-
-function withDelta(item: TimelineItem, delta: ItemDeltaOf): TimelineItem {
-  if (delta.kind === "text") {
-    if (item.type === "assistantMessage" || item.type === "reasoning") {
-      return { ...item, text: item.text + delta.delta };
-    }
-    return item;
-  }
-
-  if (item.type !== "toolCall") return item;
-  const terminal = delta.status === "ok" || delta.status === "error" || delta.status === "canceled";
-  return {
-    ...item,
-    status: delta.status,
-    // A status delta may carry a fuller detail (output so far, an exit code).
-    // When it does not, the detail we already have is still the best we know.
-    detail: delta.detail ?? item.detail,
-    // Tool-result images arrive with the settling delta; an empty list means
-    // "nothing new", never "clear".
-    images: delta.images.length > 0 ? delta.images : item.images,
-    finishedAtMs:
-      item.finishedAtMs ?? (terminal && item.startedAtMs != null ? Date.now() : item.finishedAtMs),
-  };
-}
-
-type ItemDeltaOf = Extract<SessionEvent, { type: "itemDelta" }>["delta"];
-
 /** The text of every assistant bubble, in order. Used by tests and search. */
 export function assistantText(state: TimelineState): string {
   return state.items
@@ -319,35 +155,4 @@ export function assistantText(state: TimelineState): string {
     )
     .map((item) => item.text)
     .join("");
-}
-
-/** Admit full bodies and excerpts from snapshots, earlier pages, and point reads. */
-export function confirmNarrative(
-  previous: TimelineState | null,
-  incoming: Pick<SessionSnapshot, "items" | "historyExcerptIds">,
-  retain = true,
-  beforeId?: string,
-): Pick<TimelineState, "items" | "historyExcerptIds"> {
-  const known = new Map(previous?.items.map(item => [item.id, item]));
-  const excerpts = new Set(previous?.historyExcerptIds);
-  const partials = new Set(incoming.historyExcerptIds);
-  const order = retain ? [...known.keys()] : [];
-  const earlier = beforeId !== undefined;
-  let anchor = beforeId;
-  for (const item of earlier ? [...incoming.items].reverse() : incoming.items) {
-    const { id } = item;
-    const exists = known.has(id), partial = partials.has(id), wasExcerpt = excerpts.has(id);
-    if (!retain || !exists) {
-      if (anchor === undefined) order.push(id);
-      else order.splice(Math.max(order.indexOf(anchor), 0), 0, id);
-    }
-    const keep = exists && (earlier ? partial || !wasExcerpt : partial && !wasExcerpt);
-    if (!keep) {
-      known.set(id, item);
-      if (partial) excerpts.add(id);
-      else excerpts.delete(id);
-    }
-    if (earlier) anchor = id;
-  }
-  return { items: order.map(id => known.get(id)!), historyExcerptIds: order.filter(id => excerpts.has(id)) };
 }

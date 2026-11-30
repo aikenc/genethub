@@ -67,9 +67,11 @@ import {
 } from "./roundGallery";
 import { buildSelectionCopy } from "./selectionCopy";
 import { localValue, saveLocalValue, markContentRead, type ReadingPosition } from "./localConversation";
-import { useHistoryObjects, useSessions, readSessions, useAgentPreferences, useAgents, useWorkbench, useWorkspaces } from "./store";
+import { useHistoryObjects, useSessionSummary, useAgentPreferences, useAgents, useWorkbench, useWorkspaces } from "./store";
+import { catalogSession } from "../workspace/directory";
 import { resolveArtifactRef } from "../preview/resolveArtifactRef";
 import type { PendingMessage, TimelineState } from "./timeline";
+import type { HistoryObjects } from "../protocol/history-cache";
 import { kindEmoji, kindLabel, ToolCallView } from "./ToolCall";
 import { useSessionArtifact } from "./useSessionArtifact";
 
@@ -267,7 +269,7 @@ export function TimelineView({
     const timer = setInterval(() => {
       persistReading();
       if (!visibleRef.current || document.visibilityState !== "visible" || !scroller.current?.clientHeight) return;
-      const wb = useWorkbench.getState(); const summary = readSessions(wb).find(s => s.id === wb.activeSessionId);
+      const wb = useWorkbench.getState(); const summary = catalogSession(wb.client, wb.activeSessionId);
       if (!summary?.latestReply || !wb.client?.identity) return;
       const node = [...scroller.current.querySelectorAll<HTMLElement>("[data-message-id]")]
         .find(item => item.dataset.messageId === summary.latestReply!.itemId);
@@ -298,15 +300,12 @@ export function TimelineView({
     messages: CapsuleMessage[];
     rounds: RoundSummary[];
   } | null>(null);
-  const rounds = useHistoryObjects(objects => objects.rounds);
-  const bodies = useHistoryObjects(objects => objects.trunks);
-  const roundLayers = useHistoryObjects(objects => objects.layers);
+  const { rounds, trunk: trunkBody, layers: roundLayers, before } = useHistoryObjects(objects => objects);
   const activeSessionId = useWorkbench((workbench) => workbench.activeSessionId);
-  const sessions = useSessions();
   const agents = useAgents();
   const workspaces = useWorkspaces();
   const agentPreferences = useAgentPreferences();
-  const activeSession = sessions.find((entry) => entry.id === activeSessionId);
+  const activeSession = useSessionSummary(activeSessionId);
   const activeModelId = state.modelId ?? activeSession?.modelId ?? null;
   const liveTurnModelId =
     state.activeTurnModelId !== undefined ? state.activeTurnModelId : activeModelId;
@@ -412,8 +411,7 @@ export function TimelineView({
   };
 
   const forwardSource = (): ForwardSource => {
-    const session = sessions.find((entry) => entry.id === activeSessionId);
-    const agent = agents.find((entry) => entry.id === session?.agentId);
+    const agent = agents.find((entry) => entry.id === activeSession?.agentId);
     const span =
       rounds.length > 0
         ? {
@@ -423,8 +421,8 @@ export function TimelineView({
         : null;
     return {
       sessionId: activeSessionId ?? "",
-      agentLabel: agent?.label ?? session?.agentId ?? null,
-      sessionTitle: session?.title ?? null,
+      agentLabel: agent?.label ?? activeSession?.agentId ?? null,
+      sessionTitle: activeSession?.title ?? null,
       spanMs: span,
     };
   };
@@ -438,7 +436,7 @@ export function TimelineView({
       if (!turn?.round) return message;
       const layer = roundLayers[turn.round.roundId];
       if (!layer) return message;
-      const trunks = roundTrunkBodies(turn.round.roundId, layer, bodies);
+      const trunks = roundTrunkBodies(turn.round.roundId, layer, trunkBody);
       const text = appendUnlinkedThumbs(message.text, inlineImagesFromTrunks(trunks));
       return text === message.text ? message : { ...message, text };
     });
@@ -537,7 +535,7 @@ export function TimelineView({
         }}
       >
         <div ref={content} className="space-y-4">
-        {state.historyBefore && <button type="button" disabled={historyLoading} className="mx-auto block min-h-11 rounded-lg px-4 text-sm text-accent" onClick={() => void loadHistory()}>{historyLoading ? "正在加载历史…" : "加载更早的 10 轮"}</button>}
+        {before && <button type="button" disabled={historyLoading} className="mx-auto block min-h-11 rounded-lg px-4 text-sm text-accent" onClick={() => void loadHistory()}>{historyLoading ? "正在加载历史…" : "加载更早的 10 轮"}</button>}
         {restorePending.current && <p className="text-xs text-muted">原阅读位置尚未加载，可加载更早历史恢复，或返回最新消息。</p>}
         {historyError && <p role="alert" className="text-sm text-danger">{historyError}</p>}
         {visibleTurns.map(
@@ -547,7 +545,7 @@ export function TimelineView({
             // before it was ever reviewed.
             const turnSelectable = selectableByTurn[index] ?? [];
             const displayed = startedRounds.map(round =>
-              roundDisplay(round, roundLayers, bodies, hasLaterPrompt(round), roundFinalText));
+              roundDisplay(round, roundLayers, trunkBody, hasLaterPrompt(round), roundFinalText));
             const completedRuntimeLabels = turn.stats
               ? runtimeLabels(
                   agents,
@@ -630,7 +628,7 @@ export function TimelineView({
                   <RoundProgress
                     key={display.round.roundId}
                     display={display}
-                    bodies={bodies}
+                    trunkBody={trunkBody}
                     finalSummaryText={roundFinalText}
                     processItems={processItems}
                     live={liveTurn}
@@ -711,8 +709,8 @@ export function TimelineView({
           .map((round) => (
             <RoundProgress
               key={round.roundId}
-              display={roundDisplay(round, roundLayers, bodies, hasLaterPrompt(round))}
-              bodies={bodies}
+              display={roundDisplay(round, roundLayers, trunkBody, hasLaterPrompt(round))}
+              trunkBody={trunkBody}
               liveUsage={state.usage ?? undefined}
               turnStartedAtMs={state.activeTurnStartedAtMs ?? undefined}
             />
@@ -1415,19 +1413,19 @@ function contextualizeTurns(
   });
 }
 
-function roundTrunkBodies(roundId: string, layer: Pick<RoundLayer, "trunks">, bodies: Record<string, RoundTrunk>) {
-  return layer.trunks.map(summary => bodies[`${roundId}:${summary.index}`] ?? { summary, batches: [] });
+function roundTrunkBodies(roundId: string, layer: Pick<RoundLayer, "trunks">, trunkBody: HistoryObjects["trunk"]) {
+  return layer.trunks.map(summary => trunkBody(`${roundId}:${summary.index}`) ?? { summary, batches: [] });
 }
 
 function roundDisplay(
-  round: RoundSummary, layers: Record<string, Pick<RoundLayer, "trunks" | "nextCursor">>, bodies: Record<string, RoundTrunk>,
+  round: RoundSummary, layers: Record<string, Pick<RoundLayer, "trunks" | "nextCursor">>, trunkBody: HistoryObjects["trunk"],
   olderRequest: boolean, finalText?: string,
 ) {
   const settled: RoundSummary = round.outcome === "running" && olderRequest
     ? { ...round, outcome: "completed", endedAtMs: round.endedAtMs || round.startedAtMs }
     : round;
   const layer = layers[round.roundId];
-  const trunks = layer ? roundTrunkBodies(round.roundId, layer, bodies) : [];
+  const trunks = layer ? roundTrunkBodies(round.roundId, layer, trunkBody) : [];
   return { round: settled, layer, gallery: finalGalleryFromTrunks(trunks, settled.outcome, finalText),
     showGallery: round.outcome !== "running" };
 }
@@ -1558,7 +1556,7 @@ function liveProcessSummary(
 
 function RoundProgress({
   display,
-  bodies,
+  trunkBody,
   finalSummaryText,
   processItems = [],
   live = false,
@@ -1566,7 +1564,7 @@ function RoundProgress({
   turnStartedAtMs,
 }: {
   display: ReturnType<typeof roundDisplay>;
-  bodies: Record<string, RoundTrunk>;
+  trunkBody: HistoryObjects["trunk"];
   finalSummaryText?: string;
   processItems?: TimelineItem[];
   live?: boolean;
@@ -1577,7 +1575,7 @@ function RoundProgress({
   const loadRound = useWorkbench(state => state.loadRound);
   const loadTrunk = useWorkbench(state => state.loadTrunk);
   const lastIndex = layer?.trunks.at(-1)?.index;
-  const lastDetail = lastIndex === undefined ? undefined : bodies[`${round.roundId}:${lastIndex}`];
+  const lastDetail = lastIndex === undefined ? undefined : trunkBody(`${round.roundId}:${lastIndex}`);
   const hoisted = hoistedImageIds(gallery);
   useEffect(() => {
     if (!layer) void loadRound(round.roundId);
@@ -1607,7 +1605,7 @@ function RoundProgress({
     ) {
       return false;
     }
-    const detail = bodies[`${round.roundId}:${trunk.index}`];
+    const detail = trunkBody(`${round.roundId}:${trunk.index}`);
     if (!detail || hoisted.size === 0) return true;
     return visibleProcessBatches(detail.batches, finalSummaryText, hoisted).length > 0;
   });
@@ -1628,7 +1626,7 @@ function RoundProgress({
           key={trunk.index}
           round={round}
           summary={trunk}
-          detail={bodies[`${round.roundId}:${trunk.index}`]}
+          detail={trunkBody(`${round.roundId}:${trunk.index}`)}
           finalSummaryText={finalSummaryText}
           hoisted={hoisted}
           active={round.outcome === "running" && index === trunks.length - 1}
@@ -1944,7 +1942,7 @@ function BlobLine({ blob, testId }: { blob: BlobOverview; testId?: string }) {
 }
 
 function BlobRow({ blob }: { blob: BlobOverview }) {
-  const payload = useHistoryObjects(objects => blob.blob && objects.blobs[blob.blob.id]);
+  const payload = useHistoryObjects(objects => blob.blob && objects.blob(blob.blob.id));
   const fetchBlobPayloads = useWorkbench((state) => state.fetchBlobPayloads);
   const [open, setOpen] = useState(false);
   return (

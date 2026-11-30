@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use genehub_proto::BackgroundProcess;
@@ -9,64 +9,60 @@ use genet_native::process_exit::ProcessExit;
 #[cfg(target_family = "wasm")]
 use genet_wasi::process_exit::ProcessExit;
 
-use crate::fs_observe::{watch_while, FileObservation};
+use crate::dataplane::sync::Projection;
+use crate::fs_observe::{FileObservation, Observations};
 use crate::processes::Processes;
 
 /// One watcher per observed OS lifetime. The projection, including ownership,
 /// is still built by the existing process census.
 #[derive(Default)]
-pub(crate) struct ObservedProcesses(Mutex<Weak<Observation>>);
+pub(crate) struct ObservedProcesses(Observations<(), Observation>);
 
 impl ObservedProcesses {
     pub(crate) fn published(&self, rows: &[BackgroundProcess]) {
-        let observation = self.0.lock().unwrap().upgrade();
-        if let Some(observation) = observation {
+        if let Some(observation) = self.0.get(&()) {
             observation.published(rows);
         }
     }
 
     pub(crate) fn open(
         &self,
-        owner: &Arc<Processes>,
+        owner: &Processes,
         registry_dir: &std::path::Path,
     ) -> Arc<Observation> {
-        let mut slot = self.0.lock().unwrap();
-        if let Some(observation) = slot.upgrade() {
-            return observation;
-        }
-        let current = Arc::new(Observation::default());
-        *slot = Arc::downgrade(&current);
-        let source = slot.clone();
-        let owner = Arc::downgrade(owner);
-        let mut registry = FileObservation::open(registry_dir, false).ok();
         // Native exit observations are precise; external agents can fork without an event.
-        tokio::spawn(watch_while(Duration::from_millis(250), Duration::from_secs(30), move |recheck| {
-            let (Some(source), Some(owner)) = (source.upgrade(), owner.upgrade()) else {
-                return false;
-            };
-            let mut changed = source.changed() || recheck;
-            if let Some(result) = registry.as_mut().map(FileObservation::take) {
-                changed |= result.unwrap_or_else(|_| {
-                    registry = None;
-                    true
-                });
-            }
-            if changed {
-                owner.projection.invalidate();
-            }
-            true
-        }));
-        current
+        self.0
+            .open(
+                (),
+                1,
+                (Duration::from_millis(250), Duration::from_secs(30)),
+                || {
+                    let mut registry = FileObservation::unbound(registry_dir, false);
+                    registry.poll(false, true);
+                    Observation {
+                        source: owner.projection.clone(),
+                        watch: Mutex::new(WatchState {
+                            pids: BTreeMap::new(),
+                            pending: false,
+                            registry,
+                        }),
+                    }
+                },
+                Observation::poll,
+            )
+            .expect("one lease for the process observation")
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Observation(Mutex<WatchState>);
+pub(crate) struct Observation {
+    source: Projection,
+    watch: Mutex<WatchState>,
+}
 
-#[derive(Default)]
 struct WatchState {
     pids: BTreeMap<u32, Option<ProcessExit>>,
     pending: bool,
+    registry: FileObservation,
 }
 
 impl Observation {
@@ -79,7 +75,7 @@ impl Observation {
         wanted.sort_unstable();
         wanted.dedup();
         wanted.truncate(512);
-        let WatchState { pids, pending } = &mut *self.0.lock().unwrap();
+        let WatchState { pids, pending, .. } = &mut *self.watch.lock().unwrap();
         pids.retain(|pid, _| wanted.binary_search(pid).is_ok());
         for pid in wanted {
             pids.entry(pid)
@@ -95,15 +91,24 @@ impl Observation {
         }
     }
 
-    fn changed(&self) -> bool {
-        let WatchState { pids, pending } = &mut *self.0.lock().unwrap();
+    fn poll(&self, recheck: bool) {
+        let mut watch = self.watch.lock().unwrap();
+        let WatchState {
+            pids,
+            pending,
+            registry,
+        } = &mut *watch;
         let mut dirty = std::mem::take(pending);
+        dirty |= registry.poll(true, recheck);
         for watch in pids.values_mut() {
             if watch.as_ref().is_some_and(ProcessExit::exited) {
                 *watch = None;
                 dirty = true;
             }
         }
-        dirty
+        drop(watch);
+        if dirty {
+            self.source.invalidate();
+        }
     }
 }

@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from "react";
 
-import { useAction, useScope } from "../protocol/scopes";
+import { useAction, usePendingAction, useScope } from "../protocol/scopes";
 import type { PreviewAnnotation, PreviewAnnotationTarget, PreviewReviewDraft } from "@genehub/proto";
 
 import type { FileFeedbackReview } from "./fileFeedback";
@@ -87,7 +87,7 @@ export function PreviewReviewChrome({
   const [lineRange, setLineRange] = useState<{ start: number; end: number; baseStart: number; baseEnd: number } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [drawer, setDrawer] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const { busy: saving, run } = usePendingAction();
 
   const draft = useScope(available && sessionId && !fileFeedback ? client : null,
     "session.previewAnnotations.get", sessionId ? { sessionId } : undefined, setProblem)
@@ -174,9 +174,8 @@ export function PreviewReviewChrome({
       setProblem("单条批注不能超过 1 KiB");
       return;
     }
-    setSaving(true);
     setProblem(null);
-    try {
+    await run(async () => {
       const existing = pending.mode === "edit"
         ? draft.annotations.find((item) => item.id === pending.id)
         : undefined;
@@ -197,26 +196,17 @@ export function PreviewReviewChrome({
       await edit({ sessionId: sessionId!, operation: "upsert", annotation, expectedRevision: draft.revision });
       setPending(null);
       setComment("");
-    } catch (error) {
-      setProblem(error instanceof Error ? error.message : "保存预览批注失败");
-    } finally {
-      setSaving(false);
-    }
+    }).catch(error => setProblem(error instanceof Error ? error.message : "保存预览批注失败"));
   };
 
   const remove = async (id: string) => {
     if ((!sessionId && !fileFeedback) || saving) return;
-    setSaving(true);
     setProblem(null);
-    try {
+    await run(async () => {
       if (fileFeedback) { setDraft(await fileFeedback.remove([id], draft.revision)); setPending(null); return; }
       await edit({ sessionId: sessionId!, operation: "remove", ids: [id], expectedRevision: draft.revision });
       setPending(null);
-    } catch (error) {
-      setProblem(error instanceof Error ? error.message : "删除预览批注失败");
-    } finally {
-      setSaving(false);
-    }
+    }).catch(error => setProblem(error instanceof Error ? error.message : "删除预览批注失败"));
   };
 
   const notes = draft.annotations.filter((item) => item.source.relativePath === path && item.source.contentVersion === version);

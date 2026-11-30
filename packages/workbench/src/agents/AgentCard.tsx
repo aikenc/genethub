@@ -2,8 +2,8 @@ import type { AgentActionInfo, AgentInfo } from "@genehub/proto";
 import { useState } from "react";
 
 import { AgentMark } from "../presentation/AgentMark";
-import { useScope } from "../protocol/scopes";
-import { agentRequestKey, useWorkbench } from "../session/store";
+import { usePendingAction, useScope } from "../protocol/scopes";
+import { agentRequestKey, useWorkbench, useWorkbenchAction } from "../session/store";
 import {
   AgentActionButton,
   AgentJobProgress,
@@ -38,9 +38,8 @@ const DOT: Record<AgentStatusKind, string> = {
  * request card and never passes through a model.
  */
 export function AgentCard({ agent }: { agent: AgentInfo }) {
-  const runAgentAction = useWorkbench((state) => state.runAgentAction);
-  const resetAgent = useWorkbench((state) => state.resetAgent);
-  const reloadAgent = useWorkbench((state) => state.reloadAgent);
+  const runAgentAction = useWorkbenchAction("agent.action");
+  const restartAgent = useWorkbenchAction("agent.restart");
   const repairAgent = useWorkbench((state) => state.repairAgent);
   const showAgentRequest = useWorkbench((state) => state.showAgentRequest);
   const repairing = useWorkbench((state) => state.repairingAgentIds.includes(agent.id));
@@ -50,7 +49,7 @@ export function AgentCard({ agent }: { agent: AgentInfo }) {
   const hiddenRequest = requests?.find(request =>
     request.agentId === agent.id && hidden.includes(agentRequestKey(request.agentId, request.id)),
   );
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
   const [confirming, setConfirming] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
 
@@ -67,16 +66,12 @@ export function AgentCard({ agent }: { agent: AgentInfo }) {
   const repairable = agentNeedsRepair(agent);
   const hasMore = reloadable || resettable || repairable;
 
-  const run = (work: () => Promise<unknown>) => {
-    setBusy(true);
-    void work().finally(() => setBusy(false));
-  };
   const runAction = (action: AgentActionInfo) => {
     if (isDestructiveAction(action)) {
       setConfirming(action.id);
       return;
     }
-    run(() => runAgentAction(agent.id, action.id));
+    run(() => runAgentAction({ agentId: agent.id, actionId: action.id }));
   };
   const disabled = busy || running;
 
@@ -141,7 +136,7 @@ export function AgentCard({ agent }: { agent: AgentInfo }) {
                       disabled={disabled}
                       onConfirm={() => {
                         setConfirming(null);
-                        run(() => runAgentAction(agent.id, action.id));
+                        run(() => runAgentAction({ agentId: agent.id, actionId: action.id }));
                       }}
                       onCancel={() => setConfirming(null)}
                     />
@@ -199,7 +194,7 @@ export function AgentCard({ agent }: { agent: AgentInfo }) {
                   type="button"
                   disabled={disabled}
                   className={QUIET_BUTTON}
-                  onClick={() => run(() => reloadAgent(agent.id))}
+                  onClick={() => run(() => restartAgent({ agentId: agent.id, reset: false }))}
                 >
                   重新加载
                 </button>
@@ -209,7 +204,7 @@ export function AgentCard({ agent }: { agent: AgentInfo }) {
                   type="button"
                   disabled={disabled}
                   className={QUIET_BUTTON}
-                  onClick={() => run(() => resetAgent(agent.id))}
+                  onClick={() => run(() => restartAgent({ agentId: agent.id, reset: true }))}
                 >
                   恢复内置
                 </button>

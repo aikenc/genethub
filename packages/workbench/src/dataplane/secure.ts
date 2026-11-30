@@ -3,6 +3,7 @@ import {
   DATA_PLANE_VERSION,
   MAX_DATA_FRAME_BYTES,
   SECURE_RECORD_HEADER_BYTES,
+  SECURE_RECORD_TAG_BYTES,
 } from "./frame";
 
 const MAGIC_G = 0x47;
@@ -17,7 +18,7 @@ export async function sealDataRecord(
   plaintext: Uint8Array,
 ): Promise<Uint8Array> {
   safeSequence(sequence);
-  if (plaintext.byteLength + SECURE_RECORD_HEADER_BYTES + 16 > MAX_DATA_FRAME_BYTES) {
+  if (plaintext.byteLength + SECURE_RECORD_HEADER_BYTES + SECURE_RECORD_TAG_BYTES > MAX_DATA_FRAME_BYTES) {
     throw new RangeError("secure data record exceeds the 16 KiB wire limit");
   }
   const header = recordHeader(sequence);
@@ -27,7 +28,7 @@ export async function sealDataRecord(
         name: "AES-GCM",
         iv: asBuffer(recordNonce(direction, sequence)),
         additionalData: asBuffer(recordAssociatedData(key.context, direction, sequence)),
-        tagLength: 128,
+        tagLength: SECURE_RECORD_TAG_BYTES * 8,
       },
       key.encryptionKey,
       asBuffer(plaintext),
@@ -47,7 +48,7 @@ export async function openDataRecord(
 ): Promise<Uint8Array> {
   safeSequence(expectedSequence);
   if (
-    wire.byteLength < SECURE_RECORD_HEADER_BYTES + 16 ||
+    wire.byteLength < SECURE_RECORD_HEADER_BYTES + SECURE_RECORD_TAG_BYTES ||
     wire.byteLength > MAX_DATA_FRAME_BYTES
   ) {
     throw new Error("invalid secure data record length");
@@ -69,7 +70,7 @@ export async function openDataRecord(
       additionalData: asBuffer(
         recordAssociatedData(key.context, direction, expectedSequence),
       ),
-      tagLength: 128,
+      tagLength: SECURE_RECORD_TAG_BYTES * 8,
     },
     key.encryptionKey,
     asBuffer(wire.subarray(SECURE_RECORD_HEADER_BYTES)),

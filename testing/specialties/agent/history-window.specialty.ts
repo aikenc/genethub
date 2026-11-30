@@ -13,7 +13,7 @@ for (const count of [13, 1003]) defineSpecialty({
   expectedDurationMs: count === 13 ? 15000 : 180000, timeoutMs: count === 13 ? 180000 : 600000,
   resources: { environments: 1, cpu: 2, memoryMb: 768, io: 2, browser: 0, pool: "standard" },
   surfaces: ["daemon", "agent", "workbench-client"],
-  productInterfaces: ["subscribe", "session.get", "session.narrative", "session.updateMeta"],
+  productInterfaces: ["subscribe", "session.get", "session.history", "session.updateMeta"],
 }, async t => {
   const opened = await t.flows.main.openWorkspace({openRoot: t.openRoot, lease: t.env});
   try {
@@ -37,7 +37,7 @@ for (const count of [13, 1003]) defineSpecialty({
       t.assertions.assert(Boolean(window.historyBefore), "earlier history is unreachable");
       const excerpt = window.historyExcerptIds?.[0];
       t.assertions.assert(Boolean(excerpt), "large message was transferred without an excerpt marker");
-      const exact = await reader.readScope<import("@genehub/proto").SessionNarrativePage>("session.narrative", {sessionId, itemId:excerpt!, throughRoundId:null, cursor:null, limit:null});
+      const exact = await reader.readScope<import("@genehub/proto").SessionNarrativePage>("session.history", {layer: "narrative", sessionId, itemId:excerpt!, throughRoundId:null, cursor:null, limit:null});
       t.assertions.assert(Array.isArray(exact?.items) && exact.items.some(i => i.type === "userMessage" && i.text === longPrompt), "exact message lookup lost content");
       const header = await reader.readScope<SessionSnapshot>("session.history", { sessionId, recentRounds: 0 });
       t.assertions.assert(

@@ -1,5 +1,11 @@
 import type { LocalServerProof, ProtocolDial } from "./client";
 
+export function accessDenied(error: unknown, includeMissingTarget = false): boolean {
+  const value = error as { status?: number; code?: string; detail?: { code?: string } } | null;
+  return value?.status === 401 || value?.status === 403 || (includeMissingTarget && value?.status === 404)
+    || ["unauthorized", "unauthenticated", "forbidden"].includes(value?.code ?? value?.detail?.code ?? "");
+}
+
 /**
  * A machine this client can control.
  *

@@ -47,9 +47,9 @@ mod build_support;
 pub use genet_frontdoor::channel;
 pub use genet_frontdoor::fs_lock;
 pub use genet_frontdoor::lifecycle;
-mod locked_file;
 #[cfg(target_family = "wasm")]
 pub mod background_worker;
+mod locked_file;
 pub mod logs;
 #[cfg(target_family = "wasm")]
 mod preview_data;
@@ -131,7 +131,7 @@ impl Daemon {
                 // Warm every Agent before the first dispatch: the first tick comes 250ms after a restart,
                 // and a route lookup that beats a script's first `state` frame marks the Session paused
                 // with `agentTagRouteUnavailable` for a problem that does not exist.
-                let _ = state.registry.list(&state.providers().await).await;
+                let _ = state.registry.list(|| state.providers()).await;
                 let mut ticks = tokio::time::interval(std::time::Duration::from_millis(250));
                 ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
@@ -165,13 +165,14 @@ impl Daemon {
                                 "a project terminated elsewhere stopped here"
                             );
                         }
-                        state.workspaces.projection.invalidate();
+                        if let Err(error) = state.workspaces.reconcile_visible_summary().await {
+                            tracing::warn!(%error, "reconciling workspace presentation failed");
+                        }
                         next_discovery =
                             tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                     }
                     workspace_changes.borrow_and_update();
-                    if let Err(error) = state.sessions.observe_summary_facts().await
-                    {
+                    if let Err(error) = state.sessions.observe_summary_facts().await {
                         tracing::warn!(%error, "refreshing directory projection failed");
                     }
                     tokio::select! {

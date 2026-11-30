@@ -16,16 +16,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use genehub_proto::{
-    ErrorCode, RtcNegotiationRequest, RtcNegotiationResponse, TransportKind,
-};
+use genehub_proto::{ErrorCode, RtcNegotiationRequest, RtcNegotiationResponse, TransportKind};
 use tokio::sync::Semaphore;
 
 use super::{
     endpoint::{self, PeerAccess, PeerServices, ServerStream},
     handshake,
 };
-use crate::{state::Shared, transport::admission::Admission};
+use crate::{
+    state::Shared,
+    transport::{admission::Admission, AbortOnDrop},
+};
 
 /// The largest signalling body either side will read: an offer is a page of
 /// SDP, not a payload.
@@ -97,14 +98,16 @@ async fn negotiate(stream: &mut ServerStream, services: &PeerServices) -> Result
         capability_id,
         secret,
     };
-    stream.send_body(200, metadata, &serde_json::to_vec(&answer)?).await
+    stream
+        .send_body(200, metadata, &serde_json::to_vec(&answer)?)
+        .await
 }
 
 pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     let result = negotiate(stream, services).await;
     if let Err(error) = result {
         tracing::debug!(%error, "RTC negotiation refused");
-        return endpoint::send_error(
+        return endpoint::send_error_at(
             stream,
             503,
             ErrorCode::Unsupported,
@@ -142,6 +145,20 @@ fn accept_peer(
         ..inherited
     };
     Ok(peer)
+}
+
+fn start_endpoint(
+    state: Shared,
+    peer: handshake::AcceptedPeer,
+    carrier: endpoint::Carrier,
+) -> AbortOnDrop<Result<()>> {
+    AbortOnDrop(tokio::spawn(endpoint::serve(
+        state,
+        peer.key,
+        peer.access,
+        carrier,
+        endpoint::CarrierKind::Rtc,
+    )))
 }
 
 async fn gathering_config(services: &PeerServices) -> (Vec<String>, u64) {

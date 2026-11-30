@@ -13,8 +13,6 @@ use genet_frontdoor::envelope::CliFailure;
 
 use crate::{fail, EXIT_FAILED};
 
-const MAX_STDIN_BYTES: usize = 1024 * 1024;
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Endpoint {
@@ -37,6 +35,12 @@ struct CliRecord {
     exit: Option<i32>,
 }
 
+impl CliRecord {
+    fn json_line(&self) -> Option<Value> {
+        serde_json::from_str(self.line.as_deref()?).ok()
+    }
+}
+
 pub async fn forward(argv: Vec<String>) -> i32 {
     // Only commands that consume a request body own stdin.
     // Agent tool runners commonly give every subprocess a long-lived pipe;
@@ -47,7 +51,7 @@ pub async fn forward(argv: Vec<String>) -> i32 {
     } else {
         Vec::new()
     };
-    match stream(argv, stdin, caller_cwd()).await {
+    match stream(argv, stdin).await {
         Ok(code) => code,
         Err(message) => crate::fail_envelope(CliFailure::daemon_unavailable(message)),
     }
@@ -69,10 +73,7 @@ fn accepts_stdin(argv: &[String]) -> bool {
 /// `genet status` asks the daemon for a hub summary without knowing Hub types.
 pub async fn hub_status() -> Option<Value> {
     let records = collect(vec!["hub".into(), "status".into()]).await.ok()?;
-    records.into_iter().find_map(|record| {
-        let line = record.line?;
-        serde_json::from_str(&line).ok()
-    })
+    records.iter().find_map(CliRecord::json_line)
 }
 
 /// Runtime facts from the running daemon, never from the CLI build.
@@ -92,8 +93,7 @@ fn running_context(records: Vec<CliRecord>) -> Option<Value> {
         if record.stream.as_deref() != Some("stdout") {
             return None;
         }
-        let line = record.line?;
-        let envelope: Value = serde_json::from_str(&line).ok()?;
+        let envelope = record.json_line()?;
         let daemon = envelope.pointer("/data/daemon")?.as_object()?;
         daemon.get("version")?.as_str()?;
         Some(Value::Object(daemon.clone()))
@@ -139,15 +139,25 @@ mod version_tests {
 /// starts the invocation. Only that refusal permits a fresh admission and
 /// one new attempt. A transport error can follow a completed mutation.
 async fn request_cli(
-    body: &Value,
+    argv: Vec<String>,
+    stdin: &[u8],
+    scoped: bool,
     timeout: Option<Duration>,
 ) -> Result<genet_http::Response, String> {
+    let mut body = serde_json::json!({ "argv": argv, "cwd": caller_cwd() });
+    if !stdin.is_empty() {
+        use base64::Engine;
+        body["stdin"] = serde_json::json!(base64::engine::general_purpose::STANDARD.encode(stdin));
+    }
+    if scoped {
+        add_session_controller_identity(&mut body);
+    }
     let client = Client::builder()
         .build()
         .map_err(|error| format!("build http client: {error}"))?;
     for attempt in 0..2 {
         let (url, _) = admission()?;
-        let mut request = client.post(&url).json(body);
+        let mut request = client.post(&url).json(&body);
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
         }
@@ -199,78 +209,61 @@ pub(crate) async fn update_call(argv: Vec<String>, scoped: bool) -> Result<Value
             .join("\n"));
     }
     records
-        .into_iter()
-        .filter_map(|r| r.line)
-        .find_map(|s| serde_json::from_str::<Value>(&s).ok())
+        .iter()
+        .find_map(CliRecord::json_line)
         .and_then(|v| v.get("data").cloned())
         .ok_or_else(|| "update call returned no result".into())
 }
 
 async fn collect_inner(argv: Vec<String>, scoped: bool) -> Result<Vec<CliRecord>, String> {
-    let cwd = caller_cwd();
-    let mut body = serde_json::json!({
-        "argv": argv,
-        "cwd": cwd,
-    });
-    if scoped {
-        add_session_controller_identity(&mut body);
-    }
-    let response = request_cli(&body, Some(Duration::from_secs(15))).await?;
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("read /cli: {error}"))?;
+    let response = request_cli(argv, &[], scoped, Some(Duration::from_secs(15))).await?;
     let mut records = Vec::new();
-    for line in body.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        records.push(
-            serde_json::from_str(line).map_err(|error| format!("decode /cli record: {error}"))?,
-        );
-    }
+    visit_records(response, |record| {
+        records.push(record);
+        None::<()>
+    })
+    .await?;
     Ok(records)
 }
 
-async fn stream(argv: Vec<String>, stdin: Vec<u8>, cwd: String) -> Result<i32, String> {
-    let mut body = serde_json::json!({
-        "argv": argv,
-        "cwd": cwd,
-    });
-    if !stdin.is_empty() {
-        use base64::Engine;
-        body["stdin"] = serde_json::json!(base64::engine::general_purpose::STANDARD.encode(stdin));
-    }
-    add_session_controller_identity(&mut body);
-    let response = request_cli(&body, None).await?;
+async fn stream(argv: Vec<String>, stdin: Vec<u8>) -> Result<i32, String> {
+    let response = request_cli(argv, &stdin, true, None).await?;
 
-    let mut exit = None;
-    let mut leftover = String::new();
-    let mut bytes = response.bytes_stream();
-    use futures_util::StreamExt;
-    while let Some(chunk) = bytes.next().await {
-        let chunk = chunk.map_err(|error| format!("read /cli: {error}"))?;
-        leftover.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(at) = leftover.find('\n') {
-            let line = leftover[..at].to_string();
-            leftover = leftover[at + 1..].to_string();
-            if line.trim().is_empty() {
-                continue;
-            }
-            let record: CliRecord = serde_json::from_str(&line)
+    visit_records(response, apply)
+        .await?
+        .ok_or_else(|| "the daemon closed /cli without an exit record".into())
+}
+
+// Decode only after framing bytes. A response chunk can end inside a UTF-8 character.
+async fn visit_records<T>(
+    response: genet_http::Response,
+    mut visit: impl FnMut(CliRecord) -> Option<T>,
+) -> Result<Option<T>, String> {
+    use futures_util::TryStreamExt;
+    use tokio::io::AsyncBufReadExt;
+    use tokio_util::io::StreamReader;
+
+    let bytes = Box::pin(response.bytes_stream().map_err(std::io::Error::other));
+    let mut read = StreamReader::new(bytes);
+    let mut buffer = Vec::new();
+    loop {
+        let size = read
+            .read_until(b'\n', &mut buffer)
+            .await
+            .map_err(|error| format!("read /cli: {error}"))?;
+        if size == 0 {
+            return Ok(None);
+        }
+        let line = String::from_utf8_lossy(buffer.strip_suffix(b"\n").unwrap_or(&buffer));
+        if !line.trim().is_empty() {
+            let record = serde_json::from_str(&line)
                 .map_err(|error| format!("decode /cli record: {error}"))?;
-            apply(&record, &mut exit);
-            if let Some(code) = exit {
-                return Ok(code);
+            if let Some(result) = visit(record) {
+                return Ok(Some(result));
             }
         }
+        buffer.clear();
     }
-    if !leftover.trim().is_empty() {
-        let record: CliRecord = serde_json::from_str(&leftover)
-            .map_err(|error| format!("decode /cli record: {error}"))?;
-        apply(&record, &mut exit);
-    }
-    exit.ok_or_else(|| "the daemon closed /cli without an exit record".to_string())
 }
 
 /// Carries an Agent's own durable Session identity back to the daemon. Both
@@ -302,10 +295,9 @@ fn add_session_controller_identity_from(
     object.insert("controllerToken".into(), Value::String(token));
 }
 
-fn apply(record: &CliRecord, exit: &mut Option<i32>) {
-    if let Some(code) = record.exit {
-        *exit = Some(code);
-        return;
+fn apply(record: CliRecord) -> Option<i32> {
+    if record.exit.is_some() {
+        return record.exit;
     }
     match record.stream.as_deref() {
         Some("stdout") => {
@@ -323,6 +315,7 @@ fn apply(record: &CliRecord, exit: &mut Option<i32>) {
         }
         _ => {}
     }
+    None
 }
 
 fn admission() -> Result<(String, Endpoint), String> {
@@ -369,15 +362,8 @@ fn piped_stdin() -> Vec<u8> {
     if std::io::stdin().read_to_end(&mut buffer).is_err() {
         fail("invalid_args", "could not read standard input", EXIT_FAILED);
     }
-    if buffer.len() > MAX_STDIN_BYTES {
-        fail(
-            "invalid_args",
-            &format!(
-                "too much standard input: at most {MAX_STDIN_BYTES} bytes can be sent with a command, \
-                 so write it to a file in the workspace and have the command read that"
-            ),
-            EXIT_FAILED,
-        );
+    if let Some(message) = genet_frontdoor::stdin_limit_error(buffer.len()) {
+        fail("invalid_args", &message, EXIT_FAILED);
     }
     buffer
 }

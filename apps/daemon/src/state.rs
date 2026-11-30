@@ -5,13 +5,15 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use genehub_proto::{
-    AgentSelectionPreferences, ProviderInfo, Settings, SpeechCapabilities, SpeechRuntimeStatus,
+    AgentSelectionPreferences, ProviderInfo, ProviderSettingsChange, Settings, SpeechCapabilities,
+    SpeechRuntimeStatus, SpeechSettings,
 };
 use tokio::sync::{Mutex, RwLock};
 
 use crate::adapter::registry::Registry;
 use crate::adapter::ProviderMap;
 use crate::config::{Config, MachineState, Paths, ProviderConfig};
+use crate::dataplane::{object_versions::ObjectView, sync::Projection};
 use crate::devices::Devices;
 use crate::link::SharedLink;
 use crate::pty::Terminals;
@@ -30,8 +32,10 @@ pub struct AppState {
     /// each other's fields from independently loaded snapshots.
     machine_state_write: Mutex<()>,
     pub registry: Arc<Registry>,
-    pub(crate) sync_objects: crate::dataplane::sync::ObjectStore,
-    pub(crate) settings_sync: crate::dataplane::sync::Projection,
+    pub(crate) paired_machines: Projection,
+    pub(crate) transfers: Arc<crate::cli_front::TransferRegistry>,
+    pub(crate) hosted_routes: Arc<std::sync::Mutex<crate::cli_front::HostedRoutes>>,
+    pub(crate) settings_sync: Projection,
     pub(crate) hub_sync: crate::dataplane::sync::Projection,
     pub speech: Arc<crate::speech::SpeechBroker>,
     pub sessions: SessionManager,
@@ -46,6 +50,7 @@ pub struct AppState {
     pub hooks: Arc<crate::hooks::Hooks>,
     /// Bounded categorical facts safe for explicit feedback attachment.
     pub diagnostics: Arc<crate::diagnostics::Diagnostics>,
+    pub(crate) instance_id: String,
     pub version: String,
     /// Owner-only token used to mint loopback control proofs.
     pub token: String,
@@ -65,7 +70,7 @@ pub struct AppState {
     /// state exists. Only terminal frames travel here: a burst of output may
     /// outrun a slow client without affecting its state subscriptions.
     /// What each provider answered when asked for its models. See `discover`.
-    models: RwLock<std::collections::HashMap<String, Discovery>>,
+    models: ObjectView<String, String, Discovery>,
     /// Raised when a local client asks the daemon to stop.
     ///
     /// Signals are the natural way to say this and Windows has no equivalent
@@ -84,7 +89,7 @@ pub type Shared = Arc<AppState>;
 #[derive(Clone)]
 struct Discovery {
     /// The key, address and dialect this answer belongs to.
-    question: String,
+    question: DiscoveryQuestion,
     models: Vec<String>,
     capabilities: std::collections::BTreeMap<String, genehub_proto::ModelCapabilities>,
     problem: Option<String>,
@@ -101,27 +106,42 @@ impl Discovery {
     }
 }
 
-/// What a provider is asked, in one string, so a change to any part of it
-/// invalidates the answer without anything having to remember to.
-fn question_for(id: &str, config: &ProviderConfig) -> String {
+type ProviderDiscoveries = std::collections::HashMap<String, Discovery>;
+type DiscoveryQuestion = (String, crate::provider::Dialect, String);
+
+#[derive(Clone)]
+struct SettingsFacts {
+    lan_enabled: bool,
+    speech: SpeechSettings,
+    agent_preferences: Option<AgentSelectionPreferences>,
+}
+
+/// A model-list response belongs to one exact endpoint, dialect and credential.
+fn question_for(id: &str, config: &ProviderConfig) -> DiscoveryQuestion {
     let resolved = crate::provider::resolve(id, config);
-    format!(
-        "{}|{}|{}",
+    (
         resolved.base_url.unwrap_or_default(),
-        resolved.dialect.as_str(),
+        resolved.dialect,
         config.api_key.clone().unwrap_or_default(),
     )
+}
+
+/// Admit models and capabilities from the same discovery response.
+fn apply_discovery(provider: &mut ProviderConfig, found: Option<&Discovery>) {
+    let found = found.filter(|_| provider.models.is_empty());
+    provider.problem = found.and_then(|found| found.problem.clone());
+    if let Some(found) = found {
+        provider.models.clone_from(&found.models);
+        provider.discovered.clone_from(&found.capabilities);
+    }
 }
 
 fn provider_info(id: &str, provider: &ProviderConfig, found: Option<&Discovery>) -> ProviderInfo {
     let resolved = crate::provider::resolve(id, provider);
     let mut provider = provider.clone();
-    let found = found.filter(|_| provider.models.is_empty());
-    if let Some(found) = found {
-        provider.discovered = found.capabilities.clone();
-    }
-    let models = found.map_or_else(|| provider.models.clone(), |found| found.models.clone());
-    let capabilities: std::collections::BTreeMap<_, _> = models
+    apply_discovery(&mut provider, found);
+    let capabilities: std::collections::BTreeMap<_, _> = provider
+        .models
         .iter()
         .chain(provider.model_capabilities.keys())
         .map(|model| {
@@ -148,8 +168,8 @@ fn provider_info(id: &str, provider: &ProviderConfig, found: Option<&Discovery>)
                 .collect(),
         ),
         model_capabilities: Some(capabilities),
-        models,
-        problem: found.and_then(|found| found.problem.clone()),
+        models: provider.models,
+        problem: provider.problem,
     }
 }
 
@@ -178,15 +198,17 @@ impl AppState {
         let homes = WorkspaceHomes::default();
         let store = Store::new(homes.clone());
         let diagnostics = Arc::new(crate::diagnostics::Diagnostics::new());
-        let sessions = SessionManager::new_with_diagnostics(
-            store,
-            registry.clone(),
-            diagnostics.clone(),
-        )
-        .with_builtin_skills(skills_dir, front_door_cli.clone());
+        let sessions =
+            SessionManager::new_with_diagnostics(store, registry.clone(), diagnostics.clone())
+                .with_builtin_skills(skills_dir, front_door_cli.clone());
 
         let config = Arc::new(RwLock::new(config));
-        let workspaces = Workspaces::new(config.clone(), config_path, homes);
+        let workspaces = Workspaces::new_with_projection(
+            config.clone(),
+            config_path,
+            homes,
+            crate::dataplane::sync::Projection::with_dependent(sessions.summary_source()),
+        );
         workspaces.load().await;
         sessions.follow_workspace_config(config.clone());
         if let Some(root) = paths.default_workspace.clone() {
@@ -200,16 +222,22 @@ impl AppState {
 
         let processes = sessions.processes();
         let terminals = Terminals::new();
+        let settings_sync = Projection::default();
 
         let state = Arc::new(AppState {
             logical_connections: Arc::new(crate::dataplane::logical_registry::Registry::default()),
+            transfers: Arc::new(crate::cli_front::TransferRegistry::new(
+                paths.root.join("transfers"),
+            )),
+            hosted_routes: Default::default(),
+            paired_machines: Default::default(),
             paths,
             config,
             machine,
             machine_state_write: Mutex::new(()),
             registry,
-            sync_objects: Default::default(),
-            settings_sync: Default::default(),
+            models: settings_sync.object_rows("provider.discovery"),
+            settings_sync,
             hub_sync: Default::default(),
             speech: Arc::new(crate::speech::SpeechBroker::new()),
             sessions,
@@ -220,13 +248,13 @@ impl AppState {
             hooks: crate::hooks::Hooks::new(front_door_cli),
             diagnostics,
             client_debug: crate::client_debug::Broker::default(),
+            instance_id: uuid::Uuid::new_v4().to_string(),
             version: crate::version::product_version(),
             token: uuid::Uuid::new_v4().simple().to_string(),
             devices,
             link: std::sync::OnceLock::new(),
             static_preview: Default::default(),
             remote: std::sync::OnceLock::new(),
-            models: RwLock::new(std::collections::HashMap::new()),
             shutdown: Arc::new(tokio::sync::Notify::new()),
             reload: Arc::new(tokio::sync::Notify::new()),
         });
@@ -245,16 +273,25 @@ impl AppState {
         Ok(state)
     }
 
-    pub(crate) async fn mutate_machine_state<T>(
+    /// Commit the machine file once and publish any affected views after installation.
+    pub(crate) async fn commit_machine_state<T, R>(
         &self,
+        sources: &[&crate::dataplane::sync::Projection],
         mutate: impl FnOnce(&mut MachineState) -> Result<T>,
-    ) -> Result<T> {
+        install: impl FnOnce(T) -> R,
+    ) -> Result<R> {
         let _guard = self.machine_state_write.lock().await;
-        let path = self.paths.state_file();
-        let mut machine = MachineState::load(&path)?;
-        let result = mutate(&mut machine)?;
-        machine.save(&path)?;
-        Ok(result)
+        crate::dataplane::sync::Projection::commit_confirmed_many(
+            sources,
+            || {
+                let path = self.paths.state_file();
+                let mut machine = MachineState::load(&path)?;
+                let result = mutate(&mut machine)?;
+                machine.save(&path)?;
+                Ok(result)
+            },
+            install,
+        )
     }
 
     /// Providers as everything downstream should see them: address filled in,
@@ -266,11 +303,10 @@ impl AppState {
     /// comes out of here either has an address or has no models, and an adapter
     /// never has to guess.
     pub async fn providers(&self) -> ProviderMap {
-        let stored = self.config.read().await.agents.providers.clone();
-        let discovered = self.discover(&stored).await;
+        let (stored, discovered, _) = self.observed_settings().await;
         stored
             .into_iter()
-            .map(|(id, config)| {
+            .map(|(id, mut config)| {
                 let resolved = crate::provider::resolve(&id, &config);
                 let credential_problem =
                     if config.api_key.as_deref().is_some_and(|key| !key.is_empty()) {
@@ -282,47 +318,18 @@ impl AppState {
                     } else {
                         None
                     };
-                let credential_valid = credential_problem.is_none();
-                let models = if credential_problem.is_some() {
-                    Vec::new()
-                } else if config.models.is_empty() {
-                    discovered
-                        .get(&id)
-                        .map(|found| found.models.clone())
-                        .unwrap_or_default()
+                config.discovered.clear();
+                if let Some(problem) = credential_problem {
+                    config.base_url = None;
+                    config.models.clear();
+                    config.problem = Some(problem);
                 } else {
-                    config.models.clone()
-                };
-                // Only for a listed endpoint: what a provider said about a model
-                // is meaningless for a hand-written list it never saw.
-                let found_capabilities = if credential_problem.is_none() && config.models.is_empty()
-                {
-                    discovered
-                        .get(&id)
-                        .map(|found| found.capabilities.clone())
-                        .unwrap_or_default()
-                } else {
-                    Default::default()
-                };
-                let problem = if credential_problem.is_some() {
-                    credential_problem
-                } else if config.models.is_empty() {
-                    discovered.get(&id).and_then(|found| found.problem.clone())
-                } else {
-                    None
-                };
-                (
-                    id,
-                    ProviderConfig {
-                        base_url: credential_valid.then_some(resolved.base_url).flatten(),
-                        label: Some(resolved.label),
-                        dialect: Some(resolved.dialect.as_str().to_string()),
-                        models,
-                        discovered: found_capabilities,
-                        problem,
-                        ..config
-                    },
-                )
+                    config.base_url = resolved.base_url;
+                    apply_discovery(&mut config, discovered.get(&id));
+                }
+                config.label = Some(resolved.label);
+                config.dialect = Some(resolved.dialect.as_str().to_string());
+                (id, config)
             })
             .collect()
     }
@@ -338,46 +345,98 @@ impl AppState {
             .collect()
     }
 
+    pub(crate) async fn agent_preferences(&self) -> AgentSelectionPreferences {
+        self.config
+            .read()
+            .await
+            .agent_preferences
+            .clone()
+            .unwrap_or_default()
+    }
+
     pub async fn settings(&self) -> Settings {
-        let (stored, speech, agent_preferences, lan_enabled) = {
-            let config = self.config.read().await;
-            (
-                config.agents.providers.clone(),
-                config.speech.clone(),
-                config.agent_preferences.clone(),
-                config.lan_enabled,
-            )
-        };
-        let discovered = self.discover(&stored).await;
+        let (stored, discovered, facts) = self.observed_settings().await;
         Settings {
             presets: crate::provider::presets(),
             providers: stored
                 .iter()
                 .map(|(id, provider)| provider_info(id, provider, discovered.get(id)))
                 .collect(),
-            lan_enabled,
-            speech: Some(crate::speech::settings(&speech)),
-            agent_preferences,
+            lan_enabled: facts.lan_enabled,
+            speech: Some(facts.speech),
+            agent_preferences: facts.agent_preferences,
         }
     }
 
-    async fn write_settings(
-        &self,
-        agents_changed: bool,
-        update: impl FnOnce(&mut Config) -> Result<()>,
-    ) -> Result<()> {
-        let mut current = self.config.write().await;
-        let mut next = current.clone();
-        update(&mut next)?;
-        self.commit_settings(&mut current, next, agents_changed)
+    /// Execution and the settings page share one cut of configuration and discovery.
+    async fn observed_settings(&self) -> (ProviderMap, ProviderDiscoveries, SettingsFacts) {
+        self.settings_sync
+            .query(Some("settings.confirmed"), |revision| async move {
+                let (stored, facts) = {
+                    let config = self.config.read().await;
+                    (
+                        config.agents.providers.clone(),
+                        SettingsFacts {
+                            lan_enabled: config.lan_enabled,
+                            speech: crate::speech::settings(&config.speech),
+                            agent_preferences: config.agent_preferences.clone(),
+                        },
+                    )
+                };
+                let discovered = self.discover(revision, &stored).await;
+                Ok::<_, std::convert::Infallible>((stored, discovered, facts))
+            })
+            .await
+            .unwrap()
     }
 
-    pub(crate) fn commit_settings(&self, current: &mut Config, next: Config, agents_changed: bool) -> Result<()> {
-        current.commit(&self.paths.config_file(), next, &self.settings_sync, || {
+    async fn write_settings<T>(
+        &self,
+        agents_changed: bool,
+        update: impl FnOnce(&mut Config) -> Result<T>,
+    ) -> Result<T> {
+        let mut current = self.config.write().await;
+        let mut next = current.clone();
+        let result = update(&mut next)?;
+        self.commit_settings(&mut current, next, agents_changed)?;
+        Ok(result)
+    }
+
+    pub(crate) fn commit_settings(
+        &self,
+        current: &mut Config,
+        next: Config,
+        agents_changed: bool,
+    ) -> Result<()> {
+        let agents = &self.registry.projection;
+        let source = if current.agents.providers == next.agents.providers {
+            &agents.view
+        } else {
+            &agents.native
+        };
+        let sources = [&self.settings_sync, source];
+        let forgotten: Vec<_> = current
+            .agents
+            .providers
+            .keys()
+            .filter(|id| !next.agents.providers.contains_key(*id))
+            .cloned()
+            .collect();
+        current.commit(
+            &self.paths.config_file(),
+            next,
             if agents_changed {
-                self.registry.projection.view.invalidate();
-            }
-        })
+                &sources
+            } else {
+                &sources[..1]
+            },
+            None,
+            || {
+                for id in forgotten {
+                    self.models.evict(&id);
+                }
+            },
+        )
     }
 
     pub async fn set_agent_preferences(
@@ -404,33 +463,40 @@ impl AppState {
 
     pub async fn configure_speech_runtime(
         &self,
-        command: Option<String>,
-        args: Vec<String>,
+        genehub_proto::SpeechRuntimeChange { command, args }: genehub_proto::SpeechRuntimeChange,
     ) -> Result<SpeechCapabilities> {
-        let runtime = match command {
+        let args = args.unwrap_or_default();
+        let registration = match command {
             Some(command) => Some(self.speech.validate_registration(command, args).await?),
             None if args.is_empty() => None,
             None => anyhow::bail!("移除 runtime 时不能提供参数"),
         };
-        self.write_settings(false, |config| {
-            if runtime.is_some() {
-                config.speech.stub_enabled = false;
-            }
-            config.speech.runtime = runtime;
-            Ok(())
+        let (runtime, confirmed) = registration.unzip();
+        let applied = self
+            .write_settings(false, |config| {
+                if runtime.is_some() {
+                    config.speech.stub_enabled = false;
+                }
+                config.speech.runtime = runtime;
+                Ok(config.speech.clone())
+            })
+            .await?;
+        Ok(match confirmed {
+            Some(capabilities) => capabilities,
+            None => self.speech.capabilities(&applied).await,
         })
-        .await?;
-        Ok(self.speech_capabilities().await)
     }
 
     pub async fn set_qwen3_speech(
         &self,
-        stub_enabled: Option<bool>,
-        context_enabled: bool,
-        pinned_terms: Vec<String>,
-        language_hints: Vec<String>,
-        collect_corrections: bool,
-        workspace_id: Option<String>,
+        genehub_proto::SpeechPreferences {
+            stub_enabled,
+            context_enabled,
+            pinned_terms,
+            language_hints,
+            collect_corrections,
+            workspace_id,
+        }: genehub_proto::SpeechPreferences,
     ) -> Result<()> {
         let (pinned_terms, language_hints) =
             crate::speech::validate_settings(pinned_terms, language_hints)?;
@@ -472,57 +538,43 @@ impl AppState {
     ///
     /// A failure is cached too, for a minute. Otherwise a rejected key means
     /// every settings page load and every session start pays a timeout again.
-    async fn discover(&self, stored: &ProviderMap) -> std::collections::HashMap<String, Discovery> {
-        let mut asking = Vec::new();
-        {
-            let cache = self.models.read().await;
-            for (id, config) in stored {
-                if !config.models.is_empty() {
-                    continue;
-                }
-                let question = question_for(id, config);
-                match cache.get(id) {
-                    Some(found) if found.question == question && found.still_current() => {}
-                    _ => asking.push((id.clone(), config.clone(), question)),
-                }
+    async fn discover(&self, revision: u64, stored: &ProviderMap) -> ProviderDiscoveries {
+        let queries = stored.iter().filter(|(_, config)| config.models.is_empty());
+        let observations = futures_util::future::join_all(queries.map(|(id, config)| async move {
+            let question = question_for(id, config);
+            let known = self
+                .models
+                .get(id)
+                .filter(|found| found.question == question && found.still_current());
+            if let Some(known) = known {
+                return (id.clone(), known);
             }
-        }
 
-        // Concurrently: a page with three keys on it should wait as long as the
-        // slowest provider, not as long as all of them added up.
-        let answers = futures_util::future::join_all(asking.into_iter().map(
-            |(id, config, question)| async move {
-                let answer = crate::provider::list_models(&id, &config).await;
-                let discovery = match answer {
-                    Ok(listed) => Discovery {
-                        question,
-                        models: listed.iter().map(|model| model.id.clone()).collect(),
-                        capabilities: listed
-                            .into_iter()
-                            .filter(|model| !model.capabilities.is_empty())
-                            .map(|model| (model.id, model.capabilities))
-                            .collect(),
-                        problem: None,
-                        at: std::time::Instant::now(),
-                    },
-                    Err(error) => Discovery {
-                        question,
-                        models: Vec::new(),
-                        capabilities: Default::default(),
-                        problem: Some(format!("{error:#}")),
-                        at: std::time::Instant::now(),
-                    },
-                };
-                (id, discovery)
-            },
-        ))
+            let (listed, problem) = match crate::provider::list_models(id, config).await {
+                Ok(listed) => (listed, None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            };
+            let discovered = Discovery {
+                question,
+                models: listed.iter().map(|model| model.id.clone()).collect(),
+                capabilities: listed
+                    .into_iter()
+                    .filter(|model| !model.capabilities.is_empty())
+                    .map(|model| (model.id, model.capabilities))
+                    .collect(),
+                problem,
+                at: std::time::Instant::now(),
+            };
+            // Admit the discovery at the same settings revision that supplied its configuration.
+            let _ = self.settings_sync.commit_at(revision, || {
+                self.models
+                    .put_in_commit(id.clone(), id.clone(), discovered.clone(), &[]);
+                Ok::<_, std::convert::Infallible>(((), false))
+            });
+            (id.clone(), discovered)
+        }))
         .await;
-
-        let mut cache = self.models.write().await;
-        for (id, discovery) in answers {
-            cache.insert(id, discovery);
-        }
-        cache.clone()
+        observations.into_iter().collect()
     }
 
     /// Stores a provider credential and persists it.
@@ -530,89 +582,90 @@ impl AppState {
     /// An empty key clears the entry rather than storing a blank one: a stored
     /// empty string would read as "configured" everywhere and fail only at the
     /// moment the user runs a task.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn set_provider(
-        &self,
-        provider_id: &str,
-        api_key: Option<String>,
-        base_url: Option<String>,
-        label: Option<String>,
-        dialect: Option<String>,
-        models: Option<Vec<String>>,
-        model_inputs: Option<std::collections::BTreeMap<String, Vec<String>>>,
-        model_capabilities: Option<
-            std::collections::BTreeMap<String, genehub_proto::ModelCapabilities>,
-        >,
-    ) -> Result<()> {
-        self.write_settings(true, |config| {
-            let mut entry = config
-                .agents
-                .providers
-                .get(provider_id)
-                .cloned()
-                .unwrap_or_default();
-            let old_endpoint = crate::provider::resolve(provider_id, &entry);
-            let supplied_key = api_key.is_some();
-            if let Some(key) = api_key {
-                entry.api_key = (!key.is_empty()).then_some(key);
+    pub(crate) async fn change_provider(&self, change: ProviderSettingsChange) -> Result<()> {
+        match change {
+            ProviderSettingsChange::Forget { provider_id } => {
+                self.forget_provider(&provider_id).await
             }
-            if let Some(url) = base_url {
-                entry.base_url = (!url.is_empty()).then_some(url);
-            }
-            if let Some(label) = label {
-                entry.label = (!label.is_empty()).then_some(label);
-            }
-            if let Some(dialect) = dialect {
-                entry.dialect = (!dialect.is_empty()).then_some(dialect);
-            }
-            if let Some(models) = models {
-                entry.models = models.into_iter().filter(|m| !m.is_empty()).collect();
-            }
-            // The older field, from clients that only know the media boxes.
-            if let Some(model_inputs) = model_inputs {
-                for (model, inputs) in model_inputs {
-                    entry.model_capabilities.entry(model).or_default().inputs = Some(inputs);
-                }
-            }
-            if let Some(model_capabilities) = model_capabilities {
-                for (model, capabilities) in model_capabilities {
-                    if capabilities.is_empty() {
-                        entry.model_capabilities.remove(&model);
-                    } else {
-                        entry.model_capabilities.insert(model, capabilities);
+            ProviderSettingsChange::Set {
+                provider_id,
+                api_key,
+                base_url,
+                label,
+                dialect,
+                models,
+                model_inputs,
+                model_capabilities,
+            } => {
+                self.write_settings(true, |config| {
+                    let mut entry = config
+                        .agents
+                        .providers
+                        .get(&provider_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let old_endpoint = crate::provider::resolve(&provider_id, &entry);
+                    let supplied_key = api_key.is_some();
+                    if let Some(key) = api_key {
+                        entry.api_key = (!key.is_empty()).then_some(key);
                     }
-                }
+                    if let Some(url) = base_url {
+                        entry.base_url = (!url.is_empty()).then_some(url);
+                    }
+                    if let Some(label) = label {
+                        entry.label = (!label.is_empty()).then_some(label);
+                    }
+                    if let Some(dialect) = dialect {
+                        entry.dialect = (!dialect.is_empty()).then_some(dialect);
+                    }
+                    if let Some(models) = models {
+                        entry.models = models.into_iter().filter(|m| !m.is_empty()).collect();
+                    }
+                    // The older field, from clients that only know the media boxes.
+                    if let Some(model_inputs) = model_inputs {
+                        for (model, inputs) in model_inputs {
+                            entry.model_capabilities.entry(model).or_default().inputs =
+                                Some(inputs);
+                        }
+                    }
+                    if let Some(model_capabilities) = model_capabilities {
+                        for (model, capabilities) in model_capabilities {
+                            if capabilities.is_empty() {
+                                entry.model_capabilities.remove(&model);
+                            } else {
+                                entry.model_capabilities.insert(model, capabilities);
+                            }
+                        }
+                    }
+                    let new_endpoint = crate::provider::resolve(&provider_id, &entry);
+                    if !supplied_key
+                        && (new_endpoint.base_url != old_endpoint.base_url
+                            || new_endpoint.dialect != old_endpoint.dialect)
+                    {
+                        // A metadata-only update must never move an existing key to another endpoint.
+                        crate::capabilities::retarget(&mut entry);
+                    }
+                    let dialect = new_endpoint.dialect;
+                    crate::capabilities::validate("*", &entry.model_defaults, dialect)?;
+                    for (model, capabilities) in &entry.model_capabilities {
+                        crate::capabilities::validate(model, capabilities, dialect)?;
+                    }
+                    if entry.api_key.as_deref().is_some_and(|key| !key.is_empty()) {
+                        if let Some(url) = crate::provider::resolve(&provider_id, &entry).base_url {
+                            crate::provider::validate_credential_url(&url)?;
+                        }
+                    }
+                    config.agents.providers.insert(provider_id, entry);
+                    Ok(())
+                })
+                .await
             }
-            let new_endpoint = crate::provider::resolve(provider_id, &entry);
-            if !supplied_key
-                && (new_endpoint.base_url != old_endpoint.base_url
-                    || new_endpoint.dialect != old_endpoint.dialect)
-            {
-                // A metadata-only update must never move an existing key to another endpoint.
-                crate::capabilities::retarget(&mut entry);
-            }
-            let dialect = new_endpoint.dialect;
-            crate::capabilities::validate("*", &entry.model_defaults, dialect)?;
-            for (model, capabilities) in &entry.model_capabilities {
-                crate::capabilities::validate(model, capabilities, dialect)?;
-            }
-            if entry.api_key.as_deref().is_some_and(|key| !key.is_empty()) {
-                if let Some(url) = crate::provider::resolve(provider_id, &entry).base_url {
-                    crate::provider::validate_credential_url(&url)?;
-                }
-            }
-            config
-                .agents
-                .providers
-                .insert(provider_id.to_string(), entry);
-            Ok(())
-        })
-        .await
+        }
     }
 
     /// Drops a provider entirely. Only ones the user added: removing `deepseek`
     /// would leave a row that comes back on the next start, which reads as a bug.
-    pub async fn forget_provider(&self, provider_id: &str) -> Result<()> {
+    async fn forget_provider(&self, provider_id: &str) -> Result<()> {
         self.write_settings(true, |config| {
             if config
                 .agents
@@ -625,9 +678,7 @@ impl AppState {
             config.agents.providers.remove(provider_id);
             Ok(())
         })
-        .await?;
-        self.models.write().await.remove(provider_id);
-        Ok(())
+        .await
     }
 
     /// Publishes the loopback address and token for same-machine clients.
@@ -932,21 +983,33 @@ mod machine_state_tests {
             channel_count: 1,
         };
 
+        let hub_views = [&state.hub_sync];
+        let relay_views = [&state.devices.projection];
         let (hub, remote) = tokio::join!(
-            state.mutate_machine_state(|machine| {
-                machine.enrollment = Some(enrollment);
-                Ok(())
-            }),
-            state.mutate_machine_state(|machine| {
-                machine.rendezvous = Some(rendezvous);
-                Ok(())
-            }),
+            state.commit_machine_state(
+                &hub_views,
+                |machine| {
+                    machine.enrollment = Some(enrollment);
+                    Ok(())
+                },
+                |()| {},
+            ),
+            state.commit_machine_state(
+                &relay_views,
+                |machine| {
+                    machine.rendezvous = Some(rendezvous);
+                    Ok(())
+                },
+                |()| {},
+            ),
         );
         hub.unwrap();
         remote.unwrap();
         let persisted = MachineState::load(&state_path).unwrap();
         assert!(persisted.enrollment.is_some());
         assert!(persisted.rendezvous.is_some());
+        assert_eq!(state.hub_sync.revision(), 1);
+        assert_eq!(state.devices.projection.revision(), 1);
     }
 
     #[tokio::test]
@@ -955,16 +1018,16 @@ mod machine_state_tests {
         let state = AppState::build(Paths::new(dir.path())).await.unwrap();
 
         let result = state
-            .set_provider(
-                "private",
-                Some("sk-secret".into()),
-                Some("http://192.168.1.20:8080/v1".into()),
-                None,
-                None,
-                Some(vec!["model".into()]),
-                None,
-                None,
-            )
+            .change_provider(ProviderSettingsChange::Set {
+                provider_id: "private".into(),
+                api_key: Some("sk-secret".into()),
+                base_url: Some("http://192.168.1.20:8080/v1".into()),
+                label: None,
+                dialect: None,
+                models: Some(vec!["model".into()]),
+                model_inputs: None,
+                model_capabilities: None,
+            })
             .await;
         assert!(result.is_err());
         assert!(!state
@@ -998,6 +1061,173 @@ mod machine_state_tests {
         assert!(provider.base_url.is_none());
         assert!(provider.models.is_empty());
         assert!(provider.problem.as_deref().unwrap().contains("https"));
+    }
+
+    #[tokio::test]
+    async fn a_late_discovery_cannot_replace_models_from_a_new_endpoint() {
+        late_discovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_provider_cannot_adopt_a_response_from_before_readding_it() {
+        late_discovery(true).await;
+    }
+
+    use tokio::sync::oneshot;
+
+    type ProviderReadGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    async fn model_endpoint(responses: Vec<(&'static str, Option<ProviderReadGate>)>) -> String {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for (model, gate) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    assert!(socket.read(&mut request).await.unwrap() > 0);
+                    if let Some((entered, release)) = gate {
+                        entered.send(()).unwrap();
+                        release.await.unwrap();
+                    }
+                    let body = serde_json::json!({"data": [{"id": model}]}).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn settings_and_execution_share_one_confirmed_probe() {
+        let (entered, accepted) = oneshot::channel();
+        let (release, model) = oneshot::channel();
+        let url = model_endpoint(vec![("shared-model", Some((entered, model)))]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        paths.ensure().unwrap();
+        let mut config = Config::default();
+        config.agents.providers.insert(
+            "route".into(),
+            ProviderConfig {
+                api_key: Some("test-key".into()),
+                base_url: Some(url),
+                ..Default::default()
+            },
+        );
+        config.save(&paths.config_file()).unwrap();
+        let state = AppState::build(paths).await.unwrap();
+
+        let reader = state.clone();
+        let routing = tokio::spawn(async move { reader.providers().await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), accepted)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut settings = std::pin::pin!(state.settings());
+        assert!(futures_util::poll!(&mut settings).is_pending());
+        release.send(()).unwrap();
+        assert_eq!(routing.await.unwrap()["route"].models, ["shared-model"]);
+        let row = settings
+            .await
+            .providers
+            .into_iter()
+            .find(|provider| provider.id == "route")
+            .unwrap();
+        assert_eq!(row.models, ["shared-model"]);
+        assert!(row.problem.is_none());
+    }
+
+    async fn late_discovery(recreate: bool) {
+        let (entered, old_waiting) = oneshot::channel();
+        let (release, old_answer) = oneshot::channel();
+        let old_response = ("old-model", Some((entered, old_answer)));
+        let current_response = ("current-model", None);
+        let (old, current) = if recreate {
+            let shared = model_endpoint(vec![old_response, current_response]).await;
+            (shared.clone(), shared)
+        } else {
+            (
+                model_endpoint(vec![old_response]).await,
+                model_endpoint(vec![current_response]).await,
+            )
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        paths.ensure().unwrap();
+        let mut config = Config::default();
+        config.agents.providers.insert(
+            "route".into(),
+            ProviderConfig {
+                api_key: Some("old-test-key".into()),
+                base_url: Some(old),
+                ..Default::default()
+            },
+        );
+        config.save(&paths.config_file()).unwrap();
+        let state = AppState::build(paths).await.unwrap();
+        let reader = state.clone();
+        let stale = tokio::spawn(async move { reader.providers().await });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), old_waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        let lan_enabled = !state.config.read().await.lan_enabled;
+        let mut stale_settings = std::pin::pin!(state.settings());
+        assert!(futures_util::poll!(&mut stale_settings).is_pending());
+        if recreate {
+            state
+                .change_provider(ProviderSettingsChange::Forget {
+                    provider_id: "route".into(),
+                })
+                .await
+                .unwrap();
+        }
+        state
+            .change_provider(ProviderSettingsChange::Set {
+                provider_id: "route".into(),
+                api_key: Some(
+                    if recreate {
+                        "old-test-key"
+                    } else {
+                        "current-test-key"
+                    }
+                    .into(),
+                ),
+                base_url: Some(current),
+                label: None,
+                dialect: None,
+                models: None,
+                model_inputs: None,
+                model_capabilities: None,
+            })
+            .await
+            .unwrap();
+        state
+            .write_settings(false, |config| {
+                config.lan_enabled = lan_enabled;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.providers().await["route"].models, ["current-model"]);
+        release.send(()).unwrap();
+        assert_eq!(stale.await.unwrap()["route"].models, ["current-model"]);
+        let settings = stale_settings.await;
+        assert_eq!(settings.lan_enabled, lan_enabled);
+        assert_eq!(settings.providers[0].models, ["current-model"]);
+        assert_eq!(state.providers().await["route"].models, ["current-model"]);
     }
 
     /// A gateway alias says nothing about the model behind it, so the thinking
@@ -1063,15 +1293,15 @@ mod machine_state_tests {
 
         // Saving anything writes the new shape and drops the old field names.
         state
-            .set_provider(
-                "gateway",
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(
+            .change_provider(ProviderSettingsChange::Set {
+                provider_id: "gateway".into(),
+                api_key: None,
+                base_url: None,
+                label: None,
+                dialect: None,
+                models: None,
+                model_inputs: None,
+                model_capabilities: Some(
                     [(
                         "vendor--claude-opus-latest".to_string(),
                         genehub_proto::ModelCapabilities {
@@ -1083,7 +1313,7 @@ mod machine_state_tests {
                     .into_iter()
                     .collect(),
                 ),
-            )
+            })
             .await
             .unwrap();
         let written: serde_json::Value =
@@ -1106,15 +1336,15 @@ mod machine_state_tests {
 
         // An empty entry hands the model back to discovery and the rules.
         state
-            .set_provider(
-                "gateway",
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(
+            .change_provider(ProviderSettingsChange::Set {
+                provider_id: "gateway".into(),
+                api_key: None,
+                base_url: None,
+                label: None,
+                dialect: None,
+                models: None,
+                model_inputs: None,
+                model_capabilities: Some(
                     [(
                         "vendor--claude-opus-latest".to_string(),
                         genehub_proto::ModelCapabilities::default(),
@@ -1122,7 +1352,7 @@ mod machine_state_tests {
                     .into_iter()
                     .collect(),
                 ),
-            )
+            })
             .await
             .unwrap();
         let providers = state.providers().await;
@@ -1136,15 +1366,15 @@ mod machine_state_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::build(Paths::new(dir.path())).await.unwrap();
         let result = state
-            .set_provider(
-                "anthropic",
-                Some("sk-test".into()),
-                None,
-                None,
-                None,
-                Some(vec!["claude-opus-5".into()]),
-                None,
-                Some(
+            .change_provider(ProviderSettingsChange::Set {
+                provider_id: "anthropic".into(),
+                api_key: Some("sk-test".into()),
+                base_url: None,
+                label: None,
+                dialect: None,
+                models: Some(vec!["claude-opus-5".into()]),
+                model_inputs: None,
+                model_capabilities: Some(
                     [(
                         "claude-opus-5".to_string(),
                         genehub_proto::ModelCapabilities {
@@ -1155,7 +1385,7 @@ mod machine_state_tests {
                     .into_iter()
                     .collect(),
                 ),
-            )
+            })
             .await;
         assert!(result.is_err());
         assert!(!state

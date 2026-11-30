@@ -3,7 +3,6 @@ import type {
   BlobPayload,
   BlobRef,
   RoundSummary,
-  RoundTrunk,
   RoundTrunkSummary,
   TrunkLocator,
 } from "@genehub/proto";
@@ -16,6 +15,7 @@ import {
 } from "./roundGallery";
 import { formatClock } from "./selectionCopy";
 import type { SelectableMessage } from "./selection";
+import type { HistoryObjects } from "../protocol/history-cache";
 
 /**
  * The forward capsule builder (proposal §5). Pure: every input arrives as
@@ -63,14 +63,7 @@ export interface CapsuleMessage extends SelectableMessage {
   atMs: number | null;
 }
 
-export interface CapsuleData {
-  /** Trunk summaries per involved round, from `round.trunk.list`. */
-  layers: Record<string, readonly RoundTrunkSummary[]>;
-  /** Trunk details fetched so far, keyed `${roundId}:${trunkIndex}`. */
-  trunks: Record<string, RoundTrunk>;
-  /** Blob payloads fetched so far, by blob id. */
-  blobs: Record<string, BlobPayload>;
-}
+export type CapsuleData = Pick<HistoryObjects, "layers" | "trunks" | "trunk" | "blob">;
 
 export interface CapsuleOptions {
   budgetTokens: number;
@@ -138,29 +131,6 @@ export function parseForwardEnvelope(text: string): ForwardEnvelopeInfo | null {
 export function forwardedFromLabel(name: string): string {
   const trimmed = name.trim() || "未命名会话";
   return `转发自「${trimmed}」`;
-}
-
-/** One session title for every forwarded source, in display order. */
-export function forwardedFromNames(names: readonly string[]): string | null {
-  const cleaned = names.map((name) => name.trim()).filter(Boolean);
-  if (cleaned.length === 0) return null;
-  return `转发自${cleaned.map((name) => `「${name}」`).join("、")}`;
-}
-
-/**
- * Names a new session after every forwarded source in the prompt.
- * The user's own text after the envelopes stays in the message, not the title.
- * Returns null when the text is not a forward, so the caller keeps the first line.
- */
-export function forwardedSessionTitle(text: string): string | null {
-  const names = splitForwardMessage(text).flatMap((part) => {
-    if (part.kind !== "forward") return [];
-    const title = /^Source title: (.+)$/m.exec(part.capsule)?.[1]?.trim();
-    const session = part.info.sourceSessionId?.trim();
-    const name = title || session;
-    return name ? [name] : [];
-  });
-  return forwardedFromNames(names);
 }
 
 const FORWARD_OPEN = "<genehub-chat-history>";
@@ -319,22 +289,6 @@ export function attributeRounds(
   return { roundIdByItem, involved };
 }
 
-/** Newest-first fill order across all involved rounds (L4 candidates). */
-function fillOrder(
-  rounds: readonly RoundSummary[],
-  data: CapsuleData,
-): { key: string; roundId: string; index: number }[] {
-  const ordered: { key: string; roundId: string; index: number }[] = [];
-  for (let r = rounds.length - 1; r >= 0; r -= 1) {
-    const roundId = rounds[r]!.roundId;
-    const trunks = [...(data.layers[roundId] ?? [])].sort((a, b) => b.index - a.index);
-    for (const trunk of trunks) {
-      ordered.push({ key: `${roundId}:${trunk.index}`, roundId, index: trunk.index });
-    }
-  }
-  return ordered;
-}
-
 export function buildForwardCapsule(
   source: ForwardSource,
   messages: readonly CapsuleMessage[],
@@ -355,14 +309,20 @@ export function buildForwardCapsule(
   const shownDetails = new Set<string>();
   const shownBodies = new Set<string>();
   let roundsCompressed = false;
+  const orderedTrunks = rounds.flatMap(({ roundId }) =>
+    [...(data.layers[roundId]?.trunks ?? [])].sort((a, b) => a.index - b.index).map(trunk => ({
+      roundId, trunk, index: trunk.index, key: trunkKey(roundId, trunk.index),
+      batches: [...trunk.batches].sort((a, b) => a.index - b.index),
+    })));
+  const newestTrunks = [...orderedTrunks].reverse();
 
   const bodyText = (ref: BlobRef, key: string): string | null => {
     if (!shownBodies.has(key)) return null;
-    const payload = data.blobs[ref.id];
+    const payload = data.blob(ref.id);
     return payload ? renderBlobBody(payload) : null;
   };
 
-  const inlineImages = inlineImagesFromTrunks(Object.values(data.trunks));
+  const inlineImages = inlineImagesFromTrunks(data.trunks);
 
   const assemble = (coverage: string): string => {
     const parts: string[] = [buildHeader(source, messages, options)];
@@ -386,7 +346,7 @@ export function buildForwardCapsule(
         );
       } else {
         for (const round of rounds) {
-          const trunks = data.layers[round.roundId] ?? [];
+          const trunks = data.layers[round.roundId]?.trunks ?? [];
           const omitted =
             trunks.length > 0 &&
             trunks.every((trunk) => hiddenTrunks.has(trunkKey(round.roundId, trunk.index)));
@@ -397,46 +357,40 @@ export function buildForwardCapsule(
     }
 
     const workLog: string[] = [];
-    for (const round of rounds) {
-      const trunks = [...(data.layers[round.roundId] ?? [])].sort((a, b) => a.index - b.index);
-      for (const trunk of trunks) {
-        const key = trunkKey(round.roundId, trunk.index);
-        if (hiddenTrunks.has(key)) continue;
-        const visibleBatches = [...trunk.batches]
-          .sort((a, b) => a.index - b.index)
-          .filter((batch) => !hiddenBatches.has(batchKey(round.roundId, trunk.index, batch.index)));
-        if (visibleBatches.length === 0) {
-          workLog.push(renderTrunkTitle(round.roundId, trunk));
-          continue;
-        }
-        const title = trunk.title.replaceAll('"', "'");
-        const lines = [`[trunk id="${trunkToken(round.roundId, trunk.index)}" title="${title}"]`];
-        const detail = data.trunks[key];
-        for (const batch of visibleBatches) {
-          const detailBatch = detail?.batches.find((item) => item.summary.index === batch.index);
-          const blobs = (detailBatch?.blobs ?? []).filter((blob) => blob.kind !== "image");
-          const toolCount = countedTools(batch, detailBatch ? detailBatch.blobs : null);
-          const batchLines = ["[batch]", batch.text];
-          let shownTools = 0;
-          for (const blob of blobs) {
-            const itemKey = blobKey(round.roundId, trunk.index, batch.index, blob.itemId);
-            if (!shownDetails.has(itemKey)) continue;
-            if (blob.kind === "toolCall") shownTools += 1;
-            const body = blob.blob ? bodyText(blob.blob, itemKey) : null;
-            if (body !== null) {
-              batchLines.push(`[tool-detail kind="${blob.kind}"]\n${body}\n[/tool-detail]`);
-            } else {
-              batchLines.push(`[tool-overview kind="${blob.kind}"]\n${blob.overview}\n[/tool-overview]`);
-            }
-          }
-          const omitted = toolCount - shownTools;
-          if (omitted > 0) batchLines.push(`[toolcall * ${omitted}]`);
-          batchLines.push("[/batch]");
-          lines.push(batchLines.join("\n"));
-        }
-        lines.push("[/trunk]");
-        workLog.push(lines.join("\n"));
+    for (const { roundId, trunk, key, batches } of orderedTrunks) {
+      if (hiddenTrunks.has(key)) continue;
+      const visibleBatches = batches.filter(batch => !hiddenBatches.has(batchKey(roundId, trunk.index, batch.index)));
+      if (visibleBatches.length === 0) {
+        workLog.push(renderTrunkTitle(roundId, trunk));
+        continue;
       }
+      const title = trunk.title.replaceAll('"', "'");
+      const lines = [`[trunk id="${trunkToken(roundId, trunk.index)}" title="${title}"]`];
+      const detail = data.trunk(key);
+      for (const batch of visibleBatches) {
+        const detailBatch = detail?.batches.find((item) => item.summary.index === batch.index);
+        const blobs = (detailBatch?.blobs ?? []).filter((blob) => blob.kind !== "image");
+        const toolCount = countedTools(batch, detailBatch ? detailBatch.blobs : null);
+        const batchLines = ["[batch]", batch.text];
+        let shownTools = 0;
+        for (const blob of blobs) {
+          const itemKey = blobKey(roundId, trunk.index, batch.index, blob.itemId);
+          if (!shownDetails.has(itemKey)) continue;
+          if (blob.kind === "toolCall") shownTools += 1;
+          const body = blob.blob ? bodyText(blob.blob, itemKey) : null;
+          if (body !== null) {
+            batchLines.push(`[tool-detail kind="${blob.kind}"]\n${body}\n[/tool-detail]`);
+          } else {
+            batchLines.push(`[tool-overview kind="${blob.kind}"]\n${blob.overview}\n[/tool-overview]`);
+          }
+        }
+        const omitted = toolCount - shownTools;
+        if (omitted > 0) batchLines.push(`[toolcall * ${omitted}]`);
+        batchLines.push("[/batch]");
+        lines.push(batchLines.join("\n"));
+      }
+      lines.push("[/trunk]");
+      workLog.push(lines.join("\n"));
     }
     if (workLog.length > 0) {
       parts.push("\n[work-log]", ...workLog, "[/work-log]");
@@ -456,9 +410,9 @@ export function buildForwardCapsule(
 
   const loadedDetailsNewestFirst = (): DetailItem[] => {
     const items: DetailItem[] = [];
-    for (const candidate of fillOrder(rounds, data)) {
+    for (const candidate of newestTrunks) {
       if (hiddenTrunks.has(candidate.key)) continue;
-      const detail = data.trunks[candidate.key];
+      const detail = data.trunk(candidate.key);
       if (!detail) continue;
       const batches = [...detail.batches].sort((a, b) => b.summary.index - a.summary.index);
       for (const batch of batches) {
@@ -484,26 +438,11 @@ export function buildForwardCapsule(
   };
 
   const oldestVisibleBatch = (): string | null => {
-    for (const round of rounds) {
-      const trunks = [...(data.layers[round.roundId] ?? [])].sort((a, b) => a.index - b.index);
-      for (const trunk of trunks) {
-        if (hiddenTrunks.has(trunkKey(round.roundId, trunk.index))) continue;
-        const batches = [...trunk.batches].sort((a, b) => a.index - b.index);
-        for (const batch of batches) {
-          const key = batchKey(round.roundId, trunk.index, batch.index);
-          if (!hiddenBatches.has(key)) return key;
-        }
-      }
-    }
-    return null;
-  };
-
-  const oldestVisibleTrunk = (): string | null => {
-    for (const round of rounds) {
-      const trunks = [...(data.layers[round.roundId] ?? [])].sort((a, b) => a.index - b.index);
-      for (const trunk of trunks) {
-        const key = trunkKey(round.roundId, trunk.index);
-        if (!hiddenTrunks.has(key)) return key;
+    for (const { roundId, index, key, batches } of orderedTrunks) {
+      if (hiddenTrunks.has(key)) continue;
+      for (const batch of batches) {
+        const batchId = batchKey(roundId, index, batch.index);
+        if (!hiddenBatches.has(batchId)) return batchId;
       }
     }
     return null;
@@ -519,7 +458,7 @@ export function buildForwardCapsule(
       text = assemble("");
       continue;
     }
-    const trunk = oldestVisibleTrunk();
+    const trunk = orderedTrunks.find(({ key }) => !hiddenTrunks.has(key))?.key;
     if (!trunk) break;
     hiddenTrunks.add(trunk);
     text = assemble("");
@@ -545,8 +484,10 @@ export function buildForwardCapsule(
     }
   }
 
-  if (options.includeToolDetails && within(text)) {
-    for (const item of loadedDetailsNewestFirst()) {
+  const showToolDetails = options.includeToolDetails && within(text);
+  const loadedDetails = options.includeBlobBodies || showToolDetails ? loadedDetailsNewestFirst() : [];
+  if (showToolDetails) {
+    for (const item of loadedDetails) {
       shownDetails.add(item.blobKey);
       const attempt = assemble("");
       if (!within(attempt)) shownDetails.delete(item.blobKey);
@@ -556,15 +497,15 @@ export function buildForwardCapsule(
 
   const bodyKeys = new Set<string>();
   if (options.includeBlobBodies) {
-    for (const item of loadedDetailsNewestFirst()) {
+    for (const item of loadedDetails) {
       if (!item.ref) continue;
       if (options.includeToolDetails && !shownDetails.has(item.blobKey)) continue;
       bodyKeys.add(item.blobKey);
     }
     if (within(text)) {
-      for (const item of loadedDetailsNewestFirst()) {
+      for (const item of loadedDetails) {
         if (!item.ref || !bodyKeys.has(item.blobKey)) continue;
-        if (!data.blobs[item.ref.id]) {
+        if (!data.blob(item.ref.id)) {
           if (
             wantedBlobs.length < FILL_BATCH_SIZE &&
             !wantedBlobs.some((ref) => ref.id === item.ref!.id)
@@ -588,8 +529,8 @@ export function buildForwardCapsule(
   }
 
   if (within(text)) {
-    for (const candidate of fillOrder(rounds, data)) {
-      if (hiddenTrunks.has(candidate.key) || data.trunks[candidate.key]) continue;
+    for (const candidate of newestTrunks) {
+      if (hiddenTrunks.has(candidate.key) || data.trunk(candidate.key)) continue;
       if (wantedTrunks.length >= FILL_BATCH_SIZE) break;
       wantedTrunks.push({ roundId: candidate.roundId, trunkIndex: candidate.index });
     }
@@ -597,25 +538,15 @@ export function buildForwardCapsule(
 
   const overBudget = !within(text);
   const detailRequested = options.includeToolDetails || options.includeBlobBodies;
-  const candidates = detailRequested ? fillOrder(rounds, data) : [];
+  const candidates = detailRequested ? newestTrunks : [];
   const detailFilledTrunks = candidates.filter((candidate) => {
     const prefix = `${candidate.key}:`;
     for (const key of shownDetails) if (key.startsWith(prefix)) return true;
     return false;
   }).length;
 
-  const trunkTitlesTotal = rounds.reduce(
-    (total, round) => total + (data.layers[round.roundId] ?? []).length,
-    0,
-  );
-  const trunkTitlesKept = rounds.reduce(
-    (total, round) =>
-      total +
-      (data.layers[round.roundId] ?? []).filter(
-        (trunk) => !hiddenTrunks.has(trunkKey(round.roundId, trunk.index)),
-      ).length,
-    0,
-  );
+  const trunkTitlesTotal = orderedTrunks.length;
+  const trunkTitlesKept = orderedTrunks.filter(({ key }) => !hiddenTrunks.has(key)).length;
 
   const stats: CapsuleStats = {
     selectedCount: messages.length,

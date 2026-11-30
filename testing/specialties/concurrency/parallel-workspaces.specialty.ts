@@ -113,7 +113,7 @@ for(const profile of profiles)defineSpecialty({
           if(previous&&previous!==entry.session){await closeTimeline(client, previous);operations.set("unsubscribe",(operations.get("unsubscribe")??0)+1);}
           previous=entry.session;observerSessions[observer]=entry.session;
           const rounds = await measure("session.rounds", () => client.readScope<SessionRoundPage>(
-            "session.rounds", { sessionId: entry.session, limit: 20, cursor: null, throughRoundId: null },
+            "session.history", { layer: "rounds", sessionId: entry.session, limit: 20, cursor: null, throughRoundId: null },
           ));
           const round = rounds.rounds.find(r => r.trunkCount > 0);
           if(round){
@@ -198,7 +198,7 @@ for(const profile of profiles)defineSpecialty({
             const events=entry.events.slice(before[i]);
             t.assertions.assert(events.every(e=>(e.raw as {sessionId?:string}).sessionId===entry.session),`crossed publication for ${entry.session}`);
             t.assertions.assert(events.filter(e=>e.type==="turnStarted").length<=1,`crossed turn ${entry.session}`);
-            const narrative=await opened.client.readScope<import("@genehub/proto").SessionNarrativePage>("session.narrative", {sessionId:entry.session,itemId:null,limit:100,throughRoundId:null,cursor:null});
+            const narrative=await opened.client.readScope<import("@genehub/proto").SessionNarrativePage>("session.history", {layer: "narrative", sessionId:entry.session,itemId:null,limit:100,throughRoundId:null,cursor:null});
             if(!Array.isArray(narrative?.items))throw new Error("missing narrative");
             t.assertions.assert(narrative.items.filter(item=>item.type==="userMessage"&&item.text===token).length===1,`missing or repeated durable request for ${entry.session}`);
             const completed=narrative.items.filter(item=>item.type==="turnSummary").at(-1);

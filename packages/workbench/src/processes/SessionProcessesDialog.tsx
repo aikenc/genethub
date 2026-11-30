@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 
-import { useSessions } from "../session/store";
+import { useSessionSummary, useWorkbench } from "../session/store";
 import { ProcessesPanel } from "./ProcessesPanel";
 
 export function SessionProcessesDialog({
@@ -12,7 +12,8 @@ export function SessionProcessesDialog({
   onClose(): void;
 }) {
   const close = useRef<HTMLButtonElement>(null);
-  const title = useSessions().find(session => session.id === sessionId)?.title ?? "这个会话";
+  const workspaceId = useWorkbench(state => state.activeWorkspaceId);
+  const title = useSessionSummary(sessionId, workspaceId ?? undefined)?.title ?? "这个会话";
 
   useEffect(() => {
     const dismiss = (event: KeyboardEvent) => {

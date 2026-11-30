@@ -1,6 +1,7 @@
 import type {
   AgentInfo,
   AgentSelectionPreferences,
+  SessionSummary,
   WorkspaceInfo,
 } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
@@ -31,6 +32,15 @@ export interface MachineCatalog {
   agentPreferences?: AgentSelectionPreferences | null;
 }
 
+type RemoteSelection = {
+  machine: MachineOption;
+  catalog?: MachineCatalog;
+  sessions?: SessionSummary[];
+};
+
+const emptySessions: SessionSummary[] = [];
+const emptyCatalog: MachineCatalog = { agents: [], workspaces: [] };
+
 /** Stand-in for the machine on screen when the host cannot name others. */
 export const CURRENT_MACHINE: MachineOption = {
   id: "current",
@@ -56,6 +66,7 @@ export function useMachineCatalog({
   sourceModelId,
   listMachines,
   loadCatalog,
+  loadSessions,
 }: {
   sourceMachine: MachineOption;
   sourceCatalog: MachineCatalog;
@@ -66,28 +77,32 @@ export function useMachineCatalog({
   sourceModelId?: string | null;
   listMachines?(): Promise<MachineOption[]>;
   loadCatalog?(machine: MachineOption): Promise<MachineCatalog>;
+  loadSessions?(machine: MachineOption): Promise<SessionSummary[]>;
 }) {
   const [machines, setMachines] = useState([sourceMachine]);
   const [selectedMachineId, setSelectedMachineId] = useState(sourceMachine.id);
-  const [catalog, setCatalog] = useState<MachineCatalog>(sourceCatalog);
+  const [remote, setRemote] = useState<RemoteSelection>();
+  const retireRemote = useRef<() => void>();
   const [workspaceId, setWorkspaceId] = useState(sourceWorkspaceId);
-  const [selectedRouteKey, setSelectedRouteKey] = useState(
-    sourceAgentId ? routeKey(sourceAgentId, sourceModelId ?? null) : null,
-  );
-  const sourcePreferences = normalizeAgentPreferences(
-    sourceCatalog.agentPreferences,
-    sourceCatalog.agents,
-  );
-  const [tags, setTags] = useState<string[]>(
-    normalizeGroupedTags(
+  const sourceRouteKey = sourceAgentId ? routeKey(sourceAgentId, sourceModelId ?? null) : null;
+  const [selectedRouteKey, setSelectedRouteKey] = useState(sourceRouteKey);
+  const initialTags = () => {
+    const sourcePreferences = normalizeAgentPreferences(sourceCatalog.agentPreferences, sourceCatalog.agents);
+    return normalizeGroupedTags(
       sourceTags?.length ? sourceTags : sourcePreferences.selectedTags ?? ["Flash"],
       sourcePreferences,
-    ),
-  );
+    );
+  };
+  const [tags, setTags] = useState(initialTags);
   const [loadingMachines, setLoadingMachines] = useState(Boolean(listMachines));
-  const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const catalogRequest = useRef(0);
+  const selectedMachine =
+    machines.find((machine) => machine.id === selectedMachineId) ?? sourceMachine;
+  const local = selectedMachine.id === sourceMachine.id;
+  const selectedRemote = remote?.machine === selectedMachine ? remote : undefined;
+  const catalog = local ? sourceCatalog : selectedRemote?.catalog ?? emptyCatalog;
+  const loadingCatalog = !local && Boolean(loadCatalog) && !selectedRemote?.catalog;
+  const remoteSessions = local || !loadSessions ? emptySessions : selectedRemote?.sessions ?? null;
 
   useEffect(() => {
     if (!listMachines) return;
@@ -96,11 +111,9 @@ export function useMachineCatalog({
       .then((found) => {
         if (cancelled) return;
         const byId = new Map(found.map((machine) => [machine.id, machine]));
-        byId.set(sourceMachine.id, {
-          ...byId.get(sourceMachine.id),
-          ...sourceMachine,
-        });
-        setMachines([...byId.values()]);
+        const current = byId.get(sourceMachine.id);
+        if (current) byId.set(sourceMachine.id, { ...current, ...sourceMachine });
+        setMachines(current ? [...byId.values()] : [sourceMachine, ...byId.values()]);
       })
       .catch((error: unknown) => {
         if (!cancelled) setProblem(message(error));
@@ -113,51 +126,49 @@ export function useMachineCatalog({
     };
   }, [listMachines, sourceMachine]);
 
-  const pickMachine = (machine: MachineOption) => {
-    if (machine.id === selectedMachineId || machine.online === false) return;
-    setSelectedMachineId(machine.id);
-    setProblem(null);
-    const request = ++catalogRequest.current;
-    if (machine.id === sourceMachine.id) {
-      setCatalog(sourceCatalog);
-      setWorkspaceId(sourceWorkspaceId);
-      setTags(
-        normalizeGroupedTags(
-          sourceTags?.length ? sourceTags : sourcePreferences.selectedTags ?? ["Flash"],
-          sourcePreferences,
-        ),
-      );
-      setSelectedRouteKey(sourceAgentId ? routeKey(sourceAgentId, sourceModelId ?? null) : null);
-      setLoadingCatalog(false);
-      return;
-    }
-    if (!loadCatalog) return;
-    setLoadingCatalog(true);
-    setCatalog({ agents: [], workspaces: [], agentPreferences: null });
-    void loadCatalog(machine)
-      .then((loaded) => {
-        if (catalogRequest.current !== request) return;
-        setCatalog(loaded);
-        setWorkspaceId(
-          loaded.workspaces.some((workspace) => workspace.id === sourceWorkspaceId)
-            ? sourceWorkspaceId
-            : (loaded.workspaces[0]?.id ?? ""),
-        );
+  useEffect(() => {
+    if (local) return;
+    let cancelled = false;
+    const retire = () => { cancelled = true; };
+    retireRemote.current = retire;
+    const publish = (data: Omit<RemoteSelection, "machine">) => {
+      if (cancelled) return;
+      setRemote(previous => previous?.machine === selectedMachine ? { ...previous, ...data } : previous);
+    };
+    const failed = (error: unknown) => { if (!cancelled) setProblem(message(error)); };
+    setRemote({ machine: selectedMachine });
+    void loadSessions?.(selectedMachine).then(sessions => publish({ sessions }), error => {
+      publish({ sessions: emptySessions });
+      failed(error);
+    });
+    void loadCatalog?.(selectedMachine)
+      .then(loaded => {
+        if (cancelled) return;
+        publish({ catalog: loaded });
+        setWorkspaceId(current => loaded.workspaces.some(workspace => workspace.id === current)
+          ? current : loaded.workspaces[0]?.id ?? "");
         setTags(
           normalizeAgentPreferences(loaded.agentPreferences, loaded.agents).selectedTags ?? ["Flash"],
         );
         setSelectedRouteKey(null);
       })
-      .catch((error: unknown) => {
-        if (catalogRequest.current === request) setProblem(message(error));
-      })
-      .finally(() => {
-        if (catalogRequest.current === request) setLoadingCatalog(false);
+      .catch(error => {
+        publish({ catalog: emptyCatalog });
+        failed(error);
       });
-  };
+    return retire;
+  }, [selectedMachine, local, loadCatalog, loadSessions]);
 
-  const selectedMachine =
-    machines.find((machine) => machine.id === selectedMachineId) ?? sourceMachine;
+  const pickMachine = (machine: MachineOption) => {
+    if (machine.id === selectedMachineId || machine.online === false) return;
+    retireRemote.current?.();
+    setSelectedMachineId(machine.id);
+    setProblem(null);
+    setWorkspaceId(sourceWorkspaceId);
+    if (machine.id !== sourceMachine.id) return;
+    setTags(initialTags());
+    setSelectedRouteKey(sourceRouteKey);
+  };
   const preferences = normalizeAgentPreferences(catalog.agentPreferences, catalog.agents);
   const routes = matchingTagRoutes(preferences, [...tags, ...automaticTags], catalog.agents);
   const route = routes.find((candidate) =>
@@ -177,6 +188,7 @@ export function useMachineCatalog({
       setSelectedRouteKey(routeKey(next.agent.id, next.modelId)),
     loadingMachines,
     loadingCatalog,
+    remoteSessions,
     problem,
     setProblem,
     pickMachine,

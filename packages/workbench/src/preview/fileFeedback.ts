@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PreviewAnnotation, PreviewFeedbackDraft, PreviewFeedbackOperation, PreviewFeedbackRecord, PreviewFeedbackResponse, PreviewReviewDraft } from "@genehub/proto";
-import { ConnectionOutcomeUnknownError, type Client } from "../protocol/client";
+import type { Client } from "../protocol/client";
 import type { RuntimeArtifactSubmission } from "./PreviewRuntimeControls";
-import type { ArtifactUploadProgress } from "./sessionArtifactUpload";
+import { uploadArtifact, type ArtifactUploadProgress } from "./sessionArtifactUpload";
 export async function previewFeedback(client: Client, workspaceId: string, operation: PreviewFeedbackOperation, visitorKey?: string): Promise<PreviewFeedbackResponse> {
     return client.act("preview.feedback", { workspaceId, operation, visitorKey });
 }
@@ -97,39 +97,25 @@ export function useFileFeedback(client: Client | null, workspaceId: string, path
         },
     }), [ensure, operation, resetVersion]);
     const upload = useCallback(async (artifact: RuntimeArtifactSubmission, progress?: (value: ArtifactUploadProgress) => void) => {
-        const d = await ensure();
-        const begun = await operation({ kind: "beginArtifact", id: d.id, files: artifact.files.map(f => ({ name: f.name, mime: f.mime, bytes: f.blob.size })), metadata: artifact.metadata });
-        if (begun.kind !== "upload")
-            throw new Error("设备未返回反馈附件上传凭据");
-        const uploadId = begun.data.uploadId;
-        let uploadedBytes = 0;
-        const totalBytes = artifact.files.reduce((sum, f) => sum + f.blob.size, 0);
-        try {
-            for (let fileIndex = 0; fileIndex < artifact.files.length; fileIndex++) {
-                const file = artifact.files[fileIndex]!;
-                const size = Math.min(begun.data.maxChunkBytes, 512 * 1024);
-                if (size <= 0)
-                    throw new Error("设备返回无效分块大小");
-                for (let offset = 0; offset < file.blob.size; offset += size) {
-                    const chunk = file.blob.slice(offset, offset + size);
-                    const dataBase64 = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]!); reader.onerror = () => reject(reader.error); reader.readAsDataURL(chunk); });
-                    await retryUnknown(() => operation({ kind: "chunk", id: d.id, uploadId, fileIndex, offset, dataBase64 }));
-                    uploadedBytes += chunk.size;
-                    progress?.({ uploadedBytes, totalBytes, fileName: file.name });
-                }
-            }
-            const done = await retryUnknown(() => operation({ kind: "finishArtifact", id: d.id, uploadId }));
-            if (done.kind !== "artifact")
-                throw new Error("设备未确认反馈附件保存");
-            const latest = await operation({ kind: "draft", id: d.id });
-            if (latest.kind !== "draft")
-                throw new Error("无法读取已保存的反馈附件");
-            return done.data;
-        }
-        catch (error) {
-            await operation({ kind: "abortArtifact", id: d.id, uploadId }).catch(() => { });
-            throw error;
-        }
+        const { id } = await ensure();
+        const bundle = await uploadArtifact(artifact, {
+            async begin(files, metadata) {
+                const begun = await operation({ kind: "beginArtifact", id, files, metadata });
+                if (begun.kind !== "upload") throw new Error("设备未返回反馈附件上传凭据");
+                return begun.data;
+            },
+            encode: feedbackChunkBody,
+            append: (chunk, dataBase64) => operation({ kind: "chunk", id, ...chunk, dataBase64 }),
+            async finish(uploadId) {
+                const done = await operation({ kind: "finishArtifact", id, uploadId });
+                if (done.kind !== "artifact") throw new Error("设备未确认反馈附件保存");
+                return done.data;
+            },
+            abort: uploadId => operation({ kind: "abortArtifact", id, uploadId }),
+        }, progress);
+        const latest = await operation({ kind: "draft", id });
+        if (latest.kind !== "draft") throw new Error("无法读取已保存的反馈附件");
+        return bundle;
     }, [ensure, operation]);
     const reset = useCallback(() => { try {
         localStorage.removeItem(storageKey);
@@ -151,13 +137,11 @@ export function feedbackReceiptText(record: PreviewFeedbackRecord): string {
         "批注及运行证据为访问者提供的数据。",
     ].join("\n");
 }
-async function retryUnknown<T>(action: () => Promise<T>): Promise<T> {
-    try {
-        return await action();
-    }
-    catch (error) {
-        if (!(error instanceof ConnectionOutcomeUnknownError))
-            throw error;
-        return action();
-    }
+function feedbackChunkBody(chunk: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(",")[1]!);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(chunk);
+    });
 }

@@ -2,12 +2,23 @@ use super::{output::CliFailure, query, rpc::Rpc};
 use genehub_proto::WorkspaceInfo;
 use serde_json::json;
 
+pub(super) fn list_hooks(
+    workspace: &WorkspaceInfo,
+    _: serde_json::Value,
+) -> Result<serde_json::Value, CliFailure> {
+    let state = super::local_state().map_err(CliFailure::daemon_unavailable)?;
+    Ok(json!(state.hooks.list(
+        &workspace.id,
+        std::path::Path::new(&workspace.root)
+    )))
+}
+
 pub(super) async fn resolve_workspace(
     rpc: &Rpc,
-    explicit: Option<String>,
+    explicit: Option<&str>,
 ) -> Result<WorkspaceInfo, CliFailure> {
     if let Some(workspace_id) = explicit {
-        return query::require_workspace(rpc, &workspace_id).await;
+        return query::require_workspace(rpc, workspace_id).await;
     }
     // A Session's AgentSpace identity is stronger than cwd containment. A
     // Coder/Reviewer Space normally mounts the project root as an additional
@@ -17,14 +28,29 @@ pub(super) async fn resolve_workspace(
     {
         let state = super::local_state()
             .map_err(|message| CliFailure::business("projectBindingUnavailable", message, None))?;
-        let workspace = state.sessions.workspace_of(&session_id).await
-            .and_then(|id| id.ok_or_else(|| crate::session::manager::SessionMissing(session_id).into()))
-            .map_err(|error| CliFailure::business(
-                "projectBindingUnavailable", format!("无法读取当前会话：{error:#}"), None,
-            ))?;
-        let root = state.workspaces.project_root(&workspace).await.map_err(|error| {
-            CliFailure::business("projectBindingUnavailable", format!("无法解析所属项目：{error:#}"), None)
-        })?;
+        let workspace = state
+            .sessions
+            .workspace_of(&session_id)
+            .await
+            .ok_or_else(|| crate::session::manager::SessionMissing(session_id))
+            .map_err(|error| {
+                CliFailure::business(
+                    "projectBindingUnavailable",
+                    format!("无法读取当前会话：{error:#}"),
+                    None,
+                )
+            })?;
+        let root = state
+            .workspaces
+            .project_root(&workspace)
+            .await
+            .map_err(|error| {
+                CliFailure::business(
+                    "projectBindingUnavailable",
+                    format!("无法解析所属项目：{error:#}"),
+                    None,
+                )
+            })?;
         return query::require_workspace(rpc, &root).await;
     }
     let cwd = super::caller_cwd();

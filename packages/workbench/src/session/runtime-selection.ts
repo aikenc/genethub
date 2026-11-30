@@ -1,4 +1,4 @@
-import type { AgentInfo, ModeInfo, ModelInfo } from "@genehub/proto";
+import type { AgentInfo, ModeInfo, ModelInfo, RuntimeAxisInfo } from "@genehub/proto";
 
 export interface RuntimeSelection {
   current: AgentInfo | undefined;
@@ -10,6 +10,17 @@ export interface RuntimeSelection {
   effortId: string | null;
   fast: boolean;
   runtimeValues: Record<string, string>;
+}
+
+export function resolveRuntimeValues(
+  axes: readonly RuntimeAxisInfo[] = [],
+  values?: Readonly<Partial<Record<string, string>>> | null,
+): Record<string, string> {
+  return Object.fromEntries(axes.flatMap(axis => {
+    const current = [values?.[axis.id], axis.defaultValue].find(id => id && axis.values.some(value => value.id === id));
+    const id = current ?? axis.values[0]?.id;
+    return id ? [[axis.id, id]] : [];
+  }));
 }
 
 /** Resolve exactly what the footer and the settings panel describe.
@@ -57,21 +68,6 @@ export function resolveRuntimeSelection({
     current?.catalog.modes[0];
   const missingMode =
     modeId && !catalogMode ? { id: modeId, label: modeId, description: undefined } : undefined;
-  const resolvedRuntimeValues = Object.fromEntries(
-    (current?.catalog.runtimeAxes ?? []).flatMap((axis) => {
-      const selectedValue = runtimeValues?.[axis.id];
-      const valueId =
-        (selectedValue && axis.values.some((value) => value.id === selectedValue)
-          ? selectedValue
-          : undefined) ??
-        (axis.defaultValue && axis.values.some((value) => value.id === axis.defaultValue)
-          ? axis.defaultValue
-          : undefined) ??
-        axis.values[0]?.id;
-      return valueId ? [[axis.id, valueId]] : [];
-    }),
-  );
-
   return {
     current,
     agents: removed ? [removed, ...agents] : agents,
@@ -81,7 +77,7 @@ export function resolveRuntimeSelection({
     modeAvailable: Boolean(catalogMode ?? (!modeId && fallbackMode)),
     effortId: effortId ?? current?.catalog.defaultEffort ?? null,
     fast: model?.supportsFast ? Boolean(fast) : false,
-    runtimeValues: resolvedRuntimeValues,
+    runtimeValues: resolveRuntimeValues(current?.catalog.runtimeAxes, runtimeValues),
   };
 }
 

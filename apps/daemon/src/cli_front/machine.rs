@@ -38,7 +38,8 @@ fn unknown(group: &str, given: Option<&str>, expected: &str) -> CliFailure {
 
 async fn list(args: &[String]) -> Result<serde_json::Value, CliFailure> {
     if args.is_empty() || args == ["--reachable"] {
-        return reachable().await;
+        let machines = reachable().await?;
+        return Ok(json!({"scope": "reachable", "complete": true, "machines": machines}));
     }
     if args != ["--paired"] {
         return Err(CliFailure::invalid_args(
@@ -73,7 +74,7 @@ fn list_json(machines: &[PairedMachine], store: String) -> serde_json::Value {
 
 /// Default discovery: self + direct credentials + this identity's Hub directory.
 /// An unavailable Hub is an error, never a partial directory presented as complete.
-async fn reachable() -> Result<serde_json::Value, CliFailure> {
+async fn reachable() -> Result<Vec<serde_json::Value>, CliFailure> {
     let paired = machines::load()?;
     let direct: Vec<_> = paired
         .iter()
@@ -87,22 +88,19 @@ async fn reachable() -> Result<serde_json::Value, CliFailure> {
     let rpc = Rpc::connect()
         .await
         .map_err(|error| directory_error(super::query::connect_error(error), "daemon", &direct))?;
-    let known = merge_directory(
-        &rpc.hello().machine_id,
-        &rpc.hello().machine_name,
-        direct.clone(),
-        vec![],
-    );
+    let hello = rpc.hello();
+    let (local_id, local_name) = (&hello.machine_id, &hello.machine_name);
+    let known = || merge_directory(local_id, local_name, direct.clone(), []);
     let hub_status = rpc
         .read_data::<HubStatus>("hub-status", None)
         .await
-        .map_err(|error| directory_error(super::query::rpc_error(error), "hubStatus", &known))?;
+        .map_err(|error| directory_error(CliFailure::from(error), "hubStatus", &known()))?;
     let hub_machines = match hub_status {
         HubStatus::Unpaired => Vec::new(),
         HubStatus::Paired { .. } => rpc
             .read_data::<Vec<genehub_proto::HubMachine>>("hub-machines", None)
             .await
-            .map_err(|error| directory_error(super::query::rpc_error(error), "hub", &known))?,
+            .map_err(|error| directory_error(CliFailure::from(error), "hub", &known()))?,
         _ => {
             return Err(directory_error(
                 CliFailure::business(
@@ -111,24 +109,16 @@ async fn reachable() -> Result<serde_json::Value, CliFailure> {
                     None,
                 ),
                 "hubStatus",
-                &known,
+                &known(),
             ))
         }
     };
-    let local_id = &rpc.hello().machine_id;
-    let hub = hub_machines
-        .iter()
-        .map(|m| {
-            json!({
-                "machineId": m.id, "deviceHandle": m.device_handle, "name": m.name, "online": m.online, "source": "hub"
-            })
+    let hub = hub_machines.into_iter().map(|m| {
+        json!({
+            "machineId": m.id, "deviceHandle": m.device_handle, "name": m.name, "online": m.online, "source": "hub"
         })
-        .collect();
-    Ok(
-        json!({"scope": "reachable", "complete": true, "machines": merge_directory(
-            local_id, &rpc.hello().machine_name, direct, hub
-        )}),
-    )
+    });
+    Ok(merge_directory(local_id, local_name, direct, hub))
 }
 
 fn directory_error(mut error: CliFailure, source: &str, known: &[serde_json::Value]) -> CliFailure {
@@ -144,7 +134,7 @@ fn merge_directory(
     local_id: &str,
     local_name: &str,
     direct: Vec<serde_json::Value>,
-    hub: Vec<serde_json::Value>,
+    hub: impl IntoIterator<Item = serde_json::Value>,
 ) -> Vec<serde_json::Value> {
     let mut entries = std::collections::BTreeMap::new();
     entries.insert(
@@ -203,36 +193,28 @@ async fn show(args: &[String]) -> Result<serde_json::Value, CliFailure> {
         ));
     }
     if args.len() == 2 {
-        return Ok(machines::find(id)?.public());
+        return machines::show_paired(id);
     }
-    let directory = reachable().await?;
-    let rows = directory["machines"].as_array().expect("machine directory");
+    let rows = reachable().await?;
     let exact = rows
         .iter()
         .find(|row| row["machineId"] == id.as_str() || row["deviceHandle"] == id.as_str());
     if let Some(row) = exact {
         return Ok(row.clone());
     }
-    let matches: Vec<_> = rows
-        .iter()
-        .filter(|row| {
-            crate::hub::machine_handle_matches(
-                row.get("deviceHandle")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_else(|| row["machineId"].as_str().unwrap_or("")),
-                id,
-            )
-        })
-        .collect();
-    match matches.as_slice() {
-        [one] => Ok((*one).clone()),
-        [] => Err(CliFailure::target_not_found("machine", id)),
-        _ => Err(CliFailure::business(
+    crate::hub::unique_machine_handle(rows, id, |row| {
+        row.get("deviceHandle")
+            .and_then(|value| value.as_str())
+            .unwrap_or_else(|| row["machineId"].as_str().unwrap_or(""))
+    })
+    .map_err(|()| {
+        CliFailure::business(
             "ambiguousMachine",
             "machine locator matches multiple directory entries",
             None,
-        )),
-    }
+        )
+    })?
+    .ok_or_else(|| CliFailure::target_not_found("machine", id))
 }
 
 fn forget(args: &[String]) -> Result<serde_json::Value, CliFailure> {
@@ -429,7 +411,10 @@ mod tests {
     #[test]
     fn a_pairing_error_never_echoes_the_ticket_that_reached_the_machine() {
         let endpoint = "wss://relay.example/forward/client?ticket=SECRET";
-        assert_eq!(machines::endpoint_without_ticket(endpoint), "wss://relay.example/forward/client?…");
+        assert_eq!(
+            machines::endpoint_without_ticket(endpoint),
+            "wss://relay.example/forward/client?…"
+        );
         assert!(!machines::endpoint_without_ticket(endpoint).contains("SECRET"));
     }
 

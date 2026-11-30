@@ -7,9 +7,9 @@
 use std::time::Duration;
 
 use crate::channel;
-use genehub_proto::{HubClaim, HubStatus, SyncBatch, SyncOp, SyncRead, SYNC_METHOD};
+use genehub_proto::{HubClaim, HubStatus, SyncBatch, SyncOp};
 
-use super::rpc::{JsonFrames, Rpc};
+use super::rpc::{JsonFrames, Rpc, RpcError};
 use super::{fail, ok, EXIT_FAILED, EXIT_INVALID_ARGS};
 
 /// Pairing codes expire on the Hub side in minutes; this is how long the CLI
@@ -78,25 +78,21 @@ async fn login(args: &[String]) -> i32 {
         return ok(login_payload(&current, None));
     }
 
-    let status = match &current {
-        HubStatus::Pairing { .. } => {
-            super::emit_stderr("pairing already in progress; reusing the open code");
-            current
-        }
-        _ => match rpc.pair_hub(&hub_url, options.name.as_deref()).await {
-            Ok(status) => status,
-            Err(error) => {
-                let message = error.to_string();
-                if message.contains("already paired") {
-                    match fetch_status().await {
-                        Ok(status) => return ok(login_payload(&status, None)),
-                        Err(error) => return fail("internal", &format!("{error:#}"), EXIT_FAILED),
-                    }
+    if matches!(current, HubStatus::Pairing { .. }) {
+        super::emit_stderr("pairing already in progress; reusing the open code");
+    }
+    let status = match ensure_pairing(&rpc, current, &hub_url, options.name.as_deref()).await {
+        Ok(status) => status,
+        Err(error) => {
+            let message = error.message();
+            if message.contains("already paired") {
+                match fetch_status().await {
+                    Ok(status) => return ok(login_payload(&status, None)),
+                    Err(error) => return fail("internal", &format!("{error:#}"), EXIT_FAILED),
                 }
-                let message = bare(&message);
-                return fail(map_hub_error(message), message, EXIT_FAILED);
             }
-        },
+            return fail(map_hub_error(message), message, EXIT_FAILED);
+        }
     };
 
     let payload = login_payload(&status, None);
@@ -113,6 +109,22 @@ async fn login(args: &[String]) -> i32 {
     wait_until_settled(&rpc, status, payload).await
 }
 
+pub(super) async fn ensure_pairing(
+    rpc: &Rpc,
+    status: HubStatus,
+    hub_url: &str,
+    display_name: Option<&str>,
+) -> Result<HubStatus, RpcError> {
+    if matches!(status, HubStatus::Pairing { .. }) {
+        return Ok(status);
+    }
+    rpc.action(
+        "hub.pair",
+        serde_json::json!({"hubUrl": hub_url, "displayName": display_name}),
+    )
+    .await
+}
+
 async fn link(rpc: &Rpc) -> i32 {
     match rpc.hub_claim().await {
         Ok(result) => {
@@ -123,29 +135,13 @@ async fn link(rpc: &Rpc) -> i32 {
             ok(payload)
         }
         Err(error) => {
-            let raw = error.to_string();
-            let message = bare(&raw);
+            let message = error.message();
             if message.contains("还没有连到 Hub") {
                 fail("hub_unpaired", message, EXIT_FAILED)
             } else {
                 fail("internal", message, EXIT_FAILED)
             }
         }
-    }
-}
-
-/// The RPC layer prefixes errors with the daemon's code name ("internal: …").
-/// Commands that re-map the error to their own frozen code must not leak that
-/// prefix into the message — `hub_unpaired` reading "internal: …" is the
-/// contract contradicting itself.
-fn bare(message: &str) -> &str {
-    match message.split_once(": ") {
-        Some((
-            "bad_request" | "unauthorized" | "not_found" | "conflict" | "unsupported" | "forbidden"
-            | "internal" | "protocol_mismatch",
-            rest,
-        )) => rest,
-        _ => message,
     }
 }
 
@@ -249,20 +245,7 @@ fn login_payload(status: &HubStatus, claim: Option<&HubClaim>) -> serde_json::Va
 
 async fn wait_until_settled(rpc: &Rpc, mut status: HubStatus, initial: serde_json::Value) -> i32 {
     let watch = async {
-        let read = SyncRead {
-            scope: "hub-status".into(),
-            query: None,
-            watch: true,
-            known: None,
-            known_items: None,
-        };
-        let (head, stream) = rpc
-            .open_exchange(
-                SYNC_METHOD,
-                serde_json::Value::Null,
-                serde_json::to_vec(&read)?,
-            )
-            .await?;
+        let (head, stream) = rpc.watch_scope("hub-status", None).await?;
         anyhow::ensure!(
             head.metadata["codec"] == "json-u32be",
             "invalid hub status response"

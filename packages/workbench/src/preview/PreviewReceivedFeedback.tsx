@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { PreviewFeedbackRecord, PreviewFeedbackSummary } from "@genehub/proto";
 import type { Client } from "../protocol/client";
+import { usePendingAction } from "../protocol/scopes";
 import { feedbackReceiptText, previewFeedback } from "./fileFeedback";
 import { previewTextButton, PreviewToolbarPortal } from "./PreviewToolbar";
 
@@ -13,14 +14,13 @@ export function PreviewReceivedFeedback({ client, workspaceId, path, version, on
 }) {
   const [records, setRecords] = useState<PreviewFeedbackSummary[]>();
   const [selected, setSelected] = useState<PreviewFeedbackRecord>();
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
   const [addedToChat, setAddedToChat] = useState<string>();
   const [problem, setProblem] = useState("");
 
   async function load(id?: string) {
-    setBusy(true);
     setProblem("");
-    try {
+    await run(async () => {
       const result = await previewFeedback(client, workspaceId, id ? { kind: "read", id } : { kind: "list", path });
       if (result.kind === "list") {
         setRecords(result.data);
@@ -28,11 +28,7 @@ export function PreviewReceivedFeedback({ client, workspaceId, path, version, on
       } else if (result.kind === "receipt") {
         setSelected(result.data);
       }
-    } catch (error) {
-      setProblem(error instanceof Error ? error.message : String(error));
-    } finally {
-      setBusy(false);
-    }
+    }).catch(error => setProblem(error instanceof Error ? error.message : String(error)));
   }
 
   return <PreviewToolbarPortal slot="feedback">

@@ -17,7 +17,7 @@ defineSpecialty({
   timeoutMs: 150_000,
   resources: { environments: 1, cpu: 2, memoryMb: 1536, io: 1, browser: 1, pool: "browser" },
   surfaces: ["workbench-ui", "daemon", "agent"],
-  productInterfaces: ["@genehub/workbench", "session.send", "session.rounds", "round.trunk.list"],
+  productInterfaces: ["@genehub/workbench", "session.send", "session.history", "round.trunk.list"],
 }, async (t) => {
   // The script Agent has no mid-turn steering, so a durable Human input while
   // it is running interrupts the turn and opens a new round. A normal turn is
@@ -36,7 +36,7 @@ defineSpecialty({
     const page = browser.page;
     const send = (messageId: string, text: string) => act(opened.client, "session.send", { sessionId, messageId, text, attachments: [] });
     const rounds = async () => {
-      const reply = await opened.client.readScope<import("@genehub/proto").SessionRoundPage>("session.rounds", { sessionId, throughRoundId: null, cursor: null, limit: 20 });
+      const reply = await opened.client.readScope<import("@genehub/proto").SessionRoundPage>("session.history", { layer: "rounds", sessionId, throughRoundId: null, cursor: null, limit: 20 });
       if (!Array.isArray(reply?.rounds)) throw new Error("missing process rounds");
       return reply.rounds;
     };

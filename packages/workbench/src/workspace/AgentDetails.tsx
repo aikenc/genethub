@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import type { WorkspaceInfo } from "@genehub/proto";
 import { useCatalog, useWorkbench, useWorkspaces } from "../session/store";
-import { useScope } from "../protocol/scopes";
+import { useScopeHandle } from "../protocol/scopes";
 import type { Host, Endpoint } from "../host";
 import { OpenProject } from "./OpenProject";
 import { AgentAvatar, AgentAvatarPicker } from "./AgentAvatar";
@@ -15,8 +15,7 @@ export function AgentDetails({ workspace, deviceName, compact = false }: { works
   const workspaces = useWorkspaces();
   const [error, setError] = useState<string | null>(null);
   const source = useCatalog()?.state !== "denied" && connection === "ready" ? client : null;
-  const query = { workspaceId: workspace.id };
-  const counts = useScope(source, "workspace.sessionCounts", query, setError);
+  const { value: counts, refresh } = useScopeHandle(source, "workspace.sessionCounts", { workspaceId: workspace.id }, setError);
   useEffect(() => { setError(null); }, [client, workspace.id]);
   const components = workspace.agentSpace?.components.filter((c) => c.enabled).map((c) => c.role ? `${c.componentId} · ${c.role}` : c.componentId) ?? [];
   const parent = workspaces.find((w) => w.id === workspace.agentSpace?.parentWorkspaceId);
@@ -33,7 +32,7 @@ export function AgentDetails({ workspace, deviceName, compact = false }: { works
         {counts ? <span>{counts.unarchived + counts.archived} 个 · 未归档 {counts.unarchived} · 已归档 {counts.archived}</span> : <span>{!source ? "设备未连接，暂时无法读取" : error ? "读取失败" : "正在读取…"}</span>}
         <button type="button" disabled={!source} className="ml-2 min-h-8 text-xs text-accent disabled:opacity-40" onClick={() => {
           setError(null);
-          void source?.watchScope("workspace.sessionCounts", { query }).refresh().catch(() => {});
+          void refresh().catch(() => {});
         }}>刷新数量</button>
         {!counts && source && error && <p role="alert" className="mt-1 break-words text-xs text-danger">{error}</p>}
       </Fact>

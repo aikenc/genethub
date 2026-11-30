@@ -885,34 +885,61 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_executes_registered_adapter_and_validates_its_capabilities() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let adapter = dir.path().join("adapter");
         std::fs::write(
             &adapter,
-            r##"#!/bin/sh
+            r##"test "$1" = --genehub-probe || exit 1
+printf '.' >> "$0.calls"
 printf '%s' '{"schema":"genehub.speech-runtime.capabilities.v1","speechProtocolVersion":2,"runtime":{"id":"test-qwen3","model":"Qwen/Qwen3-ASR-1.7B-hf","label":"Test Qwen3","implementation":"test-adapter/1"},"audio":[{"encoding":"pcmS16Le","sampleRateHz":16000,"channels":1}],"languages":["zh","en"],"maxLanguageHints":1,"maxDurationMs":300000,"nBest":{"maxCandidates":1,"scoreKind":"unavailable","calibrated":false},"segmentation":{"maxSegments":0,"partialResults":true,"localNBest":false,"uncertainSpans":false}}'
 "##,
         )
         .unwrap();
-        std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let registration =
-            validate_registration(adapter.to_string_lossy().into_owned(), Vec::new()).unwrap();
+        // Execute the installed shell so a concurrent native test that forks
+        // while creating the fixture cannot hold its executable open for writing.
+        let registration = validate_registration(
+            "/bin/sh".into(),
+            vec![adapter.to_string_lossy().into_owned()],
+        )
+        .unwrap();
         let capabilities = probe_registration(&registration).await.unwrap();
 
         assert_eq!(capabilities.runtime.id, "test-qwen3");
         assert_eq!(capabilities.runtime.model, "Qwen/Qwen3-ASR-1.7B-hf");
         assert!(capabilities.segmentation.partial_results);
         assert_eq!(capabilities.n_best.max_candidates, 1);
+
+        let state =
+            crate::state::AppState::build(crate::config::Paths::new(dir.path().join("data")))
+                .await
+                .unwrap();
+        let configure = || genehub_proto::SpeechRuntimeChange {
+            command: Some(registration.command.clone()),
+            args: Some(registration.args.clone()),
+        };
+        crate::config::fail_next_private_save(&state.paths.config_file());
+        assert!(state.configure_speech_runtime(configure()).await.is_err());
+        assert!(state.config.read().await.speech.runtime.is_none());
+
+        let confirmed = state.configure_speech_runtime(configure()).await.unwrap();
+        assert_eq!(confirmed.runtime, capabilities.runtime);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("adapter.calls")).unwrap(),
+            "..."
+        );
+        assert_eq!(
+            state.speech_capabilities().await.runtime,
+            capabilities.runtime
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("adapter.calls")).unwrap(),
+            "...."
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn stdio_adapter_receives_start_and_must_echo_the_probed_runtime() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let adapter = dir.path().join("adapter");
         let captured = dir.path().join("start.frame");
@@ -968,16 +995,18 @@ printf '%s' '{"schema":"genehub.speech-runtime.capabilities.v1","speechProtocolV
         std::fs::write(
             &adapter,
             format!(
-                "#!/bin/sh\ndd bs=1 count={} of='{}' 2>/dev/null\nprintf '%b' '{}'\ncat >/dev/null\n",
+                "test \"$1\" = --genehub-stdio || exit 1\ndd bs=1 count={} of='{}' 2>/dev/null\nprintf '%b' '{}'\ncat >/dev/null\n",
                 start_wire.len(),
                 captured.display(),
                 ready_octal,
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let registration =
-            validate_registration(adapter.to_string_lossy().into_owned(), Vec::new()).unwrap();
+        let registration = validate_registration(
+            "/bin/sh".into(),
+            vec![adapter.to_string_lossy().into_owned()],
+        )
+        .unwrap();
         let config = SpeechConfig {
             runtime: Some(registration),
             ..SpeechConfig::default()

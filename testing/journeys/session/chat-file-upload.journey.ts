@@ -83,7 +83,7 @@ defineJourney(
         "the uploaded file disappeared from follow-up history",
       );
 
-      const narrative = await opened.client.readScope<import("@genehub/proto").SessionNarrativePage>("session.narrative", { sessionId, itemId: null, throughRoundId: null, cursor: null, limit: null });
+      const narrative = await opened.client.readScope<import("@genehub/proto").SessionNarrativePage>("session.history", { layer: "narrative", sessionId, itemId: null, throughRoundId: null, cursor: null, limit: null });
       t.assertions.assert(Array.isArray(narrative?.items), "narrative lookup failed");
       const user = narrative.items.find((item) => item.type === "userMessage");
       t.assertions.assert(

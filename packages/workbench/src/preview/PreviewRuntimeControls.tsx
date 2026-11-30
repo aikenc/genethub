@@ -1,4 +1,5 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createStore, useStore } from "zustand";
 
 import { PreviewProductFeedbackContext, previewTextButton, PreviewToolbarPortal } from "./PreviewToolbar";
 import {
@@ -13,6 +14,26 @@ export type PreviewRuntimeEvent = {
   kind: string;
   detail: Record<string, string | number | boolean | null>;
 };
+
+export function isPreviewDiagnosticKind(kind: unknown): kind is string {
+  return kind === "console" || kind === "error" || kind === "resource" || kind === "csp" || kind === "log";
+}
+
+/** One bounded log for the on-screen inspector and the submitted artifacts. */
+export function createPreviewRuntimeLog() {
+  const state = createStore(() => ({ events: [] as PreviewRuntimeEvent[], count: 0 }));
+  return {
+    state,
+    record(event: PreviewRuntimeEvent, { fresh = false, counted = true } = {}) {
+      state.setState(({ events, count }) => ({
+        events: [...(fresh ? [] : events.slice(-999)), event],
+        count: count + Number(counted),
+      }));
+    },
+    reset: () => state.setState(state.getInitialState()),
+  };
+}
+type PreviewRuntimeLog = ReturnType<typeof createPreviewRuntimeLog>;
 
 export type PreviewDomSnapshot = {
   capturedAt: number;
@@ -87,8 +108,7 @@ export function PreviewRuntimeControls({
   ready,
   entryPath,
   sourceVersion,
-  eventsRef,
-  eventCount,
+  runtimeLog,
   requestDomSnapshot,
   requestRenderedSnapshot,
   onSubmit,
@@ -98,8 +118,7 @@ export function PreviewRuntimeControls({
   ready: boolean;
   entryPath: string;
   sourceVersion?: string;
-  eventsRef: React.MutableRefObject<PreviewRuntimeEvent[]>;
-  eventCount: number;
+  runtimeLog: PreviewRuntimeLog;
   requestDomSnapshot(): Promise<PreviewDomSnapshot>;
   requestRenderedSnapshot(): Promise<PixelSnapshot>;
   onSubmit?: RuntimeArtifactSubmit;
@@ -413,19 +432,16 @@ export function PreviewRuntimeControls({
         allowDomOnly: true,
         nonInteractive: true,
       }).catch((error) => {
-        eventsRef.current = [
-          ...eventsRef.current,
-          {
-            at: Date.now(),
-            kind: "error",
-            detail: { topic: "artifact-capture", message: errorMessage(error) },
-          },
-        ].slice(-1_000);
+        runtimeLog.record({
+          at: Date.now(),
+          kind: "error",
+          detail: { topic: "artifact-capture", message: errorMessage(error) },
+        }, { counted: false });
       });
       const artifact = await buildRuntimeArtifactSubmission({
         entryPath,
         sourceVersion,
-        events: eventsRef.current,
+        events: runtimeLog.state.getState().events,
         frames: framesRef.current,
         recording: recordingForReport,
       });
@@ -447,7 +463,7 @@ export function PreviewRuntimeControls({
     } finally {
       setBusy(null);
     }
-  }, [captureFrame, entryPath, eventsRef, onSubmit, recordingResult, sourceVersion, stopRecording]);
+  }, [captureFrame, entryPath, runtimeLog, onSubmit, recordingResult, sourceVersion, stopRecording]);
 
   const captureDisabled = !ready || busy !== null;
   const saveDisabled = busy !== null || !onSubmit;
@@ -461,7 +477,7 @@ export function PreviewRuntimeControls({
   return (
     <>
     <PreviewToolbarPortal slot="logs">
-      <PreviewRuntimeLogList eventCount={eventCount} eventsRef={eventsRef} onAttach={onSubmit && (async event => {
+      <PreviewRuntimeLogList log={runtimeLog} onAttach={onSubmit && (async event => {
         const artifact = await buildRuntimeArtifactSubmission({ entryPath, sourceVersion, events: [event], frames: [], recording: null });
         await onSubmit(artifact, () => {});
       })} />
@@ -570,9 +586,8 @@ export function PreviewRuntimeControls({
   );
 }
 
-function PreviewRuntimeLogList({ eventCount, eventsRef, onAttach }: {
-  eventCount: number;
-  eventsRef: React.MutableRefObject<PreviewRuntimeEvent[]>;
+function PreviewRuntimeLogList({ log, onAttach }: {
+  log: PreviewRuntimeLog;
   onAttach?: (event: PreviewRuntimeEvent) => Promise<void>;
 }) {
   const [query, setQuery] = useState("");
@@ -580,7 +595,8 @@ function PreviewRuntimeLogList({ eventCount, eventsRef, onAttach }: {
   const [frozen, setFrozen] = useState<PreviewRuntimeEvent[]>();
   const [status, setStatus] = useState("");
   const [attaching, setAttaching] = useState(false);
-  const rows = (frozen ?? eventsRef.current).filter(event =>
+  const { events, count } = useStore(log.state);
+  const rows = (frozen ?? events).filter(event =>
     (!errorsOnly || ["error", "resource", "csp"].includes(event.kind))
     && JSON.stringify(event.detail).toLowerCase().includes(query.toLowerCase())
   ).slice(-100).reverse();
@@ -601,8 +617,8 @@ function PreviewRuntimeLogList({ eventCount, eventsRef, onAttach }: {
       onChange={event => setQuery(event.target.value)} className="w-full rounded border border-line bg-bg p-2" />
     <div className="my-1 flex flex-wrap items-center gap-1">
       <button type="button" className={previewTextButton} aria-pressed={errorsOnly} onClick={() => setErrorsOnly(!errorsOnly)}>错误</button>
-      <button type="button" className={previewTextButton} onClick={() => setFrozen(frozen ? undefined : [...eventsRef.current])}>{frozen ? "继续更新" : "暂停更新"}</button>
-      <span className="text-muted">{frozen?.length ?? eventCount} 条</span>
+      <button type="button" className={previewTextButton} onClick={() => setFrozen(frozen ? undefined : events)}>{frozen ? "继续更新" : "暂停更新"}</button>
+      <span className="text-muted">{frozen?.length ?? count} 条</span>
     </div>
     {status ? <p className="my-2 text-muted" role="status">{status}</p> : null}
     {rows.length === 0 ? <p className="text-muted">暂无匹配日志</p> : null}

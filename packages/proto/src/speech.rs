@@ -32,27 +32,26 @@ pub const SPEECH_RUNTIME_CAPABILITIES_SCHEMA: &str = "genehub.speech-runtime.cap
 pub const SPEECH_RUNTIME_ID: &str = "qwen3-asr";
 pub const SPEECH_MODEL_ID: &str = "Qwen3-ASR-1.7B";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(tag = "state", rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub enum SpeechRuntimeStatus {
-    Ready,
-    #[serde(rename_all = "camelCase")]
-    Unavailable {
-        message: String,
-    },
-}
+wire_types! {
+    #[derive(Eq)]
+    #[serde(tag = "state", rename_all = "camelCase")]
+    pub enum SpeechRuntimeStatus {
+        Ready,
+        #[serde(rename_all = "camelCase")]
+        Unavailable {
+            message: String,
+        },
+    }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechRuntimeDescriptor {
-    pub id: String,
-    pub model: String,
-    pub label: String,
-    /// `stub` identifies GeneHub's no-model protocol test runtime; a community
-    /// adapter reports its own stable implementation identifier.
-    pub implementation: String,
+    #[derive(Eq)]
+    pub struct SpeechRuntimeDescriptor {
+        pub id: String,
+        pub model: String,
+        pub label: String,
+        /// `stub` identifies GeneHub's no-model protocol test runtime; a community
+        /// adapter reports its own stable implementation identifier.
+        pub implementation: String,
+    }
 }
 
 impl Default for SpeechRuntimeDescriptor {
@@ -66,40 +65,37 @@ impl Default for SpeechRuntimeDescriptor {
     }
 }
 
-/// Machine-local Qwen3 prompt and preference settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechSettings {
-    pub runtime: SpeechRuntimeDescriptor,
-    /// The deterministic no-model protocol Stub is selected instead of the
-    /// registered community runtime. Stub output is never training evidence.
-    #[serde(default)]
-    pub stub_enabled: bool,
-    pub context_enabled: bool,
-    pub pinned_terms: Vec<String>,
-    pub language_hints: Vec<String>,
-    /// Stable workspace ids for which the user explicitly enabled local
-    /// preference collection. Consent for one project must never silently
-    /// enable collection in another project on the same machine.
-    #[serde(default)]
-    pub correction_workspaces: Vec<String>,
-}
+wire_types! {
+    /// Machine-local Qwen3 prompt and preference settings.
+    #[derive(Eq)]
+    pub struct SpeechSettings {
+        pub runtime: SpeechRuntimeDescriptor,
+        /// The deterministic no-model protocol Stub is selected instead of the
+        /// registered community runtime. Stub output is never training evidence.
+        #[serde(default)]
+        pub stub_enabled: bool,
+        pub context_enabled: bool,
+        pub pinned_terms: Vec<String>,
+        pub language_hints: Vec<String>,
+        /// Stable workspace ids for which the user explicitly enabled local
+        /// preference collection. Consent for one project must never silently
+        /// enable collection in another project on the same machine.
+        #[serde(default)]
+        pub correction_workspaces: Vec<String>,
+    }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub enum SpeechEncoding {
-    PcmS16Le,
-}
+    #[derive(Copy, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub enum SpeechEncoding {
+        PcmS16Le,
+    }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechAudioFormat {
-    pub encoding: SpeechEncoding,
-    pub sample_rate_hz: u32,
-    pub channels: u8,
+    #[derive(Eq)]
+    pub struct SpeechAudioFormat {
+        pub encoding: SpeechEncoding,
+        pub sample_rate_hz: u32,
+        pub channels: u8,
+    }
 }
 
 impl Default for SpeechAudioFormat {
@@ -123,37 +119,31 @@ pub enum SpeechContextSource {
     ProjectFile,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechContextTerm {
-    pub text: String,
-    pub source: SpeechContextSource,
-    pub score: f32,
-}
+wire_types! {
+    pub struct SpeechContextTerm {
+        pub text: String,
+        pub source: SpeechContextSource,
+        pub score: f32,
+    }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechContextOmissions {
-    pub pinned_terms: u32,
-    pub automatic_terms: u32,
-    pub messages: u32,
-    pub project_index_unavailable: bool,
-    pub project_context_truncated: bool,
-}
+    #[derive(Default, Eq)]
+    pub struct SpeechContextOmissions {
+        pub pinned_terms: u32,
+        pub automatic_terms: u32,
+        pub messages: u32,
+        pub project_index_unavailable: bool,
+        pub project_context_truncated: bool,
+    }
 
-/// The exact bounded Qwen3 prompt snapshot used for one transcription.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechContextPack {
-    pub snapshot_id: String,
-    pub prompt: String,
-    pub terms: Vec<SpeechContextTerm>,
-    pub language_hints: Vec<String>,
-    pub compiler_version: String,
-    pub omitted: SpeechContextOmissions,
+    /// The exact bounded Qwen3 prompt snapshot used for one transcription.
+    pub struct SpeechContextPack {
+        pub snapshot_id: String,
+        pub prompt: String,
+        pub terms: Vec<SpeechContextTerm>,
+        pub language_hints: Vec<String>,
+        pub compiler_version: String,
+        pub omitted: SpeechContextOmissions,
+    }
 }
 
 impl SpeechContextPack {
@@ -169,110 +159,94 @@ impl SpeechContextPack {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechContextLimits {
-    pub max_bytes: u32,
-    pub max_prompt_chars: u32,
-    pub max_pinned_terms: u16,
-    pub max_automatic_terms: u16,
+wire_types! {
+    #[derive(Eq)]
+    pub struct SpeechContextLimits {
+        pub max_bytes: u32,
+        pub max_prompt_chars: u32,
+        pub max_pinned_terms: u16,
+        pub max_automatic_terms: u16,
+    }
+
+    #[derive(Copy, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub enum SpeechScoreKind {
+        /// The runtime exposes Best-1 only and does not claim comparable scores.
+        Unavailable,
+        /// Honest marker for the deterministic no-model development runtime.
+        MockRelative,
+        /// Expected score shape for a future Qwen3 beam-search adapter.
+        LengthNormalizedLogProbability,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub enum SpeechScoreKind {
-    /// The runtime exposes Best-1 only and does not claim comparable scores.
-    Unavailable,
-    /// Honest marker for the deterministic no-model development runtime.
-    MockRelative,
-    /// Expected score shape for a future Qwen3 beam-search adapter.
-    LengthNormalizedLogProbability,
-}
+wire_types! {
+    #[derive(Eq)]
+    pub struct SpeechNBestCapabilities {
+        pub max_candidates: u8,
+        pub score_kind: SpeechScoreKind,
+        pub calibrated: bool,
+    }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechNBestCapabilities {
-    pub max_candidates: u8,
-    pub score_kind: SpeechScoreKind,
-    pub calibrated: bool,
-}
+    #[derive(Eq)]
+    pub struct SpeechSegmentationCapabilities {
+        pub max_segments: u8,
+        /// Whether the runtime can return revisioned Best-1 replacements while
+        /// audio is arriving. Segments and candidate review remain final-only.
+        pub partial_results: bool,
+        pub local_n_best: bool,
+        pub uncertain_spans: bool,
+    }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechSegmentationCapabilities {
-    pub max_segments: u8,
-    /// Whether the runtime can return revisioned Best-1 replacements while
-    /// audio is arriving. Segments and candidate review remain final-only.
-    pub partial_results: bool,
-    pub local_n_best: bool,
-    pub uncertain_spans: bool,
-}
+    pub struct SpeechCapabilities {
+        pub protocol_version: u16,
+        pub runtime_status: SpeechRuntimeStatus,
+        pub runtime: SpeechRuntimeDescriptor,
+        pub audio: Vec<SpeechAudioFormat>,
+        pub languages: Vec<String>,
+        pub max_language_hints: u8,
+        pub max_duration_ms: u32,
+        pub context: SpeechContextLimits,
+        pub n_best: SpeechNBestCapabilities,
+        pub segmentation: SpeechSegmentationCapabilities,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechCapabilities {
-    pub protocol_version: u16,
-    pub runtime_status: SpeechRuntimeStatus,
-    pub runtime: SpeechRuntimeDescriptor,
-    pub audio: Vec<SpeechAudioFormat>,
-    pub languages: Vec<String>,
-    pub max_language_hints: u8,
-    pub max_duration_ms: u32,
-    pub context: SpeechContextLimits,
-    pub n_best: SpeechNBestCapabilities,
-    pub segmentation: SpeechSegmentationCapabilities,
-}
+    /// The bounded document printed by a community runtime for
+    /// `--genehub-probe`. GeneHub validates every field before advertising it to a
+    /// client; installing the model and implementing this adapter remain outside
+    /// the GeneHub distribution.
+    pub struct SpeechRuntimeCapabilities {
+        pub schema: String,
+        pub speech_protocol_version: u16,
+        pub runtime: SpeechRuntimeDescriptor,
+        pub audio: Vec<SpeechAudioFormat>,
+        pub languages: Vec<String>,
+        pub max_language_hints: u8,
+        pub max_duration_ms: u32,
+        pub n_best: SpeechNBestCapabilities,
+        pub segmentation: SpeechSegmentationCapabilities,
+    }
 
-/// The bounded document printed by a community runtime for
-/// `--genehub-probe`. GeneHub validates every field before advertising it to a
-/// client; installing the model and implementing this adapter remain outside
-/// the GeneHub distribution.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechRuntimeCapabilities {
-    pub schema: String,
-    pub speech_protocol_version: u16,
-    pub runtime: SpeechRuntimeDescriptor,
-    pub audio: Vec<SpeechAudioFormat>,
-    pub languages: Vec<String>,
-    pub max_language_hints: u8,
-    pub max_duration_ms: u32,
-    pub n_best: SpeechNBestCapabilities,
-    pub segmentation: SpeechSegmentationCapabilities,
-}
+    pub struct SpeechStart {
+        pub request_id: String,
+        pub workspace_id: String,
+        #[wire_optional]
+        pub session_id: Option<String>,
+        pub audio: SpeechAudioFormat,
+        pub language_hints: Vec<String>,
+        pub context: SpeechContextPack,
+        pub context_revision: u32,
+        /// Older v2 clients omit this and receive only the final result. New
+        /// clients opt in so adding Partial does not break an already shipped
+        /// decoder.
+        #[serde(default)]
+        pub accept_partial: bool,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechStart {
-    pub request_id: String,
-    pub workspace_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub session_id: Option<String>,
-    pub audio: SpeechAudioFormat,
-    pub language_hints: Vec<String>,
-    pub context: SpeechContextPack,
-    pub context_revision: u32,
-    /// Older v2 clients omit this and receive only the final result. New
-    /// clients opt in so adding Partial does not break an already shipped
-    /// decoder.
-    #[serde(default)]
-    pub accept_partial: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechContextUpdate {
-    pub revision: u32,
-    pub context: SpeechContextPack,
+    pub struct SpeechContextUpdate {
+        pub revision: u32,
+        pub context: SpeechContextPack,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -285,39 +259,34 @@ pub enum SpeechCancelReason {
     ClientBackpressure,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechReady {
-    pub request_id: String,
-    pub runtime_id: String,
-    pub model_id: String,
-    pub context_revision: u32,
-}
+wire_types! {
+    #[derive(Eq)]
+    pub struct SpeechReady {
+        pub request_id: String,
+        pub runtime_id: String,
+        pub model_id: String,
+        pub context_revision: u32,
+    }
 
-/// A complete replacement for the current Best-1 preview. Revisions increase
-/// monotonically within one request; `stable_prefix_chars` uses Unicode scalar
-/// offsets and tells the UI which prefix the runtime does not expect to revise.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechPartial {
-    pub request_id: String,
-    pub revision: u32,
-    pub text: String,
-    pub audio_end_ms: u32,
-    pub stable_prefix_chars: u32,
-}
+    /// A complete replacement for the current Best-1 preview. Revisions increase
+    /// monotonically within one request; `stable_prefix_chars` uses Unicode scalar
+    /// offsets and tells the UI which prefix the runtime does not expect to revise.
+    #[derive(Eq)]
+    pub struct SpeechPartial {
+        pub request_id: String,
+        pub revision: u32,
+        pub text: String,
+        pub audio_end_ms: u32,
+        pub stable_prefix_chars: u32,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechCandidate {
-    pub candidate_id: String,
-    pub rank: u8,
-    pub text: String,
-    pub score: f32,
-    pub matched_terms: Vec<String>,
+    pub struct SpeechCandidate {
+        pub candidate_id: String,
+        pub rank: u8,
+        pub text: String,
+        pub score: f32,
+        pub matched_terms: Vec<String>,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -330,77 +299,63 @@ pub enum SpeechSegmentBoundaryKind {
     Final,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechSegmentBoundary {
-    pub kind: SpeechSegmentBoundaryKind,
-    pub confidence: f32,
-}
+wire_types! {
+    pub struct SpeechSegmentBoundary {
+        pub kind: SpeechSegmentBoundaryKind,
+        pub confidence: f32,
+    }
 
-/// One alternative for a locally ambiguous character span. `candidate_id`
-/// references a candidate in the containing segment, so choosing a span never
-/// needs to replace unrelated segments in the utterance.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechSpanAlternative {
-    pub alternative_id: String,
-    pub candidate_id: String,
-    pub text: String,
-    pub score: f32,
-}
+    /// One alternative for a locally ambiguous character span. `candidate_id`
+    /// references a candidate in the containing segment, so choosing a span never
+    /// needs to replace unrelated segments in the utterance.
+    pub struct SpeechSpanAlternative {
+        pub alternative_id: String,
+        pub candidate_id: String,
+        pub text: String,
+        pub score: f32,
+    }
 
-/// Character offsets are Unicode scalar-value offsets inside the segment's
-/// default text, not UTF-8 bytes or JavaScript UTF-16 code units.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechUncertainSpan {
-    pub span_id: String,
-    pub start_char: u32,
-    pub end_char: u32,
-    pub alternatives: Vec<SpeechSpanAlternative>,
-    pub default_alternative_id: String,
-}
+    /// Character offsets are Unicode scalar-value offsets inside the segment's
+    /// default text, not UTF-8 bytes or JavaScript UTF-16 code units.
+    pub struct SpeechUncertainSpan {
+        pub span_id: String,
+        pub start_char: u32,
+        pub end_char: u32,
+        pub alternatives: Vec<SpeechSpanAlternative>,
+        pub default_alternative_id: String,
+    }
 
-/// A final acoustic/linguistic segment. Text character offsets locate the
-/// segment inside `SpeechCompleted.text`; time offsets locate it in the one
-/// recording. Segment alternatives are full segment strings, while
-/// `uncertain_spans` makes the local disagreement directly reviewable.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechSegment {
-    pub segment_id: String,
-    pub start_ms: u32,
-    pub end_ms: u32,
-    pub text_start_char: u32,
-    pub text_end_char: u32,
-    pub text: String,
-    pub candidates: Vec<SpeechCandidate>,
-    pub default_candidate_id: String,
-    pub uncertain_spans: Vec<SpeechUncertainSpan>,
-    pub boundary: SpeechSegmentBoundary,
-}
+    /// A final acoustic/linguistic segment. Text character offsets locate the
+    /// segment inside `SpeechCompleted.text`; time offsets locate it in the one
+    /// recording. Segment alternatives are full segment strings, while
+    /// `uncertain_spans` makes the local disagreement directly reviewable.
+    pub struct SpeechSegment {
+        pub segment_id: String,
+        pub start_ms: u32,
+        pub end_ms: u32,
+        pub text_start_char: u32,
+        pub text_end_char: u32,
+        pub text: String,
+        pub candidates: Vec<SpeechCandidate>,
+        pub default_candidate_id: String,
+        pub uncertain_spans: Vec<SpeechUncertainSpan>,
+        pub boundary: SpeechSegmentBoundary,
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechCompleted {
-    pub request_id: String,
-    pub text: String,
-    pub duration_ms: u32,
-    pub context_snapshot_id: String,
-    pub candidates: Vec<SpeechCandidate>,
-    pub default_candidate_id: String,
-    pub score_kind: SpeechScoreKind,
-    pub scores_calibrated: bool,
-    /// Optional for wire compatibility with clients and runtimes that only
-    /// understand whole-utterance N-best.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub segments: Option<Vec<SpeechSegment>>,
+    pub struct SpeechCompleted {
+        pub request_id: String,
+        pub text: String,
+        pub duration_ms: u32,
+        pub context_snapshot_id: String,
+        pub candidates: Vec<SpeechCandidate>,
+        pub default_candidate_id: String,
+        pub score_kind: SpeechScoreKind,
+        pub scores_calibrated: bool,
+        #[wire_optional]
+        /// Optional for wire compatibility with clients and runtimes that only
+        /// understand whole-utterance N-best.
+        pub segments: Option<Vec<SpeechSegment>>,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -412,120 +367,89 @@ pub enum SpeechFeedbackLevel {
     Span,
 }
 
-/// Conditioning retained with a preference pair. A segment/span correction
-/// stays fine-grained while `utterance_text` and its neighbours preserve the
-/// context needed by a later reranker or preference-tuning pipeline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechFeedbackScope {
-    pub level: SpeechFeedbackLevel,
-    pub utterance_text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub segment_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub segment_start_ms: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub segment_end_ms: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub preceding_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub following_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub uncertain_span_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub span_start_char: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub span_end_char: Option<u32>,
+wire_types! {
+    /// Conditioning retained with a preference pair. A segment/span correction
+    /// stays fine-grained while `utterance_text` and its neighbours preserve the
+    /// context needed by a later reranker or preference-tuning pipeline.
+    #[derive(Eq)]
+    pub struct SpeechFeedbackScope {
+        pub level: SpeechFeedbackLevel,
+        pub utterance_text: String,
+        #[wire_optional]
+        pub segment_id: Option<String>,
+        #[wire_optional]
+        pub segment_start_ms: Option<u32>,
+        #[wire_optional]
+        pub segment_end_ms: Option<u32>,
+        #[wire_optional]
+        pub preceding_text: Option<String>,
+        #[wire_optional]
+        pub following_text: Option<String>,
+        #[wire_optional]
+        pub uncertain_span_id: Option<String>,
+        #[wire_optional]
+        pub span_start_char: Option<u32>,
+        #[wire_optional]
+        pub span_end_char: Option<u32>,
+    }
+
+    #[derive(Eq)]
+    pub struct SpeechFeedbackReceipt {
+        pub stored: bool,
+        pub learned_terms: Vec<String>,
+        #[wire_optional]
+        /// Stable id of the authoritative preference pair. It is safe to include
+        /// in diagnostics and lets support correlate a UI report without copying
+        /// transcript or candidate text.
+        pub feedback_id: Option<String>,
+        #[wire_optional]
+        pub relative_path: Option<String>,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechFeedbackReceipt {
-    pub stored: bool,
-    pub learned_terms: Vec<String>,
-    /// Stable id of the authoritative preference pair. It is safe to include
-    /// in diagnostics and lets support correlate a UI report without copying
-    /// transcript or candidate text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub feedback_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub relative_path: Option<String>,
+wire_types! {
+    #[derive(Copy, Eq)]
+    #[serde(rename_all = "camelCase")]
+    pub enum SpeechFailureCode {
+        RuntimeUnavailable,
+        UnsupportedLanguage,
+        ContextRejected,
+        Timeout,
+        ProtocolMismatch,
+        Canceled,
+        Internal,
+    }
+
+    #[derive(Eq)]
+    pub struct SpeechFailure {
+        pub code: SpeechFailureCode,
+        pub message: String,
+        pub retryable: bool,
+        #[wire_optional]
+        pub retry_after_ms: Option<u32>,
+        #[wire_optional]
+        pub correlation_id: Option<String>,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub enum SpeechFailureCode {
-    RuntimeUnavailable,
-    UnsupportedLanguage,
-    ContextRejected,
-    Timeout,
-    ProtocolMismatch,
-    Canceled,
-    Internal,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "index.ts")]
-pub struct SpeechFailure {
-    pub code: SpeechFailureCode,
-    pub message: String,
-    pub retryable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub retry_after_ms: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub correlation_id: Option<String>,
-}
-
-/// Values below 0x80 travel client-to-daemon; values at or above 0x80 travel
-/// daemon-to-client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SpeechFrameKind {
-    Start = 0x01,
-    Audio = 0x02,
-    ContextUpdate = 0x03,
-    Finish = 0x04,
-    Cancel = 0x05,
-    Ready = 0x80,
-    ContextApplied = 0x81,
-    Completed = 0x82,
-    Failed = 0x83,
-    Partial = 0x84,
+frame_kinds! {
+    /// Values below 0x80 travel client-to-daemon; values at or above 0x80 travel
+    /// daemon-to-client.
+    SpeechFrameKind {
+        Start = 0x01,
+        Audio = 0x02,
+        ContextUpdate = 0x03,
+        Finish = 0x04,
+        Cancel = 0x05,
+        Ready = 0x80,
+        ContextApplied = 0x81,
+        Completed = 0x82,
+        Failed = 0x83,
+        Partial = 0x84,
+    }
 }
 
 impl SpeechFrameKind {
-    pub fn from_byte(value: u8) -> Option<Self> {
-        Some(match value {
-            0x01 => Self::Start,
-            0x02 => Self::Audio,
-            0x03 => Self::ContextUpdate,
-            0x04 => Self::Finish,
-            0x05 => Self::Cancel,
-            0x80 => Self::Ready,
-            0x81 => Self::ContextApplied,
-            0x82 => Self::Completed,
-            0x83 => Self::Failed,
-            0x84 => Self::Partial,
-            _ => return None,
-        })
-    }
-
     pub fn client_to_daemon(self) -> bool {
         (self as u8) < 0x80
     }
@@ -583,44 +507,32 @@ impl SpeechFrameDecoder {
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<SpeechFrame>, SpeechCodecError> {
         self.buffered.extend_from_slice(bytes);
         let mut frames = Vec::new();
-        loop {
-            if self.buffered.len() < SPEECH_FRAME_HEADER_BYTES {
-                break;
-            }
-            let version = self.buffered[0];
+        while let Some((header, body)) = self.buffered.split_at_checked(SPEECH_FRAME_HEADER_BYTES) {
+            let [version, raw_kind, flag_hi, flag_lo, length @ ..]: [u8;
+                SPEECH_FRAME_HEADER_BYTES] =
+                header.try_into().expect("bounded speech frame header");
             if version != SPEECH_FRAME_VERSION {
                 return Err(SpeechCodecError::UnsupportedVersion(version));
             }
-            let raw_kind = self.buffered[1];
             let kind = SpeechFrameKind::from_byte(raw_kind)
                 .ok_or(SpeechCodecError::UnknownKind(raw_kind))?;
-            let flags = u16::from_be_bytes([self.buffered[2], self.buffered[3]]);
+            let flags = u16::from_be_bytes([flag_hi, flag_lo]);
             if flags != 0 {
                 return Err(SpeechCodecError::NonZeroFlags(flags));
             }
-            let length = u32::from_be_bytes([
-                self.buffered[4],
-                self.buffered[5],
-                self.buffered[6],
-                self.buffered[7],
-            ]) as usize;
+            let length = u32::from_be_bytes(length) as usize;
             if length > MAX_SPEECH_FRAME_PAYLOAD_BYTES {
                 return Err(SpeechCodecError::PayloadTooLarge(length));
             }
-            let total = SPEECH_FRAME_HEADER_BYTES + length;
-            if self.buffered.len() < total {
+            let Some(payload) = body.get(..length) else {
                 break;
-            }
-            let payload = self.buffered[SPEECH_FRAME_HEADER_BYTES..total].to_vec();
-            self.buffered.drain(..total);
+            };
             frames.push(SpeechFrame {
                 kind,
                 flags,
-                payload,
+                payload: payload.to_vec(),
             });
-        }
-        if self.buffered.len() > SPEECH_FRAME_HEADER_BYTES + MAX_SPEECH_FRAME_PAYLOAD_BYTES {
-            return Err(SpeechCodecError::PayloadTooLarge(self.buffered.len()));
+            self.buffered.drain(..SPEECH_FRAME_HEADER_BYTES + length);
         }
         Ok(frames)
     }

@@ -45,16 +45,9 @@ pub fn accept(
             },
             Admission::Loopback { server_proof },
         ) if transport == TransportKind::Loopback && context == "loopback" => {
-            channel_auth::verify_proof(
-                &channel_auth::client_proof(server_proof, context, nonce),
-                proof,
-            )?;
-            (
-                channel_auth::server_proof(server_proof, context, nonce, &server_nonce),
-                channel_auth::derive_key(server_proof, context, nonce, &server_nonce),
-                None,
-                None,
-            )
+            let (reply, key) =
+                channel_auth::accept_proof(server_proof, context, nonce, &server_nonce, proof)?;
+            (reply, key, None, None)
         }
         (
             PeerAuth::Device {
@@ -92,17 +85,14 @@ pub fn accept(
                 ..
             },
         ) if capability_id == expected && std::time::Instant::now() < *expires_at => {
-            let context = channel_auth::hosted_context(capability_id);
-            channel_auth::verify_proof(
-                &channel_auth::client_proof(secret, &context, nonce),
+            let (reply, key) = channel_auth::accept_proof(
+                secret,
+                &channel_auth::hosted_context(capability_id),
+                nonce,
+                &server_nonce,
                 proof,
             )?;
-            (
-                channel_auth::server_proof(secret, &context, nonce, &server_nonce),
-                channel_auth::derive_key(secret, &context, nonce, &server_nonce),
-                None,
-                None,
-            )
+            (reply, key, None, None)
         }
         (
             PeerAuth::Invite {

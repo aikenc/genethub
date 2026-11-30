@@ -94,20 +94,12 @@ async fn serve(
     session.send(&serde_json::to_vec(&accepted.welcome)?)?;
 
     let (inbound, outbound, carrier) = endpoint::carrier_channels();
-    let mut endpoint = tokio::spawn(endpoint::serve(
-        state,
-        accepted.key,
-        accepted.access,
-        carrier,
-        endpoint::CarrierKind::Rtc,
-    ));
+    let mut endpoint = super::start_endpoint(state, accepted, carrier);
     let carried = carry(&session, inbound, outbound);
     tokio::select! {
-        result = &mut endpoint => result.context("RTC endpoint task stopped")??,
-        result = carried => result?,
-    };
-    endpoint.abort();
-    Ok(())
+        result = &mut endpoint.0 => result.context("RTC endpoint task stopped")?,
+        result = carried => result,
+    }
 }
 
 /// Moves records between the channel and the endpoint until one of them ends.

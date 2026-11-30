@@ -71,6 +71,12 @@ defineJourney(
       );
       const userCode = pairing.searchParams.get("code");
       t.assertions.assert(Boolean(userCode), "pairing page carries no user code");
+      const shared = await cli(["hub", "login", "--hub", hub.origin]);
+      t.assertions.assert(
+        shared.kind === "pair" && shared.status === "pairing" &&
+          shared.url === first.navigate && shared.userCode === userCode,
+        "CLI login replaced the desktop's pending pairing",
+      );
 
       // The human half of pairing: the owner approves the code in a browser
       // that signed in through the product's own trial path.

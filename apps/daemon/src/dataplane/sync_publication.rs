@@ -24,7 +24,11 @@ fn encoded_len(value: &impl Serialize) -> Result<usize> {
     Ok(bytes.0)
 }
 
-fn part<'a>(batch: &'a SyncBatch, complete: bool, ops: &'a [SyncOp]) -> SyncBatch<&'a str, &'a [SyncOp]> {
+fn part<'a>(
+    batch: &'a SyncBatch,
+    complete: bool,
+    ops: &'a [SyncOp],
+) -> SyncBatch<&'a str, &'a [SyncOp]> {
     SyncBatch {
         version: &batch.version,
         base_version: batch.base_version.as_deref(),
@@ -43,7 +47,10 @@ pub(super) async fn prepare_frames(
     reconnect_limit: Option<usize>,
 ) -> Result<Option<impl Iterator<Item = Result<Vec<u8>>> + '_>> {
     let header = encoded_len(&part(batch, false, &[]))?;
-    ensure!(header <= frame_limit && header <= total_limit, "sync publication header exceeds byte budget");
+    ensure!(
+        header <= frame_limit && header <= total_limit,
+        "sync publication header exceeds byte budget"
+    );
     let target = TARGET_FRAME_BYTES.min(frame_limit);
     let mut from = 0;
     let mut size = header;
@@ -59,7 +66,10 @@ pub(super) async fn prepare_frames(
         if reconnect_limit.is_some_and(|limit| unframed > limit) {
             return Ok(None);
         }
-        ensure!(header + length <= frame_limit, "sync object exceeds frame budget");
+        ensure!(
+            header + length <= frame_limit,
+            "sync object exceeds frame budget"
+        );
         if index > from && size + length + 1 > target {
             ranges.push(from..index);
             total += size;
@@ -67,14 +77,19 @@ pub(super) async fn prepare_frames(
             size = header;
         }
         size += length + usize::from(index > from);
-        ensure!(total + size <= total_limit, "sync publication exceeds total budget");
+        ensure!(
+            total + size <= total_limit,
+            "sync publication exceeds total budget"
+        );
     }
     ranges.push(from..batch.ops.len());
     let last = ranges.len() - 1;
-    Ok(Some(ranges.into_iter().enumerate().map(move |(index, range)| {
-        let complete = batch.complete && index == last;
-        super::endpoint::encode_message(&part(batch, complete, &batch.ops[range]))
-    })))
+    Ok(Some(ranges.into_iter().enumerate().map(
+        move |(index, range)| {
+            let complete = batch.complete && index == last;
+            super::frame::encode_message(&part(batch, complete, &batch.ops[range]))
+        },
+    )))
 }
 
 #[cfg(test)]
@@ -101,8 +116,12 @@ mod tests {
     async fn encoded_frames_share_a_version_and_preserve_multibyte_objects() {
         let input = batch(15_000);
         let limit = 160_000;
-        let frames = prepare_frames(&input, limit, 400_000, None).await
-            .unwrap().unwrap().collect::<Result<Vec<_>>>().unwrap();
+        let frames = prepare_frames(&input, limit, 400_000, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
         assert_eq!(frames.len(), 3);
         assert!(frames.iter().all(|message| message.len() <= limit + 4));
         let mut ops = Vec::new();
@@ -128,7 +147,13 @@ mod tests {
             .await
             .is_err());
         let exact = serde_json::to_vec(&input).unwrap().len();
-        assert!(prepare_frames(&input, 160_000, 400_000, Some(exact - 1)).await.unwrap().is_none());
-        assert!(prepare_frames(&input, 160_000, 400_000, Some(exact)).await.unwrap().is_some());
+        assert!(prepare_frames(&input, 160_000, 400_000, Some(exact - 1))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(prepare_frames(&input, 160_000, 400_000, Some(exact))
+            .await
+            .unwrap()
+            .is_some());
     }
 }

@@ -2,27 +2,10 @@ import type { PtyAttach, PtyFrame, PtyInput } from "@genehub/proto";
 
 import { readMessages } from "../dataplane/exchange";
 import type { DataStream } from "../dataplane/endpoint";
-import { ClientQueueFullError, ClientRequestTooLargeError, MAX_RPC_BODY_BYTES, ProtocolError_, withTimeout, type Client } from "../protocol/client";
+import { ClientQueueFullError, ClientRequestTimeoutError, ClientRequestTooLargeError, MAX_RPC_BODY_BYTES, ProtocolError_, waitForReady, withTimeout, type Client } from "../protocol/client";
 
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 const gap = "\r\n[终端输出过快，部分输出没有送达本窗口]\r\n";
-
-async function awaitPeer(client: Client) {
-  if (client.connectionState === "ready") return;
-  let stop = () => {};
-  try {
-    await withTimeout(new Promise<void>((resolve, reject) => {
-      const observe = (state: string) => {
-        if (state === "ready") resolve();
-        if (state === "closed") reject(new Error("terminal source closed"));
-      };
-      stop = client.onStateChange(observe);
-      observe(client.connectionState);
-    }), 30_000, "the terminal waited too long for connection");
-  } finally {
-    stop();
-  }
-}
 
 type TerminalInput =
   { [T in PtyInput["type"]]: Omit<Extract<PtyInput, { type: T }>, "id"> }[PtyInput["type"]];
@@ -31,7 +14,9 @@ type Attachment = { stream: DataStream; ready: Promise<string>; answers: Map<num
 const pendingInputs = new WeakMap<Client, { count: number; bytes: number }>();
 
 export async function openTerminal(client: Client, initial: PtyAttach, receive: (data: string | null) => void = () => {}) {
-  await awaitPeer(client);
+  await waitForReady(client, 30_000,
+    () => new ClientRequestTimeoutError("the terminal waited too long for connection"),
+    () => new Error("terminal source closed"));
   let attachment: Attachment | undefined;
   let sequence = 0, closed = false;
   let stop = () => {};
@@ -116,7 +101,9 @@ export async function openTerminal(client: Client, initial: PtyAttach, receive: 
     pending.count++;
     pending.bytes += body.byteLength;
     try {
-      await awaitPeer(client);
+      await waitForReady(client, 30_000,
+    () => new ClientRequestTimeoutError("the terminal waited too long for connection"),
+    () => new Error("terminal source closed"));
       if (closed) throw ended();
       const active = attachment ?? resume();
       await active.ready;

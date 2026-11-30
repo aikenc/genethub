@@ -7,7 +7,7 @@ fn save(dir: &Path, progress: &mut Progress, phase: &str) -> Result<()> {
 }
 pub(super) async fn run(paths: &Paths, id: &str) -> Result<()> {
     let dir = records::job(&paths.root, id)?;
-    let request: Request = records::read(&dir.join("request.json"))?;
+    let request = records::read_request(&dir)?;
     anyhow::ensure!(
         request.schema == "genehub.update-request.v1"
             && request.channel == channel::CHANNEL

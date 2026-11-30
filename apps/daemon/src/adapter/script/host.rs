@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use crate::dataplane::live::LiveFeed;
 use anyhow::{anyhow, Result};
 use genehub_proto::{
     AgentActionInfo, AgentInfo, AgentJobInfo, AgentRequestOutcome, AgentRequestSummary,
@@ -26,7 +27,6 @@ use genehub_proto::{
 };
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
-use crate::dataplane::live::LiveFeed;
 
 use super::layout::{self, Layout, Manifest, Resolved};
 use super::pending::{self, PendingAction, PendingActions};
@@ -94,7 +94,6 @@ struct Snapshot {
     problem: Option<String>,
     starting: bool,
     job: Option<AgentJobInfo>,
-    requests: Vec<(u64, AgentUserRequest)>,
     pending_actions: PendingActions,
     pending_load_failed: bool,
     crashes: VecDeque<Instant>,
@@ -113,25 +112,6 @@ struct Snapshot {
     runtime_failed: bool,
     /// The job a person (or a CLI caller) started with `agent.action`.
     foreground_job: Option<String>,
-}
-
-impl Snapshot {
-    fn put_request(&mut self, source: &RegistryProjection, request: AgentUserRequest) {
-        if let Some((_, current)) = self
-            .requests
-            .iter_mut()
-            .find(|(_, row)| row.id == request.id)
-        {
-            *current = request;
-        } else {
-            self.requests.push((source.next_order(), request));
-        }
-    }
-
-    fn remove_request(&mut self, id: &str) -> Option<AgentUserRequest> {
-        let index = self.requests.iter().position(|(_, row)| row.id == id)?;
-        Some(self.requests.remove(index).1)
-    }
 }
 
 /// One live session as the daemon sees it.
@@ -225,7 +205,7 @@ impl AgentHost {
             me: me.clone(),
         });
         host.rescan();
-        host.restore_pending();
+        host.restore_pending(&mut host.snapshot.lock().expect("never poisoned"));
         host
     }
 
@@ -240,8 +220,7 @@ impl AgentHost {
             .join(format!("{}.json", self.id))
     }
 
-    fn restore_pending(&self) {
-        let mut snapshot = self.snapshot.lock().expect("never poisoned");
+    fn restore_pending(&self, snapshot: &mut Snapshot) {
         let loaded = pending::load(&self.pending_path()).and_then(|actions| {
             anyhow::ensure!(
                 actions.iter().all(|(id, saved)| {
@@ -263,7 +242,7 @@ impl AgentHost {
                 snapshot.pending_load_failed = false;
                 for saved in actions.values() {
                     if !saved.claimed && saved.stopped {
-                        snapshot.put_request(&self.projection, saved.request.clone());
+                        self.put_request(saved.request.clone());
                     }
                     snapshot.foreground_job = Some(saved.job.clone());
                     snapshot.job = Some(AgentJobInfo {
@@ -363,7 +342,7 @@ impl AgentHost {
             .unwrap_or_default()
     }
 
-    pub fn info(&self) -> AgentInfo {
+    pub fn info(&self, requests: Vec<AgentRequestSummary>) -> AgentInfo {
         let snapshot = self.snapshot.lock().expect("never poisoned");
         let state = snapshot.state.clone().unwrap_or_default();
         let ready = !snapshot.pending_load_failed
@@ -410,16 +389,7 @@ impl AgentHost {
             status_label: state.status_label,
             actions: Some(state.actions),
             job: snapshot.job.clone(),
-            pending_requests: Some(
-                snapshot
-                    .requests
-                    .iter()
-                    .map(|(_, request)| AgentRequestSummary {
-                        id: request.id.clone(),
-                        title: request.title.clone(),
-                    })
-                    .collect(),
-            ),
+            pending_requests: Some(requests),
             icon: snapshot.icon.clone(),
             dir: snapshot.resolved.as_ref().map(|resolved| {
                 crate::guest_paths::host_path(&resolved.dir)
@@ -430,9 +400,25 @@ impl AgentHost {
         }
     }
 
-    pub fn requests(&self) -> Vec<(u64, AgentUserRequest)> {
-        let snapshot = self.snapshot.lock().expect("never poisoned");
-        snapshot.requests.clone()
+    fn with_requests<R>(
+        &self,
+        read: impl FnOnce(&mut dyn Iterator<Item = &AgentUserRequest>) -> R,
+    ) -> R {
+        self.projection
+            .requests
+            .read(|rows| read(&mut rows.ordered().filter(|row| row.agent_id == self.id)))
+    }
+
+    fn put_request(&self, request: AgentUserRequest) {
+        self.projection
+            .requests
+            .append((self.id.clone(), request.id.clone()), request);
+    }
+
+    fn remove_request(&self, id: &str) -> Option<AgentUserRequest> {
+        self.projection
+            .requests
+            .remove((self.id.clone(), id.to_owned()))
     }
 
     pub fn logs(&self, count: usize) -> Vec<String> {
@@ -468,7 +454,8 @@ impl AgentHost {
         if self.ensure_running().await.is_ok() {
             let _ = tokio::time::timeout(budget, async {
                 while !self.settled() && changes.changed().await.is_ok() {}
-            }).await;
+            })
+            .await;
         }
     }
 
@@ -826,8 +813,8 @@ impl AgentHost {
                 });
             }
         }
-        let removed = {
-            let mut snapshot = self.snapshot.lock().expect("never poisoned");
+        let mut snapshot = self.snapshot.lock().expect("never poisoned");
+        self.projection.view.confirm_observation(|| {
             let unconfirmed_stop = snapshot
                 .pending_actions
                 .values()
@@ -844,16 +831,16 @@ impl AgentHost {
                     job.message = Some("停止阶段被中断，待答记录已保留；请先核查进程".into());
                 }
             }
-            let count = snapshot.requests.len();
-            let snapshot = &mut *snapshot;
-            snapshot
-                .requests
-                .retain(|(_, row)| snapshot.pending_actions.contains_key(&row.id));
-            count != snapshot.requests.len()
-        };
-        if removed {
-            self.projection.view.invalidate();
-        }
+            let removed = self.with_requests(|rows| {
+                rows.filter(|row| !snapshot.pending_actions.contains_key(&row.id))
+                    .map(|row| row.id.clone())
+                    .collect::<Vec<_>>()
+            });
+            for id in &removed {
+                self.remove_request(id);
+            }
+            !removed.is_empty()
+        });
     }
 
     /// The one restart path for reload and reset.
@@ -922,13 +909,14 @@ impl AgentHost {
             self.projection.view.invalidate();
             anyhow::bail!(message);
         }
-        if self
-            .snapshot
-            .lock()
-            .expect("never poisoned")
-            .pending_load_failed
         {
-            self.restore_pending();
+            let mut snapshot = self.snapshot.lock().expect("never poisoned");
+            if snapshot.pending_load_failed {
+                self.projection.view.confirm_observation(|| {
+                    self.restore_pending(&mut snapshot);
+                    true
+                });
+            }
         }
         self.restart().await
     }
@@ -1096,21 +1084,27 @@ impl AgentHost {
     pub async fn answer(&self, request_id: &str, outcome: AgentRequestOutcome) -> Result<()> {
         // A durable request belongs to the daemon, not to an in-memory
         // Future in whichever script generation happened to open it.
-        let suspended = {
+        enum AnswerTarget {
+            Canceled,
+            Resume(PendingAction),
+            Live(AgentUserRequest),
+        }
+        let target = {
             let mut snapshot = self.snapshot.lock().expect("never poisoned");
-            if let Some(saved) = snapshot.pending_actions.get(request_id) {
+            self.projection.view.confirm_change(|| {
+                let Some(saved) = snapshot.pending_actions.get(request_id) else {
+                    let request = self.remove_request(request_id)
+                        .ok_or_else(|| anyhow!("这个请求已经结束了"))?;
+                    return Ok((AnswerTarget::Live(request), true));
+                };
                 anyhow::ensure!(saved.stopped, "停止阶段尚未确认，不能派发答案");
-                if saved.claimed {
-                    anyhow::bail!("这个请求已经结束了");
-                }
+                anyhow::ensure!(!saved.claimed, "这个请求已经结束了");
                 validate_answer(&saved.request, &outcome)?;
-                let current = self
-                    .layout
-                    .resolve(&self.id, snapshot.override_disabled)
-                    .and_then(|resolved| {
-                        layout::script_revision(&resolved.dir, &self.layout.sdk_dir()).ok()
-                    });
-                if saved.revision.is_none()
+                let current = self.layout.resolve(&self.id, snapshot.override_disabled).and_then(|resolved| {
+                    layout::script_revision(&resolved.dir, &self.layout.sdk_dir()).ok()
+                });
+                let mut actions = snapshot.pending_actions.clone();
+                let target = if saved.revision.is_none()
                     || saved.revision != current
                     || (self.running() && snapshot.running_revision != saved.revision)
                 {
@@ -1118,84 +1112,73 @@ impl AgentHost {
                         anyhow::bail!("适配器或 SDK 修订已改变；原问题仍保留，请取消后按新版本重新确认，不会派发旧答案");
                     }
                     let job = saved.job.clone();
-                    let mut actions = snapshot.pending_actions.clone();
                     actions.remove(request_id);
                     pending::save(&self.pending_path(), &actions)?;
                     snapshot.pending_actions = actions;
-                    snapshot.remove_request(request_id);
-                    drop(snapshot);
-                    self.projection.view.invalidate();
-                    self.on_job(&json!({ "job": job, "done": true, "phase": "canceled",
-                        "message": "已取消旧版本待答事项；未恢复执行，已有外部结果不会撤回" }));
-                    return Ok(());
+                    self.install_job(&json!({ "job": job, "done": true, "phase": "canceled",
+                        "message": "已取消旧版本待答事项；未恢复执行，已有外部结果不会撤回" }), &mut snapshot);
+                    AnswerTarget::Canceled
+                } else {
+                    let saved = actions.get_mut(request_id).expect("present");
+                    saved.claimed = true;
+                    let mut decision = outcome.clone();
+                    if let AgentRequestOutcome::Answered { answers, .. } = &mut decision {
+                        answers.retain(|answer| {
+                            !saved.request.questions.iter().any(|q| {
+                                q.id == answer.question_id
+                                    && q.input == Some(genehub_proto::AgentRequestInput::Secret)
+                            })
+                        });
+                    }
+                    saved.decision = Some(decision);
+                    let saved = saved.clone();
+                    // Secret answers are never stored. A claimed operation is
+                    // never replayed after an uncertain dispatch.
+                    pending::save(&self.pending_path(), &actions)?;
+                    snapshot.pending_actions = actions;
+                    self.install_job(&json!({ "job": saved.job, "phase": "resume", "message": "已受理，正在恢复执行" }), &mut snapshot);
+                    AnswerTarget::Resume(saved)
+                };
+                self.remove_request(request_id);
+                Ok((target, true))
+            })?
+        };
+        match target {
+            AnswerTarget::Canceled => Ok(()),
+            AnswerTarget::Resume(saved) => {
+                let delivered = self.call("action.resume", json!({
+                    "job": saved.job, "action": saved.action, "step": saved.step,
+                    "revision": saved.revision,
+                    "secretIds": saved.request.questions.iter().filter(|q| q.input == Some(genehub_proto::AgentRequestInput::Secret)).map(|q| q.id.clone()).collect::<Vec<_>>(),
+                    "outcome": outcome,
+                }), SHORT).await;
+                if delivered.is_err() {
+                    self.on_job(&json!({ "job": saved.job, "done": true, "phase": "unknown",
+                        "error": "执行结果未知，请核查 Agent 状态；不会自动重放答案" }));
                 }
-                let mut actions = snapshot.pending_actions.clone();
-                let saved = actions.get_mut(request_id).expect("present");
-                saved.claimed = true;
-                let mut decision = outcome.clone();
-                if let AgentRequestOutcome::Answered { answers, .. } = &mut decision {
-                    answers.retain(|answer| {
-                        !saved.request.questions.iter().any(|q| {
-                            q.id == answer.question_id
-                                && q.input == Some(genehub_proto::AgentRequestInput::Secret)
-                        })
+                delivered.map(|_| ())
+            }
+            AnswerTarget::Live(request) => {
+                let delivered = self
+                    .call(
+                        "request.answer",
+                        json!({ "id": request_id, "outcome": outcome }),
+                        SHORT,
+                    )
+                    .await;
+                if delivered.is_err() && self.current_peer().is_some() {
+                    let snapshot = self.snapshot.lock().expect("never poisoned");
+                    self.projection.view.confirm_observation(|| {
+                        if snapshot.pending_actions.contains_key(request_id) {
+                            return false;
+                        }
+                        self.put_request(request);
+                        true
                     });
                 }
-                saved.decision = Some(decision);
-                let saved = saved.clone();
-                // Secret answers are never stored. A claimed operation is
-                // never replayed after an uncertain dispatch.
-                pending::save(&self.pending_path(), &actions)?;
-                snapshot.pending_actions = actions;
-                snapshot.remove_request(request_id);
-                Some(saved)
-            } else {
-                None
+                delivered.map(|_| ())
             }
-        };
-        if let Some(saved) = suspended {
-            self.projection.view.invalidate();
-            self.on_job(
-                &json!({ "job": saved.job, "phase": "resume", "message": "已受理，正在恢复执行" }),
-            );
-            let delivered = self.call("action.resume", json!({
-                "job": saved.job, "action": saved.action, "step": saved.step,
-                "revision": saved.revision,
-                "secretIds": saved.request.questions.iter().filter(|q| q.input == Some(genehub_proto::AgentRequestInput::Secret)).map(|q| q.id.clone()).collect::<Vec<_>>(),
-                "outcome": outcome,
-            }), SHORT).await;
-            if delivered.is_err() {
-                self.on_job(&json!({ "job": saved.job, "done": true, "phase": "unknown",
-                    "error": "执行结果未知，请核查 Agent 状态；不会自动重放答案" }));
-            }
-            return delivered.map(|_| ());
         }
-        let request = self
-            .snapshot
-            .lock()
-            .expect("never poisoned")
-            .remove_request(request_id);
-        let Some(request) = request else {
-            anyhow::bail!("这个请求已经结束了");
-        };
-        self.projection.view.invalidate();
-        let delivered = self
-            .call(
-                "request.answer",
-                json!({ "id": request_id, "outcome": outcome }),
-                SHORT,
-            )
-            .await;
-        if delivered.is_err() && self.current_peer().is_some() {
-            // The script is still there and still waiting: put the request
-            // back so a person can answer again.
-            self.snapshot
-                .lock()
-                .expect("never poisoned")
-                .put_request(&self.projection, request);
-            self.projection.view.invalidate();
-        }
-        delivered.map(|_| ())
     }
 
     /// Runs `agent.py test` as a separate short process.
@@ -1471,24 +1454,11 @@ impl AgentHost {
                 let Some(id) = params.get("id").and_then(Value::as_str) else {
                     return;
                 };
-                // A stale generation cannot cancel a durable obligation.
-                if self
-                    .snapshot
-                    .lock()
-                    .expect("never poisoned")
-                    .pending_actions
-                    .contains_key(id)
-                {
-                    return;
-                }
-                let removed = self
-                    .snapshot
-                    .lock()
-                    .expect("never poisoned")
-                    .remove_request(id);
-                if removed.is_some() {
-                    self.projection.view.invalidate();
-                }
+                // Check for a durable obligation in the same cut as removing the row.
+                let snapshot = self.snapshot.lock().expect("never poisoned");
+                self.projection.view.confirm_observation(|| {
+                    !snapshot.pending_actions.contains_key(id) && self.remove_request(id).is_some()
+                });
             }
             "session.event" => self.on_session_event(params),
             "session.persist" => {
@@ -1515,73 +1485,76 @@ impl AgentHost {
     }
 
     fn on_job(&self, params: &Value) {
+        let mut snapshot = self.snapshot.lock().expect("never poisoned");
+        self.projection
+            .view
+            .confirm_observation(|| self.install_job(params, &mut snapshot));
+    }
+
+    fn install_job(&self, params: &Value, snapshot: &mut Snapshot) -> bool {
         let Some(id) = params.get("job").and_then(Value::as_str) else {
-            return;
+            return false;
         };
-        {
-            let mut snapshot = self.snapshot.lock().expect("never poisoned");
-            let fresh = snapshot.job.as_ref().map(|job| job.id.as_str()) != Some(id);
-            let asked_for = snapshot.foreground_job.as_deref() == Some(id);
-            if fresh && !asked_for && snapshot.job.as_ref().is_some_and(|job| !job.done) {
-                // One job on screen at a time: background work must not
-                // overwrite what a person is watching; the action a person
-                // started always takes the slot. Its lines still reach the log.
-                drop(snapshot);
-                if let Some(line) = params.get("log").and_then(Value::as_str) {
-                    self.logs.push(format!("[job {id}] {line}"));
-                }
-                return;
-            }
-            if fresh {
-                snapshot.job = Some(AgentJobInfo {
-                    id: id.to_string(),
-                    action: params
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    phase: None,
-                    percent: None,
-                    message: None,
-                    log_tail: Vec::new(),
-                    done: false,
-                    error: None,
-                });
-            }
-            let job = snapshot.job.as_mut().expect("just set");
-            if let Some(phase) = params.get("phase").and_then(Value::as_str) {
-                job.phase = Some(bounded(phase, LABEL_LIMIT));
-            }
-            if let Some(percent) = params.get("percent").and_then(Value::as_f64) {
-                job.percent = Some(percent.clamp(0.0, 100.0));
-            }
-            if let Some(message) = params.get("message").and_then(Value::as_str) {
-                job.message = Some(bounded(message, TEXT_LIMIT));
-            }
+        let fresh = snapshot.job.as_ref().map(|job| job.id.as_str()) != Some(id);
+        let asked_for = snapshot.foreground_job.as_deref() == Some(id);
+        if fresh && !asked_for && snapshot.job.as_ref().is_some_and(|job| !job.done) {
+            // One job on screen at a time: background work must not
+            // overwrite what a person is watching; the action a person
+            // started always takes the slot. Its lines still reach the log.
             if let Some(line) = params.get("log").and_then(Value::as_str) {
-                job.log_tail.push(line.chars().take(400).collect());
-                let excess = job.log_tail.len().saturating_sub(JOB_LOG_LINES);
-                job.log_tail.drain(..excess);
                 self.logs.push(format!("[job {id}] {line}"));
             }
-            if params.get("done").and_then(Value::as_bool) == Some(true) {
-                job.done = true;
-            }
-            if let Some(error) = params.get("error").and_then(Value::as_str) {
-                job.error = Some(bounded(error, TEXT_LIMIT));
-            }
-            if params.get("done").and_then(Value::as_bool) == Some(true)
-                && params.get("error").is_none()
+            return false;
+        }
+        if fresh {
+            snapshot.job = Some(AgentJobInfo {
+                id: id.to_string(),
+                action: params
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                phase: None,
+                percent: None,
+                message: None,
+                log_tail: Vec::new(),
+                done: false,
+                error: None,
+            });
+        }
+        let job = snapshot.job.as_mut().expect("just set");
+        if let Some(phase) = params.get("phase").and_then(Value::as_str) {
+            job.phase = Some(bounded(phase, LABEL_LIMIT));
+        }
+        if let Some(percent) = params.get("percent").and_then(Value::as_f64) {
+            job.percent = Some(percent.clamp(0.0, 100.0));
+        }
+        if let Some(message) = params.get("message").and_then(Value::as_str) {
+            job.message = Some(bounded(message, TEXT_LIMIT));
+        }
+        if let Some(line) = params.get("log").and_then(Value::as_str) {
+            job.log_tail.push(line.chars().take(400).collect());
+            let excess = job.log_tail.len().saturating_sub(JOB_LOG_LINES);
+            job.log_tail.drain(..excess);
+            self.logs.push(format!("[job {id}] {line}"));
+        }
+        if params.get("done").and_then(Value::as_bool) == Some(true) {
+            job.done = true;
+        }
+        if let Some(error) = params.get("error").and_then(Value::as_str) {
+            job.error = Some(bounded(error, TEXT_LIMIT));
+        }
+        if params.get("done").and_then(Value::as_bool) == Some(true)
+            && params.get("error").is_none()
+        {
+            let mut actions = snapshot.pending_actions.clone();
+            actions.retain(|_, saved| saved.job != id || !saved.claimed);
+            if actions.len() != snapshot.pending_actions.len()
+                && pending::save(&self.pending_path(), &actions).is_ok()
             {
-                let mut actions = snapshot.pending_actions.clone();
-                actions.retain(|_, saved| saved.job != id || !saved.claimed);
-                if actions.len() != snapshot.pending_actions.len()
-                    && pending::save(&self.pending_path(), &actions).is_ok()
-                {
-                    snapshot.pending_actions = actions;
-                }
+                snapshot.pending_actions = actions;
             }
         }
-        self.projection.view.invalidate();
+        true
     }
 
     fn on_request_open(&self, params: Value) {
@@ -1600,21 +1573,27 @@ impl AgentHost {
                 .push(format!("[daemon] 用户请求不合规，已忽略：{why}"));
             return;
         }
-        let mut snapshot = self.snapshot.lock().expect("never poisoned");
-        if snapshot.requests.len() >= OPEN_REQUESTS_LIMIT
-            && !snapshot
-                .requests
-                .iter()
-                .any(|(_, row)| row.id == request.id)
-        {
+        let snapshot = self.snapshot.lock().expect("never poisoned");
+        let full = self.with_requests(|rows| {
+            let mut count = 0;
+            for row in rows {
+                if row.id == request.id {
+                    return false;
+                }
+                count += 1;
+            }
+            count >= OPEN_REQUESTS_LIMIT
+        });
+        if full {
             drop(snapshot);
             self.logs
                 .push("[daemon] 未答复的用户请求过多，已忽略新的请求".into());
             return;
         }
-        snapshot.put_request(&self.projection, request);
-        drop(snapshot);
-        self.projection.view.invalidate();
+        self.projection.view.confirm_observation(|| {
+            self.put_request(request);
+            true
+        });
     }
 
     fn on_request_suspend(&self, mut params: Value, stopped: bool) -> Result<()> {
@@ -1691,21 +1670,19 @@ impl AgentHost {
             }
         }
         actions.insert(saved.request.id.clone(), saved.clone());
-        pending::save(&self.pending_path(), &actions)
-            .map_err(|_| anyhow!("无法保存待答事项，未展示请求"))?;
-        snapshot.pending_actions = actions;
-        if stopped {
-            snapshot.put_request(&self.projection, saved.request.clone());
-        }
-        snapshot.foreground_job = Some(saved.job.clone());
-        drop(snapshot);
-        self.on_job(&json!({ "job": saved.job, "action": saved.action,
-            "phase": if stopped { "waiting" } else { "stopping" },
-            "message": if stopped { "已停止执行，等待用户答复" } else { "待答记录已保存，正在停止执行" } }));
-        if stopped {
-            self.projection.view.invalidate();
-        }
-        Ok(())
+        self.projection.view.confirm_change(|| {
+            pending::save(&self.pending_path(), &actions)
+                .map_err(|_| anyhow!("无法保存待答事项，未展示请求"))?;
+            snapshot.pending_actions = actions;
+            if stopped {
+                self.put_request(saved.request.clone());
+            }
+            snapshot.foreground_job = Some(saved.job.clone());
+            self.install_job(&json!({ "job": saved.job, "action": saved.action,
+                "phase": if stopped { "waiting" } else { "stopping" },
+                "message": if stopped { "已停止执行，等待用户答复" } else { "待答记录已保存，正在停止执行" } }), &mut snapshot);
+            Ok(((), true))
+        })
     }
 
     fn on_session_event(&self, params: Value) {

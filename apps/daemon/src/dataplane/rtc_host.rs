@@ -21,7 +21,7 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 
 use crate::dataplane::endpoint::{self, PeerAccess, PeerServices};
-use crate::transport::admission::Admission;
+use crate::transport::{admission::Admission, AbortOnDrop};
 
 use super::{
     DATA_CHANNEL_LABEL, RTC_ADMISSION_LIFETIME, RTC_CHANNEL_QUEUE, RTC_GATHER_TIMEOUT,
@@ -228,38 +228,30 @@ async fn serve_channel(
 
     let (inbound, mut outbound, carrier) = endpoint::carrier_channels();
     let write_channel = channel.clone();
-    let mut writer = tokio::spawn(async move {
+    let mut writer = AbortOnDrop(tokio::spawn(async move {
         while let Some(record) = outbound.recv().await {
             write_channel.send(&Bytes::from(record)).await?;
         }
         Result::<()>::Ok(())
-    });
-    let mut forward = tokio::spawn(async move {
+    }));
+    let mut forward = AbortOnDrop(tokio::spawn(async move {
         while let Some(record) = messages.recv().await {
             if inbound.send(record).await.is_err() {
                 break;
             }
         }
-    });
-    let mut endpoint = tokio::spawn(endpoint::serve(
-        state,
-        accepted.key,
-        accepted.access,
-        carrier,
-        endpoint::CarrierKind::Rtc,
-    ));
+    }));
+    let mut endpoint = super::start_endpoint(state, accepted, carrier);
 
-    tokio::select! {
-        result = &mut endpoint => result.context("RTC endpoint task stopped")??,
-        result = &mut writer => result.context("RTC writer task stopped")??,
-        _ = &mut forward => {},
-        _ = closed.changed() => {},
+    let outcome = tokio::select! {
+        result = &mut endpoint.0 => result.context("RTC endpoint task stopped").and_then(std::convert::identity),
+        result = &mut writer.0 => result.context("RTC writer task stopped").and_then(std::convert::identity),
+        _ = &mut forward.0 => Ok(()),
+        _ = closed.changed() => Ok(()),
     };
-    endpoint.abort();
-    writer.abort();
-    forward.abort();
+    drop((endpoint, writer, forward));
     let _ = channel.close().await;
-    Ok(())
+    outcome
 }
 
 async fn remove_and_close(registry_key: &str, connection: std::sync::Weak<RTCPeerConnection>) {

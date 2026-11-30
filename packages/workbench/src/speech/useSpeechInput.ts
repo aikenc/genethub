@@ -65,7 +65,6 @@ export interface SpeechDraftPreview {
 interface ActiveOperation {
   target: SpeechInputTarget;
   snapshot: SpeechDraftSnapshot;
-  canceled: boolean;
   requestId: string;
   context?: SpeechContextPack;
   capturePromise?: Promise<MicrophoneCapture>;
@@ -151,37 +150,35 @@ export function useSpeechInput({
   getDraftRef.current = getDraft;
   commitRef.current = commit;
 
-  const clearReview = useCallback(() => {
+  const clearCaptureView = useCallback(() => {
     review.current = null;
     setResult(null);
     setSelectedCandidateId(null);
     setSelectedSegmentCandidateIds({});
+    setContext(null);
+    setDraftPreview(null);
+    setWaveform(emptyWaveform());
+    setLocalAudioOnly(false);
   }, []);
 
   const dismissReview = useCallback(() => {
-    clearReview();
-    setContext(null);
-    setDraftPreview(null);
-    setWaveform(emptyWaveform());
+    clearCaptureView();
     setElapsedMs(0);
-    setLocalAudioOnly(false);
     setNotice(null);
     setProblem(null);
     setPhase("idle");
-  }, [clearReview]);
+  }, [clearCaptureView]);
+
+  const detachOperation = useCallback((operation: ActiveOperation) => {
+    if (active.current !== operation) return false;
+    active.current = null;
+    stopOperationTimers(operation);
+    return true;
+  }, []);
 
   const fail = useCallback(async (operation: ActiveOperation, error: unknown) => {
-    if (operation.canceled) return;
-    operation.canceled = true;
-    stopOperationTimers(operation);
-    if (active.current === operation) active.current = null;
-    await disposeOperationCapture(operation);
-    await operation.transcription?.cancel("clientBackpressure");
-    clearReview();
-    setContext(null);
-    setDraftPreview(null);
-    setWaveform(emptyWaveform());
-    setLocalAudioOnly(false);
+    if (!detachOperation(operation)) return;
+    clearCaptureView();
     const userMessage = speechErrorMessage(error);
     const failure = error instanceof SpeechTranscriptionError ? error.failure : null;
     const correlationId = failure?.correlationId ?? speechCorrelationId(error);
@@ -208,29 +205,18 @@ export function useSpeechInput({
       ...(operation.startedAt ? { elapsedMs: Date.now() - operation.startedAt } : {}),
     });
     setPhase("failed");
-  }, [clearReview]);
+    await disposeOperationCapture(operation);
+    await operation.transcription?.cancel("clientBackpressure");
+  }, [clearCaptureView, detachOperation]);
 
   const cancel = useCallback(async (reason: SpeechCancelReason = "user") => {
     const operation = active.current;
-    if (!operation) {
-      dismissReview();
-      return;
-    }
-    active.current = null;
-    operation.canceled = true;
-    stopOperationTimers(operation);
+    if (operation) detachOperation(operation);
+    dismissReview();
+    if (!operation) return;
     await disposeOperationCapture(operation);
     await operation.transcription?.cancel(reason);
-    clearReview();
-    setContext(null);
-    setDraftPreview(null);
-    setWaveform(emptyWaveform());
-    setElapsedMs(0);
-    setLocalAudioOnly(false);
-    setNotice(null);
-    setProblem(null);
-    setPhase("idle");
-  }, [clearReview, dismissReview]);
+  }, [dismissReview, detachOperation]);
 
   const writeChunk = useCallback(
     (operation: ActiveOperation, chunk: CapturedPcmChunk) => {
@@ -238,7 +224,7 @@ export function useSpeechInput({
       // microphone payload. A community runtime takes this exact branch off.
       if (operation.localMock) return;
       const transcription = operation.transcription;
-      if (!transcription || operation.canceled) return;
+      if (!transcription || active.current !== operation) return;
       operation.pendingWrites += 1;
       if (operation.pendingWrites > MAX_PENDING_AUDIO_WRITES) {
         void fail(operation, new Error("音频上传速度跟不上录音，已取消本次转写"));
@@ -266,6 +252,7 @@ export function useSpeechInput({
     setWaveform(emptyWaveform());
     try {
       await operation.capture?.stop((chunk) => writeChunk(operation, chunk));
+      if (active.current !== operation) return;
       let completed: SpeechCompleted;
       if (operation.localMock) {
         if (!operation.voiceStartedAt) {
@@ -281,12 +268,12 @@ export function useSpeechInput({
         if (!operation.transcription) throw new Error("Qwen3-ASR 连接尚未建立");
         completed = await operation.transcription.finish();
       }
-      if (operation.canceled || active.current !== operation) return;
-      active.current = null;
+      if (active.current !== operation) return;
       const selected = completed.candidates.find(
         (candidate) => candidate.candidateId === completed.defaultCandidateId,
       );
       if (!selected) throw new Error("Qwen3-ASR 没有返回默认候选");
+      detachOperation(operation);
       const segmentSelections = Object.fromEntries(
         (completed.segments ?? []).map((segment) => [segment.segmentId, segment.defaultCandidateId]),
       );
@@ -329,7 +316,7 @@ export function useSpeechInput({
     } catch (error) {
       await fail(operation, error);
     }
-  }, [fail, writeChunk]);
+  }, [fail, detachOperation, writeChunk]);
 
   const selectCandidate = useCallback(async (candidate: SpeechCandidate) => {
     const operation = review.current;
@@ -491,11 +478,10 @@ export function useSpeechInput({
 
   const start = useCallback(async () => {
     if (!target || active.current) return;
-    clearReview();
+    clearCaptureView();
     const operation: ActiveOperation = {
       target,
       snapshot: getDraftRef.current(),
-      canceled: false,
       requestId: makeRequestId(),
       pendingWrites: 0,
       recording: false,
@@ -508,12 +494,9 @@ export function useSpeechInput({
       partialReported: false,
     };
     active.current = operation;
+    const current = () => active.current === operation;
     setPhase("preparing");
-    setContext(null);
-    setDraftPreview(null);
-    setWaveform(emptyWaveform());
     setElapsedMs(0);
-    setLocalAudioOnly(false);
     setProblem(null);
     setNotice("正在请求麦克风，并准备 Qwen3 工作区上下文…");
     emitSpeechDiagnostic({
@@ -531,6 +514,7 @@ export function useSpeechInput({
       void operation.capturePromise.catch(() => {});
       operation.stage = "capabilities";
       const capabilities = await target.client.readScope<SpeechCapabilities>("speech-capabilities");
+      if (!current()) return;
       if (capabilities.runtimeStatus.state !== "ready") {
         emitSpeechDiagnostic({
           action: "runtime_unavailable",
@@ -542,9 +526,7 @@ export function useSpeechInput({
           modelId: capabilities.runtime.model,
           implementation: capabilities.runtime.implementation,
         });
-        operation.canceled = true;
-        active.current = null;
-        await disposeOperationCapture(operation);
+        detachOperation(operation);
         setProblem({
           requestId: operation.requestId,
           stage: operation.stage,
@@ -553,7 +535,11 @@ export function useSpeechInput({
         });
         setPhase("failed");
         setNotice(capabilities.runtimeStatus.message);
-        target.onOpenSettings();
+        try {
+          target.onOpenSettings();
+        } finally {
+          await disposeOperationCapture(operation);
+        }
         return;
       }
       emitSpeechDiagnostic({
@@ -571,6 +557,7 @@ export function useSpeechInput({
         workspaceId: target.workspaceId, sessionId: target.sessionId ?? null,
         draft: operation.snapshot.text || null,
       });
+      if (!current()) return;
       operation.context = context;
       setContext(context);
       emitSpeechDiagnostic({
@@ -583,7 +570,7 @@ export function useSpeechInput({
 
       operation.stage = "microphone";
       operation.capture = await operation.capturePromise;
-      if (operation.canceled || active.current !== operation) {
+      if (!current()) {
         await operation.capture.dispose();
         return;
       }
@@ -611,7 +598,7 @@ export function useSpeechInput({
           capabilities.runtime,
           {
             onPartial(partial) {
-              if (operation.canceled || active.current !== operation) return;
+              if (!current()) return;
               operation.lastPreview = partial.text;
               setDraftPreview({ snapshot: operation.snapshot, text: partial.text });
               if (!operation.partialReported) {
@@ -632,7 +619,7 @@ export function useSpeechInput({
             },
           },
         );
-        if (operation.canceled || active.current !== operation) {
+        if (!current()) {
           await operation.transcription.cancel("targetChanged");
           await operation.capture.dispose();
           return;
@@ -645,7 +632,7 @@ export function useSpeechInput({
       operation.capture.start(
         (chunk) => writeChunk(operation, chunk),
         (error) => void fail(operation, error),
-        (next) => onWaveform(operation, next),
+        onWaveform,
       );
       setNotice(
         operation.localMock
@@ -664,7 +651,7 @@ export function useSpeechInput({
         implementation: capabilities.runtime.implementation,
       });
       operation.clock = setInterval(() => {
-        if (active.current !== operation || !operation.recording || !operation.startedAt) return;
+        if (!current() || !operation.recording || !operation.startedAt) return;
         const now = Date.now();
         setElapsedMs(now - operation.startedAt);
         if (!operation.localMock) return;
@@ -699,28 +686,28 @@ export function useSpeechInput({
         Math.min(capabilities.maxDurationMs, DEFAULT_MAX_DURATION_MS),
       );
     } catch (error) {
-      if (!operation.canceled) await fail(operation, error);
+      await fail(operation, error);
     }
 
-    function onWaveform(current: ActiveOperation, next: CapturedWaveform) {
-      if (active.current !== current || !current.recording) return;
+    function onWaveform(next: CapturedWaveform) {
+      if (!current() || !operation.recording) return;
       setWaveform(next.bars);
-      if (current.voiceStartedAt) return;
-      current.voiceFrames = next.rms >= VOICE_RMS_THRESHOLD
-        ? current.voiceFrames + 1
-        : Math.max(0, current.voiceFrames - 1);
-      if (current.voiceFrames < VOICE_FRAMES_REQUIRED) return;
-      current.voiceStartedAt = Date.now();
-      current.noticeStage = 1;
+      if (operation.voiceStartedAt) return;
+      operation.voiceFrames = next.rms >= VOICE_RMS_THRESHOLD
+        ? operation.voiceFrames + 1
+        : Math.max(0, operation.voiceFrames - 1);
+      if (operation.voiceFrames < VOICE_FRAMES_REQUIRED) return;
+      operation.voiceStartedAt = Date.now();
+      operation.noticeStage = 1;
       setNotice(
-        current.localMock
+        operation.localMock
           ? "检测到说话；正在收集首个 2 秒语音块（音频不上传）"
-          : current.testStub
+          : operation.testStub
             ? "检测到说话；协议 Stub 正在验证正式音频与 Partial 链路"
             : "检测到说话；Qwen3 正在接收分块音频",
       );
     }
-  }, [clearReview, fail, stop, target, writeChunk]);
+  }, [clearCaptureView, fail, detachOperation, stop, target, writeChunk]);
 
   useEffect(() => {
     const hidden = () => {
@@ -741,37 +728,18 @@ export function useSpeechInput({
   }, [cancel]);
 
   useEffect(() => {
-    const operation = active.current;
-    if (
-      operation &&
-      (!target ||
-        operation.target.client !== target.client ||
-        operation.target.workspaceId !== target.workspaceId ||
-        operation.target.sessionId !== target.sessionId)
-    ) {
-      void cancel("targetChanged");
-      return;
-    }
-    const reviewed = review.current;
-    if (
-      reviewed &&
-      (!target ||
-        reviewed.target.client !== target.client ||
-        reviewed.target.workspaceId !== target.workspaceId ||
-        reviewed.target.sessionId !== target.sessionId)
-    ) {
-      dismissReview();
-    }
-  }, [cancel, dismissReview, target]);
+    const previous = (active.current ?? review.current)?.target;
+    if (!previous || target && previous.client === target.client &&
+        previous.workspaceId === target.workspaceId && previous.sessionId === target.sessionId) return;
+    void cancel("targetChanged");
+  }, [cancel, target]);
 
   useEffect(() => () => {
     const operation = active.current;
-    if (!operation) return;
-    operation.canceled = true;
-    stopOperationTimers(operation);
+    if (!operation || !detachOperation(operation)) return;
     void disposeOperationCapture(operation);
     void operation.transcription?.cancel("targetChanged");
-  }, []);
+  }, [detachOperation]);
 
   return {
     phase,

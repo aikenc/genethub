@@ -63,6 +63,8 @@ CLI 是协议的通用客户端，详见[提案](proposals/cli-generic-client-20
 
 每个提交都必须运行 `python3 scripts/sync-simplicity-gate.py ratchet`，把上限压到实测值，预算文件与代码放进同一提交；`check` 发现任何上限高于实测值即失败（不留回涨余地）。提交前写好提交信息到文件，暂存完整候选，然后依次运行 `python3 scripts/sync-simplicity-gate.test.py` 和 `python3 scripts/sync-simplicity-gate.py check --rev INDEX --verify-adopted --message-file <提交信息>`。两条命令都通过后才能提交。门禁失败时，下一个提交只能用于恢复门禁。
 
+使用 `node scripts/sync-kernel-completion.mjs --local --staged --space <dev-3 Space>` 查看当前双仓暂存树的整案差额。报告中的结构、预算和验收清单使用同一个 Open 暂存版本。验收回执和 `local.ok=true` 需要干净的双仓提交，届时移除 `--staged` 并传入实测运行 ID。
+
 ## 6. 评审问题
 
 评审一次同步相关改动时，问这五个问题，每个都要能指向 diff：
@@ -120,4 +122,4 @@ CLI 是协议的通用客户端，详见[提案](proposals/cli-generic-client-20
 4. **核对用户路径。** 覆盖落盘失败、两种并发编辑、持久回执的重复提交、重启和外部文件变化，随后转入轮次与工作台。时间线验证弱网和慢读后的交接，运行事件与持久状态各走第 8 节的入口。回执绑定同一双仓和制品。
 5. **核对减量。** 记录当前链的毛删除、必要新增、搬移和最终净变化。阶段阻塞时切到另一条可验证链并记录阻塞，恢复后回到原链。
 
-提交前运行门禁自测和 `check --rev INDEX --verify-adopted`。已经通过源码检查的链路纳入 CI 回退监督。`complete` 核对固定主干 15,000 行净减、最终期 14 个子模块额度和实际旧路径退出。整案还需要同候选回执。门禁切换、正反例和验收顺序见[落地方案 §9.6–9.7](proposals/sync-kernel-landing-20261115.md#96-门禁与引导)。
+提交前运行门禁自测和 `check --rev INDEX --verify-adopted`。`complete` 核对固定主干 18,506 行净减、五个互斥代码族上限及结构退出断言；历史 14 模块/40 细项分账仅作诊断，不覆盖新目标。最终交付还必须提交逐函数目标账和同候选回执；当前门禁脚本尚未自动验证完整函数账。门禁切换、正反例和验收顺序见[落地方案 §9.6–9.7](proposals/sync-kernel-landing-20261115.md#96-门禁与引导)。

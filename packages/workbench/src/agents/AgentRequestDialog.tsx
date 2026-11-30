@@ -9,8 +9,8 @@ import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent }
 import { createPortal } from "react-dom";
 
 import { QrCode } from "../devices/QrCode";
-import { useScope } from "../protocol/scopes";
-import { agentRequestKey, useAgents, useWorkbench } from "../session/store";
+import { usePendingAction, useScope } from "../protocol/scopes";
+import { agentRequestKey, useAgents, useWorkbench, useWorkbenchAction } from "../session/store";
 
 /**
  * The one place an Agent-level user request reaches a person (proposal §7):
@@ -25,7 +25,7 @@ export function AgentRequestDialog() {
   const requests = useScope(client, "agent-requests");
   const request = requests?.find(entry => !hidden.includes(agentRequestKey(entry.agentId, entry.id)));
   const agentLabel = useAgents().find(agent => agent.id === request?.agentId)?.label;
-  const answerAgentRequest = useWorkbench((state) => state.answerAgentRequest);
+  const answer = useWorkbenchAction("agent.requestAnswer");
   const hideAgentRequest = useWorkbench((state) => state.hideAgentRequest);
   if (!request || typeof document === "undefined") return null;
   return createPortal(
@@ -34,7 +34,7 @@ export function AgentRequestDialog() {
       key={agentRequestKey(request.agentId, request.id)}
       request={request}
       agentLabel={agentLabel ?? request.agentId}
-      onAnswer={(outcome) => answerAgentRequest(request.agentId, request.id, outcome)}
+      onAnswer={(outcome) => answer({ agentId: request.agentId, requestId: request.id, outcome })}
       onDismiss={() => hideAgentRequest(request.agentId, request.id)}
     />,
     document.body,
@@ -61,7 +61,7 @@ export function AgentRequestCard({
 }) {
   const [selections, setSelections] = useState<Selections>({});
   const [texts, setTexts] = useState<Texts>({});
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
   const panel = useRef<HTMLElement>(null);
   const dismiss = useRef(onDismiss);
   dismiss.current = onDismiss;
@@ -69,8 +69,7 @@ export function AgentRequestCard({
 
   const send = (outcome: AgentRequestOutcome) => {
     if (busy) return;
-    setBusy(true);
-    void onAnswer(outcome).finally(() => setBusy(false));
+    void run(() => onAnswer(outcome));
   };
 
   // Escape sets the request aside. Captured on window so a dialog underneath,

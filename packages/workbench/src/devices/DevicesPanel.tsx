@@ -3,8 +3,8 @@ import { useEffect, useState } from "react";
 
 import type { Host } from "../host";
 import { Claim } from "../hub/Claim";
-import { useWorkbench } from "../session/store";
-import { useAction, useScope } from "../protocol/scopes";
+import { useHubClaim, useWorkbench } from "../session/store";
+import { useAction, usePendingAction, useScope } from "../protocol/scopes";
 import type { Client } from "../protocol/client";
 import { forgetMachine, listMachines, pairingLink, type PairedMachine } from "./machines";
 import { QrCode } from "./QrCode";
@@ -52,9 +52,10 @@ export function DevicesPanel({
  * as it always has.
  */
 function OnAPhone({ host }: { host?: Host }) {
-  const { client, claim, claimLink, openTab } = useWorkbench();
+  const { client, claimLink, openTab } = useWorkbench();
+  const claim = useHubClaim(client);
   const hub = useScope(client, "hub-status");
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
   const paired = hub?.state === "paired";
 
   return (
@@ -73,10 +74,7 @@ function OnAPhone({ host }: { host?: Host }) {
             type="button"
             className="shrink-0 rounded bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-40"
             disabled={busy}
-            onClick={() => {
-              setBusy(true);
-              void claimLink().finally(() => setBusy(false));
-            }}
+            onClick={() => void run(claimLink)}
           >
             生成链接和二维码
           </button>
@@ -105,13 +103,12 @@ function ThisMachine({ client, origin }: { client: Client | null; origin: string
   const [joinToken, setJoinToken] = useState("");
   const [channelCount, setChannelCount] = useState(supportsChannels ? 2 : 1);
   const [invite, setInvite] = useState<DeviceInvite | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, run: runPending } = usePendingAction();
   const [problem, setProblem] = useState(false);
   const rejected = () => setProblem(true);
   const run = (request: () => Promise<unknown>) => {
-    setBusy(true);
     setProblem(false);
-    void request().catch(rejected).finally(() => setBusy(false));
+    void runPending(() => request().catch(rejected));
   };
 
   useEffect(() => {

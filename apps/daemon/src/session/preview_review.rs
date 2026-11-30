@@ -6,7 +6,7 @@
 //! they replace it under the session metadata lock with `expected_revision`.
 
 use std::collections::BTreeMap;
-use std::io::{Seek, Write};
+use std::io::Seek;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -161,10 +161,9 @@ pub fn ensure_kind(annotation: &PreviewAnnotation, kind: AssetPreviewKind) -> Re
 
 pub fn load(dir: &Path) -> Result<StoredReview> {
     let path = dir.join(FILE_NAME);
-    if !path.exists() {
+    let Some(bytes) = crate::config::read_optional(&path)? else {
         return Ok(StoredReview::default());
-    }
-    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    };
     serde_json::from_slice(&bytes).with_context(|| {
         format!(
             "preview-review.json 无法读取，没有覆盖它 ({})",
@@ -178,16 +177,7 @@ pub(super) fn save(dir: &Path, stored: &StoredReview) -> Result<()> {
     if bytes.len() > MAX_DRAFT_BYTES {
         bail!("这份预览批注草稿已超过 64 KiB，请删除几条后再保存");
     }
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join(FILE_NAME);
-    let tmp = dir.join("preview-review.json.tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::config::save_private_confirmed(&dir.join(FILE_NAME), &bytes)
 }
 
 /// Copies an image once per content version. The caller holds the session lock.
@@ -215,14 +205,11 @@ pub fn ensure_image_snapshot(
     let images = dir.join("preview-review-images");
     let final_path = images.join(&file_name);
     if !final_path.is_file() {
-        std::fs::create_dir_all(&images)?;
-        let tmp = images.join(format!(".{file_name}.partial"));
         source.rewind()?;
-        let mut output = std::fs::File::create(&tmp)?;
-        std::io::copy(source, &mut output)?;
-        output.sync_all()?;
-        std::fs::rename(&tmp, &final_path)?;
+        crate::config::copy_private(&final_path, source)?;
     }
+    // The review can reference this image only after its directory entry is durable.
+    crate::config::sync_directory(&images)?;
     stored.snapshots.insert(key, file_name.clone());
     Ok(Some(evidence_path(session_id, &file_name)))
 }

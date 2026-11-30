@@ -16,6 +16,7 @@ import {
   resolveModeBadge,
 } from "../presentation/catalog/resolve";
 import { isSupportedImageMime, isSupportedVideoMime } from "./attachments";
+import { resolveRuntimeValues } from "./runtime-selection";
 
 export const BUILTIN_TAGS = ["Ultra", "Max", "Pro", "Flash", "Mini", "视频理解", "图片理解"] as const;
 export type BuiltinAgentTag = (typeof BUILTIN_TAGS)[number];
@@ -455,27 +456,13 @@ export function resolveAgentRuntime(
   const effortId = validEffort(remembered?.effortId, model?.efforts ?? []);
   const fast = model?.supportsFast ? (remembered?.fast ?? false) : false;
   const modeId = validMode(agent, remembered?.modeId);
-  const runtimeValues = Object.fromEntries(
-    (agent.catalog.runtimeAxes ?? []).flatMap((axis) => {
-      const rememberedValue = remembered?.runtimeValues[axis.id];
-      const valueId =
-        (rememberedValue && axis.values.some((value) => value.id === rememberedValue)
-          ? rememberedValue
-          : undefined) ??
-        (axis.defaultValue && axis.values.some((value) => value.id === axis.defaultValue)
-          ? axis.defaultValue
-          : undefined) ??
-        axis.values[0]?.id;
-      return valueId ? [[axis.id, valueId]] : [];
-    }),
-  );
   return {
     agent,
     modelId: model?.id ?? preferredModelId ?? null,
     effortId,
     fast,
     modeId,
-    runtimeValues,
+    runtimeValues: resolveRuntimeValues(agent.catalog.runtimeAxes, remembered?.runtimeValues),
   };
 }
 

@@ -330,12 +330,19 @@ fn validate(
     {
         anyhow::bail!("invalid Qwen3 preference identity");
     }
-    super::validate_candidates(candidates, [
-        "Qwen3 preference candidate count is invalid",
-        "Qwen3 preference candidate is invalid",
-        "Qwen3 preference candidate ranks are not contiguous",
-    ])?;
-    let includes = |id: &str| candidates.iter().any(|candidate| candidate.candidate_id == id);
+    super::validate_candidates(
+        candidates,
+        [
+            "Qwen3 preference candidate count is invalid",
+            "Qwen3 preference candidate is invalid",
+            "Qwen3 preference candidate ranks are not contiguous",
+        ],
+    )?;
+    let includes = |id: &str| {
+        candidates
+            .iter()
+            .any(|candidate| candidate.candidate_id == id)
+    };
     if !includes(selected_candidate_id) {
         anyhow::bail!("selected Qwen3 candidate does not exist");
     }

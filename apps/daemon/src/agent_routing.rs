@@ -5,7 +5,6 @@
 //! cost edit affects the very next turn or Workflow activity.
 
 use std::collections::BTreeSet;
-use std::fmt;
 
 use anyhow::{anyhow, Result};
 use genehub_proto::{
@@ -28,16 +27,9 @@ pub const BUILTIN_TAGS: [&str; 7] = [
     TAG_ULTRA, TAG_MAX, TAG_PRO, TAG_FLASH, TAG_MINI, TAG_VIDEO, TAG_IMAGE,
 ];
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub(crate) struct RouteUnavailable(pub String);
-
-impl fmt::Display for RouteUnavailable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for RouteUnavailable {}
 
 #[derive(Debug, Clone)]
 struct Candidate {
@@ -165,7 +157,9 @@ pub(crate) fn media_tags_for_mimes<'a>(mimes: impl IntoIterator<Item = &'a str>)
 /// Derives mandatory media tags from portable visible history. This runs on
 /// the daemon so routed Forks cannot lose media requirements through a stale
 /// or malicious client-side preview.
-pub(crate) fn media_tags_for_timeline<'a>(items: impl IntoIterator<Item = &'a TimelineItem>) -> Vec<String> {
+pub(crate) fn media_tags_for_timeline<'a>(
+    items: impl IntoIterator<Item = &'a TimelineItem>,
+) -> Vec<String> {
     media_tags_for_mimes(items.into_iter().flat_map(|item| {
         match item {
             TimelineItem::UserMessage { attachments, .. } => attachments
@@ -247,17 +241,21 @@ pub(crate) fn select_tag_route_excluding(
         ));
         false
     });
+    if let Some(candidate) = candidates.into_iter().min_by(|left, right| {
+        cost_rank(left.cost)
+            .cmp(&cost_rank(right.cost))
+            .then_with(|| left.route.agent_id.cmp(&right.route.agent_id))
+            .then_with(|| left.route.model_id.cmp(&right.route.model_id))
+    }) {
+        return Ok(candidate.route);
+    }
     // An Agent that never became a candidate is the other half of the answer: "配错了" and
     // "暂时挤不进去" look identical from the error alone.
     for agent in agents {
-        if candidates
-            .iter()
-            .any(|candidate| candidate.route.agent_id == agent.id)
-            || dropped.iter().any(|reason| {
-                reason.starts_with(&format!("{}/", agent.id))
-                    || reason.starts_with(&format!("{}:", agent.id))
-            })
-        {
+        if dropped.iter().any(|reason| {
+            reason.starts_with(&format!("{}/", agent.id))
+                || reason.starts_with(&format!("{}:", agent.id))
+        }) {
             continue;
         }
         let why = match &agent.probe {
@@ -267,31 +265,19 @@ pub(crate) fn select_tag_route_excluding(
         };
         dropped.push(format!("{}: {}", agent.id, why));
     }
-    candidates.sort_by(|left, right| {
-        cost_rank(left.cost)
-            .cmp(&cost_rank(right.cost))
-            .then_with(|| left.route.agent_id.cmp(&right.route.agent_id))
-            .then_with(|| left.route.model_id.cmp(&right.route.model_id))
-    });
-    candidates
-        .into_iter()
-        .next()
-        .map(|candidate| candidate.route)
-        .ok_or_else(|| {
-            let label = if required.is_empty() {
-                "任意标签".to_string()
-            } else {
-                required.join(" + ")
-            };
-            let because = if dropped.is_empty() {
-                " 本机当前没有任何 Agent 处于就绪状态。".to_string()
-            } else {
-                format!(" 被排除的候选：{}。", dropped.join("；"))
-            };
-            anyhow!(RouteUnavailable(format!(
-                "agentTagRouteUnavailable: 没有可用的 Agent 与模型同时匹配「{label}」；{because}交给 PM 核对替代路由或机器全局配置，需要安装、登录时再向人提出暂停点"
-            )))
-        })
+    let label = if required.is_empty() {
+        "任意标签".to_string()
+    } else {
+        required.join(" + ")
+    };
+    let because = if dropped.is_empty() {
+        " 本机当前没有任何 Agent 处于就绪状态。".to_string()
+    } else {
+        format!(" 被排除的候选：{}。", dropped.join("；"))
+    };
+    Err(anyhow!(RouteUnavailable(format!(
+        "agentTagRouteUnavailable: 没有可用的 Agent 与模型同时匹配「{label}」；{because}交给 PM 核对替代路由或机器全局配置，需要安装、登录时再向人提出暂停点"
+    ))))
 }
 
 /// Every live Agent/model pair the router may pick, before tags and
@@ -302,18 +288,9 @@ fn collect_candidates(
     agents: &[AgentInfo],
     registry: &Registry,
 ) -> Vec<Candidate> {
-    let disabled: BTreeSet<String> = preferences
-        .disabled_agent_ids
-        .iter()
-        .map(|id| id.trim().to_ascii_lowercase())
-        .filter(|id| !id.is_empty())
-        .collect();
     let mut candidates = Vec::new();
     for agent in agents {
-        if disabled.contains(&agent.id.to_ascii_lowercase()) {
-            continue;
-        }
-        if !matches!(agent.probe, ProbeState::Ready) {
+        if !matches!(agent.probe, ProbeState::Ready) || agent_disabled(preferences, &agent.id) {
             continue;
         }
         if agent.catalog.models.is_empty() {
@@ -324,22 +301,11 @@ fn collect_candidates(
                 candidates.push(candidate_for(preferences, agent, None));
             }
         } else {
-            let configured_for_agent = preferences
-                .model_profiles
-                .iter()
-                .any(|profile| profile.agent_id == agent.id);
-            let configured: BTreeSet<&str> = preferences
+            let configured: BTreeSet<_> = preferences
                 .model_profiles
                 .iter()
                 .filter(|profile| profile.agent_id == agent.id)
-                .filter_map(|profile| profile.model_id.as_deref())
-                .filter(|model_id| {
-                    agent
-                        .catalog
-                        .models
-                        .iter()
-                        .any(|model| model.id == *model_id && !is_auto_model(model))
-                })
+                .map(|profile| profile.model_id.as_deref())
                 .collect();
             candidates.extend(
                 agent
@@ -347,8 +313,10 @@ fn collect_candidates(
                     .models
                     .iter()
                     .filter(|model| !is_auto_model(model))
-                    .filter(|model| !configured_for_agent || configured.contains(model.id.as_str()))
-                    .take(if configured_for_agent { usize::MAX } else { 3 })
+                    .filter(|model| {
+                        configured.is_empty() || configured.contains(&Some(model.id.as_str()))
+                    })
+                    .take(if configured.is_empty() { 3 } else { usize::MAX })
                     .map(|model| candidate_for(preferences, agent, Some(model))),
             );
         }
@@ -401,17 +369,10 @@ pub(crate) async fn resolve_live_route_excluding(
     required_tags: &[String],
     excluded: &BTreeSet<(String, Option<String>)>,
 ) -> Result<(SessionAgentTarget, ProviderMap)> {
-    let providers = state.providers().await;
-    let agents = state.registry.list(&providers).await;
+    let (providers, agents) = state.registry.list(|| state.providers()).await;
     // Read after catalog lookup: a cost changed while the catalog was being
     // obtained must affect this dispatch, not the next one.
-    let preferences = state
-        .config
-        .read()
-        .await
-        .agent_preferences
-        .clone()
-        .unwrap_or_default();
+    let preferences = state.agent_preferences().await;
     validate_exclusive_tags(required_tags, &preferences)?;
     let route = select_tag_route_excluding(
         &preferences,
@@ -438,58 +399,43 @@ pub(crate) fn ensure_concrete_route_allowed_in_preferences(
     agent_id: &str,
     model_id: Option<String>,
 ) -> Result<Option<String>> {
-    if preferences
-        .disabled_agent_ids
-        .iter()
-        .any(|disabled| disabled.trim().eq_ignore_ascii_case(agent_id))
-    {
+    if agent_disabled(preferences, agent_id) {
         anyhow::bail!(RouteUnavailable(format!(
             "agentRouteDisabled: Agent「{agent_id}」已在模型配置中停用，无法发起或继续会话"
         )));
     }
-    let configured_for_agent = preferences
-        .model_profiles
-        .iter()
-        .any(|profile| profile.agent_id == agent_id);
-    if !configured_for_agent {
-        return Ok(model_id);
-    }
-    let mut configured_profiles: Vec<&AgentModelProfile> = preferences
+    let mut profiles = preferences
         .model_profiles
         .iter()
         .filter(|profile| profile.agent_id == agent_id)
-        .collect();
+        .peekable();
+    if profiles.peek().is_none() {
+        return Ok(model_id);
+    }
     if let Some(requested) = model_id {
-        if configured_profiles
-            .iter()
-            .any(|profile| profile.model_id.as_deref() == Some(requested.as_str()))
-        {
+        if profiles.any(|profile| profile.model_id.as_deref() == Some(requested.as_str())) {
             return Ok(Some(requested));
         }
         anyhow::bail!(RouteUnavailable(format!(
             "agentRouteDisabled: 模型「{agent_id}/{requested}」不在当前允许的模型配置中，无法发起或继续会话"
         )));
     }
-    if configured_profiles
+    // An explicit default route takes precedence; otherwise use the least cost.
+    Ok(profiles
+        .min_by_key(|&profile| {
+            profile
+                .model_id
+                .as_deref()
+                .map(|id| (cost_rank(profile.cost.unwrap_or_default()), id))
+        })
+        .and_then(|profile| profile.model_id.clone()))
+}
+
+fn agent_disabled(preferences: &AgentSelectionPreferences, agent_id: &str) -> bool {
+    preferences
+        .disabled_agent_ids
         .iter()
-        .any(|profile| profile.model_id.is_none())
-    {
-        return Ok(None);
-    }
-    configured_profiles.sort_by(|left, right| {
-        cost_rank(left.cost.unwrap_or_default())
-            .cmp(&cost_rank(right.cost.unwrap_or_default()))
-            .then_with(|| left.model_id.cmp(&right.model_id))
-    });
-    if let Some(model) = configured_profiles
-        .into_iter()
-        .find_map(|profile| profile.model_id.clone())
-    {
-        return Ok(Some(model));
-    }
-    anyhow::bail!(RouteUnavailable(format!(
-        "agentRouteDisabled: Agent「{agent_id}」没有配置可用的模型"
-    )))
+        .any(|id| id.trim().eq_ignore_ascii_case(agent_id))
 }
 
 pub(crate) fn ensure_concrete_route_supports_media_in_preferences(
@@ -534,13 +480,7 @@ pub(crate) async fn ensure_concrete_route_allowed(
     agent_id: &str,
     model_id: Option<String>,
 ) -> Result<Option<String>> {
-    let preferences = state
-        .config
-        .read()
-        .await
-        .agent_preferences
-        .clone()
-        .unwrap_or_default();
+    let preferences = state.agent_preferences().await;
     ensure_concrete_route_allowed_in_preferences(&preferences, agent_id, model_id)
 }
 
@@ -555,26 +495,12 @@ pub(crate) async fn agent_offering_model(
     model_id: &str,
     preferred_agent: &str,
 ) -> Option<String> {
-    let providers = state.providers().await;
-    let agents = state.registry.list(&providers).await;
-    let preferences = state
-        .config
-        .read()
-        .await
-        .agent_preferences
-        .clone()
-        .unwrap_or_default();
-    let disabled: BTreeSet<String> = preferences
-        .disabled_agent_ids
-        .iter()
-        .map(|id| id.trim().to_ascii_lowercase())
-        .filter(|id| !id.is_empty())
-        .collect();
+    let (_, agents) = state.registry.list(|| state.providers()).await;
+    let preferences = state.agent_preferences().await;
     // Keep the current legal owner first. A model id is not a request to
     // replace the Agent, and a denied catalog entry must not hide a legal one.
-    let mut candidates: Vec<_> = agents
-        .iter()
-        .filter(|agent| !disabled.contains(&agent.id.to_ascii_lowercase()))
+    agents
+        .into_iter()
         .filter(|agent| matches!(agent.probe, ProbeState::Ready))
         .filter(|agent| {
             agent
@@ -583,17 +509,16 @@ pub(crate) async fn agent_offering_model(
                 .iter()
                 .any(|model| model.id == model_id && !is_auto_model(model))
         })
-        .collect();
-    candidates.sort_by_key(|agent| agent.id != preferred_agent);
-    for agent in candidates {
-        if ensure_concrete_route_allowed(state, &agent.id, Some(model_id.to_string()))
-            .await
+        .filter(|agent| {
+            ensure_concrete_route_allowed_in_preferences(
+                &preferences,
+                &agent.id,
+                Some(model_id.to_owned()),
+            )
             .is_ok()
-        {
-            return Some(agent.id.clone());
-        }
-    }
-    None
+        })
+        .min_by_key(|agent| agent.id != preferred_agent)
+        .map(|agent| agent.id)
 }
 
 fn validate_exclusive_tags(tags: &[String], preferences: &AgentSelectionPreferences) -> Result<()> {
@@ -636,19 +561,15 @@ pub(crate) async fn route_session(
     // `session.route` opts the conversation into this router; media then adds
     // mandatory tags only inside that routed conversation.
     if selected_tags.is_none() && !routing_enabled {
-        let summary = state.sessions.metadata_summary(session_id).await?;
+        let summary = state.sessions.metadata_summary(session_id, None).await?;
         if summary.history_only != Some(true) {
-            let resolved_model =
-                ensure_concrete_route_allowed(state, &summary.agent_id, summary.model_id.clone())
-                    .await?;
+            let preferences = state.agent_preferences().await;
+            let resolved_model = ensure_concrete_route_allowed_in_preferences(
+                &preferences,
+                &summary.agent_id,
+                summary.model_id.clone(),
+            )?;
             if !incoming_media_tags.is_empty() {
-                let preferences = state
-                    .config
-                    .read()
-                    .await
-                    .agent_preferences
-                    .clone()
-                    .unwrap_or_default();
                 ensure_concrete_route_supports_media_in_preferences(
                     &preferences,
                     &summary.agent_id,
@@ -659,7 +580,7 @@ pub(crate) async fn route_session(
             if summary.model_id != resolved_model {
                 if let Some(model_id) = resolved_model.as_deref() {
                     let providers = state.providers().await;
-                    state
+                    return state
                         .sessions
                         .configure_runtime(
                             session_id,
@@ -668,8 +589,7 @@ pub(crate) async fn route_session(
                             },
                             &providers,
                         )
-                        .await?;
-                    return state.sessions.metadata_summary(session_id).await;
+                        .await;
                 }
             }
         }
@@ -683,7 +603,10 @@ pub(crate) async fn route_session(
         .sessions
         .switch_agent_routed(
             session_id,
-            SessionAgentTarget { fast: None, ..route },
+            SessionAgentTarget {
+                fast: None,
+                ..route
+            },
             &providers,
             routing_tags,
             media_tags,

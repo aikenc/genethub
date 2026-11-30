@@ -1,5 +1,5 @@
-import { useCallback, useRef, useState } from "react";
-import { PreviewRuntimeControls, type PreviewRuntimeEvent, type RuntimeArtifactSubmit } from "./PreviewRuntimeControls";
+import { useCallback, useMemo, useState } from "react";
+import { PreviewRuntimeControls, createPreviewRuntimeLog, type RuntimeArtifactSubmit } from "./PreviewRuntimeControls";
 import { VideoTimeAnnotation } from "./PreviewAnnotation";
 import type { PixelSnapshot } from "./runtimeCapture";
 
@@ -10,24 +10,14 @@ export function PreviewVideo({ url, path, version, allowCapture, onSubmit }: {
   allowCapture: boolean;
   onSubmit?: RuntimeArtifactSubmit;
 }) {
-  const player = useRef<HTMLVideoElement | null>(null);
   const [video, setVideo] = useState<HTMLVideoElement | null>(null);
+  const player = useMemo(() => ({ current: video }), [video]);
   const [ready, setReady] = useState(false);
-  const events = useRef<PreviewRuntimeEvent[]>([]);
-  const [eventCount, setEventCount] = useState(0);
-  const bindVideo = useCallback((node: HTMLVideoElement | null) => {
-    player.current = node;
-    setVideo(node);
-  }, []);
-
-  const log = (message: string, kind = "log") => {
-    if (!player.current) return;
-    const entry = { at: Date.now(), kind, detail: {
-      topic: "media", message, timeMs: Math.round(player.current.currentTime * 1000),
-    } };
-    events.current = [...events.current, entry].slice(-1000);
-    setEventCount(count => count + 1);
-  };
+  const [runtimeLog] = useState(createPreviewRuntimeLog);
+  const log = (media: HTMLVideoElement, message: string, kind = "log") =>
+    runtimeLog.record({ at: Date.now(), kind, detail: {
+      topic: "media", message, timeMs: Math.round(media.currentTime * 1000),
+    } });
 
   const requestDomSnapshot = useCallback(async () => {
     const media = player.current;
@@ -38,7 +28,7 @@ export function PreviewVideo({ url, path, version, allowCapture, onSubmit }: {
       title: "", location: "", truncated: false, viewportWidth: media.clientWidth,
       viewportHeight: media.clientHeight, scrollX: 0, scrollY: 0, activeElement: "", mutationCount: 0,
     };
-  }, []);
+  }, [player]);
 
   const requestRenderedSnapshot = useCallback(async (): Promise<PixelSnapshot> => {
     const media = player.current;
@@ -53,16 +43,18 @@ export function PreviewVideo({ url, path, version, allowCapture, onSubmit }: {
     const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/webp", 0.83));
     if (!blob) throw new Error("视频帧编码失败");
     return { blob, width: canvas.width, height: canvas.height, mode: "dom-render", capturedAt: Date.now() };
-  }, []);
+  }, [player]);
 
   return <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black p-4">
-    <video ref={bindVideo} src={url} controls playsInline className="max-h-full max-w-full"
-      onLoadedData={() => { setReady(true); log("视频首帧已加载"); }}
-      onPlay={() => log("播放")} onPause={() => log("暂停")} onSeeked={() => log("跳转时间点")}
-      onError={() => { setReady(false); log("视频无法播放", "error"); }} />
+    <video ref={setVideo} src={url} controls playsInline className="max-h-full max-w-full"
+      onLoadedData={event => { setReady(true); log(event.currentTarget, "视频首帧已加载"); }}
+      onPlay={event => log(event.currentTarget, "播放")}
+      onPause={event => log(event.currentTarget, "暂停")}
+      onSeeked={event => log(event.currentTarget, "跳转时间点")}
+      onError={event => { setReady(false); log(event.currentTarget, "视频无法播放", "error"); }} />
     <VideoTimeAnnotation video={video} />
     <PreviewRuntimeControls frameRef={player} ready={ready} entryPath={path} sourceVersion={version}
-      eventsRef={events} eventCount={eventCount} requestDomSnapshot={requestDomSnapshot}
+      runtimeLog={runtimeLog} requestDomSnapshot={requestDomSnapshot}
       requestRenderedSnapshot={requestRenderedSnapshot} allowCapture={allowCapture} onSubmit={onSubmit} />
   </div>;
 }

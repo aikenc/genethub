@@ -1,11 +1,14 @@
-import { historyFor, publishHistory } from "../protocol/scopes";
+import { confirmHistorySnapshot, confirmNarrative, historyFor, timelineNarrative } from "../protocol/scopes";
+import { confirmLiveHistory, timelineExecution } from "../protocol/history-cache";
+import { sourceScopeCache, updateScopeObjects } from "../protocol/scope-cache";
 import type { Client } from "../protocol/client";
 import type { SessionSnapshot, TimelineItem } from "@genehub/proto";
 import type { TimelineEvent } from "../protocol/client";
+import { applyTimelineFixture as apply } from "../fixtures/timeline";
 import { describe, expect, it } from "vitest";
 
 import { idleTimelineScroll, showsReturnToBottom, trackTimelineScroll } from "./TimelineView";
-import { apply, assistantText, confirmNarrative, emptyTimeline, fromSnapshot, sessionCreateArgs } from "./timeline";
+import { assistantText, emptyTimeline, runtimeFields, sessionCreateArgs, unconfirmedInputs } from "./timeline";
 
 function run(events: TimelineEvent[]) {
   return events.reduce(apply, emptyTimeline());
@@ -138,7 +141,7 @@ describe("the session timeline", () => {
       modelId: "deepseek/v4", modeId: "plan", effortId: "xhigh", fast: true,
       runtimeValues: { speed: "max" },
     };
-    const state = fromSnapshot({ summary, seq: 0, items: [], pendingPermissions: [] });
+    const state = runtimeFields(summary);
     expect(state).toMatchObject({
       modelId: "deepseek/v4", modeId: "plan", effortId: "xhigh", fast: true,
       runtimeValues: { speed: "max" },
@@ -320,7 +323,8 @@ describe("the session timeline", () => {
     // A reconnect too old to replay leaves only the snapshot. Ignoring the
     // pending request there was a hang with no way out: the session sat paused
     // for an approval whose card never appeared again.
-    const state = fromSnapshot({
+    const client = {} as Client;
+    confirmLiveHistory(sourceScopeCache(client), "s1", {
       summary: {
         id: "s1",
         title: "t",
@@ -346,6 +350,7 @@ describe("the session timeline", () => {
         },
       ],
     } as unknown as SessionSnapshot);
+    const state = timelineExecution(client, "s1")!;
 
     expect(state.pendingPermission?.id).toBe("p1");
     // A snapshot cannot recover the transient turn id, but it does recover the
@@ -358,7 +363,7 @@ describe("the session timeline", () => {
     const complete = bubble("complete", "confirmed body");
     const pending = { text: "input", attachments: [], sentAtMs: 1, error: null };
     const previous = {
-      ...emptyTimeline(), historyWindowed: true, historyBefore: "earlier",
+      ...emptyTimeline(),
       items: [bubble("only-earlier", "excerpt"), complete, bubble("expand", "excerpt")],
       historyExcerptIds: ["only-earlier", "expand"],
       inputOutbox: [{ ...pending, messageId: "echoed" }, { ...pending, messageId: "pending" }],
@@ -369,13 +374,19 @@ describe("the session timeline", () => {
       historyExcerptIds: ["complete", "new-excerpt"],
       items: [bubble("complete", "abbreviated"), bubble("expand", "full text"), bubble("echoed", "input"), bubble("new-excerpt", "excerpt")],
     };
-    const installed = fromSnapshot(page, null, previous);
+    const client = {} as Client;
+    confirmHistorySnapshot(sourceScopeCache(client), "s1", {
+      ...page, items: previous.items, historyExcerptIds: previous.historyExcerptIds, historyBefore: "older",
+    });
+    confirmLiveHistory(sourceScopeCache(client), "s1", page);
+    const installed = timelineNarrative(client, "s1");
     expect(installed.items.map(item => item.id)).toEqual(["only-earlier", "complete", "expand", "echoed", "new-excerpt"]);
     expect(installed.items[1]).toBe(complete);
     expect(installed.items[2]).toEqual(bubble("expand", "full text"));
     expect(installed.historyExcerptIds).toEqual(["only-earlier", "new-excerpt"]);
-    expect(installed.historyBefore).toBe("earlier");
-    expect(installed.inputOutbox?.map(input => input.messageId)).toEqual(["pending"]);
+    const outbox = unconfirmedInputs(previous.inputOutbox, new Set(page.items.map(item => item.id)));
+    expect(outbox.map(input => input.messageId)).toEqual(["pending"]);
+    expect(historyFor(client, "s1").before).toBe("older");
   });
 
   it("confirms an earlier page in its gap without replacing full live bodies", () => {
@@ -401,55 +412,47 @@ describe("the session timeline", () => {
   });
 
   it("keeps process cards already on screen when a reset snapshot has no expanded round", () => {
-    const previous = emptyTimeline();
     const client = {} as Client;
-    publishHistory(client, "s1", "layers", {
-      r1: {
+    updateScopeObjects(sourceScopeCache(client), [
+      [JSON.stringify(["session-history", "s1", "layers", "r1"]), {
         trunks: [{ index: 0, firstItemId: "a1", blobCount: 2, title: "在做", batches: [] }],
-      },
-    });
-    publishHistory(client, "s1", "trunks", {
-      "r1:0": {
-        summary: { index: 0, firstItemId: "a1", blobCount: 2, title: "在做", batches: [] },
-        batches: [],
-      },
-    });
-    publishHistory(client, "s1", "blobs", { blob1: { id: "blob1", value: { text: "kept" } } });
+      }],
+      [JSON.stringify(["session-history", "s1", "trunks", "r1:0"]), {
+        summary: { index: 0, firstItemId: "a1", blobCount: 2, title: "在做", batches: [] }, batches: [],
+      }],
+      [JSON.stringify(["session-history", "s1", "blobs", "blob1"]), { id: "blob1", value: { text: "kept" } }],
+    ], []);
 
-    const state = fromSnapshot(
-      {
-        summary: {
-          id: "s1",
-          title: "t",
-          agentId: "claude",
-          workspaceId: "w1",
-          status: "running",
-          createdAt: "2026-01-01T00:00:00Z",
-          updatedAt: "2026-01-01T00:00:00Z",
-          modelId: null,
-          modeId: null,
+    confirmHistorySnapshot(sourceScopeCache(client), "s1", {
+      summary: {
+        id: "s1",
+        title: "t",
+        agentId: "claude",
+        workspaceId: "w1",
+        status: "running",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+        modelId: null,
+        modeId: null,
+      },
+      items: [{ type: "userMessage", id: "u1", text: "继续", attachments: [] }],
+      seq: 99,
+      rounds: [
+        {
+          roundId: "r1",
+          userItemId: "u1",
+          startedAtMs: 1,
+          endedAtMs: 0,
+          outcome: "running",
+          trunkCount: 1,
         },
-        items: [{ type: "userMessage", id: "u1", text: "继续", attachments: [] }],
-        seq: 99,
-        rounds: [
-          {
-            roundId: "r1",
-            userItemId: "u1",
-            startedAtMs: 1,
-            endedAtMs: 0,
-            outcome: "running",
-            trunkCount: 1,
-          },
-        ],
-      } as unknown as SessionSnapshot,
-      null,
-      previous,
-    );
+      ],
+    } as unknown as SessionSnapshot);
 
     expect(historyFor(client, "s1").layers.r1?.trunks).toHaveLength(1);
-    expect(historyFor(client, "s1").trunks["r1:0"]?.summary.title).toBe("在做");
-    expect(historyFor(client, "s1").blobs.blob1?.value).toEqual({ text: "kept" });
-    expect(state.items).toHaveLength(1);
+    expect(historyFor(client, "s1").trunk("r1:0")?.summary.title).toBe("在做");
+    expect(historyFor(client, "s1").blob("blob1")?.value).toEqual({ text: "kept" });
+    expect(timelineNarrative(client, "s1").items).toHaveLength(1);
   });
 
   it("keeps the first tool start when a completed replacement restamps now", () => {

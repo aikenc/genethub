@@ -71,13 +71,17 @@ fn read_descriptor(
             "{FILE} must be a regular file under {MAX_BYTES} bytes"
         ));
     }
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("{FILE} cannot be read: {error}"))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|error| format!("{FILE} is not valid JSON: {error}"))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("{FILE} cannot be read: {error}"))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("{FILE} is not valid JSON: {error}"))?;
     let parsed = parse(&value);
     if let Some(folders) = fallback.filter(|_| parsed.is_err()) {
-        *folders = value.get("folders").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+        *folders = value
+            .get("folders")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
     }
     parsed.map(Some)
 }
@@ -329,10 +333,8 @@ pub(crate) fn observe_descriptor<'a>(
             .looked(stamp.as_ref(), changed, now, DISCOVERY_CADENCE);
     } else {
         let parsed = read_descriptor(&path, metadata, fallback);
-        let mut watch = Watch::first(dir, stamp.as_ref(), now, DISCOVERY_CADENCE);
-        if warm && (stamp.is_some() || parsed.is_err()) {
-            watch.wrote(now, DISCOVERY_CADENCE);
-        }
+        let warm = warm && (stamp.is_some() || parsed.is_err());
+        let watch = Watch::first(dir, stamp, now, DISCOVERY_CADENCE, warm);
         cache.insert(
             dir.to_path_buf(),
             DescriptorObservation {
@@ -378,15 +380,6 @@ impl<'a> Pass<'a> {
             descriptors: HashSet::new(),
         }
     }
-    fn first_watch(&self, path: &Path, stamp: Option<&Stamp>) -> crate::fs_stamp::Watch {
-        if !self.cache.primed {
-            return crate::fs_stamp::Watch::first(path, stamp, self.now, DISCOVERY_CADENCE);
-        }
-        let mut watch = crate::fs_stamp::Watch::now(self.now);
-        watch.looked(stamp, true, self.now, DISCOVERY_CADENCE);
-        watch
-    }
-
     async fn subdirectories(
         &mut self,
         dir: &Path,
@@ -394,30 +387,22 @@ impl<'a> Pass<'a> {
         budget: &mut crate::blocking::WorkBudget,
     ) -> Vec<PathBuf> {
         self.listings.insert(dir.to_path_buf());
-        let known = self.cache.listings.get(dir);
-        if !self.force && !always {
-            if let Some((_, listed, _)) = known.filter(|(_, _, watch)| !watch.due(self.now)) {
+        if let Some((stamp, listed, watch)) = self.cache.listings.get_mut(dir) {
+            if !self.force && !always && !watch.due(self.now) {
                 return listed.clone();
             }
+            let observed = Stamp::read(dir);
+            let fresh = self.force || *stamp != observed || !settled(observed.as_ref());
+            if fresh {
+                *listed = subdirectories(dir, budget).await;
+                *stamp = observed;
+            }
+            watch.looked(stamp.as_ref(), fresh, self.now, DISCOVERY_CADENCE);
+            return listed.clone();
         }
         let stamp = Stamp::read(dir);
-        if let Some((_, listed, _)) = known.filter(|(known, _, _)| {
-            !self.force && *known == stamp && crate::fs_stamp::settled(known.as_ref())
-        }) {
-            let listed = listed.clone();
-            if let Some((_, _, watch)) = self.cache.listings.get_mut(dir) {
-                watch.looked(stamp.as_ref(), false, self.now, DISCOVERY_CADENCE);
-            }
-            return listed;
-        }
         let listed = subdirectories(dir, budget).await;
-        let watch = match self.cache.listings.remove(dir) {
-            Some((_, _, mut watch)) => {
-                watch.looked(stamp.as_ref(), true, self.now, DISCOVERY_CADENCE);
-                watch
-            }
-            None => self.first_watch(dir, stamp.as_ref()),
-        };
+        let watch = Watch::first(dir, stamp, self.now, DISCOVERY_CADENCE, self.cache.primed);
         self.cache
             .listings
             .insert(dir.to_path_buf(), (stamp, listed.clone(), watch));

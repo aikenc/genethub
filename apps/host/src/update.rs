@@ -650,7 +650,9 @@ mod tests {
             sources: Vec::new(),
         };
         descriptor.verify_transport_bytes(bytes).unwrap();
-        assert!(descriptor.verify_transport_bytes(&bytes[..bytes.len() - 1]).is_err());
+        assert!(descriptor
+            .verify_transport_bytes(&bytes[..bytes.len() - 1])
+            .is_err());
         descriptor.sha256 = "0".repeat(64);
         assert!(descriptor.verify_transport_bytes(bytes).is_err());
         descriptor.sha256.clear();
@@ -666,13 +668,19 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let mut reader = BufReader::new(&mut stream);
             let mut line = String::new();
             while reader.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
                 line.clear();
             }
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nshort").unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nshort",
+                )
+                .unwrap();
         });
         let result = get_bytes(&format!("http://{addr}/verified-component"), 1024);
         server.join().unwrap();

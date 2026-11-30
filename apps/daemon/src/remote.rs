@@ -30,6 +30,15 @@ struct Attached {
     uplinks: Vec<FabricUplink>,
 }
 
+impl Attached {
+    fn open(state: &Arc<AppState>, config: Rendezvous) -> Self {
+        let uplinks = (0..config.channel_count.clamp(1, 4))
+            .map(|lane| dial_lane(state, &config, lane))
+            .collect();
+        Self { config, uplinks }
+    }
+}
+
 pub type SharedRemote = Arc<Remote>;
 
 impl Remote {
@@ -46,8 +55,7 @@ impl Remote {
         let remote = Arc::get_mut(self).expect("attach happens before the remote is shared");
         remote.state = Arc::downgrade(state);
         if let Some(config) = state.machine.rendezvous.clone() {
-            let uplinks = dial(state, &config, &state.machine);
-            *remote.attached.lock().await = Some(Attached { config, uplinks });
+            *remote.attached.lock().await = Some(Attached::open(state, config));
         }
     }
 
@@ -103,10 +111,7 @@ impl Remote {
         if !(1..=4).contains(&channel_count) {
             return Err(anyhow!("remote channel count must be from 1 through 4"));
         }
-        let state = self
-            .state
-            .upgrade()
-            .ok_or_else(|| anyhow::anyhow!("the daemon is shutting down"))?;
+        let state = self.state()?;
         let relay_url = relay_url.trim().trim_end_matches('/').to_string();
         let join_token = join_token
             .map(|token| token.trim().to_string())
@@ -128,49 +133,48 @@ impl Remote {
             join_token,
             channel_count,
         };
-        let mut attached = self.attached.lock().await;
-        self.persist(Some(config.clone())).await?;
-        if let Some(previous) = attached.as_mut().filter(|a| {
-            a.config.relay_url == config.relay_url && a.config.join_token == config.join_token
-        }) {
-            // A size change preserves the primary and every retained lane.
-            // Closing one tail lane must not interrupt unrelated control owners.
-            previous.uplinks.truncate(channel_count as usize);
-            for lane in previous.uplinks.len()..channel_count as usize {
-                previous
-                    .uplinks
-                    .push(dial_lane(&state, &config, &state.machine, lane as u8));
-            }
-            previous.config = config.clone();
-        } else {
-            if let Some(previous) = attached.take() {
-                for uplink in previous.uplinks {
-                    uplink.stop();
-                }
-            }
-            let uplinks = dial(&state, &config, &state.machine);
-            *attached = Some(Attached { config, uplinks });
-        }
-        drop(attached);
-        state.devices.projection.invalidate();
-        Ok(())
+        self.commit_route(&state, Some(config)).await
     }
 
     /// Stops being reachable from outside. Authorized devices stay authorized:
     /// turning the door off is not the same as changing the locks.
     pub async fn clear(&self) -> Result<()> {
-        let mut attached = self.attached.lock().await;
-        self.persist(None).await?;
-        if let Some(previous) = attached.take() {
-            for uplink in previous.uplinks {
-                uplink.stop();
-            }
-        }
-        drop(attached);
-        if let Some(state) = self.state.upgrade() {
-            state.devices.projection.invalidate();
-        }
-        Ok(())
+        self.commit_route(&self.state()?, None).await
+    }
+
+    async fn commit_route(&self, state: &Arc<AppState>, config: Option<Rendezvous>) -> Result<()> {
+        let mut installed = self.attached.lock().await;
+        state
+            .commit_machine_state(
+                &[&state.devices.projection],
+                |machine| {
+                    machine.rendezvous = config.clone();
+                    Ok(config)
+                },
+                |config| {
+                    if let Some((prior, next)) =
+                        installed
+                            .as_mut()
+                            .zip(config.as_ref())
+                            .filter(|(prior, next)| {
+                                prior.config.relay_url == next.relay_url
+                                    && prior.config.join_token == next.join_token
+                            })
+                    {
+                        // Closing a tail lane must not interrupt unrelated control owners.
+                        let count = next.channel_count as usize;
+                        prior.uplinks.truncate(count);
+                        for lane in prior.uplinks.len()..count {
+                            prior.uplinks.push(dial_lane(state, next, lane as u8));
+                        }
+                        prior.config.channel_count = next.channel_count;
+                        return;
+                    }
+                    drop(installed.take());
+                    *installed = config.map(|config| Attached::open(state, config));
+                },
+            )
+            .await
     }
 
     /// Drops the connection without forgetting the setting.
@@ -182,31 +186,15 @@ impl Remote {
         }
     }
 
-    async fn persist(&self, config: Option<Rendezvous>) -> Result<()> {
+    fn state(&self) -> Result<Arc<AppState>> {
         self.state
             .upgrade()
-            .ok_or_else(|| anyhow::anyhow!("the daemon is shutting down"))?
-            .mutate_machine_state(|machine| {
-                machine.rendezvous = config;
-                Ok(())
-            })
-            .await
+            .ok_or_else(|| anyhow::anyhow!("the daemon is shutting down"))
     }
 }
 
-fn dial(state: &Arc<AppState>, config: &Rendezvous, machine: &MachineState) -> Vec<FabricUplink> {
-    (0..config.channel_count.clamp(1, 4))
-        .map(|lane| dial_lane(state, config, machine, lane))
-        .collect()
-}
-
-fn dial_lane(
-    state: &Arc<AppState>,
-    config: &Rendezvous,
-    machine: &MachineState,
-    lane: u8,
-) -> FabricUplink {
-    let id = lane_id(machine, lane);
+fn dial_lane(state: &Arc<AppState>, config: &Rendezvous, lane: u8) -> FabricUplink {
+    let id = lane_id(&state.machine, lane);
     let ticket = match &config.join_token {
         Some(token) if !token.is_empty() => format!("{token}.{id}"),
         _ => id,

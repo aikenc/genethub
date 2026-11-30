@@ -17,6 +17,85 @@ export type PixelRecording = {
   mode: PreviewCaptureMode;
 };
 
+type FrameCaptureCommand = "snapshot-dom" | "snapshot-render";
+export const PREVIEW_RUNTIME_SOURCE = "genehub-preview-runtime";
+
+type FrameCaptureOptions<T> = {
+  unavailable: string;
+  timedOut: string;
+  decode: (value: unknown) => T | undefined;
+  renderer?: string;
+};
+
+/** Correlate capture replies after the caller has admitted the frame and origin. */
+export class FrameCaptureRequests {
+  private readonly pending = new Map<string, {
+    receive(kind: unknown, detail: unknown): void;
+    cancel(reason: unknown): void;
+  }>();
+
+  request<T>(
+    target: Pick<Window, "postMessage"> | null | undefined,
+    origin: string,
+    command: FrameCaptureCommand,
+    options: FrameCaptureOptions<T>,
+  ): Promise<T> {
+    if (!target) return Promise.reject(new Error(options.unavailable));
+    const requestId = previewRequestId();
+    const dom = command === "snapshot-dom";
+    return new Promise<T>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.pending.delete(requestId);
+      };
+      const cancel = (reason: unknown) => {
+        cleanup();
+        reject(reason);
+      };
+      const timer = setTimeout(() => cancel(new Error(options.timedOut)), dom ? 3_000 : 15_000);
+      this.pending.set(requestId, {
+        receive: (kind, detail) => {
+          if (kind !== (dom ? "dom-snapshot" : "render-snapshot")) return;
+          try {
+            const decoded = options.decode(detail);
+            if (decoded !== undefined) {
+              cleanup();
+              resolve(decoded);
+            }
+          } catch (error) {
+            cancel(error);
+          }
+        },
+        cancel,
+      });
+      try {
+        target.postMessage({
+          source: "genehub-preview-runtime-command", command, requestId,
+          ...(options.renderer === undefined ? {} : { renderer: options.renderer }),
+        }, origin);
+      } catch (error) {
+        cancel(error);
+      }
+    });
+  }
+
+  receive(kind: unknown, requestId: unknown, detail: unknown): void {
+    if (typeof requestId === "string") this.pending.get(requestId)?.receive(kind, detail);
+  }
+
+  cancel(message: string): void {
+    for (const request of this.pending.values()) request.cancel(new Error(message));
+  }
+}
+
+function previewRequestId(): string {
+  try {
+    return `runtime_${crypto.randomUUID()}`;
+  } catch {
+    return `runtime_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+  }
+}
+
 type CaptureHandle = { handle?: string };
 type CapturedVideoTrack = MediaStreamTrack & {
   restrictTo?: (target: unknown) => Promise<void>;

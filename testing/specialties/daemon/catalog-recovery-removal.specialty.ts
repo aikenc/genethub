@@ -53,7 +53,7 @@ defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache"
     o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});
     const scopes: CatalogScopeError[][] = [];
     const removals: string[] = [];
-    const sub=observeScope(o.client, "directory", { cache: knownScopeObjects(known) }, ({batch}) => {
+    const sub=observeScope(o.client, "directory", { cache: knownScopeObjects(known), recoverObjects: true }, ({batch}) => {
       for (const op of batch.ops) {
         if (op.op === "put" && op.key === '["errors"]') scopes.push(op.value as CatalogScopeError[]);
         if (op.op === "remove") removals.push(op.key);
