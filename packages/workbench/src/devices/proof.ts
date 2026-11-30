@@ -113,38 +113,25 @@ async function channelHmacBytes(
   return new Uint8Array(signature);
 }
 
-function channelFields(domain: string, fields: Uint8Array[]): Uint8Array {
+/** Canonical length-prefixed authentication transcript shared by both channel proofs and records. */
+export function channelFields(domain: string, fields: Uint8Array[]): Uint8Array {
   const values = [encoder.encode(domain), ...fields];
-  const length = values.reduce((total, value) => total + 8 + value.length, 0);
-  const output = new Uint8Array(length);
+  const output = new Uint8Array(values.reduce((size, value) => size + 8 + value.byteLength, 0));
+  const view = new DataView(output.buffer);
   let offset = 0;
   for (const value of values) {
-    output.set(u64(value.length), offset);
-    offset += 8;
-    output.set(value, offset);
-    offset += value.length;
+    view.setBigUint64(offset, BigInt(value.byteLength), false);
+    output.set(value, offset + 8);
+    offset += 8 + value.byteLength;
   }
   return output;
-}
-
-function u64(value: number): Uint8Array {
-  safeSequence(value);
-  const bytes = new Uint8Array(8);
-  new DataView(bytes.buffer).setBigUint64(0, BigInt(value), false);
-  return bytes;
-}
-
-function safeSequence(value: number): void {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new Error("channel sequence is outside the safe integer range");
-  }
 }
 
 function hex(bytes: Uint8Array): string {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
+export function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(
     bytes.byteOffset,
     bytes.byteOffset + bytes.byteLength,

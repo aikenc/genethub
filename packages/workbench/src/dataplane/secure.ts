@@ -1,4 +1,4 @@
-import type { ChannelDirection, ChannelSessionKey } from "../devices/proof";
+import { arrayBuffer, channelFields, type ChannelDirection, type ChannelSessionKey } from "../devices/proof";
 import {
   DATA_PLANE_VERSION,
   MAX_DATA_FRAME_BYTES,
@@ -26,12 +26,12 @@ export async function sealDataRecord(
     await subtle().encrypt(
       {
         name: "AES-GCM",
-        iv: asBuffer(recordNonce(direction, sequence)),
-        additionalData: asBuffer(recordAssociatedData(key.context, direction, sequence)),
+        iv: arrayBuffer(recordNonce(direction, sequence)),
+        additionalData: arrayBuffer(recordAssociatedData(key.context, direction, sequence)),
         tagLength: SECURE_RECORD_TAG_BYTES * 8,
       },
       key.encryptionKey,
-      asBuffer(plaintext),
+      arrayBuffer(plaintext),
     ),
   );
   const wire = new Uint8Array(header.byteLength + ciphertext.byteLength);
@@ -66,14 +66,14 @@ export async function openDataRecord(
   const plaintext = await subtle().decrypt(
     {
       name: "AES-GCM",
-      iv: asBuffer(recordNonce(direction, expectedSequence)),
-      additionalData: asBuffer(
+      iv: arrayBuffer(recordNonce(direction, expectedSequence)),
+      additionalData: arrayBuffer(
         recordAssociatedData(key.context, direction, expectedSequence),
       ),
       tagLength: SECURE_RECORD_TAG_BYTES * 8,
     },
     key.encryptionKey,
-    asBuffer(wire.subarray(SECURE_RECORD_HEADER_BYTES)),
+    arrayBuffer(wire.subarray(SECURE_RECORD_HEADER_BYTES)),
   );
   return new Uint8Array(plaintext);
 }
@@ -101,27 +101,13 @@ function recordAssociatedData(
   direction: ChannelDirection,
   sequence: number,
 ): Uint8Array {
-  return fields("genehub-data-record-v1", [
+  safeSequence(context.length);
+  return channelFields("genehub-data-record-v1", [
     u32(DATA_PLANE_VERSION),
     encoder.encode(context),
     encoder.encode(direction),
     u64(sequence),
   ]);
-}
-
-function fields(domain: string, values: Uint8Array[]): Uint8Array {
-  const all = [encoder.encode(domain), ...values];
-  const output = new Uint8Array(
-    all.reduce((length, value) => length + 8 + value.byteLength, 0),
-  );
-  let offset = 0;
-  for (const value of all) {
-    output.set(u64(value.byteLength), offset);
-    offset += 8;
-    output.set(value, offset);
-    offset += value.byteLength;
-  }
-  return output;
 }
 
 function u32(value: number): Uint8Array {
@@ -141,13 +127,6 @@ function safeSequence(value: number): void {
   if (!Number.isSafeInteger(value) || value < 1) {
     throw new RangeError("secure data sequence must be a positive safe integer");
   }
-}
-
-function asBuffer(bytes: Uint8Array): ArrayBuffer {
-  return bytes.buffer.slice(
-    bytes.byteOffset,
-    bytes.byteOffset + bytes.byteLength,
-  ) as ArrayBuffer;
 }
 
 function subtle(): SubtleCrypto {
