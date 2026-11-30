@@ -32,7 +32,7 @@ export function AgentDetails({ workspace, deviceName, compact = false }: { works
         {counts ? <span>{counts.unarchived + counts.archived} 个 · 未归档 {counts.unarchived} · 已归档 {counts.archived}</span> : <span>{!source ? "设备未连接，暂时无法读取" : error ? "读取失败" : "正在读取…"}</span>}
         <button type="button" disabled={!source} className="ml-2 min-h-8 text-xs text-accent disabled:opacity-40" onClick={() => {
           setError(null);
-          void refresh().catch(() => {});
+          void refresh();
         }}>刷新数量</button>
         {!counts && source && error && <p role="alert" className="mt-1 break-words text-xs text-danger">{error}</p>}
       </Fact>

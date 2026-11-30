@@ -31,7 +31,6 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
   useEffect(() => { setDiff(null); setSelected(null); setError(null); }, [client, target]);
   useEffect(() => { if (objects) setError(null); }, [objects]);
-  const refreshGit = () => void refresh().catch(cause => setError(String(cause)));
 
   const loadDiff = async (path?: string) => {
     if (!client || !target) return;
@@ -74,7 +73,7 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
           <button
             type="button"
             className="ml-auto text-muted hover:text-fg"
-            onClick={() => void refreshGit()}
+            onClick={() => void refresh()}
           >
             刷新
           </button>

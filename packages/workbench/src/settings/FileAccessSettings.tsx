@@ -24,7 +24,7 @@ export function FileAccessSettings({client}: {client: Client}) {
   const reload = () => {
     setEdit(null);
     setProblem("");
-    void refresh().catch(error => setProblem(String(error)));
+    void refresh();
   };
   return <section aria-label="可访问目录">
     <h2 className="mb-2 text-sm font-medium">可访问目录</h2>

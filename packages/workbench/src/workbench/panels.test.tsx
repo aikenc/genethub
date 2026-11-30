@@ -41,6 +41,7 @@ function scopeRows(reply: PanelReply | undefined): ScopeObjects {
 function stubDaemon(
   answers: Partial<Record<PanelFixture["type"], (payload: never) => PanelReply | undefined>>,
   beforeDiff?: () => Promise<void>,
+  beforeRefresh?: () => Promise<void>,
 ) {
   const calls: PanelFixture[] = [];
   const observed = new Set<() => void>();
@@ -140,7 +141,10 @@ function stubDaemon(
           snapshot = scopeRows(reply);
           listener(snapshot);
         }),
-        refresh: async () => { for (const publish of observed) publish(); },
+        refresh: async () => {
+          await beforeRefresh?.();
+          for (const publish of observed) publish();
+        },
       };
     },
     observeView: () => () => {},
@@ -615,6 +619,26 @@ describe("the changes panel", () => {
     await act(async () => { release(); await response; });
 
     expect(screen.queryByTestId("diff")).toBeNull();
+  });
+
+  it("reports refresh failures only for the visit that requested them", async () => {
+    let rejectRetired!: (error: Error) => void;
+    const refresh = vi.fn()
+      .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectRetired = reject; }))
+      .mockRejectedValueOnce(new Error("current Git refresh failed"));
+    const { client } = stubDaemon({}, undefined, refresh);
+    install(client);
+
+    const { rerender } = render(<ChangesPanel workspaceId="w1" />);
+    await userEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(refresh).toHaveBeenCalledOnce();
+    rerender(<ChangesPanel workspaceId="w2" />);
+    rerender(<ChangesPanel workspaceId="w1" />);
+    await act(async () => { rejectRetired(new Error("retired Git refresh failed")); });
+    expect(screen.queryByText(/retired Git refresh failed/)).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(await screen.findByText(/current Git refresh failed/)).toBeInTheDocument();
   });
 
   it("refuses to commit without a message", async () => {

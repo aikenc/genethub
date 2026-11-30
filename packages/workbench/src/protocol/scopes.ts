@@ -39,7 +39,17 @@ export function useScopeHandle<Name extends Scope>(
   const key = scopeQueryKey(name, query);
   const subscription = useMemo(() => client?.watchScope(name, { query: JSON.parse(key)[1], onError }) ?? absent, [client, name, key, onError]);
   const value = useSyncExternalStore(subscription.subscribe, subscription.snapshot, absent.snapshot);
-  return { value, refresh: subscription.refresh };
+  const lifetime = useScopeReadLifetime(client, key);
+  const refresh = useCallback(async () => {
+    const current = lifetime.current();
+    if (!current()) return;
+    await subscription.refresh().catch(error => {
+      if (!current()) return;
+      if (!onError) throw error;
+      onError(String(error));
+    });
+  }, [subscription, lifetime, onError]);
+  return { value, refresh };
 }
 
 export function useScope<Name extends Scope>(

@@ -40,10 +40,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
   const refresh = () => {
     if (!client || !activeWorkspaceId || refreshing) return;
-    const current = reads.current();
-    return runRefresh(() => refreshTree().catch(cause => {
-      if (current()) setViewError(String(cause));
-    }));
+    return runRefresh(refreshTree);
   };
 
   const open = (path: string) => {
