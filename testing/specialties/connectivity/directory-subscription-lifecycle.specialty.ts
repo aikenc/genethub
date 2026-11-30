@@ -193,7 +193,7 @@ defineSpecialty({
     t.assertions.assert(removed.includes(projects[0]!), "the selected project was not removed");
     await t.tools.waitUntil(() => {
       const row = directory!.value.sources[0];
-      return row && !row.workspaces.some(project => project.id === projects[0]) &&
+      return row !== undefined && !row.workspaces.some(project => project.id === projects[0]) &&
         !row.sessions.some(session => session.id === sessions[0]) &&
         sessions.slice(1).every(id => row.sessions.some(session => session.id === id));
     }, 15000);

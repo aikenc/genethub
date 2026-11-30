@@ -12,7 +12,6 @@ import {
   type LocalServerProof,
   type ProtocolDial,
   type WebSocketLike,
-  type TimelineSnapshot,
   type TimelineStreamRequest,
 } from "@genehub/workbench/client";
 
@@ -31,7 +30,7 @@ const timelineControllers = new WeakMap<Client, Map<string, AbortController>>();
 
 export async function openTimeline(
   client: Client, sessionId: string, handlers: Pick<TimelineStreamRequest, "onEvent"> & {
-    onResync(snapshot: TimelineSnapshot): void;
+    onResync(snapshot: Parameters<NonNullable<TimelineStreamRequest["onSnapshot"]>>[0]): void;
   },
   options?: Omit<TimelineStreamRequest["timeline"], "sessionId">,
 ) {
