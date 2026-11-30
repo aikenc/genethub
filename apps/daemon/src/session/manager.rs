@@ -473,6 +473,10 @@ impl RoundView {
     fn load_index(&self, store: &Store) -> Result<Vec<TrunkSummary>> {
         store.load_trunk_index(&self.owner.workspace_id, &self.owner.id, self.ord)
     }
+
+    fn load_trunk(&self, store: &Store, summary: &TrunkSummary) -> Result<RoundTrunk> {
+        store.load_trunk(&self.owner.workspace_id, &self.owner.id, self.ord, summary)
+    }
 }
 
 #[derive(Default)]
@@ -2440,21 +2444,16 @@ impl SessionManager {
         summary: &TrunkSummary,
         open: Option<&RoundTrunk>,
     ) -> Result<RoundTrunk> {
-        let CatalogSessionRef {
-            workspace_id: workspace,
-            id: session,
-        } = &*view.owner;
         let mut trunk = match open.filter(|open| open.summary.index == summary.index) {
             Some(open) => open.clone(),
-            None => self
-                .store
-                .load_trunk(workspace, session, view.ord, summary)?,
+            None => view.load_trunk(&self.store, summary)?,
         };
-        if let Ok(root) = self.store.workspace_root(workspace) {
+        let CatalogSessionRef { workspace_id, id } = &*view.owner;
+        if let Ok(root) = self.store.workspace_root(workspace_id) {
             images::hydrate_produced_images(
                 &root,
-                session,
-                |blob| self.store.get_blob(workspace, session, blob),
+                id,
+                |blob| self.store.get_blob(workspace_id, id, blob),
                 &mut trunk,
             );
         }
@@ -2588,9 +2587,7 @@ impl SessionManager {
                 {
                     let CatalogSessionRef { workspace_id, id } = &*view.owner;
                     for summary in view.load_index(&self.store)? {
-                        let trunk = self
-                            .store
-                            .load_trunk(workspace_id, id, view.ord, &summary)?;
+                        let trunk = view.load_trunk(&self.store, &summary)?;
                         for visible in trunk
                             .batches
                             .iter()
