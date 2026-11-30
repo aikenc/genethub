@@ -2709,9 +2709,7 @@ impl Store {
         select: impl FnOnce(&PageCatalog, &CatalogRows, HashSet<CatalogSessionRef>) -> Result<T>,
     ) -> Result<T> {
         let workspace = scope.and_then(SessionPageScope::workspace);
-        drop(self.confirmed_catalog(workspace).await?);
-        // The existing projection cache observes each home once. No history
-        // row is projected just to discover which sessions have obligations.
+        // Observe coordination before taking the confirmed catalog guard.
         let mut keys: HashSet<_> = live.into_iter().collect();
         let mut unknown = HashSet::new();
         for (owners, sessions) in self.homes.session_dirs_for(workspace) {
@@ -2727,7 +2725,7 @@ impl Store {
                 }));
             }
         }
-        let cache = self.catalog()?;
+        let cache = self.confirmed_catalog(workspace).await?;
         keys.extend(cache.pending.iter().cloned());
         cache.objects.read(|rows| {
             // An unavailable coordinator makes its entire scope unknown.
