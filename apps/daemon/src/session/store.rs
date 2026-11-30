@@ -1126,7 +1126,7 @@ impl WorkspaceHome {
 #[derive(Clone, Default)]
 pub struct WorkspaceHomes {
     homes: Arc<RwLock<Homes>>,
-    revision: Arc<std::sync::atomic::AtomicU64>,
+    registration_source: Projection,
     chat_appends: Arc<ChatWriterTable>,
 }
 
@@ -1170,31 +1170,30 @@ impl WorkspaceHomes {
         let Ok(mut homes) = self.registration_mut() else {
             return;
         };
-        let mut changed = false;
-        for (id, home) in attached {
-            if homes
-                .workspaces
-                .get(id)
-                .is_some_and(|known| **known == home)
-            {
-                continue;
-            }
-            homes.roots.entry(home.root.clone()).or_default();
-            if let Some(previous) = homes.workspaces.insert(id.to_owned(), Arc::new(home)) {
-                prune_home(&mut homes, &previous.root);
-            }
-            changed = true;
-        }
-        for id in detached {
-            if let Some(home) = homes.workspaces.remove(id) {
-                prune_home(&mut homes, &home.root);
+        self.registration_source.confirm_observation(|| {
+            let mut changed = false;
+            for (id, home) in attached {
+                if homes
+                    .workspaces
+                    .get(id)
+                    .is_some_and(|known| **known == home)
+                {
+                    continue;
+                }
+                homes.roots.entry(home.root.clone()).or_default();
+                if let Some(previous) = homes.workspaces.insert(id.to_owned(), Arc::new(home)) {
+                    prune_home(&mut homes, &previous.root);
+                }
                 changed = true;
             }
-        }
-        if changed {
-            self.revision
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
+            for id in detached {
+                if let Some(home) = homes.workspaces.remove(id) {
+                    prune_home(&mut homes, &home.root);
+                    changed = true;
+                }
+            }
+            changed
+        });
     }
 
     /// Stops exposing one workspace's history without deleting any of it.
@@ -3016,9 +3015,7 @@ impl Store {
     }
 
     fn homes_revision(&self) -> u64 {
-        self.homes
-            .revision
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.homes.registration_source.revision()
     }
 
     fn catalog_generation_matches(
@@ -5793,14 +5790,13 @@ mod project_home_tests {
 
     #[test]
     fn uses_one_catalog_epoch_for_a_confirmed_workspace_group() {
-        use std::sync::atomic::Ordering;
-
         let first = Path::new("first");
         let second = Path::new("second");
         let homes = WorkspaceHomes::default();
         homes.attach("retired", first);
         homes.attach("unchanged", second);
-        let revision = homes.revision.load(Ordering::Acquire);
+        let mut source = homes.registration_source.subscribe();
+        let revision = *source.borrow();
         let home = |root: &Path| WorkspaceHome {
             root: root.to_owned(),
             project_key: "folder".into(),
@@ -5808,13 +5804,15 @@ mod project_home_tests {
         };
         let group = || [("child-a", home(first)), ("child-b", home(second))];
         homes.update_registration(group(), ["retired"]);
-        assert_eq!(homes.revision.load(Ordering::Acquire), revision + 1);
+        assert!(source.has_changed().unwrap());
+        assert_eq!(*source.borrow_and_update(), revision + 1);
         assert!(homes.root("retired").is_err());
         assert_eq!(homes.root("unchanged").unwrap(), second);
         assert_eq!(homes.root("child-a").unwrap(), first);
         assert_eq!(homes.root("child-b").unwrap(), second);
         homes.update_registration(group(), ["retired"]);
-        assert_eq!(homes.revision.load(Ordering::Acquire), revision + 1);
+        assert!(!source.has_changed().unwrap());
+        assert_eq!(*source.borrow(), revision + 1);
     }
 
     #[tokio::test]
