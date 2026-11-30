@@ -1,10 +1,9 @@
 import type { GitChangeKind } from "@genehub/proto";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { collectBody, finishRequest } from "../dataplane/exchange";
 import { MAX_RPC_BODY_BYTES, ProtocolError_ } from "../protocol/client";
-import { scopeReadFence, sourceScopeCache } from "../protocol/scope-cache";
-import { usePendingAction, useScopeHandle } from "../protocol/scopes";
+import { usePendingAction, useScopeHandle, useScopeReadLifetime } from "../protocol/scopes";
 import { gitStatusFromSync } from "../protocol/sync";
 import { currentWorkspace, useWorkbench } from "../session/store";
 
@@ -20,12 +19,7 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const target = useWorkbench(state => workspaceId ?? currentWorkspace(state));
   const [diff, setDiff] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const selection = useMemo(() => ({ diff: Symbol() }), [client, target]);
-  const owner = useRef(selection);
-  owner.current = selection;
-  const ownsSelection = () => owner.current === selection;
-  const sourceFence = (owns: () => boolean | symbol) =>
-    scopeReadFence(sourceScopeCache(client), "", client?.identity?.daemonInstanceId, owns);
+  const reads = useScopeReadLifetime(client, target);
   const [selected, setSelected] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const { busy, run } = usePendingAction();
@@ -40,8 +34,7 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
   const loadDiff = async (path?: string) => {
     if (!client || !target) return;
-    selection.diff = Symbol();
-    const current = sourceFence(() => ownsSelection() ? selection.diff : false);
+    const current = reads.begin();
     try {
       const stream = client.stream({ method: "git.diff", metadata: { workspaceId: target, path: path ?? null },
         bodyLength: 0, timeoutMs: 60_000 }, "bulk");
@@ -59,11 +52,11 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
 
   const commit = async (message: string) => {
     if (!client || !target) return;
-    const current = sourceFence(ownsSelection);
+    const current = reads.current();
     try {
       await client.act("git.commit", { workspaceId: target, message, paths: [] });
       if (!current()) return;
-      selection.diff = Symbol();
+      reads.retire();
       setDiff(null);
       setMessage("");
       setSelected(null);

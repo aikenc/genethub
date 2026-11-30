@@ -1,11 +1,11 @@
 import type { BlobPayload, BlobRef, RoundLayer, RoundTrunk, SessionNarrativePage, SessionPageRequest, SessionPageResult, SessionSummary, TrunkLocator } from "@genehub/proto";
 import type { RegisteredRawScope, RegisteredViews } from "@genehub/proto/sync-types";
 import type { MachineSummary } from "../workspace/directory";
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
 import { confirmNarrative, confirmedRoundEntry, historyKey, readCachedRoundLayer, roundLayerKey, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
 export { clearHistory, confirmHistorySnapshot, confirmNarrative, historyFor, readEarlierHistory, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
-import { batchScopePublication, confirmScopeReadBatch, historyPrefix, matchesScopeInstance, readPages, readScopePointObjects, readScopeQuery, reusableScopeRead, sourceScopeCache, scopeQueryCursor, scopeQueryKey, subscribeScopeCache, updateScopeObjects } from "./scope-cache";
+import { batchScopePublication, confirmScopeReadBatch, historyPrefix, matchesScopeInstance, readPages, readScopePointObjects, readScopeQuery, reusableScopeRead, sourceScopeCache, scopeQueryCursor, scopeQueryKey, scopeReadFence, subscribeScopeCache, updateScopeObjects } from "./scope-cache";
 export { readPages } from "./scope-cache";
 
 type Scope = keyof RegisteredViews | RegisteredRawScope;
@@ -46,6 +46,26 @@ export function useScope<Name extends Scope>(
   client: Client | null, name: Name, query?: ScopeQuery<Name>, onError?: (message: string) => void,
 ) {
   return useScopeHandle(client, name, query, onError).value;
+}
+
+/** Retire interactive replies when their view leaves a source, even if it returns. */
+export function useScopeReadLifetime(client: Client | null, selection?: string | null) {
+  const lifetime = useMemo(() => ({ visit: false as false | symbol, pending: Symbol() }), [client, selection]);
+  const retire = () => { lifetime.pending = Symbol(); };
+  useLayoutEffect(() => {
+    lifetime.visit = Symbol();
+    return () => { lifetime.visit = false; lifetime.pending = Symbol(); };
+  }, [lifetime]);
+  const fence = (owner: () => false | symbol) =>
+    scopeReadFence(sourceScopeCache(client), "", client?.identity?.daemonInstanceId, owner);
+  return {
+    current: () => fence(() => lifetime.visit),
+    begin: () => {
+      retire();
+      return fence(() => lifetime.visit && lifetime.pending);
+    },
+    retire,
+  };
 }
 
 export async function act<Name extends RegisteredAction>(client: Client | null, name: Name, args: ActionArgs<Name>) {

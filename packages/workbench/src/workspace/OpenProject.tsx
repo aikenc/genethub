@@ -6,7 +6,7 @@ import { createPortal } from "react-dom";
 import type { Endpoint, Host } from "../host";
 import { LOCATION_MOVED } from "../location/history";
 import { patchWorkbenchLocation, readWorkbenchDialog } from "../location/sync";
-import { usePendingAction } from "../protocol/scopes";
+import { usePendingAction, useScopeReadLifetime } from "../protocol/scopes";
 import { warnOp } from "../session/op-log";
 import { useWorkbench, useWorkspaces } from "../session/store";
 import { WorkspaceKindIcon } from "./WorkspaceIcon";
@@ -47,6 +47,7 @@ export const OpenProject = forwardRef<
 ) {
   const openWorkspace = useWorkbench((state) => state.openWorkspace);
   const client = useWorkbench((state) => state.client);
+  const reads = useScopeReadLifetime(client);
   const workspaces = useWorkspaces();
   const activeWorkspaceId = useWorkbench((state) => state.activeWorkspaceId);
   const { busy, run } = usePendingAction();
@@ -87,6 +88,7 @@ export const OpenProject = forwardRef<
   };
 
   const closePicker = () => {
+    reads.retire();
     opening.current = false;
     setPicker(null);
     setNativeChoice(false);
@@ -124,6 +126,7 @@ export const OpenProject = forwardRef<
 
   const browse = async (...paths: Array<string | undefined>) => {
     if (!client) { setError("设备尚未连接"); return; }
+    const current = reads.begin();
     setError(null);
     setCreating(false);
     await runPicker(async () => {
@@ -131,12 +134,12 @@ export const OpenProject = forwardRef<
       for (const path of paths) {
         try {
           const listing = await client.readScope<DirectoryListing>("directory.list", { path: path ?? null });
-          if (useWorkbench.getState().client !== client) return;
+          if (!current()) return;
           setPicker(listing);
           if (!listing.roots) rememberPickerDirectory(endpoint, listing.path);
           return;
         } catch (caught) {
-          if (useWorkbench.getState().client !== client) return;
+          if (!current()) return;
           failure = caught;
         }
       }
@@ -197,13 +200,14 @@ export const OpenProject = forwardRef<
       setError("请输入文件夹名称");
       return;
     }
+    const current = reads.begin();
     setError(null);
     await runPicker(async () => {
       await client.act("directory.mkdir", { parent: picker.path, name });
-      if (useWorkbench.getState().client !== client) return;
+      if (!current()) return;
       setNewFolderName("新建文件夹");
       await browse(picker.path);
-    }).catch(failure => setError(warnOp("directory.mkdir", failure)));
+    }).catch(failure => { if (current()) setError(warnOp("directory.mkdir", failure)); });
   };
 
   const triggerLabel = pickerBusy ? "读取中…" : busy ? "保存中…" : directoryAction ? "添加目录" : "添加项目";

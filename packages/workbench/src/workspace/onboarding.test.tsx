@@ -371,6 +371,29 @@ describe("the first run", () => {
     expect(await screen.findByText("/only-on-next-machine")).toBeInTheDocument();
   });
 
+  it("drops directory results from a previous visit to the same machine", async () => {
+    const listing = (path: string) => ({ path, parent: null, directories: [], workspaceFiles: [], roots: false });
+    let finish!: (value: ReturnType<typeof listing>) => void;
+    const read = vi.fn()
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValue(listing("/current-visit"));
+    const source = { readScope: read } as unknown as Client;
+    const other = { readScope: vi.fn() } as unknown as Client;
+    setWorkbenchFixture({ client: source });
+    const endpoint = { url: "wss://relay.test", via: "relay" as const, label: "工作电脑" };
+    render(<OpenProject host={hostWith()} endpoint={endpoint} directoryAction={{ onPick: async () => {} }} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "添加目录" }));
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    act(() => setWorkbenchFixture({ client: other }));
+    act(() => setWorkbenchFixture({ client: source }));
+    await act(async () => finish(listing("/retired-visit")));
+    expect(screen.queryByText("/retired-visit")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "添加目录" }));
+    expect(await screen.findByText("/current-visit")).toBeInTheDocument();
+  });
+
   it("starts the project browser at the selected workspace before an older remembered path", async () => {
     localStorage.setItem("genehub:project-picker:loopback:本机", "/srv/older");
     const { client, calls } = stubClient({
