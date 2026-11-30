@@ -24,7 +24,8 @@ import { WorkspaceKindIcon } from "./WorkspaceIcon";
  * On Windows the remote picker climbs past a drive root into a machine-roots
  * listing so the person can switch disks without typing a path.
  */
-export type OpenWorkspaceHandle = { open(): void };
+type NativePicker = "pickDirectory" | "pickWorkspaceFile";
+export type OpenWorkspaceHandle = { open(picker?: NativePicker): void };
 
 export const OpenProject = forwardRef<
   OpenWorkspaceHandle,
@@ -93,21 +94,25 @@ export const OpenProject = forwardRef<
     }
   };
 
-  const open = async (selection: string | NonNullable<Host["pickDirectory"]>) => {
+  const open = async (selection: string | NonNullable<Host["pickDirectory"]>, fromMenu = false) => {
     const current = reads.begin();
     let operation = "workspace.pick";
-    setNativeChoice(false);
-    setError(null);
+    if (!fromMenu) {
+      setNativeChoice(false);
+      setError(null);
+    }
     await run(async () => {
-      const root = typeof selection === "string" ? selection : await selection(startingDirectory());
-      if (!root?.trim() || !current()) return;
+      const picked = typeof selection === "string" ? selection : await selection(fromMenu ? undefined : startingDirectory());
+      if (!picked || !current()) return;
+      const root = fromMenu ? picked : picked.trim();
+      if (!root) return;
       operation = directoryAction ? "workspace.addRoot" : "workspace.open";
-      if (directoryAction) await directoryAction.onPick(root.trim());
-      else await openWorkspace(root.trim());
-      if (!current()) return;
+      if (directoryAction) await directoryAction.onPick(root);
+      else await openWorkspace(root);
+      if (fromMenu || !current()) return;
       rememberPickerDirectory(
         endpoint,
-        isWorkspaceFile(root) ? (picker?.path ?? parentDirectory(root)) : root,
+        isWorkspaceFile(picked) ? (picker?.path ?? parentDirectory(picked)) : picked,
       );
       closePicker();
       onOpened?.();
@@ -147,7 +152,12 @@ export const OpenProject = forwardRef<
     return browse(...hints, undefined);
   };
 
-  const startOpen = () => {
+  const startOpen = (native?: NativePicker) => {
+    if (native) {
+      const pick = endpoint.via === "loopback" && host[native];
+      if (pick) void open(() => pick.call(host), true);
+      return;
+    }
     onPickStart?.();
     if (!directoryAction && host.kind === "browser" && !driveUrl) {
       writeDialog();
@@ -171,7 +181,7 @@ export const OpenProject = forwardRef<
 
   const startOpenRef = useRef(startOpen);
   startOpenRef.current = startOpen;
-  useImperativeHandle(ref, () => ({ open: () => startOpenRef.current() }), []);
+  useImperativeHandle(ref, () => ({ open: native => startOpenRef.current(native) }), []);
 
   useEffect(() => {
     if (directoryAction || !driveUrl || host.kind !== "browser") return;
@@ -217,7 +227,7 @@ export const OpenProject = forwardRef<
     <div className={compact || variant !== "button" ? "" : "flex flex-col items-center gap-2"}>
       {variant !== "none" && (
         <button type="button" role={variant === "menuitem" ? "menuitem" : undefined}
-          disabled={triggerDisabled} className={triggerClass} onClick={startOpen}>
+          disabled={triggerDisabled} className={triggerClass} onClick={() => startOpen()}>
           {triggerLabel}
         </button>
       )}

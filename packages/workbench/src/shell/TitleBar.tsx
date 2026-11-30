@@ -4,6 +4,15 @@ import { PRODUCT } from "../channel";
 import type { Endpoint, Host, WindowControls } from "../host";
 import { useWorkbench } from "../session/store";
 import { THEME_OPTIONS, useTheme } from "../theme/store";
+import type { OpenWorkspaceHandle } from "../workspace/OpenProject";
+
+type TitleBarProps = {
+  host: Host;
+  endpoint: Endpoint;
+  openProject?: OpenWorkspaceHandle["open"];
+  sidebarHidden: boolean;
+  onToggleSidebar(): void;
+};
 
 /**
  * The strip across the top of the desktop window, drawn by us.
@@ -18,18 +27,8 @@ import { THEME_OPTIONS, useTheme } from "../theme/store";
  * Only where the shell owns a window. A browser tab has a frame that belongs to
  * the browser, and adding a second one inside the page would be a fake.
  */
-export function TitleBar({
-  host,
-  endpoint,
-  sidebarHidden,
-  onToggleSidebar,
-}: {
-  host: Host;
-  endpoint: Endpoint;
-  sidebarHidden: boolean;
-  onToggleSidebar(): void;
-}) {
-  const controls = host.window;
+export function TitleBar(props: TitleBarProps) {
+  const controls = props.host.window;
   if (!controls) return null;
   return (
     <header
@@ -45,12 +44,7 @@ export function TitleBar({
       >
         {PRODUCT}
       </span>
-      <AppMenu
-        host={host}
-        endpoint={endpoint}
-        sidebarHidden={sidebarHidden}
-        onToggleSidebar={onToggleSidebar}
-      />
+      <AppMenu {...props} />
       {/* The rest of the bar is the handle. Without something growing here the
           window can only be dragged by the few pixels between the buttons. */}
       <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
@@ -69,17 +63,7 @@ type MenuName = (typeof MENUS)[number];
  * for when the window is closed; this is what they reach for when it is open,
  * and two vocabularies for one set of actions would be two things to learn.
  */
-function AppMenu({
-  host,
-  endpoint,
-  sidebarHidden,
-  onToggleSidebar,
-}: {
-  host: Host;
-  endpoint: Endpoint;
-  sidebarHidden: boolean;
-  onToggleSidebar(): void;
-}) {
+function AppMenu(props: TitleBarProps) {
   const [open, setOpen] = useState<MenuName | null>(null);
   const bar = useRef<HTMLDivElement>(null);
 
@@ -120,14 +104,7 @@ function AppMenu({
           </button>
           {open === name ? (
             <Dropdown name={name}>
-              <Items
-                name={name}
-                host={host}
-                endpoint={endpoint}
-                sidebarHidden={sidebarHidden}
-                onToggleSidebar={onToggleSidebar}
-                close={() => setOpen(null)}
-              />
+              <Items {...props} name={name} close={() => setOpen(null)} />
             </Dropdown>
           ) : null}
         </div>
@@ -152,22 +129,18 @@ function Items({
   name,
   host,
   endpoint,
+  openProject,
   sidebarHidden,
   onToggleSidebar,
   close,
-}: {
+}: TitleBarProps & {
   name: MenuName;
-  host: Host;
-  endpoint: Endpoint;
-  sidebarHidden: boolean;
-  onToggleSidebar(): void;
   close(): void;
 }) {
   const {
     openTab,
     setRightPanel,
     newSession,
-    openWorkspace,
     activeWorkspaceId,
     checkUpdates,
     claimLink,
@@ -190,31 +163,12 @@ function Items({
         >
           新建会话
         </Item>
-        <Item
-          // Only where a workspace folder can be browsed. In a browser the
-          // daemon is on another machine and there is nothing here to pick
-          // from, so that path is opened from the sidebar instead.
-          disabled={endpoint.via !== "loopback" || !host.pickDirectory}
-          onSelect={run(() => {
-            if (endpoint.via !== "loopback") return;
-            void host.pickDirectory?.().then((picked) => {
-              if (picked) void openWorkspace(picked);
-            });
-          })}
-        >
-          打开项目…
-        </Item>
-        <Item
-          disabled={endpoint.via !== "loopback" || !host.pickWorkspaceFile}
-          onSelect={run(() => {
-            if (endpoint.via !== "loopback") return;
-            void host.pickWorkspaceFile?.().then((picked) => {
-              if (picked) void openWorkspace(picked);
-            });
-          })}
-        >
-          打开 .code-workspace…
-        </Item>
+        {([ ["pickDirectory", "打开项目…"], ["pickWorkspaceFile", "打开 .code-workspace…"] ] as const).map(([picker, label]) => (
+          <Item key={picker} disabled={endpoint.via !== "loopback" || !host[picker] || !openProject}
+            onSelect={run(() => openProject?.(picker))}>
+            {label}
+          </Item>
+        ))}
         <Separator />
         <Item onSelect={run(() => openTab("settings"))}>设置</Item>
         <Item onSelect={run(() => host.window?.close())}>关闭窗口</Item>

@@ -340,6 +340,37 @@ describe("the first run", () => {
     });
   });
 
+  it("discards a native file-menu selection after changing machines", async () => {
+    const project = workspace("w1", "current", "/srv/current", false);
+    const answers = {
+      agents: () => ({ type: "agents" as const, data: [READY_AGENT] }),
+      "workspace-list": () => ({ type: "workspace-list" as const, data: [project] }),
+      "workspace.open": () => ({ type: "workspace" as const, data: project }),
+      "hub-status": () => ({ type: "hubStatus" as const, data: { state: "unpaired" as const } }),
+    };
+    const local = stubClient(answers), next = stubClient(answers);
+    let finish!: (path: string) => void;
+    const pickDirectory = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+    await start(local.client, hostWith({ pickDirectory, window: {
+      minimize: () => {}, toggleMaximize: async () => false, isMaximized: async () => false,
+      close: () => {}, setBackground: () => {},
+    } }));
+
+    await userEvent.click(await screen.findByRole("menuitem", { name: "文件" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "打开项目…" }));
+    expect(pickDirectory).toHaveBeenCalledOnce();
+    act(() => setWorkbenchFixture({ client: next.client }));
+    await act(async () => finish("/only-on-previous-machine"));
+
+    expect([...local.calls, ...next.calls].some(call => call.type === "workspace.open")).toBe(false);
+
+    act(() => setWorkbenchFixture({ client: local.client }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "文件" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "打开项目…" }));
+    await act(async () => finish("/srv/current "));
+    expect(local.calls.find(call => call.type === "workspace.open")?.payload).toEqual({ root: "/srv/current " });
+  });
+
   it("shows an empty folder list when adding a directory among workspace files", async () => {
     const client = { readScope: vi.fn(async () => ({
       path: "/projects", parent: "/", directories: [], roots: false,

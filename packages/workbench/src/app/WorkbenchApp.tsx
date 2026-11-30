@@ -844,6 +844,7 @@ export function App({
       <TitleBar
         host={host}
         endpoint={endpoint}
+        openProject={picker => expertCreator.current?.open(picker)}
         sidebarHidden={sidebarHidden}
         onToggleSidebar={() => setSidebarHidden((hidden) => !hidden)}
       />
