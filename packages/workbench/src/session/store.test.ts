@@ -11,7 +11,7 @@ import type { AgentInfo, AgentSelectionPreferences, RoundLayer, RoundTrunk, Sess
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Client } from "../protocol/client";
-import { ConnectionOutcomeUnknownError } from "../protocol/client";
+import { ConnectionOutcomeUnknownError, ProtocolError_ } from "../protocol/client";
 import { setLandingIntent } from "../location/landing";
 import { resolveComposerPhase } from "./Composer";
 import { catalogSession } from "../workspace/directory";
@@ -733,6 +733,34 @@ describe("a message that has been sent and not yet confirmed", () => {
     await retried;
     expect(readScope).toHaveBeenCalledWith("session.history", { layer: "narrative", sessionId: "s1", itemId: messageId });
     expect(timelineOf(useWorkbench.getState()).inputOutbox).toHaveLength(kind === "matching" ? 0 : 1);
+  });
+
+  it("does not use a retired source's missing receipt to resend", async () => {
+    const { client, sends, readScope } = sendingClient();
+    useWorkbench.setState({ client, activeSessionId: "s1", connection: "ready" });
+    const original = useWorkbench.getState().send("核对后再发送");
+    await handedOver();
+    const messageId = sends()[0]!.request.payload?.messageId;
+    expect(messageId).toBeTruthy();
+    sends()[0]!.settle.reject(new ConnectionOutcomeUnknownError());
+    await original;
+
+    const receipt = deferred<SessionNarrativePage>();
+    readScope.mockReturnValueOnce(receipt.promise);
+    const retry = useWorkbench.getState().retryPending(messageId);
+    await handedOver();
+    expect(readScope).toHaveBeenCalledWith("session.history", {
+      layer: "narrative", sessionId: "s1", itemId: messageId,
+    });
+    clearSourceScopeCache(client);
+    receipt.reject(new ProtocolError_({ code: "notFound", message: "no such narrative item" }));
+    await handedOver();
+
+    sends()[1]?.settle.resolve(null);
+    await retry;
+    expect(sends()).toHaveLength(1);
+    expect(timelineOf(useWorkbench.getState()).inputOutbox?.[0]?.error).toContain("待核对");
+    expect(savedInputReceipts("m_send", "s1").map(input => input.messageId)).toContain(messageId);
   });
 
   it("does not call a lost connection a failed send", async () => {

@@ -1758,6 +1758,7 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
   const pendingFiles = retry?.files ?? files;
   const restore = { text, attachments, ...(pendingVideos.length > 0 ? { videoFiles: pendingVideos } : {}), ...(pendingFiles.length > 0 ? { files: pendingFiles } : {}) };
   if (!client || !machine) { set({ notice: "连接恢复后再发送。", restoreDraft: restore }); return false; }
+  const current = historySource(get, client);
   const { activeSessionId: origin, draft } = get();
   const draftId = draft?.localId;
   if (!origin && runtimeOf(get(), null).pending) { set({ restoreDraft: restore }); return false; }
@@ -1767,7 +1768,7 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
   const input: PendingMessage = retry ?? { messageId: `u_${crypto.randomUUID().replaceAll("-", "")}`, text, attachments, videoFiles: pendingVideos.length > 0 ? pendingVideos : undefined, files: pendingFiles.length > 0 ? pendingFiles : undefined, sentAtMs: Date.now(), error: null };
   if (!origin) patchTimeline(null, set, () => ({ pending: input }));
   const sessionId = origin ?? await start(get, set, input);
-  if (get().client !== client) return false;
+  if (!current()) return false;
   if (!sessionId) {
     set(state => {
       const draft = runtimeOf(state, null);
@@ -1781,39 +1782,35 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
   patchTimeline(sessionId, set, timeline => ({ pending: timeline.pending?.messageId === input.messageId ? null : timeline.pending,
     inputOutbox: [...(timeline.inputOutbox ?? []).filter(item => item.messageId !== input.messageId), { ...input, error: null }] }));
   saveInputReceipt(machine, sessionId, input);
+  const admit = () => { if (!current()) throw new ConnectionOutcomeUnknownError(); };
   const received = () => {
     saveInputReceipt(machine, sessionId, input, true);
-    if (get().client === client) patchTimeline(sessionId, set, timeline => ({
+    if (current()) patchTimeline(sessionId, set, timeline => ({
       inputOutbox: timeline.inputOutbox?.filter(item => item.messageId !== input.messageId),
     }));
     return true;
   };
   try {
     if (retry) {
-      let confirmed = false;
-      try {
-        const item = await lookupNarrativeItem(client, sessionId, input.messageId ?? null);
-        if (item === null) throw new Error("未能核对原消息，请重试。");
-        confirmed = item !== undefined;
-      } catch (error) {
-        // Absence is the only lookup failure that permits an idempotent resend.
-        // Transport and authorization failures leave the receipt unresolved.
+      const confirmed = await lookupNarrativeItem(client, sessionId, input.messageId ?? null).catch(error => {
+        // Only a current source's missing item permits an idempotent resend.
         if (!(error instanceof ProtocolError_ && error.detail.code === "notFound")) throw error;
-      }
-      if (get().client !== client) return false;
+      });
+      admit();
+      if (confirmed === null) throw new Error("未能核对原消息，请重试。");
       if (confirmed) return received();
       if (input.missingAttachments) throw new Error("本地附件已失效，原消息仍待核对；请检查服务端记录并重新附加图片。");
     }
     await ensureWorkbenchTagRoute(get, client, sessionId, input);
     for (const [field, kind] of [["videoFiles", "video"], ["files", "file"]] as const) {
-      if (get().client !== client) return false;
+      admit();
       if (!input[field]?.length) continue;
       const uploaded = await uploadChatAttachments(client, sessionId, input[field], kind);
       input.attachments = [...input.attachments, ...uploaded];
       input[field] = undefined;
       saveInputReceipt(machine, sessionId, input);
     }
-    if (get().client !== client) return false;
+    admit();
     patchTimeline(sessionId, set, timeline => ({ inputOutbox: timeline.inputOutbox?.map(item =>
       item.messageId === input.messageId ? input : item) }));
     await client.act("session.send", {
