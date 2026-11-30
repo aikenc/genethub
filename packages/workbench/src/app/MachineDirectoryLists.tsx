@@ -88,16 +88,9 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     return () => { mounted.current = false; navigationController.current?.abort(); };
   }, [sharedDirectory]);
   useEffect(() => {
-    if ((!client?.identity && connection !== "closed") || initialized.current) return;
-    initialized.current = true; void refresh();
-  }, [client, connection, refresh]);
-  useEffect(() => {
-    if (visiblePage) {
-      const wake = () => { if (initialized.current && pageVisible()) void refresh(); };
-      const stopTargets = connections.watchTargets(wake);
-      wake();
-      return stopTargets;
-    }
+    if (visiblePage) return connections.watchTargets(() => {
+      if (initialized.current && pageVisible()) void refresh();
+    });
     const timer = setTimeout(() => {
       if (pageVisible()) return;
       pendingRefresh.current = null;
@@ -197,14 +190,20 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     ...groups.filter(g => expandedProjects.has(g.key) || (section === "projects" && Boolean(q)))
       .flatMap(g => g.children.flatMap(child => child.row ? [child.row.target.id] : [])),
   ])].sort().join("\n");
-  const preferred = useRef("");
+  const observed = useRef({ preferred: new Set<string>(), visible: false });
+  const canReadDirectory = Boolean(client?.identity) || connection === "closed";
   useEffect(() => {
-    const before = new Set(preferred.current ? preferred.current.split("\n") : []);
+    const previous = observed.current;
     const ids = preferredKey ? preferredKey.split("\n") : [];
-    preferred.current = preferredKey;
+    observed.current = { preferred: new Set(ids), visible: visiblePage };
     sharedDirectory.prefer(ids);
-    if (initialized.current && ids.some(id => !before.has(id))) void refresh();
-  }, [preferredKey, refresh, sharedDirectory]);
+    const entering = visiblePage && !previous.visible;
+    const promoted = ids.some(id => !previous.preferred.has(id));
+    if (initialized.current ? entering || promoted : canReadDirectory) {
+      initialized.current = true;
+      void refresh();
+    }
+  }, [preferredKey, visiblePage, canReadDirectory, refresh, sharedDirectory]);
   // The session view is flat: each row keeps its own rank. Projects and
   // machines are row metadata, never a grouping or sorting unit.
   const sessionRows = section === "sessions" ? orderSessionRows(selectedSources.flatMap(row => row.sessions

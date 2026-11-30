@@ -85,6 +85,10 @@ it("waits before suspending a hidden directory and refreshes it on return", asyn
   renderList("projects");
   await act(async () => {});
   expect(connections.watchTargets).toHaveBeenCalledTimes(1);
+  expect(directory.refresh).toHaveBeenCalledTimes(1);
+  // A roster change still requires its own refresh.
+  await act(async () => { vi.mocked(connections.watchTargets).mock.calls[0]![0](); });
+  expect(directory.refresh).toHaveBeenCalledTimes(2);
   show("hidden");
   expect(unwatch).toHaveBeenCalledTimes(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
@@ -100,6 +104,19 @@ it("waits before suspending a hidden directory and refreshes it on return", asyn
   show("visible");
   await act(async () => {});
   expect(directory.refresh).toHaveBeenCalledTimes(refreshes + 1);
+});
+
+it("prefers the current machine before the first directory read", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const client = { identity: { machineId: "m1" } } as unknown as Client;
+  setWorkbenchFixture({ client, connection: "ready", sessions: [] });
+  renderList("projects");
+  await act(async () => {});
+  expect(prefer).toHaveBeenCalledWith(["m1"]);
+  expect(directory.refresh).toHaveBeenCalledTimes(1);
+  expect(prefer.mock.invocationCallOrder[0]).toBeLessThan(
+    vi.mocked(directory.refresh).mock.invocationCallOrder[0]!,
+  );
 });
 
 it("takes published activity for directory rows and the observed state for selected details", () => {
