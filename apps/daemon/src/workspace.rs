@@ -665,13 +665,7 @@ impl Workspaces {
 
     pub async fn load(&self) {
         let mut config = self.config.write().await;
-        let mut ids = HashSet::new();
-        // Preserve the last saved registration if an old file repeats an ID.
-        config.workspaces.reverse();
-        config
-            .workspaces
-            .retain(|entry| ids.insert(entry.id.clone()));
-        config.workspaces.reverse();
+        // Startup has already normalized and durably confirmed the registered IDs.
         for entry in &config.workspaces {
             debug_assert!(!entry.folders.is_empty());
             debug_assert!(entry.folders.iter().all(|folder| {
