@@ -2638,6 +2638,29 @@ describe("asking the machine about rounds", () => {
     expect(historyFor(client, "s1").layers.r1?.trunks).toEqual([trunk]);
   });
 
+  it("keeps settled round details when a running page arrives later", async () => {
+    const running: RoundLayer["round"] = {
+      roundId: "r1", userItemId: "u1", startedAtMs: 1, endedAtMs: 0, outcome: "running", trunkCount: 1,
+    };
+    const settled = { ...running, endedAtMs: 9, outcome: "completed" as const };
+    const page = (round: RoundLayer["round"], title: string): RoundLayer => {
+      const summary = { index: 0, firstItemId: "t0", title, blobCount: 0, batches: [] };
+      return { round, trunks: [summary], expandedTrunk: { summary, batches: [] } };
+    };
+    const client = { readScope: async () => page(running, "running body") } as unknown as Client;
+    useWorkbench.setState({ client, activeSessionId: "s1", connection: "ready" });
+    const confirmed = page(settled, "settled body");
+    confirmRoundPage(client, "s1", confirmed);
+
+    await useWorkbench.getState().loadRound("latest");
+
+    expect(historyFor(client, "s1").trunk("r1:0")).toEqual(confirmed.expandedTrunk);
+    expect(confirmRoundPage(client, "s1", page(running, "old watch body"))).toBeNull();
+    expect(historyFor(client, "s1").rounds).toEqual([settled]);
+    expect(historyFor(client, "s1").layers.r1?.trunks).toEqual(confirmed.trunks);
+    expect(historyFor(client, "s1").trunk("r1:0")).toEqual(confirmed.expandedTrunk);
+  });
+
   it("does not republish a page after its session history was cleared", async () => {
     let reply!: (layer: RoundLayer) => void;
     const client = {

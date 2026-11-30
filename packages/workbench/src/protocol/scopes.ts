@@ -5,7 +5,7 @@ import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore }
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
 import { confirmNarrative, confirmedRoundEntry, historyKey, readCachedRoundLayer, roundLayerKey, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
 export { clearHistory, confirmHistorySnapshot, confirmNarrative, historyFor, readEarlierHistory, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
-import { batchScopePublication, confirmScopeReadBatch, historyPrefix, matchesScopeInstance, readPages, readScopePointObjects, readScopeQuery, reusableScopeRead, sourceScopeCache, scopeQueryCursor, scopeQueryKey, scopeReadFence, subscribeScopeCache, updateScopeObjects } from "./scope-cache";
+import { batchScopePublication, confirmScopeReadBatch, historyPrefix, matchesScopeInstance, readPages, readScopePointObjects, readScopeQuery, reusableScopeRead, sourceScopeCache, scopeQueryKey, scopeReadFence, subscribeScopeCache, updateScopeObjects } from "./scope-cache";
 export { readPages } from "./scope-cache";
 
 type Scope = keyof RegisteredViews | RegisteredRawScope;
@@ -123,10 +123,11 @@ export function readNarrativeItem(client: Client, id: string, itemId: string, so
 }
 
 export function confirmRoundPage(client: Client, sessionId: string, page: RoundLayer, { cursor, instance }: { cursor?: string; instance?: string } = {}) {
-  const id = page.round.roundId;
   const cache = sourceScopeCache(client);
   if (!matchesScopeInstance(cache, instance)) return null;
-  const queryKey = roundLayerKey(sessionId, id);
+  const round = confirmedRoundEntry(cache, sessionId, page.round);
+  if (cursor === undefined && round[1] !== page.round) return null;
+  const id = page.round.roundId, queryKey = roundLayerKey(sessionId, id);
   const previous = readCachedRoundLayer(cache, queryKey);
   const prior = previous?.trunks ?? [];
   const ordered = cursor === undefined ? [...prior, ...page.trunks] : [...page.trunks, ...prior];
@@ -136,7 +137,7 @@ export function confirmRoundPage(client: Client, sessionId: string, page: RoundL
   const body = cursor === undefined && page.expandedTrunk;
   const nextTrunks = [...trunks.values()].sort((a, b) => a.index - b.index);
   const puts: (readonly [string, unknown])[] = [[queryKey, { trunks: nextTrunks }]];
-  if (cursor === undefined) puts.push(confirmedRoundEntry(cache, sessionId, page.round));
+  if (cursor === undefined) puts.push(round);
   if (body) puts.push([historyKey(sessionId, "trunks", `${id}:${body.summary.index}`), body]);
   const confirmed = updateScopeObjects(cache, puts, [], { key: queryKey, expectedCursor: cursor, nextCursor: nextCursor ?? null });
   return confirmed ? { nextCursor } : null;
@@ -156,17 +157,14 @@ export function readRoundPage(client: Client, sessionId: string, roundId: string
 
 export async function loadRoundTrunks(client: Client, sessionId: string, roundId: string, current: () => boolean) {
   if (!current()) return;
-  const cache = sourceScopeCache(client);
-  const key = roundLayerKey(sessionId, roundId);
-  const loaded = cache.objects.has(key);
-  const next = loaded ? scopeQueryCursor(cache, key) : undefined;
-  if (loaded && !next) return;
+  const layer = readCachedRoundLayer(sourceScopeCache(client), roundLayerKey(sessionId, roundId));
+  if (layer && !layer.nextCursor) return;
   for await (const _page of readPages(async cursor => {
     const confirmed = await readRoundPage(client, sessionId, roundId, current, cursor ?? undefined, 100);
     if (!current()) return;
     if (!confirmed) throw new Error("轮次记录正在变化，请重试。");
     return confirmed;
-  }, false, next)) { /* Each page was confirmed with its continuation. */ }
+  }, false, layer?.nextCursor)) { /* Each page was confirmed with its continuation. */ }
 }
 
 export function readTrunkObjects(client: Client, id: string, refs: TrunkLocator[], current: () => boolean, missingOnly = false) {
