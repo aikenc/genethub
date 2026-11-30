@@ -2976,17 +2976,16 @@ impl SessionManager {
         {
             // Pin the selected default unless a seed requires the original binding.
             let mut shared = live.meta.lock().await;
-            let mut next = shared.clone();
-            let pinned =
-                !self.has_pending_migration_seed(&next)? && pin_default_model(&mut next, &offered);
-            let normalized = !adapter.owns_runtime_selection()
-                && normalize_runtime_selection(&mut next, &offered);
-            if normalized {
-                tracing::warn!(agent = %next.agent_id, session = %next.id, "recovered stale runtime selection against the current Agent catalog");
-            }
-            if pinned || normalized {
-                live.commit_meta(&mut shared, next)?;
-            }
+            live.edit_locked_meta(&mut shared, |_, _, next| {
+                let pinned =
+                    !self.has_pending_migration_seed(next)? && pin_default_model(next, &offered);
+                let normalized =
+                    !adapter.owns_runtime_selection() && normalize_runtime_selection(next, &offered);
+                if normalized {
+                    tracing::warn!(agent = %next.agent_id, session = %next.id, "recovered stale runtime selection against the current Agent catalog");
+                }
+                Ok(((), pinned || normalized))
+            })?;
             meta = shared.clone();
         }
         if meta
@@ -4638,8 +4637,8 @@ impl Live {
     }
 
     fn checkpoint_meta(&self, current: &mut LiveMeta) -> Result<()> {
-        let (_, next) = current.editing(&self.store);
-        self.commit_meta(current, next)
+        self.edit_locked_meta(current, |_, _, _| Ok(((), true)))
+            .map(drop)
     }
 
     async fn commit_prompt(
@@ -4656,10 +4655,12 @@ impl Live {
                 }
             })?;
         // The prompt remains durable when the later title or receipt write fails.
-        let (_, mut next) = meta.editing(&self.store);
-        next.message_preview = visible_message_preview(std::slice::from_ref(item));
-        update(&mut next);
-        self.commit_meta(&mut meta, next)
+        self.edit_locked_meta(&mut meta, |_, _, next| {
+            next.message_preview = visible_message_preview(std::slice::from_ref(item));
+            update(next);
+            Ok(((), true))
+        })
+        .map(drop)
     }
 
     /// Edit the currently published metadata under its write lock. The
@@ -4674,13 +4675,13 @@ impl Live {
         edit: impl FnOnce(&mut SessionMeta) -> T,
     ) -> Result<T> {
         let mut current = self.meta.lock().await;
-        let (_, mut next) = current.editing(&self.store);
-        if let Some(seed) = seed {
-            self.store.stage_context_seed(&mut next, seed)?;
-        }
-        let result = edit(&mut next);
-        self.commit_meta(&mut current, next)?;
-        Ok(result)
+        self.edit_locked_meta(&mut current, |_, _, next| {
+            if let Some(seed) = seed {
+                self.store.stage_context_seed(next, seed)?;
+            }
+            Ok((edit(next), true))
+        })
+        .map(|(_, result)| result)
     }
 
     /// Publish edits against the confirmed user facts and the current execution state.
@@ -4690,15 +4691,28 @@ impl Live {
         edit: impl FnOnce(&SessionMeta, &SessionMeta, &mut SessionMeta) -> Result<bool>,
     ) -> Result<Arc<SessionMeta>> {
         let mut current = self.meta.lock().await;
+        self.edit_locked_meta(&mut current, |known, current, next| {
+            let changed = edit(known, current, next)?;
+            if changed {
+                next.updated_at_ms = updated_at().unwrap_or(next.updated_at_ms);
+            }
+            Ok(((), changed))
+        })
+        .map(|(meta, ())| meta)
+    }
+
+    fn edit_locked_meta<T>(
+        &self,
+        current: &mut LiveMeta,
+        edit: impl FnOnce(&SessionMeta, &SessionMeta, &mut SessionMeta) -> Result<(T, bool)>,
+    ) -> Result<(Arc<SessionMeta>, T)> {
         let (known, mut next) = current.editing(&self.store);
-        if !edit(&known, &current, &mut next)? {
-            return Ok(known);
+        let (value, changed) = edit(&known, current, &mut next)?;
+        if !changed {
+            return Ok((known, value));
         }
-        if let Some(at) = updated_at() {
-            next.updated_at_ms = at;
-        }
-        self.commit_meta(&mut current, next)?;
-        Ok(current.installed.clone())
+        self.commit_meta(current, next)?;
+        Ok((current.installed.clone(), value))
     }
 
     /// User controls and native observations install the same durable binding.
@@ -8207,6 +8221,40 @@ mod tests {
         let confirmed = sessions.store.load_meta("w1", "s1").unwrap();
         assert_eq!(confirmed.drafts, saved.drafts);
         assert!(confirmed.archived);
+    }
+
+    #[tokio::test]
+    async fn pinning_the_startup_model_preserves_confirmed_user_metadata() {
+        let work = tempfile::tempdir().unwrap();
+        let sessions = SessionManager::new(
+            test_store(work.path()),
+            Arc::new(Registry::of(vec![Arc::new(ForkHarness {
+                id: "source",
+                native_fork: false,
+                prompts: Default::default(),
+                starts: Default::default(),
+            })])),
+        );
+        let mut saved = SessionMeta {
+            agent_id: "source".into(),
+            model_id: None,
+            ..meta()
+        };
+        sessions.store.save_meta(&saved).unwrap();
+        let live = sessions.live(&saved.id).await.unwrap();
+        saved.title = Some("Confirmed user title".into());
+        saved.title_locked = true;
+        sessions.store.save_meta(&saved).unwrap();
+
+        sessions
+            .ensure_started(&live, &ProviderMap::new())
+            .await
+            .unwrap();
+
+        let saved = sessions.store.load_meta("w1", "s1").unwrap();
+        assert_eq!(saved.title.as_deref(), Some("Confirmed user title"));
+        assert!(saved.title_locked);
+        assert_eq!(saved.model_id.as_deref(), Some("model"));
     }
 
     #[tokio::test]

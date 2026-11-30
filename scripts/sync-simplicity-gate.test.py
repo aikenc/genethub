@@ -581,15 +581,17 @@ async fn edit_drafts() {
     });
 }
 async fn update_meta() { live.edit_user_meta(change); }
-async fn edit_user_meta() { self.commit_meta(&mut current, next)?; }
+async fn edit_user_meta() { self.edit_locked_meta(change); }
+fn edit_locked_meta() { current.editing(&self.store); self.commit_meta(current, next)?; }
+async fn ensure_started_with_permission() { live.edit_locked_meta(startup); }
 async fn confirm_runtime() { self.edit_user_meta(confirmation); }
 fn commit_meta() { self.store.save_live_meta_confirmed(); }
 async fn metadata_summary() { store.confirmed_metadata(); }
 async fn changes() { self.project_meta(&record).await; }
 """
-        for writer in (b"self.commit_meta(&mut current, next)?;", b"shadow.store(next);"):
+        for writer in (b"self.commit_meta(current, next)?;", b"shadow.store(next);"):
             with self.subTest(writer=writer):
-                candidate = manager.replace(b"self.commit_meta(&mut current, next)?;", writer)
+                candidate = manager.replace(b"self.commit_meta(current, next)?;", writer)
                 report = self.audit(**{gate.SESSION_MANAGER: candidate})
                 confirmed = writer.startswith(b"self.commit_meta")
                 self.assertEqual(report["session-metadata"]["ok"], confirmed)
@@ -597,6 +599,8 @@ async fn changes() { self.project_meta(&record).await; }
         direct_runtime = manager.replace(b"self.edit_user_meta(confirmation);",
                                          b"self.meta.lock().await; self.commit_meta(confirmation);")
         self.assertFalse(self.audit(**{gate.SESSION_MANAGER: direct_runtime})["session-metadata"]["ok"])
+        direct_startup = manager.replace(b"live.edit_locked_meta(startup);", b"live.commit_meta(startup);")
+        self.assertFalse(self.audit(**{gate.SESSION_MANAGER: direct_startup})["session-metadata"]["ok"])
 
     def audit(self, **edits):
         sources = {
@@ -623,6 +627,7 @@ async fn session_read() {
         live.commit_meta()?;
     }
     async fn confirm_runtime() { self.edit_user_meta(confirmation); }
+    async fn ensure_started_with_permission() { live.edit_locked_meta(startup); }
     fn commit_meta() {
         store.save_live_meta_confirmed();
     }
@@ -839,6 +844,7 @@ async fn update_meta() {
     live.commit_meta()?;
 }
 async fn confirm_runtime() { self.edit_user_meta(confirmation); }
+async fn ensure_started_with_permission() { live.edit_locked_meta(startup); }
 fn commit_meta() {
     store.save_live_meta_confirmed();
 }

@@ -589,6 +589,14 @@ def metadata_installed_by_commit(writer, typed=False):
     return bool(re.search(pattern, commit["install"]))
 
 
+def confirmed_metadata_editor(user_edit, locked_edit):
+    return (
+        "self.edit_locked_meta(" in user_edit
+        and "current.editing(&self.store)" in locked_edit
+        and "self.commit_meta(current, next)" in locked_edit
+    )
+
+
 def ownership_report(read_source):
     """Audit wiring at the published entry points. Runtime receipts verify behavior."""
     sources = {}
@@ -607,6 +615,8 @@ def ownership_report(read_source):
     registry = production(ACTION_REGISTRY)
     action = body(SESSION_MANAGER, "update_meta")
     user_edit = body(SESSION_MANAGER, "edit_user_meta")
+    locked_edit = body(SESSION_MANAGER, "edit_locked_meta")
+    startup = body(SESSION_MANAGER, "ensure_started_with_permission")
     runtime_edit = body(SESSION_MANAGER, "confirm_runtime")
     live_commit = body(SESSION_MANAGER, "commit_meta")
     details = body(SESSION_MANAGER, "metadata_summary")
@@ -859,11 +869,12 @@ def ownership_report(read_source):
         "session-metadata": [
             ('"session.updateMeta"' in registry
              and ("commit_meta(" in action or (
-                 ".edit_user_meta(" in action and "self.commit_meta(&mut current, next)" in user_edit))
-             and ".projection.commit(" not in action + user_edit,
+                 ".edit_user_meta(" in action and confirmed_metadata_editor(user_edit, locked_edit)))
+             and ".projection.commit(" not in action + user_edit + locked_edit,
              "registered metadata action still has a separate projection publisher or lacks the shared commit"),
             ("self.edit_user_meta(" in runtime_edit and "self.meta.lock(" not in runtime_edit
-             and "self.commit_meta(" not in runtime_edit,
+             and "self.commit_meta(" not in runtime_edit
+             and "live.edit_locked_meta(" in startup and "live.commit_meta(" not in startup,
              "runtime acknowledgments and native runtime reports must share the confirmed metadata editor"),
             ("commit_confirmed_many(" in commit or bool(re.search(r"persist\(.*?\)\?.*?install_confirmed\(.*?(?:self|source)\.invalidate\(\)", commit, re.S)),
              "shared object commit must persist before installing and publishing"),
@@ -939,6 +950,9 @@ def final_phase_exits(read):
     edit = rust_body(manager, "edit_drafts")
     writer = edit["body"] if edit else ""
     user_edit = rust_body(manager, "edit_user_meta")
+    locked_edit = rust_body(manager, "edit_locked_meta")
+    user_body = user_edit["body"] if user_edit else ""
+    locked_body = locked_edit["body"] if locked_edit else ""
     router = source("apps/daemon/src/router.rs")
     registry = source("packages/proto/src/registry.rs")
     views = source("apps/daemon/src/router/views.rs")
@@ -964,9 +978,8 @@ def final_phase_exits(read):
             draft_route
             and "SessionDraftEdit" in writer and "object_version(existing)" in writer
             and ("live.commit_meta(&mut current, next)" in writer or (
-                ".edit_user_meta(" in writer and user_edit is not None
-                and "self.commit_meta(&mut current, next)" in user_edit["body"]
-                and ".projection.commit(" not in writer + user_edit["body"]))
+                ".edit_user_meta(" in writer and confirmed_metadata_editor(user_body, locked_body)
+                and ".projection.commit(" not in writer + user_body + locked_body))
             and workbench.count('"session.drafts.edit"') >= 3
             and "session.drafts.replace" not in registry + workbench
             and not re.search(r'readScope(?:<[^>]*>)?\s*\(\s*"session\.drafts"', workbench)
