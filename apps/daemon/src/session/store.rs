@@ -874,26 +874,41 @@ fn trunk_file_name(index: u32) -> String {
     format!("t-{index:04}.jsonl")
 }
 
-/// Keep the reader on the inode that supplied the committed summary.
-fn open_confirmed_trunk(
+/// Keep the reader on the inode that decided the summary and decoding mode.
+fn open_trunk_file(
     path: &Path,
     index: u32,
-) -> Result<Option<(RoundTrunkSummary, BufReader<File>)>> {
+    legacy: Option<&RoundTrunkSummary>,
+) -> Result<Option<(RoundTrunkSummary, BufReader<File>, HistoryRead)>> {
     let Some(file) = open_history_file(path)? else {
         return Ok(None);
     };
     let mut reader = BufReader::new(file);
     let mut header = String::new();
     reader.read_line(&mut header)?;
-    let Ok(TrunkRow::Header { summary, .. }) = serde_json::from_str::<TrunkRow>(&header) else {
+    if let Ok(TrunkRow::Header { summary, .. }) = serde_json::from_str::<TrunkRow>(&header) {
+        anyhow::ensure!(
+            summary.index == index,
+            "trunk header index mismatch in {}",
+            path.display()
+        );
+        return Ok(Some((summary, reader, HistoryRead::Trunk(1))));
+    }
+    let Some(summary) = legacy else {
         return Ok(None);
     };
-    anyhow::ensure!(
-        summary.index == index,
-        "trunk header index mismatch in {}",
-        path.display()
-    );
-    Ok(Some((summary, reader)))
+    reader.rewind()?;
+    Ok(Some((summary.clone(), reader, HistoryRead::Legacy)))
+}
+
+fn read_trunk_file(
+    path: &Path,
+    index: u32,
+    legacy: Option<&RoundTrunkSummary>,
+) -> Result<Option<RoundTrunk>> {
+    open_trunk_file(path, index, legacy)?
+        .map(|(summary, reader, mode)| assemble_trunk(summary, history_rows(reader, path, mode)))
+        .transpose()
 }
 
 fn trunk_body_bytes(
@@ -3957,7 +3972,7 @@ impl Store {
                 else {
                     continue;
                 };
-                if let Some((summary, _)) = open_confirmed_trunk(&entry.path(), index)? {
+                if let Some((summary, _, _)) = open_trunk_file(&entry.path(), index, None)? {
                     summaries.insert(index, summary);
                 }
             }
@@ -3975,14 +3990,11 @@ impl Store {
     ) -> Result<RoundTrunk> {
         let dir = self.round_dir(workspace_id, session_id, ord)?;
         let stable_path = dir.join(trunk_file_name(summary.index));
-        if let Some((summary, reader)) = open_confirmed_trunk(&stable_path, summary.index)? {
-            return assemble_trunk(
-                summary,
-                history_rows(reader, &stable_path, HistoryRead::Trunk(1)),
-            );
-        }
         let index_path = dir.join(TRUNK_INDEX_FILE);
         for _ in 0..64 {
+            if let Some(trunk) = read_trunk_file(&stable_path, summary.index, None)? {
+                return Ok(trunk);
+            }
             let Some(entry) = Self::trunk_index_entry(&index_path, summary.index)? else {
                 anyhow::bail!(
                     "trunk {} is no longer present in the committed index",
@@ -4009,9 +4021,9 @@ impl Store {
                     Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
                 }
             } else {
-                read_history_rows(&path, HistoryRead::Legacy)?
-                    .map(|rows| assemble_trunk(entry.summary.clone(), rows))
-                    .transpose()
+                // A writer can replace the legacy body with a headed file
+                // after the first probe. The opened inode decides its decoding mode.
+                read_trunk_file(&path, summary.index, Some(&entry.summary))
             };
             let after = Self::trunk_index_entry(&index_path, summary.index)?;
             if after.as_ref().map(|after| after.line.as_str()) != Some(entry.line.as_str()) {
@@ -4595,6 +4607,25 @@ mod project_home_tests {
                 .summary
                 .text,
             "new body"
+        );
+    }
+
+    #[test]
+    fn a_legacy_lookup_uses_strict_decoding_after_a_headed_trunk_replaces_the_body() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(trunk_file_name(0));
+        let old = make_trunk("old", "old");
+        let new = make_trunk("new", "new");
+        let body = trunk_body_bytes(&new, None, &HashMap::new()).unwrap();
+        fs::write(&path, &body).unwrap();
+        let read = || read_trunk_file(&path, 0, Some(&old.summary));
+        let confirmed = read().unwrap().unwrap();
+        assert_eq!(confirmed.summary.title, "new");
+        assert_eq!(confirmed.batches[0].summary.text, "new");
+        fs::write(&path, [body.as_slice(), b"{torn\n"].concat()).unwrap();
+        assert!(
+            read().is_err(),
+            "legacy fallback must not skip damaged headed rows"
         );
     }
 
