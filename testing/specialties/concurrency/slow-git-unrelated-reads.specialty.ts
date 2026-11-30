@@ -10,8 +10,8 @@ defineSpecialty(
   {
     id: "specialty.concurrency.slow-git-unrelated-reads",
     title: "A slow git.status does not stall unrelated daemon reads",
-    oracle: "Unrelated workspace and tree reads finish in under 500ms during slow Git, and retiring a workspace rejects its in-flight cold Git read",
-    catches: ["git Process::Run holds the daemon message loop", "a cold Git read publishes after its workspace retires"],
+    oracle: "Unrelated workspace and tree reads finish in under 500ms during slow Git, and retiring a workspace rejects its in-flight status and patch reads",
+    catches: ["git Process::Run holds the daemon message loop", "a cold Git read publishes after its workspace retires", "a Git patch belongs to a retired workspace root"],
     tags: ["network-risk-v2", "core", "concurrency", "parity"],
     llm: { default: "mock" },
     expectedDurationMs: 20_000,
@@ -69,6 +69,22 @@ defineSpecialty(
         await act(reader, "workspace.lifecycle", { workspaceId, operation: "remove" });
       } finally { rmSync(hold, { force: true }); }
       await t.assertions.expectProtocolCode(() => pending, "notFound");
+
+      const reopened = await act(reader, "workspace.open", { root: gitRoot });
+      t.assertions.assert(reopened.id === workspaceId, "reopening did not restore the same workspace identity");
+      rmSync(marker, { force: true });
+      writeFileSync(hold, "");
+      const patch = opened.client.stream({ method: "git.diff", metadata: { workspaceId }, bodyLength: 0 });
+      try {
+        try {
+          await patch.finish();
+          await t.tools.waitUntil(() => existsSync(marker), 10_000);
+          await act(reader, "workspace.lifecycle", { workspaceId, operation: "remove" });
+        } finally { rmSync(hold, { force: true }); }
+        const head = await patch.responseHead;
+        t.assertions.assert(head.status === 404 && head.error?.code === "notFound",
+          "Git patch returned a result from a retired workspace root");
+      } finally { patch.reset(); }
     } finally {
       reader.close();
       opened.client.close();

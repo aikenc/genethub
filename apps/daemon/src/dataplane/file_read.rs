@@ -32,11 +32,14 @@ pub(super) async fn git_diff(stream: &mut ServerStream, services: &PeerServices)
         stream.request_metadata(),
         error => error.to_string()
     );
-    let diff = async {
-        let workspace = services.state.workspaces.get(&query.workspace_id).await?;
-        crate::git::diff(&workspace.root, query.path.as_deref()).await
-    }
-    .await;
+    let workspaces = &services.state.workspaces;
+    let diff = workspaces
+        .projection
+        .query(None, |_| async {
+            let workspace = workspaces.get(&query.workspace_id).await?;
+            crate::git::diff(&workspace.root, query.path.as_deref()).await
+        })
+        .await;
     let reply = services
         .require_admission("connection authorization revoked")
         .and_then(|()| {
@@ -91,12 +94,7 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
         "invalid file.read: {error}"
     ));
     let Some(path) = crate::guest_paths::inbound_absolute(&request.path) else {
-        return send_error(
-            stream,
-            ErrorCode::BadRequest,
-            "the source path must be absolute",
-        )
-        .await;
+        return stream.bad_request("the source path must be absolute").await;
     };
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
@@ -119,12 +117,7 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
     };
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return send_error(
-            stream,
-            ErrorCode::BadRequest,
-            "the source is not a regular file",
-        )
-        .await;
+        return stream.bad_request("the source is not a regular file").await;
     }
     let identity = FileIdentity::of(&metadata);
     if request
