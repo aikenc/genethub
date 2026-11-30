@@ -47,7 +47,7 @@ export async function openFabricDataLink(options: {
       rtcSupported: options.rtcSupported,
     });
     const stream = fabric.open(options.routeTicket, prepared.helloBytes);
-    const welcomeBytes = await raceDeadline(stream.accepted, 10_000, () => new Error("Fabric peer handshake timed out"));
+    const welcomeBytes = await raceDeadline(stream.accepted, 10_000, "Fabric peer handshake timed out");
     if (welcomeBytes.byteLength === 0 || welcomeBytes.byteLength > 8 * 1024) {
       throw new Error("the daemon returned an invalid Fabric peer welcome");
     }

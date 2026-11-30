@@ -2083,7 +2083,7 @@ export function waitForReady(
       else if (state === "closed") reject(closedError());
     });
   });
-  return raceDeadline(ready, timeoutMs, () => typeof timeout === "string" ? new Error(timeout) : timeout()).finally(() => stop());
+  return raceDeadline(ready, timeoutMs, timeout).finally(() => stop());
 }
 
 export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -2102,10 +2102,7 @@ export function withTimeout<T>(
   message: string,
   expired?: () => void,
 ): Promise<T> {
-  return raceDeadline(promise, timeoutMs, () => {
-    expired?.();
-    return new ClientRequestTimeoutError(message);
-  });
+  return raceDeadline(promise, timeoutMs, () => new ClientRequestTimeoutError(message), expired);
 }
 
 export function diagnosticId(prefix: string): string {

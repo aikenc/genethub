@@ -129,7 +129,7 @@ export async function openRtcDataLink(
       bodyLength: body.byteLength,
       timeoutMs: CONNECT_TIMEOUT_MS,
     });
-    const answer = await withDeadline(
+    const answer = await raceDeadline(
       (async () => {
         const response = await finishRequest(stream, body);
         if (response.error) throw new Error(response.error.message);
@@ -175,7 +175,7 @@ export async function openRtcDataLink(
       ...remoteCandidateCounts(peer),
     });
     phase = "channel";
-    await withDeadline(opened, CONNECT_TIMEOUT_MS, "RTC DataChannel did not open").catch(fail);
+    await raceDeadline(opened, CONNECT_TIMEOUT_MS, "RTC DataChannel did not open").catch(fail);
     finishStage("channel");
 
     phase = "handshake";
@@ -186,7 +186,7 @@ export async function openRtcDataLink(
     });
     welcome = nextDataChannelMessage(channel);
     channel.send(prepared.helloBytes);
-    const welcomeBytes = await withDeadline(welcome, 10_000, "RTC E2EE handshake timed out").catch(fail);
+    const welcomeBytes = await raceDeadline(welcome, 10_000, "RTC E2EE handshake timed out").catch(fail);
     const handshake = await prepared.complete(decodePeerWelcome(welcomeBytes));
     finishStage("handshake");
     onDiagnostic?.({
@@ -271,7 +271,7 @@ class RtcRecordCarrier extends MessageRecordCarrier implements RecordCarrier {
   }
 
   private waitForBuffer(): Promise<void> {
-    return withDeadline(
+    return raceDeadline(
       new Promise<void>((resolve, reject) => {
         const low = () => {
           cleanup();
@@ -487,16 +487,4 @@ function remoteCandidateCounts(peer: RTCPeerConnection): RtcDiagnostic {
     else if (type === "relay") counts.remoteCandidateRelay++;
   }
   return counts;
-}
-
-function withDeadline<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  message: string,
-  expired?: () => void,
-): Promise<T> {
-  return raceDeadline(promise, timeoutMs, () => {
-    expired?.();
-    return new Error(message);
-  });
 }

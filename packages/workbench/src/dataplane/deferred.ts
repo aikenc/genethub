@@ -9,12 +9,14 @@ export function deferred<T>() {
 }
 
 export function raceDeadline<T>(
-  promise: Promise<T>, timeoutMs: number, onTimeout: () => Error,
+  promise: Promise<T>, timeoutMs: number, reason: string | (() => Error), expired?: () => void,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      try { reject(onTimeout()); }
-      catch (error) { reject(error); }
+      try {
+        expired?.();
+        reject(typeof reason === "string" ? new Error(reason) : reason());
+      } catch (error) { reject(error); }
     }, timeoutMs);
     promise.then(
       (value) => {
