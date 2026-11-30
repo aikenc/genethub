@@ -7,6 +7,7 @@ import { fileTreeFromSync } from "../protocol/sync";
 import type { Client } from "../protocol/client";
 import { useAction, usePendingAction } from "../protocol/scopes";
 import { FileTree, fileTreeQuery, useFileTree } from "./FileTree";
+import { FolderNameEditor } from "./FolderNameEditor";
 
 type Clipboard = {
   client: Client;
@@ -33,8 +34,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const [savedClipboard, setClipboard] = useState<Clipboard | null>(null);
   const clipboard = savedClipboard?.client === client && savedClipboard.workspaceId === activeWorkspaceId
     ? savedClipboard : null;
-  const [creating, setCreating] = useState(false);
-  const [newFolderName, setNewFolderName] = useState("新建文件夹");
+  const [folderName, setFolderName] = useState<string | null>(null);
   const [selectIntent, setSelectIntent] = useState<SelectIntent | null>(null);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
   const open = (path: string) => {
@@ -66,7 +66,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const beginSelect = (intent: SelectIntent) => {
     setSelectIntent(intent);
     setChecked(new Set());
-    setCreating(false);
+    setFolderName(null);
     setError(null);
   };
 
@@ -92,17 +92,15 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
     });
   };
 
-  const createFolder = async () => {
+  const createFolder = async (name: string) => {
     const directory = targetDirectory;
-    const name = newFolderName.trim();
     if (!directory || !name) {
       setError("请选择位置并输入文件夹名称");
       return;
     }
     const path = joinPath(directory, name);
     await run("file.mkdir", workspaceId => editFile({ kind: "folder", workspaceId, path }), () => {
-      setCreating(false);
-      setNewFolderName("新建文件夹");
+      setFolderName(null);
       setFocusPath(path);
       setFocusIsDir(true);
     });
@@ -217,11 +215,7 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
               type="button"
               className="rounded px-2 py-1 text-accent hover:bg-raised disabled:text-faint"
               disabled={busy || !client || !activeWorkspaceId || !tree}
-              onClick={() => {
-                setNewFolderName("新建文件夹");
-                setCreating(true);
-                setError(null);
-              }}
+              onClick={() => { setFolderName("新建文件夹"); setError(null); }}
             >
               新建文件夹
             </button>
@@ -278,39 +272,10 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
           ，点开目标文件夹后粘贴
         </p>
       ) : null}
-      {creating && !selecting ? (
-        <div className="flex shrink-0 items-center gap-2 border-b border-line px-2 py-2">
-          <input
-            autoFocus
-            className="min-w-0 flex-1 rounded border border-line bg-raised px-2 py-1 text-sm text-fg outline-none focus:border-accent"
-            value={newFolderName}
-            aria-label="新文件夹名称"
-            onChange={(event) => setNewFolderName(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                void createFolder();
-              }
-              if (event.key === "Escape") setCreating(false);
-            }}
-          />
-          <button
-            type="button"
-            className="rounded px-2 py-1 text-xs text-muted hover:bg-raised"
-            onClick={() => setCreating(false)}
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            className="rounded bg-accent px-2 py-1 text-xs text-white disabled:opacity-40"
-            disabled={busy || !newFolderName.trim()}
-            onClick={() => void createFolder()}
-          >
-            创建
-          </button>
-        </div>
-      ) : null}
+      {folderName !== null && !selecting && (
+        <FolderNameEditor name={folderName} onChange={setFolderName} onCreate={createFolder}
+          onCancel={() => setFolderName(null)} busy={busy} layout="panel" />
+      )}
       {error ? (
         <p className="shrink-0 border-b border-line px-3 py-1 text-[11px] text-danger">{error}</p>
       ) : (

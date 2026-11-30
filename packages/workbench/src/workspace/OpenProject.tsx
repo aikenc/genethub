@@ -4,6 +4,7 @@ import { useEffect, useImperativeHandle, useRef, useState, forwardRef } from "re
 import { createPortal } from "react-dom";
 
 import type { Endpoint, Host } from "../host";
+import { FolderNameEditor } from "../files/FolderNameEditor";
 import { LOCATION_MOVED } from "../location/history";
 import { patchWorkbenchLocation, readWorkbenchDialog } from "../location/sync";
 import { usePendingAction, useScopeReadLifetime } from "../protocol/scopes";
@@ -62,8 +63,7 @@ export const OpenProject = forwardRef<
     return () => { if (previous instanceof HTMLElement && previous.isConnected) previous.focus(); };
   }, [pickerOpen]);
   const { busy: pickerBusy, run: runPicker } = usePendingAction();
-  const [creating, setCreating] = useState(false);
-  const [newFolderName, setNewFolderName] = useState("新建文件夹");
+  const [folderName, setFolderName] = useState<string | null>(null);
   const [nativeChoice, setNativeChoice] = useState(false);
   const activeWorkspace =
     workspaces.find((workspace) => workspace.id === activeWorkspaceId) ?? null;
@@ -91,6 +91,7 @@ export const OpenProject = forwardRef<
     reads.retire();
     opening.current = false;
     setPicker(null);
+    setFolderName(null);
     setNativeChoice(false);
     if (!directoryAction && host.kind === "browser" && readWorkbenchDialog() === "open-workspace") {
       patchWorkbenchLocation({ dialog: null }, "replace");
@@ -108,7 +109,6 @@ export const OpenProject = forwardRef<
         isWorkspaceFile(root) ? (picker?.path ?? parentDirectory(root)) : root,
       );
       closePicker();
-      setCreating(false);
       onOpened?.();
     }).catch(failure => setError(warnOp(directoryAction ? "workspace.addRoot" : "workspace.open", failure)));
   };
@@ -128,7 +128,7 @@ export const OpenProject = forwardRef<
     if (!client) { setError("设备尚未连接"); return; }
     const current = reads.begin();
     setError(null);
-    setCreating(false);
+    setFolderName(null);
     await runPicker(async () => {
       let failure: unknown = new Error("无法读取项目位置");
       for (const path of paths) {
@@ -193,9 +193,8 @@ export const OpenProject = forwardRef<
     if (picker || nativeChoice) closePicker();
   }, [busy, client, driveUrl, host.kind, nativeChoice, picker, pickerBusy, urlDialog]);
 
-  const createFolder = async () => {
+  const createFolder = async (name: string) => {
     if (!client || !picker || picker.roots) return;
-    const name = newFolderName.trim();
     if (!name) {
       setError("请输入文件夹名称");
       return;
@@ -205,7 +204,6 @@ export const OpenProject = forwardRef<
     await runPicker(async () => {
       await client.act("directory.mkdir", { parent: picker.path, name });
       if (!current()) return;
-      setNewFolderName("新建文件夹");
       await browse(picker.path);
     }).catch(failure => { if (current()) setError(warnOp("directory.mkdir", failure)); });
   };
@@ -300,7 +298,7 @@ export const OpenProject = forwardRef<
                 }
                 if (event.key === "Escape") {
                   event.preventDefault(); event.stopPropagation();
-                  if (creating) setCreating(false);
+                  if (folderName !== null) setFolderName(null);
                   else closePicker();
                 }
               }}
@@ -355,38 +353,10 @@ export const OpenProject = forwardRef<
                     </p>
                   ) : null}
                 </div>
-                {creating && !picker.roots ? (
-                  <div className="flex items-center gap-2 border-t border-line px-4 py-3">
-                    <input
-                      autoFocus
-                      className="min-w-0 flex-1 rounded border border-line bg-raised px-2 py-1.5 text-sm text-fg outline-none focus:border-accent"
-                      value={newFolderName}
-                      aria-label="新文件夹名称"
-                      onChange={(event) => setNewFolderName(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") {
-                          event.preventDefault();
-                          void createFolder();
-                        }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="rounded px-3 py-1.5 text-xs text-muted hover:bg-raised"
-                      onClick={() => setCreating(false)}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className={listPrimaryAction}
-                      disabled={pickerBusy || !newFolderName.trim()}
-                      onClick={() => void createFolder()}
-                    >
-                      创建
-                    </button>
-                  </div>
-                ) : null}
+                {folderName !== null && !picker.roots && (
+                  <FolderNameEditor name={folderName} onChange={setFolderName} onCreate={createFolder}
+                    onCancel={() => setFolderName(null)} busy={pickerBusy} layout="picker" />
+                )}
                 {directoryAction && <p className="border-t border-line px-4 py-2 text-xs text-muted">保存会保留配置字段，并将 .code-workspace 整理为 JSON 格式（不保留注释）。</p>}
                 <footer className="flex items-center justify-between gap-2 border-t border-line px-4 py-3">
                   <div>
@@ -394,10 +364,9 @@ export const OpenProject = forwardRef<
                       <button
                         type="button"
                         className="rounded px-3 py-1.5 text-xs text-muted hover:bg-raised disabled:opacity-40"
-                        disabled={pickerBusy || creating}
+                        disabled={pickerBusy || folderName !== null}
                         onClick={() => {
-                          setNewFolderName(uniqueFolderName(picker));
-                          setCreating(true);
+                          setFolderName(uniqueFolderName(picker));
                           setError(null);
                         }}
                       >

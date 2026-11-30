@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../App";
 import { OpenProject } from "./OpenProject";
+import { FolderNameEditor } from "../files/FolderNameEditor";
 import type { Host } from "../host";
 import { Client } from "../protocol/client";
 import { readAgents, timelineOf, useWorkbench } from "../session/store";
@@ -586,10 +587,13 @@ describe("the first run", () => {
       (await screen.findAllByRole("button", { name: "添加项目" }))[0]!,
     );
     await userEvent.click(await screen.findByRole("button", { name: "新建文件夹" }));
+    await screen.findByLabelText("新文件夹名称");
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByLabelText("新文件夹名称")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "新建文件夹" }));
     const input = await screen.findByLabelText("新文件夹名称");
     await userEvent.clear(input);
-    await userEvent.type(input, "fresh");
-    await userEvent.click(screen.getByRole("button", { name: "创建" }));
+    await userEvent.type(input, "  fresh  {Enter}");
 
     await waitFor(() => {
       expect(calls.find((call) => call.type === "directory.mkdir")?.payload).toEqual({
@@ -600,6 +604,16 @@ describe("the first run", () => {
     expect(await screen.findByRole("button", { name: /fresh/ })).toBeInTheDocument();
     const create = calls.findIndex(call => call.type === "directory.mkdir");
     expect(calls.slice(create + 1)).toContainEqual({ type: "directory.list", payload: { path: "/srv" } });
+  });
+
+  it("blocks a second folder submission while the current one is pending", async () => {
+    const onCreate = vi.fn(async () => {});
+    render(<FolderNameEditor name="  fresh  " onChange={() => {}} onCancel={() => {}}
+      onCreate={onCreate} busy layout="panel" />);
+    await userEvent.click(screen.getByLabelText("新文件夹名称"));
+    await userEvent.keyboard("{Enter}");
+    expect(screen.getByRole("button", { name: "创建" })).toBeDisabled();
+    expect(onCreate).not.toHaveBeenCalled();
   });
 
   it("says a directory that is not there is not there, instead of doing nothing", async () => {
