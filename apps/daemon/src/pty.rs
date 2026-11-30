@@ -1,8 +1,15 @@
 //! Terminal sessions.
 
-use tokio::sync::broadcast;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use tokio::sync::{broadcast, Mutex};
 
 const PTY_OUTPUT_QUEUE: usize = 128;
+const MAX_TERMINALS: usize = 32;
+const MAX_DIMENSION: u16 = 1000;
+const MAX_INPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub enum PtyMessage {
@@ -16,8 +23,80 @@ pub type PtyReceiver = broadcast::Receiver<PtyMessage>;
 #[path = "pty_host.rs"]
 mod host;
 
+#[cfg(target_family = "wasm")]
+use guest::Terminal;
 #[cfg(not(target_family = "wasm"))]
-pub use host::*;
+use host::Terminal;
+
+pub struct Terminals {
+    sessions: Mutex<HashMap<String, Arc<Terminal>>>,
+    #[cfg(not(target_family = "wasm"))]
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl Terminals {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sessions: Mutex::new(HashMap::new()),
+            #[cfg(not(target_family = "wasm"))]
+            permits: Arc::new(tokio::sync::Semaphore::new(MAX_TERMINALS)),
+        })
+    }
+
+    pub async fn observe(&self, pty_id: &str) -> Result<PtyReceiver> {
+        Ok(self.get(pty_id).await?.output.subscribe())
+    }
+
+    pub async fn write(&self, pty_id: &str, data: &str) -> Result<()> {
+        anyhow::ensure!(data.len() <= MAX_INPUT_BYTES, "terminal input is too large");
+        self.get(pty_id).await?.write(data.as_bytes()).await
+    }
+
+    pub async fn resize(&self, pty_id: &str, cols: u16, rows: u16) -> Result<()> {
+        validate_dimensions(cols, rows)?;
+        self.get(pty_id).await?.resize(cols, rows).await
+    }
+
+    /// Deliver hangup by dropping the master. Processes that ignore hangup
+    /// retain their usual shell semantics.
+    pub async fn close(&self, pty_id: &str) -> Result<()> {
+        if let Some(terminal) = self.sessions.lock().await.remove(pty_id) {
+            close_terminal(&terminal);
+        }
+        Ok(())
+    }
+
+    pub async fn close_all(&self) {
+        for (_, terminal) in self.sessions.lock().await.drain() {
+            close_terminal(&terminal);
+        }
+    }
+
+    async fn get(&self, pty_id: &str) -> Result<Arc<Terminal>> {
+        let mut sessions = self.sessions.lock().await;
+        let missing = || anyhow!("no such terminal: {pty_id}");
+        let terminal = sessions.get(pty_id).ok_or_else(missing)?;
+        if terminal.is_closed() {
+            sessions.remove(pty_id);
+            return Err(missing());
+        }
+        Ok(terminal.clone())
+    }
+}
+
+fn close_terminal(terminal: &Terminal) {
+    #[cfg(not(target_family = "wasm"))]
+    terminal.mark_closed();
+    let _ = terminal.output.send(PtyMessage::Closed(None));
+}
+
+fn validate_dimensions(cols: u16, rows: u16) -> Result<()> {
+    anyhow::ensure!(
+        cols != 0 && rows != 0 && cols <= MAX_DIMENSION && rows <= MAX_DIMENSION,
+        "terminal dimensions must be between 1 and {MAX_DIMENSION}"
+    );
+    Ok(())
+}
 
 /// The shell a terminal opens, for the OS *behind* this build.
 ///
@@ -48,39 +127,27 @@ fn default_shell_for(windows_host: bool, env: impl Fn(&str) -> Option<String>) -
 /// (v2 proposal §6.10).
 #[cfg(target_family = "wasm")]
 mod guest {
-    use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Arc;
 
-    use super::{broadcast, PtyMessage, PtyReceiver, PTY_OUTPUT_QUEUE};
+    use super::{
+        broadcast, validate_dimensions, PtyMessage, PtyReceiver, Terminals, MAX_TERMINALS,
+        PTY_OUTPUT_QUEUE,
+    };
     use anyhow::{anyhow, Result};
     use genet_wasi::pty::Session;
-    use tokio::sync::Mutex;
-    const MAX_TERMINALS: usize = 32;
-    const MAX_DIMENSION: u16 = 1000;
-    const MAX_INPUT_BYTES: usize = 1024 * 1024;
     const CHUNK: u32 = 8192;
     /// How often an idle terminal is asked whether anything arrived. Fast
     /// enough that typing feels immediate, slow enough that thirty-two idle
     /// terminals are not a busy loop.
     const POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
-    struct Terminal {
+    pub(super) struct Terminal {
         session: Session,
-        output: broadcast::Sender<PtyMessage>,
-    }
-
-    pub struct Terminals {
-        sessions: Mutex<HashMap<String, Arc<Terminal>>>,
+        pub(super) output: broadcast::Sender<PtyMessage>,
     }
 
     impl Terminals {
-        pub fn new() -> Arc<Self> {
-            Arc::new(Terminals {
-                sessions: Mutex::new(HashMap::new()),
-            })
-        }
-
         pub async fn open(
             self: &Arc<Self>,
             cwd: &Path,
@@ -148,19 +215,16 @@ mod guest {
 
             Ok((id, receiver))
         }
+    }
 
-        pub async fn observe(&self, pty_id: &str) -> Result<PtyReceiver> {
-            Ok(self.get(pty_id).await?.output.subscribe())
+    impl Terminal {
+        pub(super) fn is_closed(&self) -> bool {
+            self.session.exit_code().is_some()
         }
 
-        pub async fn write(&self, pty_id: &str, data: &str) -> Result<()> {
-            if data.len() > MAX_INPUT_BYTES {
-                return Err(anyhow!("terminal input is too large"));
-            }
-            let terminal = self.get(pty_id).await?;
-            let mut rest = data.as_bytes();
+        pub(super) async fn write(&self, mut rest: &[u8]) -> Result<()> {
             while !rest.is_empty() {
-                let written = terminal.session.write(rest)?;
+                let written = self.session.write(rest)?;
                 if written == 0 {
                     tokio::time::sleep(POLL).await;
                     continue;
@@ -170,48 +234,10 @@ mod guest {
             Ok(())
         }
 
-        pub async fn resize(&self, pty_id: &str, cols: u16, rows: u16) -> Result<()> {
-            validate_dimensions(cols, rows)?;
-            self.get(pty_id).await?.session.resize(cols, rows)?;
+        pub(super) async fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+            self.session.resize(cols, rows)?;
             Ok(())
         }
-
-        /// Hangs the terminal up by letting go of it, and no harder than that.
-        /// A command stops with everything it started; a terminal does not.
-        pub async fn close(&self, pty_id: &str) -> Result<()> {
-            if let Some(terminal) = self.sessions.lock().await.remove(pty_id) {
-                let _ = terminal.output.send(PtyMessage::Closed(None));
-            }
-            Ok(())
-        }
-
-        pub async fn close_all(&self) {
-            for (_, terminal) in self.sessions.lock().await.drain() {
-                let _ = terminal.output.send(PtyMessage::Closed(None));
-            }
-        }
-
-        async fn get(&self, pty_id: &str) -> Result<Arc<Terminal>> {
-            let mut sessions = self.sessions.lock().await;
-            let session = sessions.get(pty_id).cloned();
-            if session
-                .as_ref()
-                .is_some_and(|terminal| terminal.session.exit_code().is_some())
-            {
-                sessions.remove(pty_id);
-                return Err(anyhow!("no such terminal: {pty_id}"));
-            }
-            session.ok_or_else(|| anyhow!("no such terminal: {pty_id}"))
-        }
-    }
-
-    fn validate_dimensions(cols: u16, rows: u16) -> Result<()> {
-        if cols == 0 || rows == 0 || cols > MAX_DIMENSION || rows > MAX_DIMENSION {
-            return Err(anyhow!(
-                "terminal dimensions must be between 1 and {MAX_DIMENSION}"
-            ));
-        }
-        Ok(())
     }
 
     fn default_shell() -> String {
@@ -220,9 +246,6 @@ mod guest {
         })
     }
 }
-
-#[cfg(target_family = "wasm")]
-pub use guest::*;
 
 #[cfg(test)]
 mod tests {

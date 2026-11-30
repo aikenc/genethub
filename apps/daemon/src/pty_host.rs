@@ -4,7 +4,6 @@
 //! is not part of the conversation, and routing it through the replay buffer
 //! would evict real timeline events (`docs/web-workbench.md` §6).
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,42 +11,26 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
-use tokio::sync::{broadcast, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, Mutex, OwnedSemaphorePermit};
 
-use super::{PtyMessage, PtyReceiver, PTY_OUTPUT_QUEUE};
+use super::{validate_dimensions, PtyMessage, PtyReceiver, Terminals, PTY_OUTPUT_QUEUE};
 
-const MAX_TERMINALS: usize = 32;
-const MAX_DIMENSION: u16 = 1000;
-const MAX_INPUT_BYTES: usize = 1024 * 1024;
-
-struct Terminal {
+pub(super) struct Terminal {
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
     closed: Arc<AtomicBool>,
-    output: broadcast::Sender<PtyMessage>,
+    pub(super) output: broadcast::Sender<PtyMessage>,
     _permit: OwnedSemaphorePermit,
 }
 
-pub struct Terminals {
-    sessions: Mutex<HashMap<String, Arc<Terminal>>>,
-    permits: Arc<Semaphore>,
-}
-
 impl Terminals {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Terminals {
-            sessions: Mutex::new(HashMap::new()),
-            permits: Arc::new(Semaphore::new(MAX_TERMINALS)),
-        })
-    }
-
     /// Opens a terminal running directly as the daemon OS user.
     pub async fn open(&self, cwd: &Path, cols: u16, rows: u16) -> Result<(String, PtyReceiver)> {
         validate_dimensions(cols, rows)?;
         self.sessions
             .lock()
             .await
-            .retain(|_, terminal| !terminal.closed.load(Ordering::Acquire));
+            .retain(|_, terminal| !terminal.is_closed());
         let permit = self
             .permits
             .clone()
@@ -177,71 +160,32 @@ impl Terminals {
 
         Ok((id, receiver))
     }
+}
 
-    pub async fn observe(&self, pty_id: &str) -> Result<PtyReceiver> {
-        Ok(self.get(pty_id).await?.output.subscribe())
+impl Terminal {
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
-    pub async fn write(&self, pty_id: &str, data: &str) -> Result<()> {
-        if data.len() > MAX_INPUT_BYTES {
-            return Err(anyhow!("terminal input is too large"));
-        }
-        let terminal = self.get(pty_id).await?;
-        let mut writer = terminal.writer.lock().await;
-        writer.write_all(data.as_bytes())?;
+    pub(super) fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub(super) async fn write(&self, data: &[u8]) -> Result<()> {
+        let mut writer = self.writer.lock().await;
+        writer.write_all(data)?;
         writer.flush()?;
         Ok(())
     }
 
-    pub async fn resize(&self, pty_id: &str, cols: u16, rows: u16) -> Result<()> {
-        validate_dimensions(cols, rows)?;
-        let terminal = self.get(pty_id).await?;
-        terminal.master.lock().await.resize(PtySize {
+    pub(super) async fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        self.master.lock().await.resize(PtySize {
             rows,
             cols,
             pixel_width: 0,
             pixel_height: 0,
         })?;
         Ok(())
-    }
-
-    /// Closes a terminal by hanging it up, and deliberately no harder than
-    /// that.
-    ///
-    /// A command stops with everything it started (`process.rs`); a terminal
-    /// does not, and the difference is not an oversight in one of them. A
-    /// person who typed `nohup make &` into this terminal meant for it to
-    /// survive the terminal, which is what a terminal has meant since before
-    /// any of this. Dropping the master hangs up the session; what chose to
-    /// ignore the hangup chose it.
-    pub async fn close(&self, pty_id: &str) -> Result<()> {
-        if let Some(terminal) = self.sessions.lock().await.remove(pty_id) {
-            terminal.closed.store(true, Ordering::Release);
-            let _ = terminal.output.send(PtyMessage::Closed(None));
-        }
-        Ok(())
-    }
-
-    pub async fn close_all(&self) {
-        let mut sessions = self.sessions.lock().await;
-        for terminal in sessions.values() {
-            terminal.closed.store(true, Ordering::Release);
-            let _ = terminal.output.send(PtyMessage::Closed(None));
-        }
-        sessions.clear();
-    }
-
-    async fn get(&self, pty_id: &str) -> Result<Arc<Terminal>> {
-        let mut sessions = self.sessions.lock().await;
-        let terminal = sessions.get(pty_id).cloned();
-        if terminal
-            .as_ref()
-            .is_some_and(|terminal| terminal.closed.load(Ordering::Acquire))
-        {
-            sessions.remove(pty_id);
-            return Err(anyhow!("no such terminal: {pty_id}"));
-        }
-        terminal.ok_or_else(|| anyhow!("no such terminal: {pty_id}"))
     }
 }
 
@@ -269,21 +213,13 @@ fn duplicate_pty_reader(master: &dyn portable_pty::MasterPty) -> Result<Box<dyn 
     master.try_clone_reader()
 }
 
-fn validate_dimensions(cols: u16, rows: u16) -> Result<()> {
-    if cols == 0 || rows == 0 || cols > MAX_DIMENSION || rows > MAX_DIMENSION {
-        return Err(anyhow!(
-            "terminal dimensions must be between 1 and {MAX_DIMENSION}"
-        ));
-    }
-    Ok(())
-}
-
 fn default_shell() -> String {
     super::default_shell_for(cfg!(windows), |key| std::env::var(key).ok())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{MAX_DIMENSION, MAX_INPUT_BYTES};
     use super::*;
     use std::time::Duration;
 
@@ -423,6 +359,7 @@ mod tests {
             "the shell exiting must be reported; output: {output:?}"
         );
 
+        assert!(terminals.observe(&id).await.is_err());
         terminals.close(&id).await.unwrap();
         assert!(terminals.write(&id, "x").await.is_err());
     }
@@ -434,6 +371,8 @@ mod tests {
         let (id, _inbound) = terminals.open(dir.path(), 80, 24).await.unwrap();
         assert!(terminals.resize(&id, 120, 40).await.is_ok());
         assert!(terminals.resize("nope", 120, 40).await.is_err());
+        terminals.close_all().await;
+        assert!(terminals.resize(&id, 120, 40).await.is_err());
     }
 
     #[tokio::test]
