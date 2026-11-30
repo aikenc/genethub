@@ -1,8 +1,8 @@
 import type { SessionImportListing } from "@genehub/proto";
-import { useEffect, useState } from "react";
+import { useCallback, useLayoutEffect, useState } from "react";
 import { SessionDialogFrame } from "./SessionDialogFrame";
 
-import { usePendingAction } from "../protocol/scopes";
+import { usePendingAction, useScopeReadLifetime } from "../protocol/scopes";
 import { useWorkbench } from "./store";
 
 export function ImportSessionsDialog({
@@ -12,6 +12,8 @@ export function ImportSessionsDialog({
   workspaceId: string;
   onClose(): void;
 }) {
+  const client = useWorkbench(state => state.client);
+  const reads = useScopeReadLifetime(client, workspaceId);
   const listImportableSessions = useWorkbench((state) => state.listImportableSessions);
   const importSessionCandidate = useWorkbench((state) => state.importSessionCandidate);
   const [listing, setListing] = useState<SessionImportListing | null>(null);
@@ -19,20 +21,20 @@ export function ImportSessionsDialog({
   const [candidateBeingImported, setCandidateBeingImported] = useState<string | null>(null);
   const { busy, run } = usePendingAction();
 
-  const refresh = () => {
+  const refresh = useCallback(async () => {
+    const current = reads.begin();
     setLoading(true);
-    void listImportableSessions(workspaceId).then((result) => {
+    const result = await listImportableSessions(workspaceId, current);
+    if (current()) {
       setListing(result);
       setLoading(false);
-    });
-  };
+    }
+  }, [listImportableSessions, reads, workspaceId]);
 
-  useEffect(() => {
-    refresh();
-    // The RPC method is a stable Zustand action; the workspace is the only
-    // discovery scope that should reopen this effect.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspaceId]);
+  useLayoutEffect(() => {
+    setListing(null);
+    void refresh();
+  }, [refresh]);
 
   const total = listing?.sources.reduce((count, source) => count + source.candidates.length, 0) ?? 0;
 

@@ -378,7 +378,7 @@ interface WorkbenchState {
   fetchBlobPayloads(sessionId: string, refs: BlobRef[]): Promise<BlobPayload[] | null>;
   /** Creates an independent Agent context through one completed turn. */
   forkSession(turnId: string, destination?: ForkDestination): Promise<boolean>;
-  listImportableSessions(workspaceId: string): Promise<SessionImportListing | null>;
+  listImportableSessions(workspaceId: string, current: () => boolean): Promise<SessionImportListing | null>;
   /** Imports one expiring candidate and opens the resulting GeneHub session. */
   importSessionCandidate(workspaceId: string, candidateId: string): Promise<boolean>;
   interrupt(): Promise<void>;
@@ -1142,12 +1142,13 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     })) : Promise.resolve(false);
   },
 
-  async listImportableSessions(workspaceId) {
-    const client = get().client;
-    const listing = await asked(set, () =>
-      require_(client).readScope<SessionImportListing>("session.importList", { workspaceId, limit: 30 }),
-    );
-    return get().client === client ? listing ?? null : null;
+  async listImportableSessions(workspaceId, current) {
+    try {
+      return await require_(get().client).readScope<SessionImportListing>("session.importList", { workspaceId, limit: 30 });
+    } catch (error) {
+      if (current()) reportError(set, error);
+      return null;
+    }
   },
 
   importSessionCandidate: (workspaceId, candidateId) => openCreated(get, set,

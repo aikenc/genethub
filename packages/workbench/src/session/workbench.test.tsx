@@ -10,6 +10,7 @@ import type {
   BlobPayload,
   RoundLayer,
   RoundTrunk,
+  SessionImportListing,
   TimelineItem,
   WorkspaceInfo,
 } from "@genehub/proto";
@@ -30,6 +31,7 @@ import {
   resolveComposerPhase,
   resizeComposerTextarea,
 } from "./Composer";
+import { ImportSessionsDialog } from "./ImportSessionsDialog";
 import { NewSessionPanel } from "./NewSessionPanel";
 import { PermissionCard } from "./Permission";
 import { TimelineView } from "./TimelineView";
@@ -50,6 +52,32 @@ it("observes summary, execution and narrative with one timeline source listener"
   expect(result.current.items).toEqual([message]);
   unmount();
   expect(cache.listeners?.size).toBe(before);
+});
+
+it("ignores retired import listings and errors when returning to the same workspace", async () => {
+  const reads: { workspaceId: string; resolve(value: SessionImportListing): void; reject(error: Error): void }[] = [];
+  const readScope = vi.fn((_name: string, query: { workspaceId: string }) =>
+    new Promise<SessionImportListing>((resolve, reject) => reads.push({ ...query, resolve, reject })));
+  setWorkbenchFixture({ client: { readScope } as unknown as Client, notice: null });
+  const onClose = vi.fn();
+  const view = render(<ImportSessionsDialog workspaceId="first" onClose={onClose} />);
+  view.rerender(<ImportSessionsDialog workspaceId="second" onClose={onClose} />);
+  view.rerender(<ImportSessionsDialog workspaceId="first" onClose={onClose} />);
+  expect(reads.map(read => read.workspaceId)).toEqual(["first", "second", "first"]);
+
+  await act(async () => {
+    reads[2]!.resolve({ sources: [], filteredDuplicates: 0, expiresAtMs: 0 });
+    reads[0]!.resolve({ sources: [], filteredDuplicates: 9, expiresAtMs: 0 });
+    reads[1]!.reject(new Error("retired import listing failed"));
+  });
+  expect(screen.getByText("当前Agent没有可导入的新会话。")).toBeVisible();
+  expect(screen.queryByText(/已隐藏/)).toBeNull();
+  expect(useWorkbench.getState().notice).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+  await act(async () => { reads[3]!.reject(new Error("current import listing failed")); });
+  expect(screen.getByText("无法读取导入列表。可查看日志后重试。")).toBeVisible();
+  expect(useWorkbench.getState().notice).toBe("current import listing failed");
 });
 
 const agent = (overrides: Partial<AgentInfo> = {}): AgentInfo => ({
