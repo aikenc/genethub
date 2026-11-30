@@ -3180,12 +3180,8 @@ impl SessionManager {
                 cancel_human_continuation(&live).await?;
                 let owner = live.execution.lock().await;
                 if owner.is_none() {
-                    if let Some(round) = live
-                        .settle_round(Settling::Kernel, RoundOutcome::Canceled)
-                        .await?
-                    {
-                        live.record_round(round).await?;
-                    }
+                    live.commit_round_outcome(Settling::Kernel, RoundOutcome::Canceled)
+                        .await?;
                     live.change_status(SessionStatus::Idle).await;
                     return Ok(());
                 }
@@ -3760,12 +3756,8 @@ impl SessionManager {
         }
         let _owner = live.execution.lock().await;
         if canceled {
-            if let Some(round) = live
-                .settle_round(Settling::Kernel, RoundOutcome::Canceled)
-                .await?
-            {
-                live.record_round(round).await?;
-            }
+            live.commit_round_outcome(Settling::Kernel, RoundOutcome::Canceled)
+                .await?;
         }
         live.edit_meta(|meta| {
             meta.pending_permission = None;
@@ -4011,12 +4003,8 @@ impl SessionManager {
             Ok(Some((decision.request.id, continuation)))
         } else {
             let _owner = live.execution.lock().await;
-            if let Some(round) = live
-                .settle_round(Settling::Kernel, RoundOutcome::Canceled)
-                .await?
-            {
-                live.record_round(round).await?;
-            }
+            live.commit_round_outcome(Settling::Kernel, RoundOutcome::Canceled)
+                .await?;
             finish_human_continuation(live, &decision.request.id).await?;
             live.execution_facts.lock().await.status = SessionStatus::Idle;
             Ok(None)
@@ -4866,9 +4854,7 @@ impl Live {
                         .map(Settling::Turn)
                         .unwrap_or(Settling::Kernel)
                 };
-                if let Some(round) = self.settle_round(by, outcome).await? {
-                    self.record_round(round).await?;
-                }
+                self.commit_round_outcome(by, outcome).await?;
             }
             flush_turn(self, true).await
         }
@@ -5581,6 +5567,14 @@ impl Live {
                 round.blocked_since_ms = Some(now_ms());
             }
         }
+    }
+
+    /// Confirm a terminal round before its caller publishes the outcome.
+    async fn commit_round_outcome(&self, by: Settling<'_>, outcome: RoundOutcome) -> Result<()> {
+        if let Some(round) = self.settle_round(by, outcome).await? {
+            self.record_round(round).await?;
+        }
+        Ok(())
     }
 
     /// Ends the open round under the execution lock after its last trunk is durable.
