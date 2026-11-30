@@ -657,7 +657,7 @@ export class MachineSummaryDirectory {
         row.state = directoryState(cache);
         Object.assign(row, { cached: false, refreshing: false, stateSource: "daemon", observedAt: row.updatedAt, retry: undefined });
       }
-      if (initial || removedWorkspace) this.repairVisible(row, client);
+      if (initial || removedWorkspace) this.repairVisible(row, client, cache, current);
       removedWorkspace = false;
       this.emit();
     });
@@ -665,24 +665,22 @@ export class MachineSummaryDirectory {
   }
 
   /** Load only previews needed by the project list. */
-  private repairVisible(row: SourceRow, client: Client): void {
-    const watch = row.watch;
-    if (watch?.client !== client || !this.canPublish(row)) return;
+  private repairVisible(row: SourceRow, client: Client, cache: ScopeCache, current: () => boolean): void {
     const target = row.target.deviceHandle ?? row.target.id;
-    const live = beginScopeRead(cacheOf(row), `${directoryPageQuery}.repair`, client.identity?.daemonInstanceId,
-      () => this.canPublish(row) && row.watch === watch);
+    const live = beginScopeRead(cache, `${directoryPageQuery}.repair`, client.identity?.daemonInstanceId, current);
     const fail = (error: unknown) => {
       if (!live()) return;
-      if (classify(error) === "denied") {this.deny(row); this.emit();}
-      else this.diagnostic("summary.repair", classify(error), target);
+      const state = classify(error);
+      if (state === "denied") {this.deny(row); this.emit();}
+      else this.diagnostic("summary.repair", state, target);
     };
     void (async () => {
       const previewed = new Set<string>();
-      for (const key of confirmedScopeReadKeys(cacheOf(row))) {
+      for (const key of confirmedScopeReadKeys(cache)) {
         const [id, cursor] = JSON.parse(key) as [string | null, string | null];
         if (id && cursor === null) previewed.add(id);
       }
-      const { catalogErrors, workspaces } = directoryObjects(row.cache);
+      const { catalogErrors, workspaces } = directoryObjects(cache);
       const unavailable = new Set(catalogErrors?.map(error => error.workspaceId));
       const parents = new Set(workspaces.map(workspace => workspace.agentSpace?.parentWorkspaceId));
       const scopes = workspaces.filter(({ id, agentSpace }) => !unavailable.has(id) &&

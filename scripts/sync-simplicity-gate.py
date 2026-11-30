@@ -746,8 +746,10 @@ def ownership_report(read_source):
              and "readScopeQuery(cache," in read_pages and "invalidateScopeReads(" not in directory
              and "if (owned) catalogSources.delete(watch.client)" in stop_directory
              and "invalidateScopeReads(" not in stop_directory
-             and "const live = beginScopeRead(" in directory_repair
-             and "() => this.canPublish(row) && row.watch === watch" in directory_repair
+             and "this.repairVisible(row, client, cache, current)" in directory
+             and "const live = beginScopeRead(cache," in directory_repair
+             and "client.identity?.daemonInstanceId, current);" in directory_repair
+             and "row.watch" not in directory_repair and "cacheOf(" not in directory_repair
              and "return scopeReadFence(cache, key, authenticatedInstance, owner)" in
                  ts_entry(WORKBENCH_SCOPE_CACHE, "beginScopeRead")
              and "scopeReadFence(entry.cache, entry.key" in watch

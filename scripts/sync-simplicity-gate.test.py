@@ -743,6 +743,8 @@ async fn handle() {
              b"legacyMachineReady(client,"),
             (gate.WORKBENCH_DIRECTORY, b"const live = beginScopeRead(",
              b"const live = legacyRepairFence("),
+            (gate.WORKBENCH_DIRECTORY, b"client.identity?.daemonInstanceId, current);",
+             b"client.identity?.daemonInstanceId, () => this.canPublish(row));"),
             (gate.WORKBENCH_DIRECTORY, b"withDeadline(signal => this.connections.targets(signal)",
              b"withDeadline(() => this.connections.targets()"),
             (gate.WORKBENCH_DIRECTORY, b"      row.updatedAt = new Date().toISOString();",
