@@ -3084,8 +3084,7 @@ impl Store {
         let mut budget = crate::blocking::WorkBudget::new();
         let mut lock_wait = std::time::Duration::ZERO;
         let mut counts = SweepCounts::default();
-        let mut looked = Vec::new();
-        let mut scanned = Vec::new();
+        let mut observations = Vec::new();
         let mut scoped_publish_guard = None;
         for (projects, sessions) in registered {
             counts.checkpoint(&mut budget).await;
@@ -3188,21 +3187,18 @@ impl Store {
                 observations = home.looked.len(),
                 "session directory observation ready for publication"
             );
-            if validate_durable {
-                scanned.push(home);
-            } else {
-                looked.push((home, write_revision, observation_revision));
-                if scope.is_some() {
-                    // A scoped sweep reads one physical home. Keep its lock
-                    // until the short reuse window is confirmed.
-                    scoped_publish_guard = Some(home_guard);
-                }
+            observations.push((home, write_revision, observation_revision));
+            if scope.is_some() && !validate_durable {
+                // Keep a scoped home's lock until its reuse window is installed.
+                scoped_publish_guard = Some(home_guard);
             }
         }
-        let stable = if looked.is_empty() && registered_dirs.is_none() {
+        let mut scanned = Vec::new();
+        let stable = if validate_durable || (observations.is_empty() && registered_dirs.is_none()) {
+            scanned.extend(observations.into_iter().map(|(home, _, _)| home));
             self.catalog_generation_matches(&*self.catalog()?, revision, generation)
         } else {
-            self.publish_catalog(revision, generation, looked, registered_dirs)?
+            self.publish_catalog(revision, generation, observations, registered_dirs)?
         };
         drop(scoped_publish_guard);
         if !stable {
