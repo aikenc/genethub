@@ -414,12 +414,26 @@ describe("what the user sees in a session", () => {
       },
     });
 
+    state = apply(state, {
+      type: "item",
+      turnId: "t3",
+      item: { type: "userMessage", id: "f1", attachments: [], text: [
+        "<genehub-chat-history>", "Source session: s-origin", "Selection: 1 messages",
+        "历史原文", "</genehub-chat-history>",
+      ].join("\n") },
+    });
     render(<TimelineView state={state} />);
     const notice = screen.getByTestId("system-notice");
     expect(notice).toHaveTextContent("系统消息 · 用途: result");
     expect(notice).not.toHaveTextContent("报告已写完");
     fireEvent.click(within(notice).getByRole("button"));
     expect(notice).toHaveTextContent("报告已写完");
+    const forward = screen.getByRole("button", { name: /转发的会话历史.*来自 s-origin/ });
+    expect(forward).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/历史原文/)).toBeNull();
+    fireEvent.click(forward);
+    expect(forward).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(/历史原文/)).toBeInTheDocument();
     // The person's own message is still a bubble; the notice is not.
     expect(screen.getByText("帮我看看").closest("[data-testid=system-notice]")).toBe(null);
   });

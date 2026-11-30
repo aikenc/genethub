@@ -1013,48 +1013,37 @@ function CompactionMarker({ reason }: { reason: string }) {
  * not a text wall (proposal §3.6). The full text is one tap away.
  */
 function ForwardedHistoryCard({ text, info }: { text: string; info: ForwardEnvelopeInfo }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="max-w-[80%] rounded-xl border border-line bg-surface px-3 py-2">
-      <button
-        type="button"
-        className="flex w-full items-center gap-2 text-left text-xs text-muted hover:text-fg"
-        onClick={() => setOpen((current) => !current)}
-        aria-expanded={open}
-      >
-        <span aria-hidden>↪</span>
-        <span className="min-w-0 flex-1 truncate">
-          转发的会话历史
-          {info.messageCount !== null ? ` · ${info.messageCount} 条` : ""}
-          {info.sourceSessionId ? ` · 来自 ${info.sourceSessionId}` : ""}
-        </span>
-        <span className="shrink-0 text-faint">{open ? "收起" : "展开"}</span>
-      </button>
-      {open ? (
-        <pre className="mt-2 max-h-72 overflow-auto rounded-lg border border-line bg-raised/50 p-2 font-mono text-[11px] whitespace-pre-wrap text-muted">
-          {text}
-        </pre>
-      ) : null}
-    </div>
-  );
+  return <HistoryDisclosure kind="forward" text={text}>
+    转发的会话历史
+    {info.messageCount !== null ? ` · ${info.messageCount} 条` : ""}
+    {info.sourceSessionId ? ` · 来自 ${info.sourceSessionId}` : ""}
+  </HistoryDisclosure>;
 }
 
-/** What a script queued as a system notice. It is not something the person said, so it is a
- * small collapsed strip on the left rather than the person's bubble on the right. */
+/** Scripts present their notices on the left of the conversation. */
 function SystemNotice({ text }: { text: string }) {
+  const headline = (text.split("\n").find(line => line.trim()) ?? "").trim();
+  return <HistoryDisclosure kind="system" text={text}>系统消息 · {headline}</HistoryDisclosure>;
+}
+
+function HistoryDisclosure({ kind, text, children }: {
+  kind: "forward" | "system"; text: string; children: ReactNode;
+}) {
   const [open, setOpen] = useState(false);
-  const lines = text.split("\n");
-  const headline = (lines.find((line) => line.trim() !== "") ?? "").trim();
+  const system = kind === "system";
   return (
-    <div data-testid="system-notice" className="max-w-[80%] rounded-lg border border-line bg-surface px-3 py-1.5">
+    <div
+      data-testid={system ? "system-notice" : undefined}
+      className={`max-w-[80%] border border-line bg-surface px-3 ${system ? "rounded-lg py-1.5" : "rounded-xl py-2"}`}
+    >
       <button
         type="button"
         className="flex w-full items-center gap-2 text-left text-xs text-muted hover:text-fg"
-        onClick={() => setOpen((current) => !current)}
+        onClick={() => setOpen(current => !current)}
         aria-expanded={open}
       >
-        <span aria-hidden>⚙</span>
-        <span className="min-w-0 flex-1 truncate">系统消息 · {headline}</span>
+        <span aria-hidden>{system ? "⚙" : "↪"}</span>
+        <span className="min-w-0 flex-1 truncate">{children}</span>
         <span className="shrink-0 text-faint">{open ? "收起" : "展开"}</span>
       </button>
       {open ? (
