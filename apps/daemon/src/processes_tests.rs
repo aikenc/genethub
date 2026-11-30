@@ -27,8 +27,12 @@ fn the_agent_itself_is_not_reported_as_something_it_left_behind() {
     // It is running because the conversation is open. Listing it would put a
     // permanent count next to every session and teach people to ignore it.
     let census = vec![row(100, 1, 100, "codex")];
-    let claimed = claimed_by(&census, &agent(100), JUST_NOW);
+    let claimed = claimed_by(&census, &agent(100), JUST_NOW, false);
     assert!(claimed.is_empty());
+    assert_eq!(
+        claimed_by(&census, &agent(100), JUST_NOW, true),
+        vec![&census[0]]
+    );
 }
 
 #[test]
@@ -40,7 +44,7 @@ fn a_process_still_in_the_group_is_claimed_even_after_its_parent_died() {
         row(100, 1, 100, "codex"),
         row(140, 1, 100, "node server.js"),
     ];
-    let claimed = claimed_by(&census, &agent(100), JUST_NOW);
+    let claimed = claimed_by(&census, &agent(100), JUST_NOW, false);
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].pid, 140);
 }
@@ -55,7 +59,7 @@ fn a_process_that_left_the_group_is_claimed_while_it_is_still_descended() {
         row(150, 100, 150, "bash -lc npm run dev"),
         row(151, 150, 150, "node"),
     ];
-    let claimed = claimed_by(&census, &agent(100), JUST_NOW);
+    let claimed = claimed_by(&census, &agent(100), JUST_NOW, false);
     let pids: Vec<u32> = claimed.iter().map(|row| row.pid).collect();
     assert_eq!(pids, vec![150, 151]);
 }
@@ -68,7 +72,7 @@ fn another_sessions_work_is_not_claimed() {
         row(200, 1, 200, "claude"),
         row(240, 200, 200, "node theirs.js"),
     ];
-    let claimed = claimed_by(&census, &agent(100), JUST_NOW);
+    let claimed = claimed_by(&census, &agent(100), JUST_NOW, false);
     let pids: Vec<u32> = claimed.iter().map(|row| row.pid).collect();
     assert_eq!(pids, vec![140]);
 }
@@ -91,7 +95,8 @@ fn a_stranger_wearing_the_dead_agents_pid_is_not_mistaken_for_it() {
         },
     ];
     let watched_for = 3600;
-    assert!(claimed_by(&census, &agent(100), watched_for).is_empty());
+    assert!(claimed_by(&census, &agent(100), watched_for, false).is_empty());
+    assert!(claimed_by(&census, &agent(100), watched_for, true).is_empty());
 }
 
 #[test]
@@ -109,7 +114,7 @@ fn an_agent_that_has_been_running_all_along_is_still_believed() {
             ..row(140, 100, 100, "node server.js")
         },
     ];
-    let claimed = claimed_by(&census, &agent(100), 3600);
+    let claimed = claimed_by(&census, &agent(100), 3600, false);
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].pid, 140);
 }
@@ -118,7 +123,7 @@ fn an_agent_that_has_been_running_all_along_is_still_believed() {
 fn nothing_is_claimed_for_an_agent_that_is_no_longer_running() {
     // Its group number is now just a number, free to be given to anything.
     let census = vec![row(140, 1, 100, "node server.js")];
-    assert!(claimed_by(&census, &agent(100), JUST_NOW).is_empty());
+    assert!(claimed_by(&census, &agent(100), JUST_NOW, false).is_empty());
 }
 
 #[test]

@@ -91,6 +91,10 @@ impl CleanupIdentity {
 /// answer down to whole seconds.
 const CLOCK_SLACK: u64 = 5;
 
+async fn required_census(unavailable: &'static str) -> anyhow::Result<Vec<Row>> {
+    census().await.ok_or_else(|| anyhow::anyhow!(unavailable))
+}
+
 fn old_enough(row: &Row, seconds: u64) -> bool {
     row.running_for_seconds.saturating_add(CLOCK_SLACK) >= seconds
 }
@@ -142,9 +146,7 @@ impl Processes {
             receipt.error = Some("process census unavailable before shutdown; descendant cleanup remains unconfirmed".into());
             return receipt;
         };
-        let watched_for = agent.watched_at.elapsed().as_secs();
-        let mut owned = claimed_by(&rows, &agent, watched_for);
-        owned.extend(owner(&rows, &agent, watched_for));
+        let owned = claimed_by(&rows, &agent, agent.watched_at.elapsed().as_secs(), true);
         if owned.len() > 4096 {
             receipt.error =
                 Some("process cleanup exceeds the 4096-process observation bound".into());
@@ -164,9 +166,7 @@ impl Processes {
         if receipt.processes.is_empty() {
             return Ok(());
         }
-        let rows = census()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("process cleanup could not be verified"))?;
+        let rows = required_census("process cleanup could not be verified").await?;
         let elapsed = chrono::Utc::now()
             .timestamp_millis()
             .saturating_sub(receipt.captured_at_ms)
@@ -206,7 +206,7 @@ impl Processes {
             .expect("process census query is infallible");
         let mut found = Vec::new();
         for (session_id, agent) in agents {
-            for row in claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs()) {
+            for row in claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs(), false) {
                 let mut process = row.observed(session_id.clone(), row.parent);
                 process.workspace_id = Some(agent.workspace_id.clone());
                 found.push(process);
@@ -239,7 +239,7 @@ impl Processes {
             tracing::warn!(session = %session_id, pid, "cannot end a process: the operating system did not answer");
             return Stopped::Unknown;
         };
-        let claimed = claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs());
+        let claimed = claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs(), false);
         let Some(row) = claimed.iter().find(|row| row.pid == pid) else {
             tracing::warn!(session = %session_id, pid, "refused to end a process this session does not own");
             return Stopped::NotThisSession;
@@ -267,10 +267,8 @@ impl Processes {
         let Some(agent) = self.agents.read().await.get(session_id).cloned() else {
             return Ok(0);
         };
-        let before = census()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("process census unavailable; cleanup is unconfirmed"))?;
-        let claimed = claimed_by(&before, &agent, agent.watched_at.elapsed().as_secs());
+        let before = required_census("process census unavailable; cleanup is unconfirmed").await?;
+        let claimed = claimed_by(&before, &agent, agent.watched_at.elapsed().as_secs(), false);
         // Signal each verified pid, never its whole group: a row still in the
         // Agent's group must not take the Agent down before its own abort
         // protocol runs.
@@ -278,10 +276,8 @@ impl Processes {
         if !verify {
             return Ok(if stopped { claimed.len() } else { 0 });
         }
-        let after = census()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("process cleanup could not be verified"))?;
-        let remaining = claimed_by(&after, &agent, agent.watched_at.elapsed().as_secs());
+        let after = required_census("process cleanup could not be verified").await?;
+        let remaining = claimed_by(&after, &agent, agent.watched_at.elapsed().as_secs(), false);
         let known_remaining = claimed
             .iter()
             .filter(|old| CleanupIdentity::from_row(old).present_in(&after, 0))
@@ -311,7 +307,7 @@ impl Processes {
         let mut owned = Vec::new();
         for agent in agents {
             owned.extend(
-                claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs())
+                claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs(), false)
                     .into_iter()
                     .filter(|row| row.group != agent.pid),
             );
@@ -407,16 +403,8 @@ impl Row {
     }
 }
 
-fn owner<'a>(census: &'a [Row], agent: &Agent, watched_for: u64) -> Option<&'a Row> {
-    census
-        .iter()
-        .find(|row| row.pid == agent.pid && old_enough(row, watched_for))
-}
-
-/// The processes of a session's agent, excluding the agent.
-///
-/// The agent itself is not news: it is running because the session is open,
-/// and reporting it would put a permanent "1" next to every conversation.
+/// The processes of a session's agent. Inventory and direct termination select
+/// descendants only. The durable cleanup receipt also records the Agent itself.
 ///
 /// **Nothing is claimed unless the agent is still there to answer for it.** A
 /// pid is a small integer the operating system hands out again, and an agent
@@ -426,16 +414,25 @@ fn owner<'a>(census: &'a [Row], agent: &Agent, watched_for: u64) -> Option<&'a R
 /// them. The cost of the rule is that an agent which crashed takes the
 /// visibility of its leftovers with it; the alternative cost is ending
 /// processes that were never ours, which is not a trade.
-fn claimed_by<'a>(census: &'a [Row], agent: &Agent, watched_for: u64) -> Vec<&'a Row> {
-    if owner(census, agent, watched_for).is_none() {
+fn claimed_by<'a>(
+    census: &'a [Row],
+    agent: &Agent,
+    watched_for: u64,
+    include_agent: bool,
+) -> Vec<&'a Row> {
+    let Some(leader) = census
+        .iter()
+        .find(|row| row.pid == agent.pid && old_enough(row, watched_for))
+    else {
         return Vec::new();
-    }
-
+    };
     let descendants = descendants(census.iter(), agent.pid);
     census
         .iter()
-        .filter(|row| row.pid != agent.pid)
-        .filter(|row| row.group == agent.pid || descendants.contains(&row.pid))
+        .filter(|row| {
+            row.pid != agent.pid && (row.group == agent.pid || descendants.contains(&row.pid))
+        })
+        .chain(include_agent.then_some(leader))
         .collect()
 }
 
@@ -594,20 +591,23 @@ async fn terminate_snapshot(owned: &[&Row]) -> bool {
         return true;
     }
     let started = std::time::Instant::now();
+    let present = |snapshot: &[Row], old: &Row, for_signal: bool| {
+        let expected = old
+            .running_for_seconds
+            .saturating_add(started.elapsed().as_secs());
+        snapshot.iter().any(|row| {
+            row.pid == old.pid
+                && row.command == old.command
+                && old_enough(row, expected)
+                && (!for_signal || row.running_for_seconds <= expected.saturating_add(CLOCK_SLACK))
+        })
+    };
     for force in [false, true] {
         let Some(current) = census().await else {
             return false;
         };
         for row in owned.iter().rev() {
-            let matches = current.iter().any(|p| {
-                p.pid == row.pid
-                    && p.command == row.command
-                    && p.running_for_seconds + CLOCK_SLACK
-                        >= row.running_for_seconds + started.elapsed().as_secs()
-                    && p.running_for_seconds
-                        <= row.running_for_seconds + started.elapsed().as_secs() + CLOCK_SLACK
-            });
-            if !matches {
+            if !present(&current, row, true) {
                 continue;
             }
             let mut command = if crate::guest_paths::windows_host() {
@@ -641,14 +641,7 @@ async fn terminate_snapshot(owned: &[&Row]) -> bool {
     let Some(current) = census().await else {
         return false;
     };
-    !owned.iter().any(|row| {
-        current.iter().any(|p| {
-            p.pid == row.pid
-                && p.command == row.command
-                && p.running_for_seconds + CLOCK_SLACK
-                    >= row.running_for_seconds + started.elapsed().as_secs()
-        })
-    })
+    !owned.iter().any(|row| present(&current, row, false))
 }
 
 /// Diagnostic ancestry for explicitly authenticated application roots. These rows
