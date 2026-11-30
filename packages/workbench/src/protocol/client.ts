@@ -736,14 +736,11 @@ export class Client {
     this.stopped = true;
     this.bulkClient?.close(denied ? "denied" : undefined);
     this.bulkClient = null;
-    this.clearTimers();
-    this.clearHeartbeat();
+    this.clearRetryTimer();
+    this.readyAt = null;
     for (const subscription of this.subscriptions.values()) subscription.stop();
     this.detachLifecycle();
-    const releaseCarrier = this.takeCarrier();
-    const established = this.endpoint !== null;
-    this.discardLogicalPeer("client closed");
-    if (!established) releaseCarrier?.(1000, "client closed");
+    this.discardLogicalPeer("client closed", 1000);
     this.rejectQueued(new Error("the connection was closed"));
     if (denied) this.callListener(() => clearSourceScopeCache(this));
     this.setState("closed");
@@ -1508,11 +1505,7 @@ export class Client {
       this.close();
       return;
     }
-    this.clearConnectTimer();
-    this.clearHeartbeat();
-    const releaseCarrier = this.takeCarrier();
     this.discardLogicalPeer("carrier ended; in-flight outcomes may be unknown");
-    releaseCarrier?.();
     if (this.rtcEnabled) this.setRtcState("standby");
     this.setState("reconnecting");
     this.scheduleReconnect();
@@ -1531,7 +1524,10 @@ export class Client {
     return close;
   }
 
-  private discardLogicalPeer(reason: string): void {
+  private discardLogicalPeer(reason: string, closeCode?: number): void {
+    this.clearConnectTimer();
+    this.clearHeartbeat();
+    const releaseCarrier = this.takeCarrier();
     const admission = this.routeAdmission;
     this.routeAdmission = null;
     admission?.abort();
@@ -1542,6 +1538,8 @@ export class Client {
     this.epoch = null;
     endpoint?.close(reason);
     this.closeRtc();
+    if (closeCode === undefined) releaseCarrier?.();
+    else if (!endpoint) releaseCarrier?.(closeCode, reason);
   }
 
   private async refreshRoute(redial: NonNullable<ClientOptions["redial"]>, signal: AbortSignal) {
@@ -2006,12 +2004,6 @@ export class Client {
   private clearRetryTimer(): void {
     if (this.retryTimer !== null) clearTimeout(this.retryTimer);
     this.retryTimer = null;
-  }
-
-  private clearTimers(): void {
-    this.clearConnectTimer();
-    this.clearRetryTimer();
-    this.readyAt = null;
   }
 }
 

@@ -751,6 +751,9 @@ def ownership_report(read_source):
     redial = ts_entry(WORKBENCH_CLIENT, "redial")
     renewal = ts_entry(WORKBENCH_CLIENT, "renewAuthorization")
     carrier = ts_entry(WORKBENCH_CLIENT, "switchEndpoint")
+    close = ts_entry(WORKBENCH_CLIENT, "close")
+    dropped = ts_entry(WORKBENCH_CLIENT, "droppedTransport")
+    discard = ts_entry(WORKBENCH_CLIENT, "discardLogicalPeer")
     rtc = ts_entry(WORKBENCH_CLIENT, "startRtc")
     checks = {
         "workbench-source-lifecycle": [
@@ -811,7 +814,7 @@ def ownership_report(read_source):
              and "scopeReadFence(" not in select_session
              and "accessDenied(result.error)" in redial
              and "accessDenied(error)" in renewal
-             and "accessDenied(this.failure)" in ts_entry(WORKBENCH_CLIENT, "close")
+             and "accessDenied(this.failure)" in close
              and 'const failure = connection === "closed" ? client.failure : null;' in connect_source
              and re.search(r"if \(failure && accessDenied\(failure\)\) revoke\(patch\);\s*else set\(patch\);",
                            connect_source) is not None
@@ -823,9 +826,13 @@ def ownership_report(read_source):
              and "beginScopeRead(cache, key, instance, wanted)" in ts_entry(WORKBENCH_SCOPE_CACHE, "refreshScopeCell"),
              "history selection and machine authorization retirement must use the shared source checks"),
             ("this.beginRouteAdmission(" in redial and "this.beginRouteAdmission(" in renewal
-             and "this.routeAdmission = null" in ts_entry(WORKBENCH_CLIENT, "discardLogicalPeer")
+             and "this.routeAdmission = null" in discard
              and not re.search(r"\b(?:redialAbort|renewalAbort)\b", production(WORKBENCH_CLIENT)),
              "reconnect and renewal must share one route admission slot retired with the carrier"),
+            (all("this.discardLogicalPeer(" in entry for entry in (close, dropped))
+             and all(discard.count(f"this.{name}(") == 1 and f"this.{name}(" not in close + dropped
+                     for name in ("takeCarrier", "clearConnectTimer", "clearHeartbeat")),
+             "manual close and carrier loss must release the same peer and connection timers"),
             ("switchEndpoint(link, base, epoch," in rtc and "switchEndpoint(link, endpoint, epoch," in renewal
              and "link.close()" not in rtc + renewal
              and "if (next === base || next === this.endpoint)" in carrier
