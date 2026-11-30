@@ -474,6 +474,37 @@ describe("the files panel", () => {
     expect(calls.some(call => call.type === "file.edit")).toBe(false);
   });
 
+  it("keeps a retired file tree refresh error out of the current project", async () => {
+    const { client } = stubDaemon({
+      "file.tree": ({ workspaceId }: Extract<ScopeFixture, { type: "file.tree" }>["payload"]) => ({
+        type: "fileTree", data: {
+          name: workspaceId, path: "r_demo", isDir: true,
+          children: [{ name: workspaceId + ".md", path: "r_demo/" + workspaceId + ".md", isDir: false }],
+        },
+      }),
+    });
+    let failRefresh!: (error: Error) => void;
+    const refresh = vi.fn(() => new Promise<void>((_, reject) => { failRefresh = reject; }));
+    const watch = client.watchScope.bind(client);
+    client.watchScope = (scope, options) => {
+      const handle = watch(scope, options);
+      return scope === "file-tree" && (options?.query as { workspaceId?: string })?.workspaceId === "w1"
+        ? { ...handle, refresh } : handle;
+    };
+    install(client);
+
+    const { rerender } = render(<FilesPanel workspaceId="w1" />);
+    await screen.findByText("w1.md");
+    await userEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(refresh).toHaveBeenCalledOnce();
+    rerender(<FilesPanel workspaceId="w2" />);
+    await screen.findByText("w2.md");
+
+    await act(async () => failRefresh(new Error("old project refresh failed")));
+    expect(screen.queryByText(/old project refresh failed/)).toBeNull();
+    expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled();
+  });
+
   it("refreshes the root without requiring a page reload", async () => {
     let roots = 0;
     const { client, calls } = stubDaemon({

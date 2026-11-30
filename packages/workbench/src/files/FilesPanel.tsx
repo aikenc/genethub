@@ -5,7 +5,7 @@ import { warnOp } from "../session/op-log";
 import { currentWorkspace, useWorkbench } from "../session/store";
 import { fileTreeFromSync } from "../protocol/sync";
 import type { Client } from "../protocol/client";
-import { useAction, usePendingAction } from "../protocol/scopes";
+import { useAction, usePendingAction, useScopeReadLifetime } from "../protocol/scopes";
 import { FileTree, fileTreeQuery, useFileTree } from "./FileTree";
 
 type Clipboard = {
@@ -27,7 +27,8 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const editFile = useAction(client, "file.edit");
   const [focusPath, setFocusPath] = useState<string | null>(null);
   const [focusIsDir, setFocusIsDir] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
+  const { busy: refreshing, run: runRefresh } = usePendingAction();
+  const reads = useScopeReadLifetime(client, activeWorkspaceId);
   const { busy, run: runPending } = usePendingAction();
   const [error, setError] = useState<string | null>(null);
   const [savedClipboard, setClipboard] = useState<Clipboard | null>(null);
@@ -37,16 +38,12 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const [newFolderName, setNewFolderName] = useState("新建文件夹");
   const [selectIntent, setSelectIntent] = useState<SelectIntent | null>(null);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
-  const refresh = async () => {
+  const refresh = () => {
     if (!client || !activeWorkspaceId || refreshing) return;
-    setRefreshing(true);
-    try {
-      await refreshTree();
-    } catch (cause) {
-      setViewError(String(cause));
-    } finally {
-      setRefreshing(false);
-    }
+    const current = reads.current();
+    return runRefresh(() => refreshTree().catch(cause => {
+      if (current()) setViewError(String(cause));
+    }));
   };
 
   const open = (path: string) => {

@@ -51,21 +51,23 @@ export function useScope<Name extends Scope>(
 /** Retire interactive replies when their view leaves a source, even if it returns. */
 export function useScopeReadLifetime(client: Client | null, selection?: string | null) {
   const lifetime = useMemo(() => ({ visit: false as false | symbol, pending: Symbol() }), [client, selection]);
-  const retire = () => { lifetime.pending = Symbol(); };
   useLayoutEffect(() => {
     lifetime.visit = Symbol();
     return () => { lifetime.visit = false; lifetime.pending = Symbol(); };
   }, [lifetime]);
-  const fence = (owner: () => false | symbol) =>
-    scopeReadFence(sourceScopeCache(client), "", client?.identity?.daemonInstanceId, owner);
-  return {
-    current: () => fence(() => lifetime.visit),
-    begin: () => {
-      retire();
-      return fence(() => lifetime.visit && lifetime.pending);
-    },
-    retire,
-  };
+  return useMemo(() => {
+    const retire = () => { lifetime.pending = Symbol(); };
+    const fence = (owner: () => false | symbol) =>
+      scopeReadFence(sourceScopeCache(client), "", client?.identity?.daemonInstanceId, owner);
+    return {
+      current: () => fence(() => lifetime.visit),
+      begin: () => {
+        retire();
+        return fence(() => lifetime.visit && lifetime.pending);
+      },
+      retire,
+    };
+  }, [client, lifetime]);
 }
 
 export async function act<Name extends RegisteredAction>(client: Client | null, name: Name, args: ActionArgs<Name>) {

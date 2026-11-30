@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type {
   AccessItem,
   AccessOutcome,
@@ -7,7 +7,7 @@ import type {
 } from "@genehub/proto";
 import type { Client } from "../protocol/client";
 import { refreshScopeCell, scopeCellValue, sourceScopeCache } from "../protocol/scope-cache";
-import { useSourceCache } from "../protocol/scopes";
+import { useScopeReadLifetime, useSourceCache } from "../protocol/scopes";
 
 const reportKey = '["access","report"]';
 
@@ -52,7 +52,7 @@ const OUTCOME_TONE: Record<AccessOutcome["kind"], string> = {
 export function AccessSettings({ client }: { client: Client }) {
   const cache = sourceScopeCache(client);
   const instance = client.identity?.daemonInstanceId;
-  const owner = useMemo(() => ({ active: false }), [client, instance]);
+  const reads = useScopeReadLifetime(client, instance);
   const report = useSourceCache(client, () => scopeCellValue<AccessReport>(cache, reportKey));
   const [outcomes, setOutcomes] = useState<AccessOutcome[]>([]);
   const [problem, setProblem] = useState("");
@@ -63,26 +63,25 @@ export function AccessSettings({ client }: { client: Client }) {
   const refresh = useCallback(async () => {
     setProblem("");
     await refreshScopeCell(cache, reportKey, instance, () => client.readScope<AccessReport>("access"),
-      () => owner.active, reportError);
-  }, [cache, client, instance, owner, reportError]);
+      reads.current(), reportError);
+  }, [cache, client, instance, reads, reportError]);
 
   useEffect(() => {
-    owner.active = true;
     setOutcomes([]);
     setBusy(null);
     void refresh();
-    return () => { owner.active = false; };
-  }, [owner, refresh]);
+  }, [refresh]);
 
   const ask = async (ids: string[] | null, label: string) => {
+    const current = reads.current();
     setBusy(label);
     setProblem("");
     try {
       const result = await refreshScopeCell(cache, reportKey, instance, () => client.act("access.request", ids ? { ids } : {}),
-        () => owner.active, reportError, result => result.report);
-      if (result && owner.active) setOutcomes(result.outcomes);
+        current, reportError, result => result.report);
+      if (result && current()) setOutcomes(result.outcomes);
     } finally {
-      if (owner.active) setBusy(null);
+      if (current()) setBusy(null);
     }
   };
 
