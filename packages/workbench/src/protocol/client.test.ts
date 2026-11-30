@@ -865,6 +865,22 @@ describe("directory state updates", () => {
     expect(cache.objects.get("removed")).toBe(3);
   });
 
+  it("reuses the canonical rows for unchanged watch and finite confirmations", () => {
+    const value = { counted: true };
+    const watchRows = new Map([["known", value]]);
+    const cache: ScopeCache = { objects: new Map() };
+    const view = scopeView(cache, "directory");
+    confirmScopeView(cache, view, watchRows, "1");
+    const original = cache.objects;
+    const copied = vi.spyOn(original, Symbol.iterator);
+
+    confirmScopeView(cache, view, watchRows, "2");
+    confirmScopeReadBatch(cache, [{ key: "page", page: { revision: 2, rows: [["known", value]] } }]);
+
+    expect(cache.objects).toBe(original);
+    expect(copied).not.toHaveBeenCalled();
+  });
+
   it("serializes source reads on the canonical owner and continues after a failed read", async () => {
     const cache: ScopeCache = { objects: new Map() };
     const order: string[] = [];

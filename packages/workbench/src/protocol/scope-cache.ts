@@ -65,11 +65,11 @@ export function matchesScopeInstance(cache: ScopeCache, instance?: string): bool
 
 /** Hydrate absent objects without overwriting a confirmed view in this source. */
 export function seedScopeObjects(cache: ScopeCache, rows: Iterable<readonly [string, unknown]>): void {
-  const merged = new Map(cache.objects);
+  const draft = scopeObjectDraft(cache);
   for (const [key, value] of rows) {
-    if (!merged.has(key) && !(value instanceof ScopeCell)) merged.set(key, value);
+    if (!draft.rows().has(key) && !(value instanceof ScopeCell)) draft.put(key, value);
   }
-  if (merged.size !== cache.objects.size) cache.objects = merged;
+  cache.objects = draft.rows();
 }
 
 /** Canonical object storage shared by consumers attached to the same source. */
@@ -150,9 +150,7 @@ export function releaseQueryLocalView(cache: ScopeCache, key: string, view: Scop
   cache.views.delete(key);
   scopeSelections.delete(view);
   const removals = [...view.keys, ...view.privateKeys].map(view.objectKey);
-  if (removals.some(key => cache.objects.has(key) || cache.observed?.has(key))) {
-    updateScopeObjects(cache, [], removals);
-  }
+  updateScopeObjects(cache, [], removals);
 }
 
 /** Rebuild one wire object map without leaking scope-owned keys across views. */
@@ -392,12 +390,28 @@ export function batchScopePublication<T>(cache: ScopeCache, install: () => T): T
   }
 }
 
-function installScopeObjects(cache: ScopeCache, objects: ScopeObjects, rowsChanged: boolean, metadataChanged = false): boolean {
-  const changed = rowsChanged || objects.size !== cache.objects.size;
-  if (changed) cache.objects = objects;
-  if (changed || metadataChanged) notifyScopeCache(cache);
-  return changed;
+function scopeObjectDraft(cache: ScopeCache) {
+  let edited: Map<string, unknown> | undefined;
+  const rows = () => edited ?? cache.objects;
+  const edit = () => edited ??= new Map(cache.objects);
+  return {
+    rows,
+    remove(key: string) {
+      if (rows().has(key)) edit().delete(key);
+    },
+    put(key: string, value: unknown, force = false) {
+      const current = rows();
+      if (force || !current.has(key) || current.get(key) !== value) edit().set(key, value);
+    },
+    install(metadataChanged = false) {
+      if (edited) cache.objects = edited;
+      if (edited || metadataChanged) notifyScopeCache(cache);
+      return edited !== undefined;
+    },
+  };
 }
+
+type ScopeObjectDraft = ReturnType<typeof scopeObjectDraft>;
 
 export function scopeCellValue<T>(cache: ScopeCache, key: string): T | undefined {
   const cell = cache.objects.get(key);
@@ -439,18 +453,13 @@ export function updateScopeObjects(
   query?: QueryContinuation,
 ): boolean {
   if (query && !matchesScopeCursor(cache, query)) return false;
-  let objects: Map<string, unknown> | undefined;
-  const edit = () => objects ??= new Map(cache.objects);
+  const draft = scopeObjectDraft(cache);
   for (const key of removals) {
     cache.observed?.delete(key);
-    if ((objects ?? cache.objects).has(key)) edit().delete(key);
+    draft.remove(key);
   }
-  for (const [key, value] of puts) {
-    const current = objects ?? cache.objects;
-    if (!current.has(key) || current.get(key) !== value) edit().set(key, value);
-  }
-  return installScopeObjects(cache, objects ?? cache.objects, objects !== undefined,
-    query && publishScopeCursor(cache, query, query.nextCursor, true));
+  for (const [key, value] of puts) draft.put(key, value);
+  return draft.install(query && publishScopeCursor(cache, query, query.nextCursor, true));
 }
 
 /** Clear source objects and their query state in one confirmation. */
@@ -508,20 +517,18 @@ export function reconcileScopeObject(
 
 /** Apply admitted rows to the pending cache without notifying readers mid-install. */
 function stageScopeRows(
-  cache: ScopeCache, objects: Map<string, unknown>, rows: Iterable<readonly [string, unknown]>,
+  cache: ScopeCache, draft: ScopeObjectDraft, rows: Iterable<readonly [string, unknown]>,
   evidence: { revision: number; source: RowSource; before?: ScopeObjects; view?: ScopeView },
-): boolean {
+): void {
   const { revision, source, before, view } = evidence;
-  let changed = false;
   for (const [raw, incoming] of rows) {
     const key = view?.objectKey(raw) ?? raw;
+    const objects = draft.rows();
     if (before && (before.has(key) !== objects.has(key) || before.get(key) !== objects.get(key))) continue;
     const value = before || view?.privateKeys.has(raw) ? incoming
       : reconcileScopeObject(cache, key, revision, incoming, source, objects);
-    changed ||= !view && typeof source === "number" || before !== undefined || !objects.has(key) || objects.get(key) !== value;
-    objects.set(key, value);
+    draft.put(key, value, !view && typeof source === "number" || before !== undefined);
   }
-  return changed;
 }
 
 /** Install a point-confirmed object only while its source and scope revision are current. */
@@ -590,20 +597,20 @@ export function confirmScopeReadBatch<T>(
     }
     return { key, page, keys: known.keys };
   });
-  const objects = new Map(cache.objects);
-  let changed = false;
+  const draft = scopeObjectDraft(cache);
   for (const { key, page, keys } of prepared) {
-    if (!page.notModified && stageScopeRows(cache, objects, page.rows ?? [],
+    if (!page.notModified) stageScopeRows(cache, draft, page.rows ?? [],
       { revision: page.revision, source: page.observedAt ?? "page", before: page.before },
-    )) changed = true;
+    );
     if (page.etag) storeScopeQuery(cache, key, { read: { version: page.etag, revision: page.revision, keys } });
   }
   const cursorChanged = query && publishScopeCursor(cache, query, query.nextCursor, true);
+  const objects = draft.rows();
   const confirmed = prepared.map(({ page, keys }) => {
     const visible = page.before ? keys.filter(key => objects.has(key)) : keys;
     return visible.map(key => objects.get(key) as T);
   });
-  installScopeObjects(cache, objects, changed, cursorChanged);
+  draft.install(cursorChanged);
   return confirmed;
 }
 
@@ -640,10 +647,10 @@ export function confirmScopeView(
   queryCursor?: ViewCursor,
 ): void {
   const revision = Number(version);
-  const objects = new Map(cache.objects);
-  const membershipChanged = reconcileViewMembers(cache, view, confirmed, objects, revision);
-  for (const key of view.privateKeys) if (!confirmed.has(key)) objects.delete(view.objectKey(key));
-  const rowsChanged = stageScopeRows(cache, objects, confirmed, { revision, source: "watch", view });
+  const draft = scopeObjectDraft(cache);
+  const membershipChanged = reconcileViewMembers(cache, view, confirmed, draft, revision);
+  for (const key of view.privateKeys) if (!confirmed.has(key)) draft.remove(view.objectKey(key));
+  stageScopeRows(cache, draft, confirmed, { revision, source: "watch", view });
   view.version = version;
   const versionChanged = queryCursor !== undefined && cache.version !== version;
   let cursorChanged = false;
@@ -652,11 +659,11 @@ export function confirmScopeView(
     const incoming = confirmed.get(queryCursor.objectKey);
     if (matchesScopeCursor(cache, queryCursor)) cursorChanged = publishScopeCursor(cache, queryCursor, typeof incoming === "string" ? incoming : null);
   }
-  installScopeObjects(cache, objects, rowsChanged, membershipChanged || cursorChanged || versionChanged);
+  draft.install(membershipChanged || cursorChanged || versionChanged);
 }
 
 function reconcileViewMembers(
-  cache: ScopeCache, view: ScopeView, confirmed: ScopeObjects, objects: Map<string, unknown>, revision: number,
+  cache: ScopeCache, view: ScopeView, confirmed: ScopeObjects, draft: ScopeObjectDraft, revision: number,
 ): boolean {
   const keys = new Set([...confirmed.keys()].filter(key => !view.privateKeys.has(key)));
   let removed = false;
@@ -671,7 +678,7 @@ function reconcileViewMembers(
     removed = true;
     const shared = [...(cache.views?.values() ?? [])].some(other =>
       other !== view && other.keys.has(key) && other.objectKey(key) === stored);
-    if (!shared) objects.delete(stored);
+    if (!shared) draft.remove(stored);
   }
   const changed = removed || keys.size !== view.keys.size;
   view.keys = keys;
