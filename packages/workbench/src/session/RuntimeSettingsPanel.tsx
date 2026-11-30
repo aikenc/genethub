@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { AgentConfigEntry } from "../agents/AgentConfigEntry";
+import { usePendingAction } from "../protocol/scopes";
 import { definedRuntimeValues, normalizeGroupedTags, routeTarget } from "./capability-preferences";
 import { ModelPicker } from "./ModelPicker";
 import { CompactRuntimeControls } from "./RuntimeSettings";
@@ -44,7 +45,7 @@ export function RuntimeSettingsPanel({
   const close = useRef<HTMLButtonElement>(null);
   const [filters, setFilters] = useState(() => normalizeGroupedTags(tags, preferences));
   const [target, setTarget] = useState<SessionAgentTarget | null>(() => targetFrom(selection));
-  const [saving, setSaving] = useState(false);
+  const { busy: saving, run } = usePendingAction();
   // The composer's Agents are this window's own machine, so its client runs them.
   const runAgentAction = useWorkbenchAction("agent.action");
   // While a turn runs, the daemon can retarget everything the current Agent
@@ -169,10 +170,10 @@ export function RuntimeSettingsPanel({
                   className="h-9 rounded-lg bg-accent px-4 text-xs font-medium text-on-accent disabled:opacity-50"
                   onClick={() => {
                     if (!target) return;
-                    setSaving(true);
-                    Promise.resolve(onPickTarget(target, filters))
-                      .then(onClose)
-                      .finally(() => setSaving(false));
+                    void run(async () => {
+                      await onPickTarget(target, filters);
+                      onClose();
+                    });
                   }}
                 >
                   {saving ? "切换中…" : "使用此模型"}

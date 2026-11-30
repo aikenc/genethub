@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { collectBody, finishRequest } from "../dataplane/exchange";
 import { MAX_RPC_BODY_BYTES, ProtocolError_ } from "../protocol/client";
-import { useScopeHandle } from "../protocol/scopes";
+import { usePendingAction, useScopeHandle } from "../protocol/scopes";
 import { gitStatusFromSync } from "../protocol/sync";
 import { currentWorkspace, useWorkbench } from "../session/store";
 
@@ -24,7 +24,7 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
   const diffSequence = useRef(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
 
   const { value: objects, refresh } = useScopeHandle(target ? client : null,
     "git-status", { workspaceId: target }, setError);
@@ -114,18 +114,11 @@ export function ChangesPanel({ workspaceId }: { workspaceId?: string } = {}) {
             type="button"
             className="mt-1 w-full rounded bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-40"
             disabled={busy || message.trim().length === 0 || (git?.clean ?? true)}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await commit(message.trim());
-                setMessage("");
-                setSelected(null);
-              } catch (cause) {
-                setError(String(cause));
-              } finally {
-                setBusy(false);
-              }
-            }}
+            onClick={() => run(async () => {
+              await commit(message.trim());
+              setMessage("");
+              setSelected(null);
+            }).catch(cause => setError(String(cause)))}
           >
             {busy ? "提交中…" : "提交全部改动"}
           </button>

@@ -15,6 +15,7 @@ import {
   resolveModeBadge,
   resolveModelPresentation,
 } from "../presentation/catalog/resolve";
+import { usePendingAction } from "../protocol/scopes";
 import {
   availableAgentTags,
   BUILTIN_TAG_GROUP,
@@ -175,7 +176,7 @@ export function RuntimeSettings({
   const [renamingProfile, setRenamingProfile] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [newGroup, setNewGroup] = useState("");
-  const [saving, setSaving] = useState(false);
+  const { busy: saving, run } = usePendingAction();
 
   useEffect(() => {
     // Agent refreshes often return a fresh array after the editor opens. Merge
@@ -571,10 +572,7 @@ export function RuntimeSettings({
         <button
           type="button"
           disabled={disabled || saving || rows.some((row) => row.tags.length === 0)}
-          onClick={() => {
-            setSaving(true);
-            Promise.resolve(onSave(draft)).finally(() => setSaving(false));
-          }}
+          onClick={() => run(async () => onSave(draft))}
           className="h-9 rounded-lg bg-accent px-4 text-xs font-medium text-on-accent disabled:opacity-50"
         >
           {saving ? "保存中…" : "保存到这台机器"}

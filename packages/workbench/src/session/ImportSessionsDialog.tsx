@@ -2,6 +2,7 @@ import type { SessionImportListing } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { usePendingAction } from "../protocol/scopes";
 import { useWorkbench } from "./store";
 
 export function ImportSessionsDialog({
@@ -15,7 +16,8 @@ export function ImportSessionsDialog({
   const importSessionCandidate = useWorkbench((state) => state.importSessionCandidate);
   const [listing, setListing] = useState<SessionImportListing | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [candidateBeingImported, setCandidateBeingImported] = useState<string | null>(null);
+  const { busy, run } = usePendingAction();
   const close = useRef<HTMLButtonElement>(null);
 
   const refresh = () => {
@@ -73,7 +75,7 @@ export function ImportSessionsDialog({
             ref={close}
             type="button"
             aria-label="关闭导入历史"
-            disabled={Boolean(busy)}
+            disabled={busy}
             className="flex h-10 w-10 items-center justify-center rounded-full text-xl text-muted hover:bg-raised hover:text-fg disabled:opacity-50"
             onClick={onClose}
           >
@@ -105,16 +107,13 @@ export function ImportSessionsDialog({
                     <button
                       key={candidate.candidateId}
                       type="button"
-                      disabled={Boolean(busy)}
+                      disabled={busy}
                       className="flex w-full items-start gap-3 rounded-xl border border-line px-3 py-3 text-left hover:border-accent/50 hover:bg-raised disabled:opacity-50"
                       onClick={() => {
-                        setBusy(candidate.candidateId);
-                        void importSessionCandidate(workspaceId, candidate.candidateId).then(
-                          (imported) => {
-                            if (imported) onClose();
-                            else setBusy(null);
-                          },
-                        );
+                        setCandidateBeingImported(candidate.candidateId);
+                        void run(async () => {
+                          if (await importSessionCandidate(workspaceId, candidate.candidateId)) onClose();
+                        });
                       }}
                     >
                       <span className="min-w-0 flex-1">
@@ -132,7 +131,7 @@ export function ImportSessionsDialog({
                         </span>
                       </span>
                       <span className="shrink-0 text-xs text-accent">
-                        {busy === candidate.candidateId ? "导入中…" : "导入"}
+                        {busy && candidateBeingImported === candidate.candidateId ? "导入中…" : "导入"}
                       </span>
                     </button>
                   ))}
@@ -154,7 +153,7 @@ export function ImportSessionsDialog({
         <footer className="flex justify-end gap-2 border-t border-line px-4 py-3">
           <button
             type="button"
-            disabled={loading || Boolean(busy)}
+            disabled={loading || busy}
             className="rounded-lg px-4 py-2 text-sm text-muted hover:bg-raised hover:text-fg disabled:opacity-50"
             onClick={refresh}
           >
@@ -162,7 +161,7 @@ export function ImportSessionsDialog({
           </button>
           <button
             type="button"
-            disabled={Boolean(busy)}
+            disabled={busy}
             className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-on-accent disabled:opacity-50"
             onClick={onClose}
           >
