@@ -1,9 +1,10 @@
 import { useCallback, useMemo } from "react";
 
+import { resolveArtifactRef } from "../preview/resolveArtifactRef";
 import type { MarkdownArtifactProps } from "./Markdown";
 import { inlineImagesFromTrunks } from "./roundGallery";
 import { loadSessionImage } from "./imagePreviewRequests";
-import { useHistoryObjects, useSessionSummary, useWorkbench, useWorkspaces } from "./store";
+import { useHistoryObjects, useSessionSummary, useWorkbench, useWorkspaces, type PreviewFloatRequest } from "./store";
 
 /** Stable empty snapshot so zustand selectors do not infinite-loop on miss. */
 const NO_FOLDERS: MarkdownArtifactProps["folders"] = [];
@@ -49,4 +50,13 @@ export function useSessionArtifact(): MarkdownArtifactProps | null {
       loadPreview,
     };
   }, [deviceHandle, folders, inlineImages, loadPreview, sessionId, workspaceHandle, cwd, machineFiles]);
+}
+
+/** Resolve a stored attachment against the session that owns its files. */
+export function sessionPreviewTarget(raw: string | undefined, artifact: MarkdownArtifactProps | null): PreviewFloatRequest | null {
+  if (!raw || !artifact) return null;
+  const resolved = resolveArtifactRef(raw, artifact);
+  if (resolved.kind !== "preview") return null;
+  const { deviceHandle, workspaceHandle, sessionId } = artifact;
+  return { deviceHandle, workspaceHandle, path: resolved.path, sessionId: sessionId ?? null };
 }

@@ -70,11 +70,10 @@ import { buildSelectionCopy } from "./selectionCopy";
 import { localValue, saveLocalValue, markContentRead, type ReadingPosition } from "./localConversation";
 import { useHistoryObjects, useSessionSummary, useAgentPreferences, useAgents, useWorkbench, useWorkspaces } from "./store";
 import { catalogSession } from "../workspace/directory";
-import { resolveArtifactRef } from "../preview/resolveArtifactRef";
 import type { PendingMessage, TimelineState } from "./timeline";
 import type { HistoryObjects } from "../protocol/history-cache";
 import { kindEmoji, kindLabel, ToolCallView } from "./ToolCall";
-import { useSessionArtifact } from "./useSessionArtifact";
+import { sessionPreviewTarget, useSessionArtifact } from "./useSessionArtifact";
 
 /**
  * How long a send may stay silent before the wait is named.
@@ -1060,22 +1059,15 @@ function FileAttachmentChip({ attachment }: { attachment: Attachment }) {
   const openPreviewFloat = useWorkbench((state) => state.openPreviewFloat);
   const size = attachmentSizeLabel(attachment.bytes);
   const label = `${attachment.mime.startsWith("video/") ? "视频 · " : "文件 · "}${attachment.name}${size ? ` · ${size}` : ""}`;
-  const resolved = attachment.path && artifact
-    ? resolveArtifactRef(attachment.path, artifact)
-    : null;
-  if (!artifact || !resolved || resolved.kind !== "preview") {
+  const target = sessionPreviewTarget(attachment.path, artifact);
+  if (!target) {
     return <span className="rounded border border-line px-2 py-1 text-xs">{label}</span>;
   }
   return (
     <button
       type="button"
       title="打开文件"
-      onClick={() => openPreviewFloat({
-        deviceHandle: artifact.deviceHandle,
-        workspaceHandle: artifact.workspaceHandle,
-        path: resolved.path,
-        sessionId: artifact.sessionId ?? null,
-      })}
+      onClick={() => openPreviewFloat(target)}
       className="rounded border border-line px-2 py-1 text-xs hover:bg-raised"
     >
       {label}

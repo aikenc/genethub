@@ -41,7 +41,6 @@ import {
   VIDEO_ATTACHMENT_MIMES,
 } from "./attachments";
 import { forwardedFromLabel } from "./forwardCapsule";
-import { resolveArtifactRef } from "../preview/resolveArtifactRef";
 import {
   mediaTagsForMimes,
   normalizeTags,
@@ -50,7 +49,7 @@ import {
 } from "./capability-preferences";
 import { readLocalDraft, saveLocalDraft, type LocalDraft } from "./localConversation";
 import { ComposerControls } from "./ComposerControls";
-import { useSessionArtifact } from "./useSessionArtifact";
+import { sessionPreviewTarget, useSessionArtifact } from "./useSessionArtifact";
 import { useWorkbench } from "./store";
 import type { ComposerDraftInsert, ForwardDraft } from "./store";
 
@@ -631,15 +630,8 @@ export function Composer({
       setMediaViewer({ name: attachment.name, mime: attachment.mime, url });
       return;
     }
-    if (!attachment.path || !artifact) return;
-    const resolved = resolveArtifactRef(attachment.path, artifact);
-    if (resolved.kind !== "preview") return;
-    openPreviewFloat({
-      deviceHandle: artifact.deviceHandle,
-      workspaceHandle: artifact.workspaceHandle,
-      path: resolved.path,
-      sessionId: artifact.sessionId ?? null,
-    });
+    const target = sessionPreviewTarget(attachment.path, artifact);
+    if (target) openPreviewFloat(target);
   };
 
   useLayoutEffect(() => {

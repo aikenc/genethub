@@ -1,8 +1,7 @@
 import type { BlobRef, ImageThumb } from "@genehub/proto";
 
-import { resolveArtifactRef } from "../preview/resolveArtifactRef";
 import { useWorkbench } from "./store";
-import { useSessionArtifact } from "./useSessionArtifact";
+import { sessionPreviewTarget, useSessionArtifact } from "./useSessionArtifact";
 
 /** One tile in a strip, whatever its source row (batch overview, item image). */
 export type StripImage = {
@@ -34,33 +33,19 @@ export function ImageThumbStrip({
   const openPreviewFloat = useWorkbench((state) => state.openPreviewFloat);
   const previewFloat = useWorkbench((state) => state.previewFloat);
 
-  const openImage = (image: StripImage) => {
-    if (!image.path || !artifact) return;
-    const resolved = resolveArtifactRef(image.path, artifact);
-    if (resolved.kind !== "preview") return;
-    openPreviewFloat({
-      deviceHandle: artifact.deviceHandle,
-      workspaceHandle: artifact.workspaceHandle,
-      path: resolved.path,
-      sessionId: artifact.sessionId ?? null,
-    });
-  };
-
   return (
     <div data-testid="image-thumb-strip">
       <div className="flex flex-wrap gap-1.5 py-1">
         {images.map((image) => {
-          const resolved =
-            image.path && artifact ? resolveArtifactRef(image.path, artifact) : null;
-          const selected =
-            resolved?.kind === "preview" && previewFloat?.path === resolved.path;
+          const target = sessionPreviewTarget(image.path, artifact);
+          const selected = target !== null && previewFloat?.path === target.path;
           return (
             <ImageThumbTile
               key={image.id}
               image={image}
               selected={selected}
               size={size}
-              onOpen={() => openImage(image)}
+              onOpen={() => { if (target) openPreviewFloat(target); }}
             />
           );
         })}
