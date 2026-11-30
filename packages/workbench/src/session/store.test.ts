@@ -2300,7 +2300,7 @@ describe("renaming and deleting a conversation", () => {
     useWorkbench.setState({ client });
     await useWorkbench.getState().selectSession("s1");
 
-    const rename = useWorkbench.getState().renameSession("s1", "  发布收尾  ");
+    const rename = useWorkbench.getState().editSessionMetadata({ sessionId: "s1", title: "  发布收尾  " });
     expect(client.act).toHaveBeenCalledWith("session.updateMeta", { sessionId: "s1", title: "发布收尾" });
     expect(readSessions(useWorkbench.getState())[0]?.title).toBeUndefined();
     publishSummary({ title: "发布收尾" });
@@ -2370,7 +2370,7 @@ describe("renaming and deleting a conversation", () => {
     const { client, asked } = answering(() => undefined);
     useWorkbench.setState({ client });
 
-    await useWorkbench.getState().renameSession("s1", "   ");
+    await useWorkbench.getState().editSessionMetadata({ sessionId: "s1", title: "   " });
 
     expect(asked).toEqual([]);
   });
@@ -2433,7 +2433,7 @@ it.each([
 ])("does not confirm an archive with the wrong receipt: %j", async receipt => {
   const client = { act: vi.fn(async () => receipt) } as unknown as Client;
   setWorkbenchFixture({ client, sessions: [SESSION] });
-  await expect(useWorkbench.getState().archiveSession("s1", true)).resolves.toBe(false);
+  await expect(useWorkbench.getState().editSessionMetadata({ sessionId: "s1", archived: true })).resolves.toBe(false);
   expect(client.act).toHaveBeenCalledWith("session.updateMeta", { sessionId: "s1", archived: true });
 });
 

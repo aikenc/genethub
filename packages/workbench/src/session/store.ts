@@ -325,15 +325,11 @@ interface WorkbenchState {
     },
   ): void;
   selectSession(sessionId: string, initial?: Pick<SessionSummary, "title" | "workspaceId">): Promise<void>;
-  archiveSession(sessionId: string, archived: boolean): Promise<boolean>;
   loadHistory(): Promise<void>;
   loadNarrativeItem(itemId: string): Promise<void>;
   loadRound(roundId: string, cursor?: string): Promise<void>;
   loadTrunk(roundId: string, trunkIndex: number): Promise<void>;
-  /** Gives a session the name the user typed, on the machine and here. */
-  renameSession(sessionId: string, title: string): Promise<boolean>;
-  /** Removes, then adds, labels in one daemon step; the stored set comes back. */
-  labelSession(sessionId: string, change: { add?: string[]; remove?: string[] }): Promise<boolean>;
+  editSessionMetadata(patch: ActionArgs<"session.updateMeta">): Promise<boolean>;
   /** Erases a session. There is no undo; the caller does the asking. */
   deleteSession(sessionId: string): Promise<boolean>;
   openTab(kind: TabKind, title?: string): void;
@@ -1237,14 +1233,15 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     return reply !== undefined;
   },
 
-  async renameSession(sessionId, title) {
-    title = title.trim();
-    return title ? updateSessionSummary(get, set, { sessionId, title }) : false;
+  async editSessionMetadata(patch) {
+    if (patch.title !== undefined) {
+      const title = patch.title.trim();
+      if (!title) return false;
+      patch = { ...patch, title };
+    }
+    const client = require_(get().client);
+    return Boolean(await asked(set, () => updateSessionMetadata(client, patch))) && get().client === client;
   },
-
-  labelSession: (sessionId, { add = [], remove = [] }) => updateSessionSummary(get, set, { sessionId, add, remove }),
-
-  archiveSession: (sessionId, archived) => updateSessionSummary(get, set, { sessionId, archived }),
 
   async deleteSession(sessionId) {
     const client = require_(get().client);
@@ -2011,11 +2008,6 @@ function newest(sessions: SessionSummary[]): SessionSummary | null {
 export async function updateSessionMetadata(client: Client, patch: ActionArgs<"session.updateMeta">): Promise<boolean> {
   const reply = await client.act("session.updateMeta", patch);
   return Boolean(reply?.id === patch.sessionId && (patch.archived === undefined || reply.archived === patch.archived));
-}
-
-async function updateSessionSummary(get: () => WorkbenchState, set: Setter, patch: ActionArgs<"session.updateMeta">) {
-  const client = require_(get().client);
-  return Boolean(await asked(set, () => updateSessionMetadata(client, patch))) && get().client === client;
 }
 
 export function currentWorkspace(state: WorkbenchState): string | null {

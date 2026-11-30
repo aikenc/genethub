@@ -85,7 +85,7 @@ beforeEach(() => {
     selectWorkspace: vi.fn(async () => {}),
     newSession: vi.fn(),
     openTab: vi.fn(),
-    renameSession: vi.fn(async () => true),
+    editSessionMetadata: vi.fn(async () => true),
     renameWorkspace: vi.fn(async () => {}),
     removeWorkspace: vi.fn(async () => {}),
     configureAgentSpace: vi.fn(async () => {}),
@@ -157,7 +157,7 @@ describe("what can be done to one conversation", () => {
     await userEvent.clear(field);
     await userEvent.type(field, "发布收尾{Enter}");
 
-    expect(useWorkbench.getState().renameSession).toHaveBeenCalledWith("s2", "发布收尾");
+    expect(useWorkbench.getState().editSessionMetadata).toHaveBeenCalledWith({ sessionId: "s2", title: "发布收尾" });
   });
 
   it("leaves the name alone when the edit is abandoned", async () => {
@@ -166,14 +166,14 @@ describe("what can be done to one conversation", () => {
     await userEvent.click(screen.getByRole("menuitem", { name: "重命名" }));
     await userEvent.type(screen.getByLabelText("会话标题"), "改一半{Escape}");
 
-    expect(useWorkbench.getState().renameSession).not.toHaveBeenCalled();
+    expect(useWorkbench.getState().editSessionMetadata).not.toHaveBeenCalled();
     expect(screen.getByText("更新流程")).toBeInTheDocument();
   });
 
   it("adds, renames and removes labels, each as one atomic change", async () => {
-    const labelSession = vi.fn(async () => true);
+    const editSessionMetadata = vi.fn(async () => true);
     setWorkbenchFixture({
-      labelSession,
+      editSessionMetadata,
       sessions: [session("s1", "w1", "修复移动端横向拖动", true), session("s2", "w1", "更新流程"), { ...session("s4", "w1", "评审"), labels: ["4090", "pm"] }],
     });
     openConversation("s4", true);
@@ -193,20 +193,20 @@ describe("what can be done to one conversation", () => {
     await openMenu();
     await userEvent.click(screen.getByRole("menuitem", { name: "标签" }));
     await userEvent.type(screen.getByLabelText("添加标签"), "  mac {Enter}");
-    expect(labelSession).toHaveBeenLastCalledWith("s4", { add: ["mac"], remove: [] });
+    expect(editSessionMetadata).toHaveBeenLastCalledWith({ sessionId: "s4", add: ["mac"], remove: [] });
 
     await userEvent.click(screen.getByRole("button", { name: "修改标签 pm" }));
     const rename = screen.getByLabelText("把标签 pm 改为");
     await userEvent.clear(rename);
     await userEvent.type(rename, "组长{Enter}");
-    expect(labelSession).toHaveBeenLastCalledWith("s4", { add: ["组长"], remove: ["pm"] });
+    expect(editSessionMetadata).toHaveBeenLastCalledWith({ sessionId: "s4", add: ["组长"], remove: ["pm"] });
 
     await userEvent.click(screen.getByRole("button", { name: "删除标签 4090" }));
-    expect(labelSession).toHaveBeenLastCalledWith("s4", { remove: ["4090"] });
+    expect(editSessionMetadata).toHaveBeenLastCalledWith({ sessionId: "s4", add: [], remove: ["4090"] });
 
     await userEvent.type(screen.getByLabelText("添加标签"), "十一个字符的标签名称呀{Enter}");
     expect(screen.getByRole("alert")).toHaveTextContent("最多 10 个字符");
-    expect(labelSession).toHaveBeenCalledTimes(3);
+    expect(editSessionMetadata).toHaveBeenCalledTimes(3);
   });
 
   it("opens one conversation's process dialog from the session heading menu", async () => {

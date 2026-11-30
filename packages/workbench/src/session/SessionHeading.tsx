@@ -17,6 +17,7 @@ export function SessionHeading({ session, workspace, onOpenExpert, onReportSessi
   session: SessionSummary; workspace?: WorkspaceInfo; onOpenExpert(id: string): void; onReportSession?(id: string): void; machineName?: string;
 }) {
   const workspaces = useWorkspaces();
+  const editSessionMetadata = useWorkbench(s => s.editSessionMetadata);
   const machine = useWorkbench(s => s.client?.identity?.machineId ?? "");
   useSessionPreferences();
   const pinned = sessionPinned(machine, session.id);
@@ -74,14 +75,14 @@ export function SessionHeading({ session, workspace, onOpenExpert, onReportSessi
         {session.latestReply && <button role="menuitem" className="min-h-11 w-full rounded px-3 text-left text-sm hover:bg-raised" onClick={() => { markContentRead(useWorkbench.getState().client?.identity?.machineId ?? "",session.id,session.latestReply!); setMenuOpen(false); }}>标为已读</button>}
         <button role="menuitem" className="min-h-11 w-full rounded px-3 text-left text-sm hover:bg-raised" onClick={() => { setMenuOpen(false); setProcesses(true); }}>后台进程</button>
         {!readOnly && <>
-          <button role="menuitem" disabled={busy} className="min-h-11 w-full rounded px-3 text-left text-sm hover:bg-raised" onClick={() => void action(() => useWorkbench.getState().archiveSession(session.id,!session.archived))}>{session.archived ? "恢复会话" : "归档会话"}</button>
+          <button role="menuitem" disabled={busy} className="min-h-11 w-full rounded px-3 text-left text-sm hover:bg-raised" onClick={() => void action(() => editSessionMetadata({ sessionId: session.id, archived: !session.archived }))}>{session.archived ? "恢复会话" : "归档会话"}</button>
           <button role="menuitem" disabled={busy} className="min-h-11 w-full rounded px-3 text-left text-sm text-danger hover:bg-raised" onClick={() => { setMenuOpen(false); setDeleting(true); }}>删除…</button>
         </>}
         {onReportSession && <button role="menuitem" className="min-h-11 w-full rounded px-3 text-left text-sm hover:bg-raised" onClick={() => { setMenuOpen(false); onReportSession(session.id); }}>反馈问题</button>}
         {error && <p role="alert" className="p-3 text-xs text-danger">{error}</p>}
       </div>}
     </div>
-    {labels && <WorkspaceDetailsDialog title="会话标签" onClose={() => setLabels(false)}><LabelEditor labels={(session.labels ?? []).filter(label => label !== "系统发起")} onChange={change => useWorkbench.getState().labelSession(session.id,change)} onDone={() => setLabels(false)} /></WorkspaceDetailsDialog>}
+    {labels && <WorkspaceDetailsDialog title="会话标签" onClose={() => setLabels(false)}><LabelEditor labels={(session.labels ?? []).filter(label => label !== "系统发起")} onChange={({ add = [], remove = [] }) => editSessionMetadata({ sessionId: session.id, add, remove })} onDone={() => setLabels(false)} /></WorkspaceDetailsDialog>}
     {processes && <SessionProcessesDialog sessionId={session.id} onClose={() => setProcesses(false)} />}
     {deleting && <WorkspaceDetailsDialog title="删除会话" onClose={() => { if (!busy) setDeleting(false); }}><p className="text-sm">删除「{session.title}」及其历史？此操作无法恢复，执行中的任务也会停止。</p>{error && <p role="alert" className="mt-2 text-sm text-danger">{error}</p>}<button disabled={busy} className="mt-4 min-h-11 w-full rounded-lg bg-danger text-sm text-white" onClick={() => void action(() => useWorkbench.getState().deleteSession(session.id))}>确认删除</button></WorkspaceDetailsDialog>}
     {editing && <WorkspaceDetailsDialog title="修改会话标题" onClose={() => { if (!busy) setEditing(false); }}>
@@ -90,7 +91,7 @@ export function SessionHeading({ session, workspace, onOpenExpert, onReportSessi
         if (busy || !title.trim()) return;
         setError("");
         await run(async () => {
-          const saved = await useWorkbench.getState().renameSession(session.id, title);
+          const saved = await editSessionMetadata({ sessionId: session.id, title });
           if (saved) setEditing(false);
           else setError(useWorkbench.getState().notice ?? "标题保存失败，请重试。");
         }).catch(error => setError(error instanceof Error ? error.message : "标题保存失败，请重试。"));
