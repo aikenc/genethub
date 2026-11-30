@@ -4,3 +4,29 @@
 //! Both live in `genet-http` so the agent shares one client with the daemon.
 
 pub use genet_http::*;
+
+use futures_util::StreamExt;
+
+/// Exact response bytes within a caller's limit. `None` includes either an
+/// oversize declaration or an oversize streamed body.
+pub(crate) async fn bounded_body(
+    response: Response,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, Error> {
+    if response
+        .content_length()
+        .is_some_and(|bytes| bytes > limit as u64)
+    {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        if chunk.len() > limit - body.len() {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}

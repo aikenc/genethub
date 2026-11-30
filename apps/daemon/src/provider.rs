@@ -20,7 +20,6 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use futures_util::StreamExt;
 
 use crate::config::ProviderConfig;
 
@@ -461,18 +460,9 @@ async fn probe(
     };
     let response = request.send().await?;
     let status = response.status();
-    if response.content_length().is_some_and(|n| n > 64 * 1024) {
+    let Some(bytes) = crate::http::bounded_body(response, 64 * 1024).await? else {
         return Ok((status.as_u16(), false, String::new()));
-    }
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
-            return Ok((status.as_u16(), false, String::new()));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    };
     if !status.is_success() {
         let hint: String = String::from_utf8_lossy(&bytes).chars().take(2000).collect();
         return Ok((status.as_u16(), false, hint.to_ascii_lowercase()));
@@ -555,21 +545,10 @@ async fn fetch_page(
         .await
         .with_context(|| format!("问 {id} 要模型列表"))?;
     let status = response.status();
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_MODEL_RESPONSE_BYTES as u64)
-    {
-        return Err(anyhow!("{id} 的模型列表超过大小限制"));
-    }
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.with_context(|| format!("读取 {id} 的模型列表"))?;
-        if body.len().saturating_add(chunk.len()) > MAX_MODEL_RESPONSE_BYTES {
-            return Err(anyhow!("{id} 的模型列表超过大小限制"));
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = crate::http::bounded_body(response, MAX_MODEL_RESPONSE_BYTES)
+        .await
+        .with_context(|| format!("读取 {id} 的模型列表"))?
+        .ok_or_else(|| anyhow!("{id} 的模型列表超过大小限制"))?;
     let body = String::from_utf8_lossy(&body);
     if !status.is_success() {
         // The provider's own words, trimmed. A key that was rejected is the

@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
-use futures_util::StreamExt;
 use genehub_proto::{HubMachine, HubTicket};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -766,25 +765,10 @@ async fn read_json<T: DeserializeOwned>(
     limit: usize,
     label: &str,
 ) -> Result<T> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err(anyhow!("the Hub {label} is too large"));
-    }
-    let mut body = Vec::new();
-    let mut chunks = response.bytes_stream();
-    while let Some(chunk) = chunks.next().await {
-        let chunk = chunk.with_context(|| format!("reading the Hub {label}"))?;
-        let next = body
-            .len()
-            .checked_add(chunk.len())
-            .ok_or_else(|| anyhow!("the Hub {label} is too large"))?;
-        if next > limit {
-            return Err(anyhow!("the Hub {label} is too large"));
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = crate::http::bounded_body(response, limit)
+        .await
+        .with_context(|| format!("reading the Hub {label}"))?
+        .ok_or_else(|| anyhow!("the Hub {label} is too large"))?;
     serde_json::from_slice(&body).with_context(|| format!("parsing the Hub {label}"))
 }
 

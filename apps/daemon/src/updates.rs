@@ -19,7 +19,6 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::StreamExt;
 use genehub_proto::UpdateStatus;
 use serde::Deserialize;
 
@@ -125,21 +124,10 @@ async fn fetch(url: &str) -> Result<Manifest> {
             response.status()
         ));
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_MANIFEST_BYTES as u64)
-    {
-        bail!("the update manifest is larger than the safety limit");
-    }
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("reading what the newest version is")?;
-        if body.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
-            bail!("the update manifest is larger than the safety limit");
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = crate::http::bounded_body(response, MAX_MANIFEST_BYTES)
+        .await
+        .context("reading what the newest version is")?
+        .context("the update manifest is larger than the safety limit")?;
     serde_json::from_slice(&body).context("reading what the newest version is")
 }
 
