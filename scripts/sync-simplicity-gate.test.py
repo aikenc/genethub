@@ -649,6 +649,8 @@ async fn handle() {
              b"        read.page(request, include_archived, rows, next_cursor)"),
             (gate.WORKSPACE_REGISTRY, b".observe_summary(ReconcileSnapshot::Cached)",
              b".snapshot(\"directory.workspace-rows\", legacy_summary)"),
+            (gate.WORKSPACE_REGISTRY, b'self.projection\n            .snapshot("directory.workspace-rows"',
+             b'self.directory_projection\n            .snapshot("directory.workspace-rows"'),
         )
         for path, current, legacy in mutations:
             with self.subTest(path=path, current=current):

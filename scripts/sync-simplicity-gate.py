@@ -779,10 +779,15 @@ def ownership_report(read_source):
              and ".confirmed_read(" not in indexed_dispatch and "snapshot.version=" not in indexed_dispatch,
              "indexed directory still has its own outer revision sampling and version assignment"),
             ("summary_objects().await?" in body(VIEWS_ROUTER, "read_directory")
-             and "observe_summary(ReconcileSnapshot::Cached)" in workspace_rows
-             and ".get_or_try_init(" in workspace_rows and ".snapshot(" not in workspace_rows
+             and re.search(
+                 r'self\s*\.projection\s*\.snapshot\("directory\.workspace-rows",\s*\|\|\s*async\s*\{\s*'
+                 r'let summary = self\s*\.observe_summary\(ReconcileSnapshot::Cached\)',
+                 workspace_rows,
+             ) is not None
+             and ".reconcile_snapshot(SUMMARY_SCOPE," in body(WORKSPACE_REGISTRY, "observe_summary")
+             and ".get_or_try_init(" not in workspace_rows
              and "observe_summary(ReconcileSnapshot::Refresh)" in body(WORKSPACE_REGISTRY, "confirmed_list"),
-             "directory workspace rows and the explicit list must share the same confirmed workspace summary"),
+             "directory workspace rows must be derived from the confirmed workspace summary in its owning projection"),
             ("scope.activity_page(" in body(SESSION_MANAGER, "read_page")
              and "ACTIVITY_PAGE_CHANGED" not in body(SESSION_MANAGER, "read_page")
              and ".activity_revision" not in body(SESSION_MANAGER, "read_page")

@@ -86,17 +86,6 @@ pub struct WorkspaceCatalog {
 pub(crate) type CatalogVersion = (String, u64);
 const SUMMARY_SCOPE: &str = "directory.workspaces";
 
-struct WorkspaceSummary {
-    workspaces: Vec<WorkspaceInfo>,
-    directory: tokio::sync::OnceCell<Arc<Snapshot>>,
-}
-
-impl PartialEq for WorkspaceSummary {
-    fn eq(&self, other: &Self) -> bool {
-        self.workspaces == other.workspaces
-    }
-}
-
 pub struct Workspaces {
     config_path: PathBuf,
     /// The committed project records and their root handles share this owner.
@@ -711,7 +700,7 @@ impl Workspaces {
     async fn observe_summary(
         &self,
         mode: ReconcileSnapshot,
-    ) -> Result<Option<Arc<WorkspaceSummary>>> {
+    ) -> Result<Option<Arc<Vec<WorkspaceInfo>>>> {
         self.projection
             .reconcile_snapshot(SUMMARY_SCOPE, mode, None::<&()>, None, |_| async {
                 let config = self.config.read().await;
@@ -722,25 +711,21 @@ impl Workspaces {
                     .collect();
                 drop(config);
                 workspaces.sort_by(|a, b| a.name.cmp(&b.name));
-                Ok(WorkspaceSummary {
-                    workspaces,
-                    directory: Default::default(),
-                })
+                Ok(workspaces)
             })
             .await
     }
 
     /// Encode the directory rows once per confirmed workspace summary.
     pub(crate) async fn summary_objects(&self) -> Result<Arc<Snapshot>> {
-        let summary = self
-            .observe_summary(ReconcileSnapshot::Cached)
-            .await?
-            .expect("cached workspace observation loads a missing summary");
-        summary
-            .directory
-            .get_or_try_init(|| async {
+        self.projection
+            .snapshot("directory.workspace-rows", || async {
+                let summary = self
+                    .observe_summary(ReconcileSnapshot::Cached)
+                    .await?
+                    .expect("cached workspace observation loads missing workspaces");
                 let mut snapshot = Snapshot::indexed(None);
-                for workspace in &summary.workspaces {
+                for workspace in summary.iter() {
                     let key = serde_json::to_string(&["workspace", &workspace.id])?;
                     let version = crate::dataplane::object_versions::object_version(workspace)?;
                     snapshot.put(
@@ -752,10 +737,9 @@ impl Workspaces {
                         version,
                     )?;
                 }
-                Ok(Arc::new(snapshot))
+                Ok(snapshot)
             })
             .await
-            .cloned()
     }
 
     pub(crate) async fn confirmed_list(&self) -> Result<Vec<WorkspaceInfo>> {
@@ -763,7 +747,7 @@ impl Workspaces {
             .observe_summary(ReconcileSnapshot::Refresh)
             .await?
             .expect("explicit workspace observation always reads");
-        Ok(summary.workspaces.clone())
+        Ok(summary.as_ref().clone())
     }
 
     /// Publish externally observed descriptors, markers, and preview entries
