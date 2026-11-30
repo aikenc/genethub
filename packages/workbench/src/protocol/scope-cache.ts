@@ -225,6 +225,14 @@ export function scopeReadFence(
     (cache.instance === instance || (instance === undefined && cache.instance === authenticatedInstance));
 }
 
+/** A synchronous publication may retire the source before subscribe returns. */
+export function retainScopeObservation(current: () => boolean, subscribe: () => () => void) {
+  if (!current()) return;
+  const stop = subscribe();
+  if (current()) return stop;
+  stop();
+}
+
 /** Back off a recoverable source until its next confirmed result. */
 export function retryScopeSource(resume: () => void) {
   let delay = 250;

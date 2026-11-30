@@ -2759,6 +2759,33 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
     }
   });
 
+  it("releases view observers if the live selection retires during registration", async () => {
+    const { client, socket } = await connected();
+    const controller = new AbortController();
+    const stopViews = vi.fn();
+    try {
+      const opening = client.stream({
+        method: "live", timeline: { sessionId: "s1" }, signal: controller.signal,
+        onEvent: vi.fn(),
+        observeViews: () => {
+          controller.abort();
+          return stopViews;
+        },
+      });
+      const settled = opening.catch(error => error);
+      await waitFor(() => socket.sent.some(message => message.type === "live"));
+      socket.reply(socket.lastOf("live").id, {
+        type: "history", data: { seq: 4, items: [], summary: { id: "s1" } } as never,
+      });
+      const result = await settled;
+      expect(stopViews).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ name: "AbortError" });
+      expect(client["subscriptions"].has("s1")).toBe(false);
+    } finally {
+      client.close();
+    }
+  });
+
   it("retires live ownership as soon as the carrier disconnects", async () => {
     const { client, queue, socket } = await connected({ backoffMs: () => 60_000 });
     try {

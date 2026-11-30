@@ -3,7 +3,7 @@ import type { Target } from "../protocol/target";
 import type { Client, ClientOptions } from "../protocol/client";
 import { MachineConnections, accessDenied, sameMachine, withDeadline, type MachineSource, type MachineRetireReason } from "../protocol/machine-connections";
 import { catalogSources, readSessionPage, readSessionPages, sessionObject, type CatalogSource } from "../protocol/scopes";
-import { batchScopePublication, confirmedScopeReadKeys, linkScopeCache, notifyScopeCache, readPages, seedScopeObjects, sourceScopeCache, subscribeScopeCache } from "../protocol/scope-cache";
+import { batchScopePublication, confirmedScopeReadKeys, linkScopeCache, notifyScopeCache, readPages, retainScopeObservation, seedScopeObjects, sourceScopeCache, subscribeScopeCache } from "../protocol/scope-cache";
 export { sessionObject } from "../protocol/scopes";
 import { beginScopeRead, clearScopeQueryState, confirmScopeObject, forgetScope, invalidateScopeReads, memoScopeProjection, onScopeCachesCleared, restoreScope, scheduleScopePersistence, scopeCacheEpoch, scopeCacheKey, scopeQueryCursor, type ScopeCache } from "../protocol/scope-cache";
 
@@ -360,9 +360,7 @@ export class MachineSummaryDirectory {
       client, binding: observed.binding, confirmed: observed.confirmed, ready: observed.ready, refresh: observed.refresh,
       stop: () => { stop?.(); release?.(); },
     };
-    const unsubscribe = observed.subscribe();
-    if (row.watch === followed) stop = unsubscribe;
-    else unsubscribe();
+    stop = retainScopeObservation(() => row.watch === followed, observed.subscribe);
     try { await followed.ready(); }
     catch (error) {
       if (client.connectionState === "closed" && row.watch === followed) this.stop(row);

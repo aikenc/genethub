@@ -687,6 +687,9 @@ def ownership_report(read_source):
     timeline = ts_entry(WORKBENCH_CLIENT, "readTimeline")
     live_open = ts_entry(WORKBENCH_CLIENT, "openLive")
     reconnect = ts_entry(WORKBENCH_CLIENT, "fillGap")
+    retain_observation = ts_entry(WORKBENCH_SCOPE_CACHE, "retainScopeObservation")
+    observe_timeline = ts_entry(WORKBENCH_CLIENT, "followTimeline")
+    follow_directory = ts_entry(WORKBENCH_DIRECTORY, "follow")
     directory = ts_entry(WORKBENCH_DIRECTORY, "observe")
     directory_refresh = ts_entry(WORKBENCH_DIRECTORY, "async refresh")
     directory_page = ts_entry(WORKBENCH_DIRECTORY, "loadMore")
@@ -726,6 +729,11 @@ def ownership_report(read_source):
              and watch.count("admit();") >= 4
              and re.search(r"confirmScopeView\([^\n]+\n\s+admit\(\);", watch) is not None,
              "directory watch and paging must use the shared source fence and continuation retirement"),
+            (re.search(r"if \(!current\(\)\) return;\s*const stop = subscribe\(\);\s*"
+                       r"if \(current\(\)\) return stop;\s*stop\(\);", retain_observation) is not None
+             and "retainScopeObservation(subscription.owned, () => observeViews(this))" in observe_timeline
+             and "retainScopeObservation(() => row.watch === followed, observed.subscribe)" in follow_directory,
+             "directory and live history must release observations retired during registration"),
             ("scopeReadFence(subscription.historyCache, historyPrefix(sessionId)" in timeline
              and "() => subscription.owned() ? this.epoch ?? false : false" in timeline
              and "this.connectionEpoch" not in timeline and "carrier === this.epoch" not in timeline

@@ -1,4 +1,4 @@
-import { cachedRecovery, clearSourceScopeCache, confirmScopeView, historyPrefix, identifySourceScopeCache, invalidateScopeReads, linkScopeCache, matchesScopeInstance, releaseQueryLocalView, retryScopeSource, scopeQueryCursor, scopeQueryKey, scopeReadFence, scopeView, selectScopeView, sourceScopeCache, type ScopeCache, type ScopeView } from "./scope-cache";
+import { cachedRecovery, clearSourceScopeCache, confirmScopeView, historyPrefix, identifySourceScopeCache, invalidateScopeReads, linkScopeCache, matchesScopeInstance, releaseQueryLocalView, retainScopeObservation, retryScopeSource, scopeQueryCursor, scopeQueryKey, scopeReadFence, scopeView, selectScopeView, sourceScopeCache, type ScopeCache, type ScopeView } from "./scope-cache";
 import { confirmLiveHistory, confirmLiveUpdate, type TimelineExecution } from "./history-cache";
 import { accessDenied } from "./target";
 import type {
@@ -900,7 +900,9 @@ export class Client {
     try {
       const snapshot = await this.readTimeline(subscription, "initial");
       if (!subscription.streams?.current()) subscription.retry.schedule(0);
-      subscription.stopViews = observeViews?.(this);
+      if (observeViews) subscription.stopViews = retainScopeObservation(subscription.owned, () => observeViews(this));
+      signal?.throwIfAborted();
+      if (!subscription.owned()) throw new DOMException("Cancelled", "AbortError");
       return snapshot;
     } catch (error) {
       subscription.stop();
