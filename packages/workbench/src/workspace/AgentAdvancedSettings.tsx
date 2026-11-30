@@ -1,5 +1,6 @@
 import type { WorkspaceInfo } from "@genehub/proto";
 import { useEffect, useState, Fragment } from "react";
+import { usePendingAction } from "../protocol/scopes";
 import { useWorkbench, useWorkspaces } from "../session/store";
 import { ExpertPickerDialog } from "./ExpertPicker";
 import { descendantCheck } from "./agent-space-tree";
@@ -8,7 +9,7 @@ import { descendantCheck } from "./agent-space-tree";
 export function AgentAdvancedSettings({ workspace, section = "all", inline = false }: { workspace: WorkspaceInfo; section?: "all" | "components" | "relations"; inline?: boolean }) {
   const workspaces = useWorkspaces();
   const breadcrumb = workspace.name;
-  const [spaceBusy, setSpaceBusy] = useState(false);
+  const { busy: spaceBusy, run } = usePendingAction();
   const [choosingParent, setChoosingParent] = useState(false);
   const [componentId, setComponentId] = useState("worker");
   const [workerRole, setWorkerRole] = useState("tester");
@@ -27,18 +28,10 @@ export function AgentAdvancedSettings({ workspace, section = "all", inline = fal
     setParentId(workspace.agentSpace?.parentWorkspaceId ?? "");
     setLifecycle(workspace.agentSpace?.lifecycle ?? "persistent");
   }, [workspace.id, revision]);
-  const mutate = async (
-    operation: Parameters<typeof configureAgentSpace>[2],
-  ) => {
-    setSpaceBusy(true);
+  const mutate = (operation: Parameters<typeof configureAgentSpace>[2]) => {
     setError("");
-    try {
-      await configureAgentSpace(workspace.id, revision, operation);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "配置操作失败");
-    } finally {
-      setSpaceBusy(false);
-    }
+    return run(() => configureAgentSpace(workspace.id, revision, operation))
+      .catch(error => setError(error instanceof Error ? error.message : "配置操作失败"));
   };
   const isDescendant = descendantCheck(workspaces);
   const parentChoices = workspaces.filter(candidate =>

@@ -13,7 +13,7 @@ import { CHANNEL, type BuildIdentity } from "../channel";
 import type { Endpoint, Host } from "../host";
 import { Pairing } from "../hub/Pairing";
 import type { ActionArgs, RtcFailure, RtcState } from "../protocol/client";
-import { useAction, useScope } from "../protocol/scopes";
+import { useAction, usePendingAction, useScope } from "../protocol/scopes";
 import { requestHubClaim, useHubClaim, useUpdateCheck, useWorkbench, useWorkbenchAction } from "../session/store";
 import { UI_SCALE_OPTIONS, useUiScale } from "../theme/scale";
 import { THEME_OPTIONS, useTheme } from "../theme/store";
@@ -115,7 +115,9 @@ function SpeechSettingsCard({
   const [collectCorrections, setCollectCorrections] = useState(
     Boolean(workspaceId && speech?.correctionWorkspaces.includes(workspaceId)),
   );
-  const [busy, setBusy] = useState<"save" | "probe" | null>(null);
+  const { busy: savingSpeech, run: saveSpeech } = usePendingAction();
+  const { busy: checkingSpeech, run: checkSpeech } = usePendingAction();
+  const speechBusy = savingSpeech || checkingSpeech;
   const [probe, setProbe] = useState<SpeechRuntimeStatus | null>(null);
 
   useEffect(() => {
@@ -257,41 +259,25 @@ function SpeechSettingsCard({
             type="button"
             data-testid="save-speech-qwen3"
             className="rounded bg-accent px-3 py-1.5 text-white disabled:opacity-40"
-            disabled={busy !== null || !canSave}
-            onClick={async () => {
-              setBusy("save");
+            disabled={speechBusy || !canSave}
+            onClick={() => {
               setProbe(null);
-              try {
-                await onSave({
-                  stubEnabled,
-                  contextEnabled,
-                  pinnedTerms: parsedTerms,
-                  languageHints: parsedLanguages,
-                  collectCorrections,
-                  workspaceId,
-                });
-              } finally {
-                setBusy(null);
-              }
+              return saveSpeech(() => onSave({
+                stubEnabled, contextEnabled, pinnedTerms: parsedTerms, languageHints: parsedLanguages,
+                collectCorrections, workspaceId,
+              }));
             }}
           >
-            {busy === "save" ? "保存中…" : "保存语音设置"}
+            {savingSpeech ? "保存中…" : "保存语音设置"}
           </button>
           <button
             type="button"
             data-testid="probe-speech-qwen3"
             className="rounded border border-line px-3 py-1.5 hover:border-accent disabled:opacity-40"
-            disabled={busy !== null}
-            onClick={async () => {
-              setBusy("probe");
-              try {
-                setProbe(await onProbe());
-              } finally {
-                setBusy(null);
-              }
-            }}
+            disabled={speechBusy}
+            onClick={() => checkSpeech(async () => setProbe(await onProbe()))}
           >
-            {busy === "probe" ? "检查中…" : "检查语音 runtime"}
+            {checkingSpeech ? "检查中…" : "检查语音 runtime"}
           </button>
           <SpeechRuntimeProbeStatus status={probe} />
         </div>

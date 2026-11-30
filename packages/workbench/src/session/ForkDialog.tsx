@@ -1,6 +1,7 @@
 import type { ForkTarget } from "@genehub/proto";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
+import { usePendingAction } from "../protocol/scopes";
 
 import {
   MachineGrid,
@@ -75,7 +76,7 @@ export function ForkDialog({
     listMachines,
     loadCatalog,
   });
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
   const dialog = useRef<HTMLElement>(null);
   const close = useRef<HTMLButtonElement>(null);
 
@@ -218,21 +219,14 @@ export function ForkDialog({
             onClick={() => {
               if (!selectedRoute) return;
               const { fast: _fast, ...runtime } = routeTarget(selectedRoute);
-              setBusy(true);
               setProblem(null);
-              void onConfirm({
-                machine: selectedMachine,
-                workspaceId: selectedWorkspaceId,
-                target: native ? null : { ...runtime, workspaceId: selectedWorkspaceId },
-              })
-                .then((created) => {
-                  if (created) onClose();
-                  else setBusy(false);
-                })
-                .catch((error: unknown) => {
-                  setProblem(error instanceof Error ? error.message : String(error));
-                  setBusy(false);
-                });
+              void run(async () => {
+                if (await onConfirm({
+                  machine: selectedMachine,
+                  workspaceId: selectedWorkspaceId,
+                  target: native ? null : { ...runtime, workspaceId: selectedWorkspaceId },
+                })) onClose();
+              }).catch(error => setProblem(error instanceof Error ? error.message : String(error)));
             }}
           >
             {busy ? "正在创建…" : native ? "创建原生分支" : "重建到所选目标"}

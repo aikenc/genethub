@@ -1,6 +1,7 @@
 import type { RoundSummary } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { usePendingAction } from "../protocol/scopes";
 
 import {
   CURRENT_MACHINE,
@@ -136,7 +137,7 @@ export function ForwardDialog({
   const [problem, setProblem] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = usePendingAction();
   const dialog = useRef<HTMLElement>(null);
 
   const onSourceMachine = selectedMachine.id === sourceMachine.id;
@@ -233,25 +234,18 @@ export function ForwardDialog({
     }
     if (!controller) return;
     const machine = selectedMachine;
-    setBusy(true);
     setProblem(null);
-    void controller
-      .deliver(machine, target, capsule.text)
-      .then(({ sessionId }) => {
-        setCompletionNotice({
-          text:
-            target.kind === "new"
-              ? `已在「${machine.label}」创建会话并送入转发内容`
-              : `已转发到「${machine.label}」的会话`,
-          actionLabel: "前往查看",
-          onAction: () => controller.jumpTo(machine, sessionId),
-        });
-        (onConfirmed ?? onClose)();
-      })
-      .catch((error: unknown) => {
-        setProblem(error instanceof Error ? error.message : String(error));
-        setBusy(false);
+    void run(async () => {
+      const { sessionId } = await controller.deliver(machine, target, capsule.text);
+      setCompletionNotice({
+        text: target.kind === "new"
+          ? `已在「${machine.label}」创建会话并送入转发内容`
+          : `已转发到「${machine.label}」的会话`,
+        actionLabel: "前往查看",
+        onAction: () => controller.jumpTo(machine, sessionId),
       });
+      (onConfirmed ?? onClose)();
+    }).catch(error => setProblem(error instanceof Error ? error.message : String(error)));
   };
 
   if (typeof document === "undefined") return null;
