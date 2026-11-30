@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { Share2, ExternalLink } from "lucide-react";
 import type { Client, ProtocolDial } from "../protocol/client";
 import { usePendingAction } from "../protocol/scopes";
 import type { PreviewShareLink } from "@genehub/proto";
 import { previewFeedback } from "./fileFeedback";
 import { assetPreviewUrl, independentPreviewUrl, isAbsoluteFilePath, type AssetPreviewLocation } from "./url";
+import { usePreviewDialog, type PreviewDialogBinding } from "./PreviewToolbar";
 export type PreviewShareCredential = {
     token: string;
     redeemUrl: string;
@@ -61,18 +62,11 @@ export function PreviewShareButton({ client, source, defaultTtl = 3600, label = 
     resources?: Iterable<string>;
     /** Icon button. Menus use bindOpen and leave the dialog mounted outside the menu. */
     trigger?: boolean;
-    bindOpen?: (open: (() => void) | null) => void;
+    bindOpen?: PreviewDialogBinding;
     independent?: boolean;
     allowReview?: boolean;
 }) {
-    const [open, setOpen] = useState(false);
-    const bindRef = useRef(bindOpen);
-    bindRef.current = bindOpen;
-    useEffect(() => {
-        if (!bindRef.current) return;
-        bindRef.current(() => setOpen(true));
-        return () => bindRef.current?.(null);
-    }, []);
+    const dialog = usePreviewDialog(bindOpen);
     const [review, setReview] = useState(allowReview);
     const [mode, setMode] = useState<"timed" | "existing">("timed");
     const [viewOnly, setViewOnly] = useState(false);
@@ -97,9 +91,9 @@ export function PreviewShareButton({ client, source, defaultTtl = 3600, label = 
             setValue(await mintPreviewShare(client, source, seconds, resources, independent, !!canSelectViewing && viewOnly));
         }).catch(error => setProblem(String(error)));
     };
-    return <>{trigger ? <button type="button" aria-label={label} title={label} className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted hover:bg-raised hover:text-fg" onClick={() => setOpen(true)}>{quick ? <ExternalLink size={14} /> : <Share2 size={14} />}</button> : null}
-    {open ? <div role="dialog" aria-modal="true" aria-label="分享预览链接" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setOpen(false); } }} className="fixed inset-0 z-[95] flex items-center justify-center bg-black/60 p-3"><section className="w-full max-w-lg rounded-xl border border-line bg-surface p-4 text-sm text-fg">
-      <header className="mb-3 flex items-center justify-between"><h2>{independent ? "创建限时分享" : quick ? "在浏览器打开预览" : "分享预览"}</h2><button aria-label="关闭分享" onClick={() => setOpen(false)}>关闭</button></header>
+    return <>{trigger ? <button type="button" aria-label={label} title={label} className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted hover:bg-raised hover:text-fg" onClick={dialog.show}>{quick ? <ExternalLink size={14} /> : <Share2 size={14} />}</button> : null}
+    {dialog.open ? <div role="dialog" aria-modal="true" aria-label="分享预览链接" onKeyDown={dialog.onKeyDown} className="fixed inset-0 z-[95] flex items-center justify-center bg-black/60 p-3"><section className="w-full max-w-lg rounded-xl border border-line bg-surface p-4 text-sm text-fg">
+      <header className="mb-3 flex items-center justify-between"><h2>{independent ? "创建限时分享" : quick ? "在浏览器打开预览" : "分享预览"}</h2><button aria-label="关闭分享" onClick={dialog.close}>关闭</button></header>
       {!quick && !value ? <div className="mb-3 flex gap-2">
         <button type="button" aria-pressed={mode === "timed"} onClick={() => { setMode("timed"); setCopied(false); }}>限时分享</button>
         <button type="button" aria-pressed={mode === "existing"} onClick={() => { setMode("existing"); setCopied(false); }}>已有权限的人</button>
@@ -127,19 +121,12 @@ export function PreviewShareButton({ client, source, defaultTtl = 3600, label = 
     </section></div> : null}
   </>;
 }
-export function PreviewShareCopyButton({ trigger = true, bindOpen }: { trigger?: boolean; bindOpen?: (open: (() => void) | null) => void } = {}) {
-    const [open, setOpen] = useState(false);
+export function PreviewShareCopyButton({ trigger = true, bindOpen }: { trigger?: boolean; bindOpen?: PreviewDialogBinding } = {}) {
+    const dialog = usePreviewDialog(bindOpen);
     const [copied, setCopied] = useState(false);
-    const bindRef = useRef(bindOpen);
-    bindRef.current = bindOpen;
-    useEffect(() => {
-        if (!bindRef.current) return;
-        bindRef.current(() => setOpen(true));
-        return () => bindRef.current?.(null);
-    }, []);
-    return <>{trigger ? <button aria-label="分享预览" className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted hover:bg-raised hover:text-fg" onClick={() => setOpen(true)} title="分享预览"><Share2 size={14} /></button> : null}
-    {open ? <div role="dialog" aria-modal="true" aria-label="分享预览" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setOpen(false); } }} className="fixed inset-0 z-[95] flex items-center justify-center bg-black/60 p-3"><section className="w-full max-w-lg rounded-xl border border-line bg-surface p-4 text-sm text-fg">
+    return <>{trigger ? <button aria-label="分享预览" className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted hover:bg-raised hover:text-fg" onClick={dialog.show} title="分享预览"><Share2 size={14} /></button> : null}
+    {dialog.open ? <div role="dialog" aria-modal="true" aria-label="分享预览" onKeyDown={dialog.onKeyDown} className="fixed inset-0 z-[95] flex items-center justify-center bg-black/60 p-3"><section className="w-full max-w-lg rounded-xl border border-line bg-surface p-4 text-sm text-fg">
       <p>转发当前分享链接，沿用原授权期限。</p><textarea aria-label="预览分享链接" readOnly value={window.location.href} className="my-3 h-24 w-full border border-line bg-bg p-2"/>
-      <button onClick={() => { void navigator.clipboard?.writeText(window.location.href).then(() => setCopied(true)).catch(() => { }); }}>{copied ? "已复制" : "复制链接"}</button><button className="ml-4" onClick={() => setOpen(false)}>关闭</button>
+      <button onClick={() => { void navigator.clipboard?.writeText(window.location.href).then(() => setCopied(true)).catch(() => { }); }}>{copied ? "已复制" : "复制链接"}</button><button className="ml-4" onClick={dialog.close}>关闭</button>
     </section></div> : null}</>;
 }

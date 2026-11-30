@@ -1,11 +1,32 @@
 import { ArrowLeft, ArrowRight, Info, X } from "lucide-react";
-import { createContext, useContext, useId, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 export const PreviewToolbarContext = createContext<HTMLElement | null>(null);
 export const PreviewFileFeedbackOpenContext = createContext<(() => void) | null>(null);
 export const PreviewProductFeedbackContext = createContext<(() => void) | null>(null);
 export const PreviewShareOpenContext = createContext<(() => void) | null>(null);
+
+export type PreviewDialogBinding = (open: (() => void) | null) => void;
+
+export function usePreviewDialog(bind?: PreviewDialogBinding, opened?: () => void) {
+  const [open, setOpen] = useState(false);
+  const show = () => { setOpen(true); opened?.(); };
+  const close = () => setOpen(false);
+  const latest = useRef(show);
+  latest.current = show;
+  useEffect(() => {
+    if (!bind) return;
+    bind(() => latest.current());
+    return () => bind(null);
+  }, [bind]);
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== "Escape") return;
+    event.stopPropagation();
+    close();
+  };
+  return { open, show, close, onKeyDown };
+}
 
 type Slot = "information" | "navigation" | "controls" | "capture" | "selection" | "share" | "feedback" | "logs";
 
