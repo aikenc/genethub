@@ -841,6 +841,12 @@ def ownership_report(read_source):
              and all(discard.count(f"this.{name}(") == 1 and f"this.{name}(" not in close + dropped
                      for name in ("takeCarrier", "clearConnectTimer", "clearHeartbeat")),
              "manual close and carrier loss must release the same peer and connection timers"),
+            ("reconnect = retryScopeSource(" in production(WORKBENCH_CLIENT)
+             and "this.reconnect.cancel()" in close
+             and "this.reconnect.pending()" in ts_entry(WORKBENCH_CLIENT, "scheduleReconnect")
+             and "this.reconnect.schedule(delay)" in ts_entry(WORKBENCH_CLIENT, "scheduleReconnect")
+             and not re.search(r"\bretryTimer\b", production(WORKBENCH_CLIENT)),
+             "transport reconnects and scope recovery must share the retry timer lifecycle"),
             ("switchEndpoint(link, base, epoch," in rtc and "switchEndpoint(link, endpoint, epoch," in renewal
              and "link.close()" not in rtc + renewal
              and "if (next === base || next === this.endpoint)" in carrier

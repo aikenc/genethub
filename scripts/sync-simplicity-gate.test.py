@@ -781,6 +781,8 @@ async fn handle() {
              b'this.takeCarrier(); this.discardLogicalPeer("client closed", 1000);'),
             (gate.WORKBENCH_CLIENT, b"    this.clearHeartbeat();\n    const releaseCarrier = this.takeCarrier();",
              b"    const releaseCarrier = this.takeCarrier();"),
+            (gate.WORKBENCH_CLIENT, b"this.reconnect.schedule(delay);",
+             b"this.retryTimer = setTimeout(() => this.connect(), delay);"),
             (gate.WORKBENCH_CLIENT, b"this.beginRouteAdmission(new Error(",
              b"this.beginUntrackedRenewal(new Error("),
             (gate.WORKBENCH_CONNECTIONS, b"waitForReady(client,",

@@ -238,6 +238,7 @@ export function retryScopeSource(resume: () => void) {
   const cancel = () => { clearTimeout(timer); timer = undefined; };
   return {
     cancel,
+    pending: () => timer !== undefined,
     confirmed() { delay = 250; cancel(); },
     schedule(after = delay) {
       if (timer !== undefined) return;

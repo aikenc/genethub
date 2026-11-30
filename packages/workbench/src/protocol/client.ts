@@ -345,7 +345,7 @@ export class Client {
   private stopped = false;
   private attempt = 0;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
-  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly reconnect = retryScopeSource(() => this.connect());
   private readyAt: number | null = null;
   private revivedAt: number | null = null;
   private authorizationTimer: ReturnType<typeof setTimeout> | null = null;
@@ -716,7 +716,7 @@ export class Client {
   connect(): void {
     if (this.stopped || this.epoch || this.routeAdmission) return;
     this.attachLifecycle();
-    this.clearRetryTimer();
+    this.reconnect.cancel();
     // `attempt` is reset after a healthy grace period, so it cannot tell an
     // initial dial from a later carrier loss. A restarted local daemon needs
     // a newly issued endpoint proof on its very first reconnect too.
@@ -736,7 +736,7 @@ export class Client {
     this.stopped = true;
     this.bulkClient?.close(denied ? "denied" : undefined);
     this.bulkClient = null;
-    this.clearRetryTimer();
+    this.reconnect.cancel();
     this.readyAt = null;
     for (const subscription of this.subscriptions.values()) subscription.stop();
     this.detachLifecycle();
@@ -1598,7 +1598,7 @@ export class Client {
     if (
       this.stopped ||
       this.epoch ||
-      this.retryTimer !== null ||
+      this.reconnect.pending() ||
       this.routeAdmission
     ) return;
     if (!this.endpoint) this.setState("reconnecting");
@@ -1624,10 +1624,7 @@ export class Client {
       delayMs: delay,
       attempt: Math.max(0, this.attempt - 1),
     });
-    this.retryTimer = setTimeout(() => {
-      this.retryTimer = null;
-      this.connect();
-    }, delay);
+    this.reconnect.schedule(delay);
   }
 
   private scheduleHeartbeat(): void {
@@ -1734,7 +1731,7 @@ export class Client {
     }
     if (this.state === "reconnecting") {
       this.attempt = 0;
-      this.clearRetryTimer();
+      this.reconnect.cancel();
       this.connect();
       return;
     }
@@ -1999,11 +1996,6 @@ export class Client {
   private clearConnectTimer(): void {
     if (this.connectTimer !== null) clearTimeout(this.connectTimer);
     this.connectTimer = null;
-  }
-
-  private clearRetryTimer(): void {
-    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
-    this.retryTimer = null;
   }
 }
 
