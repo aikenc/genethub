@@ -287,7 +287,6 @@ export function Composer({
     setPreviewReviewNotice(null);
   }, [previewReviewKey]);
   const [expandedDraftId, setExpandedDraftId] = useState<string | null>(null);
-  const draftPicker = useRef<HTMLInputElement>(null);
   const activeDraftFile = useRef<string | null>(null);
   const artifact = useSessionArtifact();
   const openPreviewFloat = useWorkbench((state) => state.openPreviewFloat);
@@ -341,6 +340,10 @@ export function Composer({
   const commandMenuId = `composer-commands-${useId()}`;
   const textarea = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const chooseFiles = (draftId: string | null = null) => {
+    activeDraftFile.current = draftId;
+    picker.current?.click();
+  };
   const shell = useRef<HTMLDivElement>(null);
   const speechInput = useSpeechInput({
     target: speech,
@@ -579,12 +582,16 @@ export function Composer({
     if (!speechInput.result) setActiveSpeechSpan(null);
   }, [speechInput.result]);
 
-  const addFiles = async (picked: File[]) => {
-    if (!fileUploadAllowed && !imageAllowed && !videoAllowed) {
+  const addFiles = async (picked: File[], draftId: string | null = null) => {
+    const item = draftId === null ? undefined : drafts?.find(candidate => candidate.id === draftId);
+    if (draftId !== null && (!item || !onUpdateDraft)) return;
+    if (!item && !fileUploadAllowed && !imageAllowed && !videoAllowed) {
       setPasteNotice("没有同时匹配当前标签与媒体输入的 Agent 和模型");
       return;
     }
-    if (attachments.length + videoFiles.length + files.length + picked.length > MAX_MESSAGE_ATTACHMENTS) {
+    const current = item ? item.attachments ?? [] : attachments;
+    const queued = item ? 0 : videoFiles.length + files.length;
+    if (current.length + queued + picked.length > MAX_MESSAGE_ATTACHMENTS) {
       setPasteNotice(`单条消息最多 ${MAX_MESSAGE_ATTACHMENTS} 个附件`);
       return;
     }
@@ -593,47 +600,25 @@ export function Composer({
       if (!fileUploadAllowed && stored.length > 0) {
         throw new Error("当前 daemon 不支持文件上传，请升级后重试");
       }
-      const requestedMediaTags = mediaTagsForMimes([...images, ...videos].map(resolveFileMime));
-      if (
-        (images.length > 0 || videos.length > 0) &&
-        !resolveTagRoute(
-          preferences,
-          [...effectiveTags, ...automaticMediaTags, ...requestedMediaTags],
-          agents,
-        )
-      ) {
-        throw new Error("没有一个 Agent 与模型能同时处理所选标签和这些媒体");
+      if (!item && (images.length > 0 || videos.length > 0)) {
+        const requestedMediaTags = mediaTagsForMimes([...images, ...videos].map(resolveFileMime));
+        if (!resolveTagRoute(preferences, [...effectiveTags, ...automaticMediaTags, ...requestedMediaTags], agents)) {
+          throw new Error("没有一个 Agent 与模型能同时处理所选标签和这些媒体");
+        }
       }
       const added = await Promise.all(images.map(fileToAttachment));
-      validateInlineAttachmentBudget([...attachments, ...added]);
-      setAttachments((current) => [...current, ...added]);
-      setVideoFiles((current) => [...current, ...videos]);
-      setFiles((current) => [...current, ...stored]);
-      setPasteNotice(null);
-    } catch (error) {
-      setPasteNotice(error instanceof Error ? error.message : "读取文件失败");
-    }
-  };
-
-  const addDraftFiles = async (draftId: string, picked: File[]) => {
-    const item = (drafts ?? []).find((candidate) => candidate.id === draftId);
-    if (!item || !onUpdateDraft) return;
-    if ((item.attachments?.length ?? 0) + picked.length > MAX_MESSAGE_ATTACHMENTS) {
-      setPasteNotice(`单条消息最多 ${MAX_MESSAGE_ATTACHMENTS} 个附件`);
-      return;
-    }
-    try {
-      const { images, videos, files: stored } = classifyAttachmentFiles(picked, imageAllowed, videoAllowed);
-      if (!fileUploadAllowed && stored.length > 0) {
-        throw new Error("当前 daemon 不支持文件上传，请升级后重试");
+      const other = item ? drafts?.filter(draft => draft.id !== item.id).flatMap(draft => draft.attachments ?? []) ?? [] : [];
+      const nextAttachments = [...current, ...added];
+      validateInlineAttachmentBudget([...other, ...nextAttachments]);
+      if (item && onUpdateDraft) {
+        const nextDraft = { ...item, attachments: nextAttachments };
+        if (stored.length > 0) await onUpdateDraft(nextDraft, videos, stored);
+        else await onUpdateDraft(nextDraft, videos);
+      } else {
+        setAttachments(current => [...current, ...added]);
+        setVideoFiles(current => [...current, ...videos]);
+        setFiles(current => [...current, ...stored]);
       }
-      const added = await Promise.all(images.map(fileToAttachment));
-      const currentAttachments = item.attachments ?? [];
-      const otherAttachments = (drafts ?? []).filter((draftItem) => draftItem.id !== draftId).flatMap((draftItem) => draftItem.attachments ?? []);
-      validateInlineAttachmentBudget([...otherAttachments, ...currentAttachments, ...added]);
-      const nextDraft = { ...item, attachments: [...currentAttachments, ...added] };
-      if (stored.length > 0) await onUpdateDraft(nextDraft, videos, stored);
-      else await onUpdateDraft(nextDraft, videos);
       setPasteNotice(null);
     } catch (error) {
       setPasteNotice(error instanceof Error ? error.message : "读取文件失败");
@@ -890,7 +875,7 @@ export function Composer({
                           type="button"
                           aria-label="给草稿添加图片或视频"
                           className="ml-auto flex h-7 w-7 items-center justify-center rounded-full text-muted hover:bg-surface hover:text-fg"
-                          onClick={() => { activeDraftFile.current = item.id; draftPicker.current?.click(); }}
+                          onClick={() => chooseFiles(item.id)}
                         ><Paperclip className="h-4 w-4" aria-hidden /></button>
                         <button type="button" aria-label="完成编辑草稿" className="flex h-7 w-7 items-center justify-center rounded-full text-muted hover:bg-surface hover:text-fg" onClick={() => setExpandedDraftId(null)}><Check className="h-4 w-4" aria-hidden /></button>
                       </div>
@@ -1184,22 +1169,10 @@ export function Composer({
               className="hidden"
               onChange={(event) => {
                 const files = Array.from(event.currentTarget.files ?? []);
-                event.currentTarget.value = "";
-                if (files.length > 0) void addFiles(files);
-              }}
-            />
-            <input
-              ref={draftPicker}
-              type="file"
-              accept={fileAccept}
-              multiple
-              tabIndex={-1}
-              className="hidden"
-              onChange={(event) => {
-                const files = Array.from(event.currentTarget.files ?? []);
                 const draftId = activeDraftFile.current;
+                activeDraftFile.current = null;
                 event.currentTarget.value = "";
-                if (draftId && files.length > 0) void addDraftFiles(draftId, files);
+                if (files.length > 0) void addFiles(files, draftId);
               }}
             />
             {speech ? (
@@ -1262,7 +1235,7 @@ export function Composer({
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => {
                 setDismissed(true);
-                picker.current?.click();
+                chooseFiles();
               }}
               className="flex h-9 w-9 !min-h-0 !min-w-0 shrink-0 items-center justify-center rounded-full text-muted hover:bg-raised hover:text-fg focus-visible:outline focus-visible:outline-1 focus-visible:outline-muted/60 disabled:opacity-30 md:h-6 md:w-6"
             >

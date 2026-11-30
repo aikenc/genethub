@@ -2882,6 +2882,31 @@ describe("the controls offered to the user", () => {
     expect(screen.queryByRole("textbox", { name: "编辑草稿 稍后修改" })).not.toBeInTheDocument();
   });
 
+  it("sends shared picker files only to the draft or composer that opened it", async () => {
+    const onUpdateDraft = vi.fn(async () => true);
+    const { container } = render(<Composer {...composerProps({
+      drafts: [{ id: "d1", version: "draft-version-1", text: "草稿附件目标", attachments: [] }],
+      onUpdateDraft,
+    })} />);
+    expect(container.querySelectorAll('input[type="file"]')).toHaveLength(1);
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    await userEvent.click(screen.getByRole("button", { name: "草稿附件目标" }));
+    const draftFiles = screen.getByRole("button", { name: "给草稿添加图片或视频" });
+    await userEvent.click(draftFiles);
+    await userEvent.upload(input, new File(["draft"], "draft.png", { type: "image/png" }));
+    await waitFor(() => expect(onUpdateDraft).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "d1", attachments: [expect.objectContaining({ name: "draft.png" })] }), [],
+    ));
+    expect(screen.queryByAltText("draft.png")).toBeNull();
+
+    await userEvent.click(draftFiles);
+    await userEvent.click(screen.getByRole("button", { name: "添加文件（当前仅支持图片）" }));
+    await userEvent.upload(input, new File(["main"], "main.png", { type: "image/png" }));
+    expect(await screen.findByAltText("main.png")).toBeInTheDocument();
+    expect(onUpdateDraft).toHaveBeenCalledOnce();
+    expect(input.value).toBe("");
+  });
+
   it("shows a saved GIF as a thumbnail and opens it in the attachment viewer", async () => {
     render(<Composer {...composerProps({ drafts: [{ id: "d1", version: "draft-version-1", text: "动图参考", attachments: [{ name: "demo.gif", mime: "image/gif", dataBase64: "R0lGODlhAQABAIAAAAUEBA==" }] }] })} />);
 
