@@ -73,18 +73,34 @@ fn input_digest(
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-/// A reserved receipt only becomes queued after its durable body is verified.
-fn recover_reserved(inbox: &mut SessionInbox, chat: &ChatLog) -> Result<bool> {
-    let mut waiting: HashMap<_, _> = inbox
-        .entries
-        .iter_mut()
-        .filter(|entry| entry.state == "receiving")
-        .map(|entry| (entry.message_id.clone(), entry))
-        .collect();
+/// Reconcile delivery against a single read of the durable transcript.
+fn reconcile_receipts(inbox: &mut SessionInbox, chat: &ChatLog, restarting: bool) -> Result<bool> {
+    let mut waiting = HashMap::new();
+    let mut sent: HashMap<_, Vec<_>> = HashMap::new();
+    for entry in &mut inbox.entries {
+        match (entry.state.as_str(), &entry.turn_id) {
+            ("receiving", _) => {
+                waiting.insert(entry.message_id.clone(), entry);
+            }
+            ("sent", Some(turn)) if restarting => {
+                sent.entry(turn.clone()).or_default().push(entry);
+            }
+            _ => {}
+        }
+    }
     let mut changed = false;
     for item in &chat.items {
-        if waiting.is_empty() {
+        if waiting.is_empty() && sent.is_empty() {
             break;
+        }
+        match item {
+            TimelineItem::TurnSummary { stats, .. } if stats.outcome == TurnOutcome::Completed => {
+                for entry in sent.remove(&stats.turn_id).into_iter().flatten() {
+                    entry.state = "handled".into();
+                    changed = true;
+                }
+            }
+            _ => {}
         }
         let Some(entry) = waiting.remove(item.id()) else {
             continue;
@@ -748,19 +764,7 @@ impl Live {
         }
         let chat = self.store.load_chat(&meta.workspace_id, &meta.id)?;
         let mut inbox = meta.inbox.clone();
-        let mut changed = recover_reserved(&mut inbox, &chat)?;
-        if restarting {
-            for entry in &mut inbox.entries {
-                if entry.state == "sent" && chat.items.iter().any(|item| matches!(
-                    item, TimelineItem::TurnSummary { stats, .. }
-                        if entry.turn_id.as_ref() == Some(&stats.turn_id) && stats.outcome == TurnOutcome::Completed
-                )) {
-                    entry.state = "handled".into();
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
+        if !reconcile_receipts(&mut inbox, &chat, restarting)? {
             return Ok(());
         }
         self.edit_locked_meta(&mut meta, |_, _, next| {
@@ -861,20 +865,69 @@ mod tests {
             ..Default::default()
         };
         let mut chat = ChatLog::default();
-        assert!(!recover_reserved(&mut inbox, &chat).unwrap());
+        assert!(!reconcile_receipts(&mut inbox, &chat, false).unwrap());
         chat.items.push(TimelineItem::UserMessage {
             id: "m_input".into(),
             text: "different".into(),
             attachments: Vec::new(),
             origin: None,
         });
-        assert!(recover_reserved(&mut inbox, &chat).is_err());
+        assert!(reconcile_receipts(&mut inbox, &chat, false).is_err());
         assert_eq!(inbox.entries[0].state, "receiving");
         if let TimelineItem::UserMessage { text, .. } = &mut chat.items[0] {
             *text = "expected".into();
         }
-        assert!(recover_reserved(&mut inbox, &chat).unwrap());
+        assert!(reconcile_receipts(&mut inbox, &chat, false).unwrap());
         assert_eq!(inbox.entries[0].state, "queued");
+    }
+
+    #[test]
+    fn only_restart_settles_all_receipts_for_a_completed_durable_turn() {
+        let sent = |id, turn: &str| InboxEntry {
+            state: "sent".into(),
+            turn_id: Some(turn.into()),
+            ..entry(id, "user")
+        };
+        let mut inbox = SessionInbox {
+            entries: vec![
+                sent("first", "complete"),
+                sent("second", "complete"),
+                sent("failed", "failed"),
+                sent("not-durable", "missing"),
+            ],
+            ..Default::default()
+        };
+        let summary = |turn_id: &str, outcome| TimelineItem::TurnSummary {
+            id: format!("summary-{turn_id}"),
+            stats: TurnStats {
+                turn_id: turn_id.into(),
+                outcome,
+                started_at_ms: 0,
+                finished_at_ms: 0,
+                duration_ms: 0,
+                usage: Default::default(),
+                tool_calls: 0,
+                agent_id: None,
+                model_id: None,
+                fork_checkpoint: None,
+            },
+        };
+        let mut chat = ChatLog::default();
+        chat.items.extend([
+            summary("failed", TurnOutcome::Failed),
+            summary("complete", TurnOutcome::Completed),
+        ]);
+        assert!(!reconcile_receipts(&mut inbox, &chat, false).unwrap());
+        assert!(reconcile_receipts(&mut inbox, &chat, true).unwrap());
+        assert_eq!(
+            inbox
+                .entries
+                .iter()
+                .map(|e| e.state.as_str())
+                .collect::<Vec<_>>(),
+            ["handled", "handled", "sent", "sent"]
+        );
+        assert!(!reconcile_receipts(&mut inbox, &chat, true).unwrap());
     }
 
     /// The property lanes exist for: a person's new requirement and a script's
