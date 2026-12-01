@@ -177,10 +177,15 @@ export class FakeSocket implements WebSocketLike {
     this.background(this.respond(id, { status: 200, metadata: null }, bytes));
   }
 
-  replyScope(id: string, objects: ReadonlyMap<string, unknown>, version = "test", options?: { keepOpen: true }): void {
+  replyScope(id: string, objects: ReadonlyMap<string, unknown>, version = "test", options?: { keepOpen: true }) {
+    const stream = this.streams.get(id);
     const ops = Array.from(objects, ([key, value]) => ({ op: "put", key, value }));
     const packet = lengthFrame({ reset: true, complete: true, version, ops });
     this.background(this.respond(id, { status: 200, metadata: { codec: "json-u32be" } }, packet, options?.keepOpen));
+    return (batch: import("@genehub/proto").SyncBatch) => {
+      if (!options?.keepOpen || !stream) throw new Error("scope is not open");
+      this.background(stream.write(lengthFrame(batch)));
+    };
   }
 
   /** Returns a protocol error on one captured logical stream. */

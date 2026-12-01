@@ -139,7 +139,6 @@ beforeEach(() => {
     notice: null,
     forwardDraft: null,
     completionNotice: null,
-    sessionTimelines: {},
   });
 });
 

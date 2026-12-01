@@ -45,7 +45,8 @@ export type { Endpoint, Target } from "./protocol/target";
 export { MachineConnections, machineRefs } from "./protocol/machine-connections";
 export type { MachineRef, MachineLease, MachineSource, MachineConnectionOptions } from "./protocol/machine-connections";
 
-export { clearDirectoryCaches, readPages } from "./protocol/scope-cache";
+export { clearDirectoryCaches } from "./protocol/scope-cache";
+export { readPages } from "./protocol/sync";
 
 export { fileTreeFromSync, gitStatusFromSync } from "./protocol/sync";
 

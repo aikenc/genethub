@@ -2173,8 +2173,7 @@ def refresh_live_status(root, force=False):
     if not os.path.isfile(os.path.join(os.path.dirname(__file__), "board.py")):
         return  # deliberately customized source Team with Markdown status only
     from . import board
-    board_off = env_get("TEAM_BOARD_PORT") == "0" or open_env(root).get("TEAM_BOARD_PORT") == "0"
-    board.ensure_team_board(root, start_service=not board_off, force_sync=force)
+    board.ensure_team_board(root)
 
 
 def _folder_names(space_dir, folders):
@@ -2848,25 +2847,17 @@ def cmd_publish(args):
 
 def cmd_board(args):
     root = find_root()
-    if args.board_command == "refresh":
-        # A direct refresh is valid for an ordinary Team too; it must not
-        # silently depend on legacy .pm/TEAM_MODE or claim a stopped service.
-        if not os.path.isfile(os.path.join(os.path.dirname(__file__), "board.py")):
-            from .api import BoardPresenter
-            if type(get_runtime(root).board) is not BoardPresenter:
-                raise TeamConfigurationError("configured BoardPresenter requires the HTML board module")
-            refresh_live_status(root, force=True)
-            print("团队状态已更新: [.pm/trunk/status-live.md](.pm/trunk/status-live.md)")
-            return
-        from . import board
-        board.ensure_team_board(root, start_service=False, force_sync=True)
-        print("团队看板快照已更新: [团队看板](datas/board/index.html)")
+    if not os.path.isfile(os.path.join(os.path.dirname(__file__), "board.py")):
+        from .api import BoardPresenter
+        if type(get_runtime(root).board) is not BoardPresenter:
+            raise TeamConfigurationError("configured BoardPresenter requires the HTML board module")
+        refresh_live_status(root, force=True)
+        print("团队状态已更新: [.pm/trunk/status-live.md](.pm/trunk/status-live.md)")
         return
-    refresh_live_status(root, force=True)
-    state = read_json(state_dir(root, "board-service.json"), {}) or {}
-    pid = state.get("pid")
-    port = state.get("port")
-    print("常驻团队看板已就绪: [📊 实时团队看板](datas/board/index.html) (PID=%s, port=%s)" % (pid or "-", port or "-"))
+    from . import board
+    board.ensure_team_board(root)
+    print("团队看板快照已更新: [团队看板](datas/board/index.html)")
+
 
 
 def cmd_models(args):

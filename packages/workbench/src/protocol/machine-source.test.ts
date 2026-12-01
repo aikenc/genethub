@@ -5,7 +5,7 @@ import { catalogSession, catalogSourceSnapshot, confirmSessionObservation, Machi
 import type { Client } from "./client";
 import type { Target } from "./target";
 import { catalogSources, readSessionPage } from "./scopes";
-import { advanceScopeQuery, clearDirectoryCaches, confirmScopeView, notifyScopeCache, scopeQueryCursor, scopeView, sourceScopeCache, subscribeScopeCache, type ScopeCache } from "./scope-cache";
+import { clearDirectoryCaches, notifyScopeCache, sourceScopeCache, subscribeScopeCache, type ScopeCache } from "./scope-cache";
 
 describe("machine source identity", () => {
   it("admits removals only from the current directory refresh", async () => {
@@ -341,14 +341,12 @@ describe("machine source identity", () => {
     const page = [{ workspaceId: "parent", rows: [], catalogRevision: 1 }];
     const readScope = vi.fn().mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }))
       .mockResolvedValue(page);
-    let cache!: ScopeCache;
     const client = {
       connectionState: "ready",
       onStateChange: () => () => {},
       setDataChannelEnabled() {}, setRtcEnabled() {}, close() {},
-      watchScope: (_scope: string, options: { cache: ScopeCache; onUnavailable(error: Error): void }) => {
-        cache = options.cache;
-        unavailable = options.onUnavailable;
+      watchScope: (_scope: string, { cache, onUnavailable }: { cache: ScopeCache; onUnavailable(error: Error): void }) => {
+        unavailable = onUnavailable;
         return {
           ready: async () => {}, refresh: async () => {}, confirmed: () => true,
           subscribe(listener: (objects: ScopeCache["objects"], initial: boolean) => void) {
@@ -374,148 +372,11 @@ describe("machine source identity", () => {
       expect(readScope).toHaveBeenCalledTimes(1);
       unavailable(new Error("connection interrupted"));
       finishRead(page);
-      await cache.readQueue;
+      await Promise.resolve();
       expect(readScope).toHaveBeenCalledTimes(1);
       expect(directory.snapshot().sources[0]).toMatchObject({ cached: true, state: "unavailable" });
     } finally {
       directory.close();
-      pool.close();
-    }
-  });
-
-  it("keeps a page cursor advanced by loadMore when an older watch publication arrives", async () => {
-    const target: Target = { id: "machine", label: "Machine", kind: "remote" };
-    let cache!: ScopeCache;
-    let publish!: (objects: ReadonlyMap<string, unknown>, initial: boolean) => void;
-    let onPublication!: (publication: unknown, initial: boolean, requestId: string) => unknown;
-    let finishRead!: (page: unknown) => void;
-    let startRead!: () => void;
-    let queryCursor!: { key: string; prefix: string; objectKey: string };
-    let view!: ReturnType<typeof scopeView>;
-    let initialCursor: string | null = null;
-    const readStarted = new Promise<void>(resolve => { startRead = resolve; });
-    const pageKey = JSON.stringify(["page"]);
-    const client = {
-      connectionState: "ready",
-      identity: { daemonInstanceId: "daemon", daemonVersion: "1", machineId: "machine" },
-      onStateChange: () => () => {}, setDataChannelEnabled() {}, setRtcEnabled() {}, close() {},
-      watchScope: (_scope: string, options: { cache: ScopeCache; onPublication: typeof onPublication; queryCursor: typeof queryCursor }) => {
-        cache = options.cache;
-        onPublication = options.onPublication;
-        queryCursor = options.queryCursor;
-        view = scopeView(cache, "directory");
-        let ready = false;
-        return {
-          confirmed: () => ready,
-          ready: async () => {
-            if (ready) return;
-            await Promise.resolve();
-            ready = true;
-            initialCursor = scopeQueryCursor(cache, queryCursor.key) ?? null;
-            cache.objects = new Map([[pageKey, "cursor-1"]]);
-            confirmScopeView(cache, view, new Map(cache.objects), "1", queryCursor);
-            publish?.(cache.objects, true);
-          },
-          subscribe: (listener: typeof publish) => {
-            publish = (objects, initial) => {
-              const version = initial ? "1" : "2";
-              confirmScopeView(cache, view, new Map(objects), version, {
-                ...queryCursor, expectedCursor: initial ? undefined : initialCursor,
-              });
-              cache.version = version;
-              listener(objects, initial);
-            };
-            return () => { publish = () => {}; };
-          },
-          refresh: async () => {},
-        };
-      },
-      readScope: vi.fn(() => {
-        startRead();
-        return new Promise(resolve => { finishRead = resolve; });
-      }),
-    } as unknown as Client;
-    const pool = new MachineConnections({
-      targets: async () => [target],
-      openTarget: async () => ({ url: "ws://machine", via: "relay", label: target.label }),
-    }, { connect: () => client });
-    const directory = new MachineSummaryDirectory(pool);
-    try {
-      await directory.refresh();
-      expect(directory.snapshot().sources[0]).toMatchObject({
-        nextCursor: "cursor-1", catalogRevision: 1, activityComplete: true,
-      });
-      const loading = directory.loadMore(target);
-      await readStarted;
-      onPublication({ batch: { ops: [], version: "2", baseVersion: "1", complete: true }, bytes: 0, first: true }, false, "watch-2");
-      const observedCursor = vi.fn(() => catalogSourceSnapshot(client)?.nextCursor);
-      const stopObserving = subscribeScopeCache(cache, observedCursor);
-      try {
-        finishRead([{ rows: [], workspaceId: null, catalogRevision: 2, etag: "page-1", nextCursor: "cursor-2" }]);
-        await loading;
-        expect(observedCursor.mock.results.map(({ value }) => value)).toEqual(["cursor-2"]);
-      } finally {
-        stopObserving();
-      }
-      expect(directory.snapshot().sources[0]?.nextCursor).toBe("cursor-2");
-
-      cache.objects = new Map([[pageKey, "cursor-1"]]);
-      publish(cache.objects, false);
-      expect(directory.snapshot().sources[0]).toMatchObject({ nextCursor: "cursor-2", catalogRevision: 2 });
-      directory.suspend();
-      expect(directory.snapshot().sources[0]).toMatchObject({ cached: true, activityComplete: false });
-    } finally {
-      directory.close();
-      pool.close();
-    }
-  });
-
-  it("binds a replayed directory before accepting it and leaves a newer binding installed", async () => {
-    const target: Target = { id: "machine", label: "Machine", kind: "remote" };
-    const lastPage = [{ workspaceId: null, catalogRevision: 7, rows: [], nextCursor: null }];
-    let finishPage!: (value: typeof lastPage) => void;
-    const pendingPage = new Promise<typeof lastPage>(resolve => { finishPage = resolve; });
-    const readScope = vi.fn().mockReturnValueOnce(pendingPage).mockResolvedValue(lastPage);
-    const client = {
-      connectionState: "ready",
-      identity: { daemonInstanceId: "daemon", daemonVersion: "1", machineId: "machine" },
-      onStateChange: () => () => {}, setDataChannelEnabled() {}, setRtcEnabled() {}, close() {},
-      readScope,
-      watchScope: (_scope: string, { cache }: { cache: ScopeCache }) => ({
-        ready: async () => {}, refresh: async () => {}, confirmed: () => cache.version === "7",
-        subscribe(listener: (objects: ScopeCache["objects"], initial: boolean) => void) {
-          cache.version = "7";
-          listener(cache.objects, true);
-          return () => {};
-        },
-      }),
-    } as unknown as Client;
-    const pool = new MachineConnections({
-      targets: async () => [target],
-      openTarget: async () => ({ url: "ws://machine", via: "relay", label: target.label }),
-    }, { connect: () => client });
-    const old = new MachineSummaryDirectory(pool);
-    const replacement = new MachineSummaryDirectory(pool);
-    try {
-      expect((await old.refresh()).sources[0]).toMatchObject({ state: "ready", catalogRevision: 7 });
-      expect((await replacement.refresh()).sources[0]).toMatchObject({ state: "ready", catalogRevision: 7 });
-      const current = catalogSourceSnapshot(client);
-      await old.refresh();
-      expect(catalogSourceSnapshot(client)).toBe(current);
-      advanceScopeQuery(sourceScopeCache(client), "directory.page", "next");
-      const loading = replacement.loadMore(target);
-      await vi.waitFor(() => expect(readScope).toHaveBeenCalledTimes(1));
-      old.close();
-      expect(catalogSourceSnapshot(client)).toBe(current);
-      expect(catalogSources.get(client)?.pages?.active()).toBe(true);
-      finishPage(lastPage);
-      await loading;
-      expect(readScope).toHaveBeenCalledTimes(1);
-      expect(replacement.snapshot().sources[0]?.nextCursor).toBeNull();
-    } finally {
-      finishPage(lastPage);
-      old.close();
-      replacement.close();
       pool.close();
     }
   });

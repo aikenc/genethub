@@ -1,8 +1,8 @@
 import { seedTimelineExecution, splitTimelineFixture } from "../fixtures/timeline";
-import { roundLayerKey } from "../protocol/history-cache";
-import { clearHistory, confirmHistorySnapshot, historyFor, updateTimelineNarrative } from "../protocol/scopes";
-import { sourceScopeCache, updateScopeObjects } from "../protocol/scope-cache";
-import { setWorkbenchFixture } from "../fixtures/agent-inventory";
+import { historyKey } from "../protocol/history-cache";
+import { clearHistory, confirmHistorySnapshot, confirmRoundPage, historyFor, updateTimelineNarrative } from "../protocol/scopes";
+import { sourceScopeCache, updateScopeObjects, writeScopeValue } from "../protocol/scope-cache";
+import { publishCatalogFixture, setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
 import type {
   AgentInfo,
@@ -193,7 +193,6 @@ afterEach(() => {
   setWorkbenchFixture({
     client: null,
     preferenceEdit: null,
-    sessionTimelines: {},
     sessions: [],
     activeSessionId: null,
 
@@ -229,9 +228,8 @@ function showRounds(state: TimelineState, layer: Partial<TimelineState> & {
     const cache = sourceScopeCache(client);
     const puts: [string, unknown][] = [];
     for (const [roundId, { trunks, nextCursor }] of Object.entries(roundLayers ?? {})) {
-      const queryKey = roundLayerKey(id, roundId);
-      puts.push([queryKey, { trunks }]);
-      (cache.queries ??= new Map()).set(queryKey, { ...cache.queries?.get(queryKey), cursor: nextCursor });
+      const round = rounds?.find(r => r.roundId === roundId) ?? historyFor(client, id).rounds.find(r => r.roundId === roundId);
+      if (round) confirmRoundPage(client, id, { round, trunks, nextCursor });
     }
     for (const [key, value] of Object.entries(roundTrunks ?? {})) {
       puts.push([JSON.stringify(["session-history", id, "trunks", key]), value]);
@@ -245,7 +243,16 @@ function showRounds(state: TimelineState, layer: Partial<TimelineState> & {
   updateTimelineNarrative(sourceScopeCache(client), id, () => ({ items, historyExcerptIds }));
   const { execution, controls } = splitTimelineFixture(status);
   seedTimelineExecution(client, id, execution);
-  useWorkbench.setState(current => ({ sessionTimelines: { ...current.sessionTimelines, [id]: controls } }));
+  const { pending, inputOutbox, permissionProgress, ...runtime } = controls;
+  writeScopeValue(sourceScopeCache(client), historyKey(id, "controls", ""), { pending, inputOutbox, permissionProgress });
+  if (activeSessionId) {
+    const existing = useWorkbench.getState().client?.identity?.machineId ?? "fixture";
+    publishCatalogFixture(client, { sessions: [{
+      id: id, workspaceId: existing, agentId: "fixture", createdAtMs: 1, updatedAtMs: 1,
+      status: execution.status, archived: false, ...runtime, modelId: runtime.modelId ?? undefined,
+      modeId: runtime.modeId ?? undefined, effortId: runtime.effortId ?? undefined, fast: runtime.fast ?? undefined,
+    }] });
+  }
   return timeline;
 }
 

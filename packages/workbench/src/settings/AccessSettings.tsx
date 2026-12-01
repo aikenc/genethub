@@ -1,3 +1,4 @@
+import { refreshScopeValue } from "../protocol/scopes";
 import { useCallback, useEffect, useState } from "react";
 import type {
   AccessItem,
@@ -6,7 +7,7 @@ import type {
   AccessState,
 } from "@genehub/proto";
 import type { Client } from "../protocol/client";
-import { refreshScopeCell, scopeCellValue, sourceScopeCache } from "../protocol/scope-cache";
+import { readScopeValue, sourceScopeCache } from "../protocol/scope-cache";
 import { useScopeReadLifetime, useSourceCache } from "../protocol/scopes";
 
 const reportKey = '["access","report"]';
@@ -53,7 +54,7 @@ export function AccessSettings({ client }: { client: Client }) {
   const cache = sourceScopeCache(client);
   const instance = client.identity?.daemonInstanceId;
   const reads = useScopeReadLifetime(client, instance);
-  const report = useSourceCache(client, () => scopeCellValue<AccessReport>(cache, reportKey));
+  const report = useSourceCache(client, () => readScopeValue<AccessReport>(cache, reportKey));
   const [outcomes, setOutcomes] = useState<AccessOutcome[]>([]);
   const [problem, setProblem] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -62,7 +63,7 @@ export function AccessSettings({ client }: { client: Client }) {
 
   const refresh = useCallback(async () => {
     setProblem("");
-    await refreshScopeCell(cache, reportKey, instance, () => client.readScope<AccessReport>("access"),
+    await refreshScopeValue(cache, reportKey, instance, () => client.readScope<AccessReport>("access"),
       reads.current(), reportError);
   }, [cache, client, instance, reads, reportError]);
 
@@ -77,7 +78,7 @@ export function AccessSettings({ client }: { client: Client }) {
     setBusy(label);
     setProblem("");
     try {
-      const result = await refreshScopeCell(cache, reportKey, instance, () => client.act("access.request", ids ? { ids } : {}),
+      const result = await refreshScopeValue(cache, reportKey, instance, () => client.act("access.request", ids ? { ids } : {}),
         current, reportError, result => result.report);
       if (result && current()) setOutcomes(result.outcomes);
     } finally {

@@ -1,15 +1,15 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { join } from "node:path";
-import { ServicePreviewClient } from "@genehub/workbench/client";
+import { pathToFileURL } from "node:url";
 import { daemonEndpoint, defineSpecialty, openBrowser, openPreviewBrowser } from "../../framework/public.ts";
 
-function generateBoard(root: string, openRoot: string, env: NodeJS.ProcessEnv) {
+function generateBoard(root: string, openRoot: string, env: NodeJS.ProcessEnv, mode = "--once") {
   mkdirSync(join(root, "datas/releases/review"), { recursive: true });
   writeFileSync(join(root, "agent-space.genet.json"), JSON.stringify({ schema: "agent-space.v1", name: "board-snapshot-fixture", folders: [{ path: "." }] }));
   writeFileSync(join(root, "datas/releases/review/index.html"), "<!doctype html><title>Review candidate</title><h1>Review candidate</h1>");
-  const result = spawnSync(process.env.GENEHUB_PYTHON!, [join(openRoot, "apps/daemon/builtin-skills/genehub/references/team-template/tools/pm_board_server.py"), "--once", "--team-root", root], { env, encoding: "utf8", timeout: 60_000 });
+  const result = spawnSync(process.env.GENEHUB_PYTHON!, [join(openRoot, "apps/daemon/builtin-skills/genehub/references/team-template/tools/pm_board_server.py"), mode, "--team-root", root], { env, encoding: "utf8", timeout: 60_000 });
   if (result.status !== 0) throw new Error(`Board CLI failed: ${result.stderr}`);
   const file = join(root, "datas/board/live.json");
   return { file, snapshot: JSON.parse(readFileSync(file, "utf8")) };
@@ -28,53 +28,34 @@ const metadata = {
 defineSpecialty({
   ...metadata,
   id: "specialty.page-experience.team-board-on-demand",
-  title: "The registered Team board collects data only when a viewer requests it",
-  oracle: "A real registered board starts with no CLI reads or snapshot writes while idle, serves concurrent authenticated readers from one collection, and leaves a usable disk snapshot",
-  catches: ["idle board scans the daemon", "concurrent viewers multiply scans", "live service loses the static fallback"],
-  productInterfaces: ["pm_board_server.py --serve", "@genehub/workbench/client", "asset.preview"],
+  title: "The Team board serve command produces a standalone snapshot and exits",
+  oracle: "The CLI produces matching entry and JSON files, can refresh the latter, and a closed browser can open the entry directly from disk",
+  catches: ["serve depends on a resident process", "entry needs a local HTTP server", "HTML injection through collected display values"],
+  productInterfaces: ["pm_board_server.py --serve", "datas/board/index.html", "datas/board/live.json"],
 }, async t => {
   const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
-  const root = join(t.env.data, "spaces", "board-fixture"), python = process.env.GENEHUB_PYTHON!;
-  const snapshot = join(root, "datas/board/live.json");
-  const calls = join(t.env.root, "board-calls.jsonl"), recorder = join(t.env.root, "board-cli-recorder");
-  mkdirSync(root, { recursive: true });
-  writeFileSync(calls, "");
-  writeFileSync(join(root, "agent-space.genet.json"), JSON.stringify({ schema: "agent-space.v1", name: "on-demand-board-fixture", folders: [{ path: "." }] }));
-  writeFileSync(recorder, `#!${python}
-import json, os, sys
-with open(${JSON.stringify(calls)}, 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')
-os.execv(${JSON.stringify(opened.daemon.genet)}, [${JSON.stringify(opened.daemon.genet)}, *sys.argv[1:]])
-`, { mode: 0o755 });
-  const runner = spawn(python, [join(t.openRoot, "apps/daemon/builtin-skills/genehub/references/team-template/tools/pm_board_server.py"), "--serve", "--team-root", root], {
-    env: { ...opened.daemon.env, GENEHUB_CLI: recorder }, stdio: "ignore",
-  });
-  let service: ServicePreviewClient | null = null;
+  let browser: Awaited<ReturnType<typeof openBrowser>> | undefined;
   try {
-    const team = await opened.client.call({ type: "workspace.open", payload: { root } });
-    if (team?.type !== "workspace" || !team.data.folders[0]?.rootHandle) throw new Error("Board team did not register");
-    const entry = `${team.data.folders[0].rootHandle}/datas/board/index.html`;
-    const state = join(root, ".genethub/team/board-service.json");
-    await t.tools.waitUntil(async () => {
-      if (runner.exitCode !== null) throw new Error(`Board service exited with ${runner.exitCode}`);
-      return existsSync(state);
-    }, 15_000);
-    service = await ServicePreviewClient.discover(opened.client, team.data.id, entry);
-    const active = service as ServicePreviewClient | null;
-    if (!active) throw new Error("Board service did not register");
-    await new Promise(resolve => setTimeout(resolve, 6500));
-    t.assertions.assert(readFileSync(calls, "utf8") === "", "Idle board queried the daemon without a viewer");
-    const responses = await Promise.all(Array.from({ length: 3 }, () => active.fetch("/api/board/live")));
-    const results = await Promise.all(responses.map(response => response.json()));
-    const disk = JSON.parse(readFileSync(snapshot, "utf8"));
-    const reads = readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]);
-    t.assertions.assert(responses.every(response => response.status === 200) && results.every(data => data.teamName === "on-demand-board-fixture" && data.updatedAtMs === disk.updatedAtMs), "Live viewers and the persisted fallback did not receive the same snapshot");
-    t.assertions.assert(reads.filter(argv => argv[0] === "workspace" && argv[1] === "list").length === 1 && reads.filter(argv => argv[0] === "session" && argv[1] === "list").length === 1, `Concurrent viewers multiplied daemon queries: ${JSON.stringify(reads)}`);
-    t.note(JSON.stringify({ idleCalls: 0, concurrentViewers: responses.length, collectionCalls: reads.length, staticFallback: true }));
-  } finally {
-    (service as ServicePreviewClient | null)?.close();
-    runner.kill();
-    opened.client.close(); opened.daemon.stop(); await opened.mock.stop();
-  }
+    const root = t.env.workspace, env = { ...opened.daemon.env, GENEHUB_CLI: opened.daemon.genet };
+    const board = generateBoard(root, t.openRoot, env, "--serve");
+    t.assertions.assert(board.snapshot.teamName === "board-snapshot-fixture", "CLI did not collect the real team");
+    t.assertions.assert(!existsSync(join(root, ".genethub/team/board-service.json")), "Snapshot left a service registration");
+    const description = '</script><script>document.body.dataset.injected = "yes"</script>';
+    writeFileSync(join(root, "agent-space.genet.json"), JSON.stringify({
+      schema: "agent-space.v1", name: "board-refresh-fixture", description, folders: [{ path: "." }],
+    }));
+    const result = spawnSync(process.env.GENEHUB_PYTHON!, [
+      join(t.openRoot, "apps/daemon/builtin-skills/genehub/references/team-template/tools/pm_board_server.py"),
+      "--team-root", root, "sync",
+    ], { env, encoding: "utf8", timeout: 60_000 });
+    t.assertions.assert(result.status === 0, `Board sync failed: ${result.stderr}`);
+    const entry = join(root, "datas/board/index.html");
+    browser = await openBrowser({}, { trace: false });
+    await browser.page.goto(pathToFileURL(entry).href);
+    await browser.page.locator("#team-title").getByText(/board-refresh-fixture/).waitFor();
+    t.assertions.assert(await browser.page.locator("#team-desc").innerText() === description, "Local entry lost snapshot data");
+    t.assertions.assert(await browser.page.locator("body").getAttribute("data-injected") === null, "Snapshot executed embedded markup");
+  } finally { await browser?.close(); opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });
 
 defineSpecialty({

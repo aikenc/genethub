@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 
 import { collectBody, finishRequest } from "../dataplane/exchange";
 import { MAX_RPC_BODY_BYTES, ProtocolError_ } from "../protocol/client";
-import { settleScopeRead } from "../protocol/scope-cache";
+import { settleScopeRead } from "../protocol/sync";
 import { usePendingAction, useScopeSelection } from "../protocol/scopes";
 import { gitStatusFromSync } from "../protocol/sync";
 import { currentWorkspace, useWorkbench } from "../session/store";

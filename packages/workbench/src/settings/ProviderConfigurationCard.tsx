@@ -1,6 +1,6 @@
 import type { CallerAuthority, PermissionRequest, ProviderOperationReceipt } from "@genehub/proto";
 import { useEffect, useRef, useState } from "react";
-import { settleScopeRead } from "../protocol/scope-cache";
+import { settleScopeRead } from "../protocol/sync";
 import { useSourceCache } from "../protocol/scopes";
 import { historySource, useWorkbench, useWorkbenchAction } from "../session/store";
 

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useAction, usePendingAction, useScopeHandle } from "../protocol/scopes";
 import type { Client } from "../protocol/client";
-import { settleScopeRead } from "../protocol/scope-cache";
+import { settleScopeRead } from "../protocol/sync";
 
 /** Machine policy is visible independently of whichever project is selected. */
 export function FileAccessSettings({client}: {client: Client}) {

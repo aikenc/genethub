@@ -1,5 +1,6 @@
-import { cachedRecovery, clearSourceScopeCache, confirmScopeView, historyPrefix, identifySourceScopeCache, invalidateScopeReads, linkScopeCache, matchesScopeInstance, releaseQueryLocalView, retainScopeObservation, retryScopeSource, scopeLifetimeFence, scopeQueryCursor, scopeQueryKey, scopeReadFence, scopeView, selectScopeView, sourceScopeCache, type ScopeCache, type ScopeView } from "./scope-cache";
-import { confirmLiveHistory, confirmLiveUpdate, type TimelineExecution } from "./history-cache";
+import { clearSourceScopeCache, compatible, confirmScopeOps, identifySourceScopeCache, retireScopeReads, scopeQueryCursor, scopeReadFence, sourceScopeCache, updateScopeObjects, type ScopeCache } from "./scope-cache";
+import { cachedRecovery, memoScopeProjection, retainScopeObservation, retryScopeSource, scopeQueryKey } from "./sync";
+import { historyPrefix, confirmLiveHistory, confirmLiveUpdate, type TimelineExecution } from "./history-cache";
 import { accessDenied } from "./target";
 import type {
   BlobPayload,
@@ -241,18 +242,18 @@ type ScopeListener = {
   error?: ScopeOptions["onError"];
   unavailable?: ScopeOptions["onUnavailable"];
 };
-const scopePrivateKeys = (scope: string): string[] => [
-  "layout", "error", "catalog.revision",
-  ...(Object.hasOwn(registry.nativeKeys, scope)
-    ? [registry.nativeKeys[scope as keyof typeof registry.nativeKeys]] : []),
-];
 const directoryRow = (key: string) => key.startsWith('["session",') || key.startsWith('["workspace",');
+const scopeSelections = memoScopeProjection<{ rows: ScopeCache["objects"]; value(): unknown }>();
+const scopedKey = (entry: ScopeWatch, scope: string, key: string) =>
+  scope === "directory" && directorySeed(key) ? key : JSON.stringify(["watch", entry.key, key]);
 const directorySeed = (key: string) => directoryRow(key) || key === '["page"]' || key === '["errors"]';
 type ScopeWatch = {
   key: string;
   listeners: Set<ScopeListener>;
   cache: ScopeCache;
-  view: ScopeView;
+  keys: Set<string>;
+  valid: () => boolean;
+  version: string | null;
   published?: boolean;
   confirmed?: boolean;
   watch?: SyncWatch;
@@ -461,15 +462,11 @@ export class Client {
           error: options?.onError, change: change as ScopeChange, unavailable: options?.onUnavailable,
         };
         const existing = this.scopes.get(key);
-        const entry: ScopeWatch = existing ?? (() => {
-          // Directory rows have authoritative keys shared by list, page and
-          // detail. Other wire keys come from a single query, such as trunk 0.
-          const queryLocalRows = scope !== "directory";
-          const cache = linkScopeCache(this, queryLocalRows ? undefined : options?.cache);
-          const view = scopeView(cache, key, options?.cache, scopePrivateKeys(scope),
-            queryLocalRows, queryLocalRows ? undefined : directorySeed);
-          return { key, listeners: new Set(), cache, view };
-        })();
+        const cache = sourceScopeCache(this, scope === "directory" ? options?.cache : undefined);
+        const entry: ScopeWatch = existing ?? {
+          key, cache, listeners: new Set(), version: null, valid: scopeReadFence(cache, ""),
+          keys: new Set(scope === "directory" ? [...cache.objects.keys()].filter(directorySeed) : []),
+        };
         entry.listeners.add(listener);
         if (!existing) {
           this.scopes.set(key, entry);
@@ -481,8 +478,8 @@ export class Client {
           if (!entry.listeners.delete(listener) || entry.listeners.size) return;
           this.scopes.delete(key);
           entry.watch?.stop();
-          if (!this.scopes.has(key)) {
-            releaseQueryLocalView(entry.cache, key, entry.view);
+          if (scope !== "directory" && !this.scopes.has(key)) {
+            updateScopeObjects(entry.cache, [], [...entry.keys].map(row => scopedKey(entry, scope, row)));
           }
         };
       },
@@ -497,21 +494,30 @@ export class Client {
   async readScope(scope: string, query?: unknown, options?: CallOptions): Promise<unknown> {
     const payload = scopeReadBody(scope, query);
     let current = () => false;
-    const snapshot = await this.exchange("sync", scope.replace("-", "."), payload, (stream, body) => {
+    const value = await this.exchange("sync", scope.replace("-", "."), payload, async (stream, body) => {
       current = scopeReadFence(sourceScopeCache(this), "", this.identity?.daemonInstanceId, () => this.epoch ?? false);
-      return this.readSnapshot(stream, body, scope);
+      return scopeValue(scope, await this.readSnapshot(stream, body, scope));
     }, options ?? {}, objectContext(query));
     if (!current()) throw new ConnectionOutcomeUnknownError(this.lastClose);
-    return snapshot.value;
+    return value;
   }
 
   private selectScopeView(scope: string, entry: ScopeWatch) {
-    return selectScopeView(entry.cache, entry.view,
-      objects => objects.has("error") ? undefined : scopeValue(scope, objects));
+    return scopeSelections.read(entry, entry.cache.objects, prior => {
+      const rows = new Map<string, unknown>();
+      if (entry.valid()) for (const key of entry.keys) {
+        const stored = scopedKey(entry, scope, key);
+        if (entry.cache.objects.has(stored)) rows.set(key, entry.cache.objects.get(stored));
+      }
+      if (prior && rows.size === prior.rows.size &&
+          [...rows].every(([key, value]) => prior.rows.has(key) && prior.rows.get(key) === value)) return prior;
+      let projected: { value: unknown } | undefined;
+      return { rows, value: () => (projected ??= { value: rows.has("error") ? undefined : scopeValue(scope, rows) }).value };
+    }, entry.keys);
   }
 
   private scopeSnapshot(scope: string, entry?: ScopeWatch): unknown {
-    if (entry?.published && entry.view.version !== null) return this.selectScopeView(scope, entry).value();
+    if (entry?.published && entry.valid() && entry.version !== null) return this.selectScopeView(scope, entry).value();
   }
 
   private publishScope(
@@ -521,12 +527,12 @@ export class Client {
     const selection = this.selectScopeView(scope, entry);
     const { rows } = selection, value = selection.value();
     const problem = rows.get("error") as ProtocolError | undefined;
-    const version = entry.view.version;
+    const version = entry.version;
     const current = scopeReadFence(entry.cache, entry.key, undefined,
       () => this.state === "ready" ? this.epoch ?? false : false);
     entry.published = true;
     for (const listener of [...listeners]) {
-      if (!current() || entry.view.version !== version) return;
+      if (!current() || entry.version !== version) return;
       if (entry.listeners.has(listener)) this.callListener(() => {
         if (problem) listener.error?.(problem.message);
         else listener.change(value, initial, rows);
@@ -537,7 +543,7 @@ export class Client {
   private runScope(scope: string, entry: ScopeWatch, options?: ScopeOptions): SyncWatch {
     const operation = options?.operation ?? "sync.watch";
     const retireContinuation = () => {
-      if (options?.queryCursor) invalidateScopeReads(entry.cache, options.queryCursor.key);
+      if (options?.queryCursor) retireScopeReads(entry.cache, options.queryCursor.key);
     };
     const unavailable = (error?: unknown) => {
       retireContinuation();
@@ -593,21 +599,24 @@ export class Client {
         if (!current()) throw new DataPlaneError("sync source invalidated");
       };
       const run = async () => {
-        const known = entry.view.version;
+        if (!entry.valid()) {
+          entry.keys = new Set();
+          entry.version = null;
+          entry.valid = scopeReadFence(entry.cache, "");
+        }
+        const known = entry.version;
         const cached = this.selectScopeView(scope, entry).rows;
         // Recovery hints describe a query's source cache policy; they are not
         // inherited by other views that share the canonical object map.
-        const directoryKey = scope === "directory" ? directoryRow : undefined;
-        const recovery = options?.recoverObjects ? cachedRecovery(cached, directoryKey) : undefined;
-        const knownItems = recovery?.known;
-        const body = scopeReadBody(scope, options?.query, { known: knownItems ? null : known, knownItems });
+        const recovery = options?.recoverObjects ? cachedRecovery(cached, scope === "directory" ? directoryRow : undefined) : undefined;
+        const body = scopeReadBody(scope, options?.query, { known: recovery ? null : known, knownItems: recovery?.known });
         if (body.byteLength > MAX_SYNC_MESSAGE_BYTES) throw new ClientRequestTooLargeError();
         const stream = this.requireReadyEndpoint().open({
           version: DATA_PLANE_VERSION, method: "sync", metadata: { watch: true }, bodyLength: body.byteLength,
         });
         const cancel = () => stream.reset(DataReset.Cancelled);
         controller.signal.addEventListener("abort", cancel, { once: true });
-        const base = { version: known, recovering: Boolean(knownItems), objects: (initial: boolean) =>
+        const base = { version: known, recovering: !!recovery, objects: (initial: boolean) =>
           initial ? recovery?.rows() ?? cached : this.selectScopeView(scope, entry).rows };
         const expire = (reason: string) => {
           const error = new ClientRequestTimeoutError(reason);
@@ -638,14 +647,28 @@ export class Client {
               baseVersion: batch.baseVersion ?? null, complete: batch.complete, responseBytes: bytes,
             });
             if (confirmed) {
-              const queryCursor = options?.queryCursor && {
-                ...options.queryCursor,
-                expectedCursor: part.first ? undefined : expectedCursor,
-              };
+              const cache = entry.cache;
+              const query = options?.queryCursor;
+              const next = query && confirmed.get(query.objectKey);
+              const cursor = query && (part.first || expectedCursor === (scopeQueryCursor(cache, query.key) ?? null))
+                ? { key: query.key, nextCursor: typeof next === "string" ? next : null } : undefined;
+              const keys = new Set(confirmed.keys()), removals = [];
+              for (const key of entry.keys) {
+                if (keys.has(key)) continue;
+                const stored = scopedKey(entry, scope, key), observation = cache.observed?.get(stored);
+                if (observation && observation.revision > Number(batch.version)) keys.add(key);
+                else if (scope !== "directory" || ![...this.scopes.values()].some(
+                  other => other !== entry && other.valid() && other.keys.has(key) && scopedKey(other, scope, key) === stored,
+                )) removals.push(stored);
+              }
               admit();
-              confirmScopeView(entry.cache, entry.view, confirmed, batch.version, queryCursor);
+              const versionChanged = query && cache.version !== batch.version;
+              entry.keys = keys;
+              entry.version = batch.version;
+              if (query) cache.version = batch.version;
+              confirmScopeOps(cache, [...confirmed].map(([key, value]) => [scopedKey(entry, scope, key), value]),
+                Number(batch.version), "watch", removals, cursor, versionChanged);
               admit();
-              if (entry.view.version !== batch.version) throw new DataPlaneError("sync view reset during confirmation");
               if (initial) retireContinuation();
               entry.confirmed = true;
               this.publishScope(scope, entry, initial);
@@ -871,7 +894,7 @@ export class Client {
     const owner = this.subscriptions.has(sessionId) ? this : this.bulkClient?.subscriptions.has(sessionId)
       ? this.bulkClient : await this.prepareDataChannel();
     if (owner !== this) {
-      if (matchesScopeInstance(historyCache, owner.identity?.daemonInstanceId)) return owner.followTimeline(request, historyCache);
+      if (compatible(historyCache, owner.identity?.daemonInstanceId)) return owner.followTimeline(request, historyCache);
       owner.subscriptions.get(sessionId)?.stop();
     }
     signal?.throwIfAborted();
@@ -909,7 +932,7 @@ export class Client {
   private readTimeline(subscription: Subscription, phase: NonNullable<Subscription["pendingRead"]>): Promise<TimelineSnapshot> {
     const { sessionId } = subscription.query;
     const prefix = historyPrefix(sessionId);
-    const queued = scopeLifetimeFence(subscription.historyCache, prefix, subscription.owned);
+    const queued = scopeReadFence(subscription.historyCache, prefix, undefined, subscription.owned);
     const bytes = encoder.encode(JSON.stringify(subscription.query)).byteLength;
     let current = () => false;
     subscription.pendingRead = phase;
@@ -1225,7 +1248,7 @@ export class Client {
       : Math.max(1, pending.deadline - started);
     void (async () => pending.execute(endpoint, budget, context.requestId))().then((reply) => {
         const pages = context.operation === "session.page"
-          ? asRecord(reply).value as import("@genehub/proto").SessionPageResult[] | undefined : undefined;
+          ? reply as import("@genehub/proto").SessionPageResult[] : undefined;
         this.diagnostic("operation", {
           ...context,
           phase: "finish",
@@ -1315,13 +1338,10 @@ export class Client {
   }
 
   private async readSnapshot(stream: DataStream, body: Uint8Array, scope: string) {
-    let snapshot: SyncPart | undefined;
-    for await (const part of this.readSync(stream, body, scope)) {
-      if (part.confirmed) snapshot = part;
-    }
-    if (!snapshot?.confirmed) throw new DataPlaneError("sync snapshot is missing");
-    const objects = snapshot.confirmed;
-    return { objects, value: scopeValue(scope, objects) };
+    let rows: ReadonlyMap<string, unknown> | undefined;
+    for await (const part of this.readSync(stream, body, scope)) rows = part.confirmed;
+    if (!rows) throw new DataPlaneError("sync snapshot is missing");
+    return rows;
   }
 
   private exchange<T>(
@@ -1425,9 +1445,9 @@ export class Client {
           typeof baseRevision !== "number" || !Number.isSafeInteger(baseRevision) || baseRevision < 0) {
         throw new DataPlaneError("invalid live response");
       }
-      const { objects, value } = await this.readSnapshot(snapshotStream, history, "session.history");
+      const objects = await this.readSnapshot(snapshotStream, history, "session.history");
       if (!current()) throw new DataPlaneError("live history invalidated during read");
-      const snapshot = value as SessionSnapshot;
+      const snapshot = scopeValue("session.history", objects) as SessionSnapshot;
       if (snapshot.summary?.id !== sessionId || !Number.isSafeInteger(snapshot.seq) || snapshot.seq < baseRevision) {
         throw new DataPlaneError("invalid live history revision");
       }

@@ -6,7 +6,7 @@ import { currentWorkspace, useWorkbench } from "../session/store";
 import { fileTreeFromSync } from "../protocol/sync";
 import type { Client } from "../protocol/client";
 import { useAction, usePendingAction } from "../protocol/scopes";
-import { settleScopeRead } from "../protocol/scope-cache";
+import { settleScopeRead } from "../protocol/sync";
 import { FileTree, fileTreeQuery, useFileTree } from "./FileTree";
 import { FolderNameEditor } from "./FolderNameEditor";
 

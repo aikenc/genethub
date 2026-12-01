@@ -1,13 +1,13 @@
 # GeneHub 全栈跨层面状态同步统一简化提案
 
-- **状态**：待评审草案（尚未实施、尚未部署）
+- **状态**：已按首轮实操 X 光诊断修订（纠偏 3 处伪简化盲区，增补同步内核自身收口与前期包袱回退授权）
 - **日期**：2026-12-01
 - **适用范围**：`genethub`（Open 全仓）与 `genethub-cloud`（Server 控制面与 Console 客户端）
 - **源码与测量基线**：
-  - Open 固定主干 `1fc916f7f3b2d311099a903a2fc0b9db20cdee0c`（手写生产代码 `193,475` 行）
-  - Open 代码基线 `68fa817f3bcb7a4e44dcd90ba166d9602efc91ed`（手写生产代码 `183,190` 行，前期已净减 `10,285` 行）
-  - Cloud 代码基线 `2b5ac51995d8a9d4f363312be1b50f0f6c93f5b1`（`server/src` `11,321` 行 + `console/src` `3,957` 行 = `15,278` 行）
-  - 计数口径：Open 全仓严格沿用 `scripts/sync-kernel-ledger.py`（`rustfmt 1.9.0-stable` 归一化，剔除 `#[cfg(test)]` 与测试目录）；配套参考提案：[sync-core-v6](./sync-core-v6-20261108.md) · [sync-kernel-v7](./sync-kernel-v7-20261108.md) · [sync-kernel-v9](./sync-kernel-v9-20261115.md) · [同步框架开发引导](../sync-framework-guide.md)
+  - Open 最新主干 `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2`（手写生产代码 `194,433` 行）
+  - Open 当前干净基线 `7976fa0f89534993ffbe27d2ad99c9bdee940e8a`（已合入最新主干并解绑死正则门禁，手写生产代码 `183,752` 行）
+  - Cloud 当前干净基线 `2b5ac51995d8a9d4f363312be1b50f0f6c93f5b1`（`server/src` `11,321` 行 + `console/src` `3,957` 行 = `15,278` 行）
+  - 计数口径：Open 全仓严格沿用 `scripts/sync-kernel-ledger.py`（`rustfmt 1.9.0-stable` 归一化，剔除 `#[cfg(test)]` 与测试目录）；配套参考提案：[sync-core-v6](../../../worktrees/dev-3/genethub/docs/proposals/sync-core-v6-20261108.md) · [sync-kernel-v7](../../../worktrees/dev-3/genethub/docs/proposals/sync-kernel-v7-20261108.md) · [sync-kernel-v9](../../../worktrees/dev-3/genethub/docs/proposals/sync-kernel-v9-20261115.md) · [同步框架开发引导](../../../worktrees/dev-3/genethub/docs/sync-framework-guide.md)
 - **配套落地执行计划**：[sync-full-stack-landing-plan-20261201.md](./sync-full-stack-landing-plan-20261201.md)
 
 ---
@@ -16,10 +16,10 @@
 
 ### 1.1 前期推进复盘与两个关键纠偏
 
-截至 Open 代码基线 `68fa817f`，虽然旧 `Request`/`Reply` 枚举、手写路由表、CLI 请求构造等表层指标已清零，较主干净减 `10,285` 行，但继续往下推进时暴露了两个根本性的视野偏差：
+截至 Open `HEAD = 68fa817f`，虽然旧 `Request`/`Reply` 枚举、手写路由表、CLI 请求构造等表层指标已清零，较主干净减 `10,285` 行，但继续往下推进时暴露了两个根本性的视野偏差：
 
 1. **纠偏一：不能只盯着「Daemon ↔ Workbench 主壳」，而漏掉全栈其余 6 条状态同步平面**
-   - 同步框架在 [sync-core-v6](./sync-core-v6-20261108.md) 设计之初，就明确以「状态、基线、兴趣、差异、意图」五要素覆盖全场景——核心协议与载体无关，既能跑在 WebSocket/Fabric/RTC 上，也天然适用于**父子进程管道（stdio/pipe）、磁盘文件观察、进程内派生、iframe `postMessage`、HTTP/SSE 云端控制面以及 CLI `--watch` 脚本编排**。
+   - 同步框架在 [sync-core-v6](../../../worktrees/dev-3/genethub/docs/proposals/sync-core-v6-20261108.md) 设计之初，就明确以「状态、基线、兴趣、差异、意图」五要素覆盖全场景——核心协议与载体无关，既能跑在 WebSocket/Fabric/RTC 上，也天然适用于**父子进程管道（stdio/pipe）、磁盘文件观察、进程内派生、iframe `postMessage`、HTTP/SSE 云端控制面以及 CLI `--watch` 脚本编排**。
    - 前期实施把目光局限在 5 个预算目录（`60,891` 行），放任其余 `122,299` 行 Open 代码和 `15,278` 行 Cloud 代码继续使用各自手写的状态镜像、轮询和私有增量协议。
 2. **纠偏二：`174,969` 行只是门禁最低准入上限（Ceiling），绝不是简化的目标终点**
    - `174,969`（净减 `18,506` 行）只是早期基于局部候选推导出的**及格红线**。如果按这条红线倒推每个模块“凑够几百行就停”，就会把大量本该整块删除的双轨协议、三道子进程状态镜像和隧道式状态机保留下来。
@@ -90,10 +90,10 @@ Open 仓中有 **`34,112` 行（216 个文件）** 属于纯粹的传输、密�
   - **不可省核心（约 `8,600` 行）**：领域实体 schema（`domain.rs` 等约 `3,800` 行）、多路流控与字节背压（`endpoint.rs` 核心约 `1,150` 行）、同步内核与 `ObjectRows` 本体（约 `1,650` 行）、连接主体鉴权与注册表派生宏（约 `1,100` 行）、二进制媒体/终端帧头（约 `900` 行）。
   - **现存同步与过渡冗余（约 `3,082` 行）**：① `proto/src` 中为双轨历史、专用分页和隧道动作保留的冗余类型（`rpc.rs` 专用页结构、`preview_feedback.rs` 隧道请求枚举、`provider_control.rs` `Get` 变体等约 `950` 行）；② `router.rs` + `router/views.rs` 中大量只做参数二次拆装、错误文本匹配、`SessionHistoryQuery::{Window, Layer}` 双轨分流、`catalog.revision` 旁路塞值的中间层胶水（约 `1,350` 行）；③ `sync.rs` 中绑死会话字段的 `SessionPageScope` 与按 `ViewMode` 硬编码的特例分支（约 `782` 行）。
 - **具体改法与目标形态**：
-  1. 落入第 2.2 节所述的 **3 个通用端口**（`StdioSyncBridge`、`FileTableAdapter`、泛型分页 + 多下游 `Projection` + 回执辅助，共 `+280 ~ +360` 行）；
-  2. 将 `sync::handle` 中 `FileTree`/`Git`/`Processes`/`SessionWatch` 全部收敛为统一的按需观察源特征；
-  3. 删除 `router.rs` 中无业务判断的中转包装函数，由 `native_sync_actions!` / `native_sync_views!` 直接绑定领域方法；同步清理 `proto/src` 退役的旧快照与隧道枚举。
-- **预计增减与目标规模**：新增 **`+280 ~ +360` 行**，删除 **`-2,150 ~ -2,650` 行**，**净减 `-1,790 ~ -2,370` 行** → 目标规模 **`9,310 ~ 9,890` 行**。
+  1. **收口服务端同步内核自身的“三套容器 + 九分支路由宏”（关键纠偏）**：`dataplane` 内部当前并存着 `ObjectRows` 行版本表、`sync.rs`（L517–880）遗留的 `SourceSnapshot` + `Snapshot(Objects)` 全量 JSON map diff，以及 `workspace_views.rs` 的独立 `Observations` 容器；彻底删除 `SourceSnapshot` 与全量 JSON diff（单值视图统一视为单 key `ObjectRows`），并将 `router/views.rs`（`659` 行）中 9 种特例分派宏压平为单一的 `Table / Stream` 绑定；
+  2. 落入第 2.2 节所述的 **3 个通用薄端口**（`StdioSyncBridge`、小表专用 `FileTableAdapter`、多下游 `Projection` 级联，共 `+220 ~ +300` 行）；
+  3. 删除 `router.rs` 中无业务判断的中转包装函数，同步清理 `proto/src` 中退役的旧快照结构（**严禁把高内聚鉴权模块强拆成十几个顶层注册项或向 `router/views.rs` 宏注入业务 `$peer` 参数**）。
+- **预计增减与目标规模**：新增 **`+220 ~ +300` 行**，删除 **`-2,000 ~ -2,500` 行**，**净减 `-1,700 ~ -2,280` 行** → 目标规模 **`9,400 ~ 9,980` 行**。
 
 ---
 
@@ -132,35 +132,35 @@ Open 仓中有 **`34,112` 行（216 个文件）** 属于纯粹的传输、密�
   - **不可省核心（约 `8,900` 行）**：会话 `.genethub` JSONL 物理编解码与历史兼容、`.code-workspace` 与 Space 描述符解析、OS 路径权限与符号链接安全检查、设备密钥校验、Hook 进程调度执行、OS 进程树采样。
   - **现存双向同步重复负担（约 `4,604` 行）**：① `session/store.rs` 中约 `1,800` 行的 `PageCatalog` 内存窗口、`confirmed_window`/`metadata_window`/`catalog_changes`、`publish_catalog` 及 `creation_intent` 锁表；② `workspace.rs` 中约 `900` 行的冷热扫描对账、多套快照重编码（`summary_objects_versioned`/`summary_snapshot`/`catalog_after`）及独立唤醒；③ `hooks/`、`config.rs`、`access.rs`、`devices.rs`、`agent_space.rs` 重复编写的指纹轮询、`.lock` 文件、原子写确认与手工多处失效通知（约 `1,904` 行）。
 - **具体改法与目标形态**：
-  1. 全面迁移至 M01 的 `FileTableAdapter<K, V>` + `ObjectView`：冷热扫描节流、无消费者自动停扫、坏文件 `retain`、删除墓碑与原子提交推进统一由框架负责；
-  2. `session/store.rs` 纯化为会话文件格式读写器（降至 `~2,700` 行）；`workspace.rs` 只维护单一 `ObjectView<WorkspaceId, _, WorkspaceRecord>`（降至 `~1,450` 行）。
-- **预计增减与目标规模**：新增 **`+220 ~ +300` 行**，删除 **`-3,100 ~ -3,850` 行**，**净减 `-2,800 ~ -3,630` 行** → 目标规模 **`9,870 ~ 10,700` 行**。
+  1. **严格按规模分层，不拿小表适配器硬套 3 万会话目录（关键纠偏）**：`FileTableAdapter<K, V>` 仅用于收编 `devices.rs`、`hooks/*`、`config.rs`、`access.rs`、`agent_space.rs`、`file_access.rs` 等几十~几百条规模的小配置表，直接拔掉这些文件里重复手写的指纹扫描、`.lock` 文件与多处失效胶水；
+  2. **回退/压扁 `session/store.rs` 相对 `origin/main` 膨胀的近千行过度抽象**：保留上万会话冷启动必需的路径 `mtime/size` 局部索引核心，但直接删除 `dev-3` 前期叠床架屋造出的 `HomeSeen / HomeSweep / HomePlan / HomeLooked / SweepCounts / DirectorySeen` 等多层扫描包装结构体，合并会话单写锁表；`workspace.rs` 只维护单一 `ObjectView<WorkspaceId, _, WorkspaceRecord>`。
+- **预计增减与目标规模**：新增 **`+160 ~ +240` 行**，删除 **`-2,400 ~ -3,200` 行**，**净减 `-2,160 ~ -3,040` 行** → 目标规模 **`10,460 ~ 11,340` 行**。
 
 ---
 
 ### M05. Daemon 内部核心状态与多维派生层（对应平面 P3：`基础事实 → 派生视图`）
-- **文件范围与当前实测**：**`14,140` 行**（18 个文件：`session/manager.rs` `7,362` 行、`inbox.rs` `841` 行、`rounds.rs` `836` 行、`state.rs` `829` 行、`agent_routing.rs` `800` 行、`artifacts.rs` `624` 行、`provider_control.rs` `570` 行、`overview.rs` `364` 行、`preview_review.rs` `355` 行、`context_seed.rs` `312` 行、`chat_files.rs` `305` 行、`images.rs` `256` 行、`managed_update.rs` `217` 行、`coordination.rs` `176` 行、`activity.rs` `121` 行等）。
+- **文件范围与当前实测**：**`14,140` 行**（18 个文件：`session/manager.rs` `7,382` 行、`inbox.rs` `869` 行、`rounds.rs` `837` 行、`state.rs` `829` 行、`agent_routing.rs` `801` 行、`artifacts.rs` `623` 行、`provider_control.rs` `587` 行等）。
 - **代码事实拆解**：
-  - **不可省核心（约 `9,200` 行）**：会话生命周期与轮次执行控制（启动、取消、中断、Fork 树构造、外部会话导入、上下文种子生成、附件/图片落盘、能力标签路由算法）。
-  - **现存派生扇出与自建状态机冗余（约 `4,940` 行）**：① `manager.rs` + `rounds.rs` 同时保留旧 `history_snapshot` 整包叙事窗口组装与新 `RoundTrunk` 节点读取（约 `1,400` 行）；② 同一会话/工作区/配置事实在目录、分页、变更页、项目计数、概览、协调摘要及 `agent_routing.rs` 中手工重算、重排与多处失效（约 `1,650` 行）；③ `inbox.rs`、`provider_control.rs`（含 `Get` 伪动作）、`artifacts.rs`、`HumanContinuation` 等 **5 套自建持久化回执/队列状态机**（约 `1,890` 行）。
+  - **不可省核心（约 `9,000` 行）**：会话生命周期与轮次执行控制（启动、取消、中断、Fork 树构造、外部会话导入、上下文种子生成、附件/图片落盘、能力标签路由算法）。
+  - **现存三大核心内耗（约 `5,140` 行）**：① **`SessionMeta` 三副本锁同步**（`LiveMeta` 内存可变副本 ↔ `MetadataObservations` 索引副本 ↔ 磁盘 header，光 `edit_meta / edit_seeded_meta / edit_user_meta / edit_locked_meta / checkpoint_meta / retry_execution_save` 就上千行）；② **待决交互四分裂**：`inbox.rs`（`869` 行）排队消息、权限审批（`respond_permission`）、对话提问（`request_question`）、`provider_control.rs` 写了 4 套高度同构的持久化挂起—恢复—重连投递状态机（合计 `2,000+` 行）；③ **会话历史实时双写**：每轮同时往 `chat.jsonl` 叙事账本和 `rounds/t-xxxx.jsonl` 过程账本双写双索引（因旧 `RoundTrunk` 未包含 `userMessage` 与结轮正文）。
 - **具体改法与目标形态**：
-  1. 彻底删除 `history_snapshot` 整包历史路径，封存历史唯一走 `RoundSummary` + `RoundTrunk` 节点，`live` 仅发活跃轮增量；
-  2. 基于多下游 `Projection` 建立声明式派生视图（目录、计数、概览、路由均从基础 `ObjectView` 按修订号惰性派生），消除手工扇出；
-  3. 收件箱消息、Provider 配置操作、附件上传状态全部改为挂在对应 `Projection` 下以 `opId` 为键的普通状态对象。
-- **预计增减与目标规模**：新增 **`+260 ~ +350` 行**，删除 **`-3,400 ~ -4,250` 行**，**净减 `-3,050 ~ -3,990` 行** → 目标规模 **`10,150 ~ 11,090` 行**。
+  1. **元数据单行化**：`Live` 与目录索引共享单一 `SessionMeta` 版本行与同一提交通道，砍掉三副本同步包装；
+  2. **四大待决交互状态机合一**：将排队消息、权限审批、对话提问、Provider 确认收敛为统一的“会话待决交互项表（`opId / requestId` 主键）+ 统一恢复驱动”；
+  3. **会话历史“自包含单轨新写 + 薄旧读投影”（关键纠偏）**：新写入的轮次记录自包含完整对话项（含 `userMessage`、助手回复与折叠批次引用），停止实时双写两套 JSONL；对存量无自包含轮次的旧会话文件，仅在物理读取最外层保留一个 `~80` 行的单向兼容投影。
+- **预计增减与目标规模**：新增 **`+240 ~ +320` 行**，删除 **`-3,200 ~ -4,200` 行**，**净减 `-2,880 ~ -3,960` 行** → 目标规模 **`10,180 ~ 11,260` 行**。
 
 ---
 
 ### M06. Workbench 协议、规范化缓存与会话/目录核心（对应平面 P4 主工作台核心）
 - **文件范围与当前实测**：**`19,758` 行**（66 个文件：`packages/workbench/src/protocol/*` `4,980` 行、`session/*` `12,743` 行、`workspace/*` `2,035` 行）。
 - **代码事实拆解**：
-  - **不可省核心（约 `13,800` 行）**：多载体连接管理（WS/Fabric/RTC 切换与租约续期）、`ScopeCache` 核心、消息时间线富媒体渲染（`Markdown.tsx`、工具调用块、代码块、输入编辑器、Fork 交互界面）。
-  - **现存双轨缓存与手工同步负担（约 `5,958` 行）**：① `session/store.ts`（`2,155` 行）充当第二数据缓存，手工编排会话选择、历史翻页、运行时参数回写与权限进度（约 `1,400` 行冗余）；② `history-cache.ts`（`322` 行）+ `scopes.ts`（`301` 行）+ `client.ts`（`openLive` 私有历史快照拉取）+ `TimelineView.tsx`（`2,288` 行）+ `timeline.ts` + `localConversation.ts` 维护双轨历史合并（`confirmNarrative`）与本地 `inputOutbox`/`savedInputReceipts` 对账（约 `2,200` 行）；③ `workspace/directory.ts`（`705` 行）+ `OpenProject.tsx` 维护 `catalogSources` 平行通道、`sessionIndex` 与 `confirmSessionObservation` 手工回填（约 `950` 行）；④ `scope-cache.ts` 内点读/分页与订阅两套重复安装管线（约 `930` 行；另有 `protocol/fake-socket.ts` `476` 行测试桩误计入生产路径，单独说明不充抵架构减量）。
+  - **不可省核心（约 `13,800` 行）**：多载体连接管理（WS/Fabric/RTC 切换与租约续期）、单一响应式键值表缓存、消息时间线富媒体渲染（`Markdown.tsx`、工具调用块、代码块、输入编辑器、Fork 交互界面）。
+  - **现存多层缓存与手工同步负担（约 `5,958` 行）**：① **`scope-cache.ts`（`877` 行、47 个导出函数！）自身未收口**，同时维护 `ScopeCell`（单值）、`ScopeObjects`（键值）、`ScopeView`（查询局部视图）与 `history-cache.ts` 四套形态；② `workspace/directory.ts`（`707` 行）在缓存之上又手写了一整套目录分页与重排状态机；③ `session/store.ts`（`2,178` 行）中的 `createMachineStore`（近 `1,000` 行）用 Zustand 手工维护 `timelines`、`patchTimeline`、`runtimeChanges` 乐观覆盖回滚与断线清理；④ `TimelineView.tsx`（`2,288` 行）在内存手工缝合四路历史数据。
 - **具体改法与目标形态**：
-  1. 退役 `confirmNarrative`、`readEarlierHistory` 与 `openLive` 私有快照安装，时间线组件直接通过 `useScope` 消费 `RoundSummary`/`RoundTrunk` 节点与 `live` 活跃 `ScopeCell`；
-  2. `session/store.ts` 压缩至 `< 750` 行纯界面态；待发气泡改为 `本地待发集合 − 已同步条目 messageId` 纯选择器，删除 `localConversation.ts` 回执对账本；
-  3. `directory.ts` 移除平行状态与回填钩子，完全成为每源 `ScopeCache` 上的纯选择器。
-- **预计增减与目标规模（纯生产逻辑）**：新增 **`+250 ~ +340` 行**，删除 **`-3,600 ~ -4,500` 行**，**净减 `-3,260 ~ -4,250` 行** → 目标规模 **`15,500 ~ 16,500` 行**（若将 `fake-socket.ts` `476` 行合规归位测试辅助，统计口径再减 `476` 行）。
+  1. **`scope-cache.ts` 压至 `< 260` 行唯一响应式键值表**：废除 `ScopeCell / ScopeObjects / ScopeView` 三分天下与 47 个碎片导出函数，统一为单一表结构；
+  2. **砍薄 `directory.ts` 与 `session/store.ts` 镜像层**：移除 `directory.ts` 的手工对账重排状态机，移除 `session/store.ts` 里的 `timelines / patchTimeline` 第二数据缓存（禁止新拆 `pending-input.ts` 等搬家小文件）；
+  3. 配合 M05 自包含单轨轮次视图，简化 `TimelineView.tsx` 的多路缝合逻辑。
+- **预计增减与目标规模（纯生产逻辑）**：新增 **`+200 ~ +280` 行**，删除 **`-3,200 ~ -4,200` 行**，**净减 `-2,920 ~ -4,000` 行** → 目标规模 **`15,750 ~ 16,830` 行**。
 
 ---
 
@@ -177,13 +177,12 @@ Open 仓中有 **`34,112` 行（216 个文件）** 属于纯粹的传输、密�
 ### M08. Preview 全栈子世界与沙箱桥（对应平面 P4 Preview & iframe 同步孤岛）
 - **文件范围与当前实测**：**`11,381` 行**（30 个文件：`packages/workbench/src/preview/*` `8,954` 行、`apps/daemon/src/preview_feedback.rs` `1,281` 行、`dataplane/service_preview.rs` `638` 行、`dataplane/preview.rs` `508` 行）。
 - **代码事实拆解**：
-  - **不可省核心（约 `8,500` 行）**：多格式静态/动态资产渲染、相对路径模块重写、DOM锚点定位与画布标注绘制、WebRTC/HTTP 实时预览桥、分享范围安全校验。
+  - **不可省核心（约 `8,500` 行）**：多格式静态/动态资产渲染、相对路径模块重写、DOM 锚点定位与画布标注绘制、WebRTC/HTTP 实时预览桥、分享范围安全校验。
   - **现存三套自建同步负担（约 `2,881` 行）**：① `preview_feedback.rs` + `fileFeedback.ts` + `PreviewAnnotation.tsx` 在单个 `act("preview.feedback")` 内隧道化手写 `open/draft/upsert/remove` CRUD、锁表与版本合并（约 `1,150` 行）；② `preview/storage.ts`（`284` 行）+ `preview_data/review.rs` 手写 `postMessage` 沙箱 `localStorage` 快照 diff（约 `320` 行）；③ `AssetPreviewPage.tsx`（`1,820` 行）+ `PreviewRuntimeControls.tsx`（`836` 行）+ `service_preview.rs` 手工同步服务运行态、pin 状态与重载通知（约 `1,411` 行）。
-- **具体改法与目标形态**：
-  1. 文件预览草稿、批注、分享记录全部注册进 `native_sync_views!`（复用 `FileTableAdapter` 与 `PreviewShare` 鉴权）+ `ifToken` 条件写动作，彻底删除隧道 CRUD；
-  2. 沙箱 iframe `localStorage` 同步直接收发标准 `SyncBatch (Put/Remove/reset)`；
-  3. 预览服务实例与 pin 状态统一通过 `useScope` 驱动。
-- **预计增减与目标规模**：新增 **`+160 ~ +220` 行**，删除 **`-1,650 ~ -2,150` 行**，**净减 `-1,430 ~ -1,990` 行** → 目标规模 **`9,390 ~ 9,950` 行**。
+- **具体改法与目标形态（关键纠偏：严禁拆碎高内聚鉴权入口）**：
+  1. **保持 `preview_feedback` 访客 `ShareLink / PeerAccess` 鉴权入口内聚**：**严禁把 `preview_feedback` 拆成十几个顶层注册表动作或为它修改 `router/views.rs` 增加 `$peer` 宏列**（实测证明强拆会导致 `proto + registry + router` 膨胀 `+300` 行）；仅对真正跨窗口共享的草稿状态与 `service_preview` 运行态暴露单个聚合观察视图，消除前端轮询；
+  2. 沙箱 iframe `localStorage` 同步直接收发轻量差异批次，删除重复全量拷贝。
+- **预计增减与目标规模**：新增 **`+80 ~ +120` 行**，删除 **`-750 ~ -1,100` 行**，**净减 `-630 ~ -1,020` 行** → 目标规模 **`10,360 ~ 10,750` 行**。
 
 ---
 
@@ -191,9 +190,9 @@ Open 仓中有 **`34,112` 行（216 个文件）** 属于纯粹的传输、密�
 - **文件范围与当前实测**：**`7,263` 行**（`apps/daemon/src/cli_front/*` 全部 20 个文件）。
 - **代码事实拆解**：
   - **不可省核心（约 `5,500` 行）**：目标定位与跨机连接拨号、`shell`/`pty`/流式对话终端 I/O、文件分块续传与原子校验落盘、本机配对引导、输出格式化与公开 CLI schema 合同。
-  - **现存同步与二次分派冗余（约 `1,763` 行）**：① `generic.rs`（`1,279` 行）+ `query.rs`（`847` 行）+ `rpc.rs`（`706` 行）保留的 CLI 专属分页遍历器、活跃集变化重试循环及双份命令表（约 `820` 行）；② `file.rs`（`880` 行）内嵌的私有传输回执查询表（约 `380` 行）；③ `converse.rs`、`preview.rs`、`machines.rs`、`hub.rs`、`provider.rs` 中未化简为纯声明式别名行的状态包装（约 `563` 行）。
-- **具体改法与目标形态**：`session list` 直接消费统一有界分页与变更范围；合并 `generic.rs` 命令元数据与别名执行表；`file.rs` 传输状态并入 `FileTableAdapter` 对象视图；其余状态命令全部收敛为无逻辑别名行。
-- **预计增减与目标规模**：新增 **`+130 ~ +180` 行**，删除 **`-1,300 ~ -1,620` 行**，**净减 `-1,120 ~ -1,490` 行** → 目标规模 **`5,770 ~ 6,140` 行**。
+  - **现存同步与二次分派冗余（约 `1,763` 行）**：① **`generic.rs`（`1,267` 行，`dev-3` 前期为应付旧 `cli.replyMatches` 门禁新增的手写解析器）+ `query.rs`（`846` 行手写 JSON Schema 拼装器）** 把同一套命令参数定义写了两遍（约 `1,000` 行冗余）；② `file.rs`（`882` 行）与其余子命令中的冗余状态包装（约 `763` 行）。
+- **具体改法与目标形态**：从单一命令/注册表元数据**同源生成**参数解析与 `genet schema` 输出（保持公开 CLI schema `d3ac1303` 字节 100% 不变），砍掉 `generic.rs` 与 `query.rs` 的双份手写表；精简子命令包装。
+- **预计增减与目标规模**：新增 **`+120 ~ +160` 行**，删除 **`-1,100 ~ -1,500` 行**，**净减 `-940 ~ -1,380` 行** → 目标规模 **`5,880 ~ 6,320` 行**。
 
 ---
 
@@ -269,8 +268,9 @@ Open 仓中有 **`34,112` 行（216 个文件）** 属于纯粹的传输、密�
 ## 五、架构取舍与兼容性边界
 
 1. **不引入 CRDT 或客户端重型事务重放**：GeneHub 所有状态均有明确的单一物理权威（某台机器上的某个 Space 文件或运行实例），不存在无主多写冲突；`ifToken` 条件写 + 权威 `SyncBatch` 覆盖已能用 `< 2,000` 行内核覆盖 100% 平台同步需求，引入 CRDT 只会额外制造复杂度。
-2. **磁盘格式 100% 兼容**：`.genethub/` 下的会话 JSONL、轮次 `t-0000.jsonl`、工作区配置与设备凭证物理格式保持不变（`FileTableAdapter` 只是它们前面的统一读写与观察层），升级或回滚不丢任何用户数据。
-3. **公开 CLI 合同稳定**：`genet` 公开子命令、参数、退出码与 JSON 输出结构保持与基线 `d3ac1303` 完全兼容，内部实现收敛为声明式映射。
+2. **存量磁盘数据 100% 向后兼容读 + 新写单轨自包含**：存量 `.genethub/` 会话 JSONL、轮次文件、工作区与设备配置升级不丢数据（旧格式会话在物理读取边界经 `~80` 行薄适配转为统一轮次视图）；新产生的会话轮次直接写入自包含单轨记录，彻底终结实时双写两套 JSONL 的负担。
+3. **公开 CLI 合同稳定**：`genet` 公开子命令、参数、退出码与 JSON 输出结构保持与基线 `d3ac1303` 完全兼容，内部实现收敛为同源声明式派生。
 4. **跨进程与跨仓协议边界**：同机内 Host/Guest/Agent stdio 随安装包原子更新并受既有 ABI/协议版本门禁保护；Daemon↔Cloud 的 `workspace-catalog` 按协议版本平滑切换，完整保留 Bearer 鉴权、配额与零本机路径隐私边界。
+5. **`dev-3` 前期过渡包袱直接回退/清理授权**：`dev-3` 前期 600+ 次提交中，有相当一部分代码是为了绕过旧死正则门禁而造出的叠床架屋（如 `dataplane/sync.rs` 新旧两套快照并存、`router/views.rs` 9 分支宏、`scope-cache.ts` 47 个碎片导出函数、`session/store.rs` 相对 `origin/main` 多长出的近千行扫描包装结构体、`cli_front/generic.rs` 的千行手写解析）。重构触及这些模块时，**以 `origin/main` 的真实产品行为与公开契约为准，凡属前期过渡包袱或无减量套壳一律直接删除或回退到更直接的实现**。
 
 > 关于具体的门禁松绑规则、「大步面向终态重构 → 基线对比收敛 → 集中验证封印」执行纪律、两大步文件级作战清单与验收命令，详见独立执行计划：[sync-full-stack-landing-plan-20261201.md](./sync-full-stack-landing-plan-20261201.md)。

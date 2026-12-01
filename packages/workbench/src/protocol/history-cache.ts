@@ -1,6 +1,9 @@
 import type { BlobPayload, RoundLayer, RoundSummary, RoundTrunk, SessionEvent, SessionSnapshot, TimelineItem, SessionStatus, PermissionRequest, TurnError, Usage } from "@genehub/proto";
 import type { Client, TimelineEvent } from "./client";
-import { batchScopePublication, clearScopeObjects, historyPrefix, memoScopeProjection, readScopeQuery, ScopeCell, scopeCellValue, sourceScopeCache, scopeQueryCursor, updateScopeCell, updateScopeObjects, type ScopeCache } from "./scope-cache";
+import { batchScopePublication, clearScopeObjects, readScopeQuery, readScopeValue, sourceScopeCache, scopeQueryCursor, writeScopeValue, updateScopeObjects, type ScopeCache } from "./scope-cache";
+import { memoScopeProjection } from "./sync";
+
+export const historyPrefix = (sessionId: string) => `${JSON.stringify(["session-history", sessionId]).slice(0, -1)},`;
 
 export type TimelineNarrative = Pick<SessionSnapshot, "items" | "historyExcerptIds">;
 type TimelineHistory = { narrative: TimelineNarrative; windowed?: boolean };
@@ -79,7 +82,7 @@ export const idleTimelineExecution: TimelineExecution = {
 };
 
 export function timelineExecution(client: Client | null, id: string | null): TimelineExecution | undefined {
-  return id === null ? undefined : scopeCellValue(sourceScopeCache(client), executionKey(id));
+  return id === null ? undefined : readScopeValue(sourceScopeCache(client), executionKey(id));
 }
 
 export function applyExecutionEvent(
@@ -128,9 +131,9 @@ export function confirmLiveUpdate(
 ): void {
   batchScopePublication(cache, () => {
     const key = executionKey(id);
-    const before = scopeCellValue<TimelineExecution>(cache, key) ?? idleTimelineExecution;
+    const before = readScopeValue<TimelineExecution>(cache, key) ?? idleTimelineExecution;
     const execution = applyExecutionEvent(before, event, model);
-    if (execution !== before) updateScopeCell(cache, key, execution);
+    if (execution !== before) writeScopeValue(cache, key, execution);
     updateTimelineNarrative(cache, id, prior => applyNarrativeEvent(prior, event));
     notify(before);
   });
@@ -142,7 +145,7 @@ const historySelections = memoScopeProjection<Map<string, WeakRef<HistoryObjects
 export const historyFor = (client: Client | null, id: string): HistoryObjects => {
   if (!client) return emptyHistory;
   const cache = sourceScopeCache(client);
-  const selection = historySelections.read(cache, cache.objects, () => new Map(), cache.queryClock);
+  const selection = historySelections.read(cache, cache.objects, () => new Map(), cache.clock);
   const known = selection.get(id)?.deref();
   if (known) return known;
   const { objects } = cache, prefix = historyPrefix(id), blobPrefix = historyKindPrefix(id, "blobs");
@@ -170,7 +173,7 @@ export function clearHistory(client: Client | null, sessions?: string[]) {
 }
 
 function timelineHistory(cache: ScopeCache, id: string) {
-  return scopeCellValue<TimelineHistory>(cache, narrativeKey(id));
+  return readScopeValue<TimelineHistory>(cache, narrativeKey(id));
 }
 
 export function timelineNarrative(client: Client | null, id: string | null): TimelineNarrative {
@@ -181,7 +184,7 @@ export function updateTimelineNarrative(cache: ScopeCache, id: string, update: (
   const history = timelineHistory(cache, id), prior = history?.narrative ?? emptyNarrative;
   const narrative = update(prior);
   if (prior.items !== narrative.items || prior.historyExcerptIds !== narrative.historyExcerptIds) {
-    updateScopeCell(cache, narrativeKey(id), { ...history, narrative });
+    writeScopeValue(cache, narrativeKey(id), { ...history, narrative });
   }
 }
 
@@ -275,7 +278,7 @@ export function confirmHistorySnapshot(
   const incoming = new Set(snapshot.items.map(item => item.id));
   const overlaps = !earlier && windowed && prior?.windowed && prior.narrative.items.some(item => incoming.has(item.id));
   const key = historyWindowKey(id);
-  const query = !overlaps || cache.queries?.get(key)?.revision === undefined ? {
+  const query = !overlaps || !cache.pages?.has(key) ? {
     key, expectedCursor: before, nextCursor: snapshot.historyBefore ?? null,
   } : undefined;
   const rounds = new Map<string, RoundSummary>();
@@ -288,10 +291,10 @@ export function confirmHistorySnapshot(
     ? [...cache.objects.keys()].filter(objectKey => objectKey.startsWith(prefix) && !rounds.has(objectKey))
     : [];
   const puts: [string, unknown][] = [...rounds];
-  puts.push([narrativeKey(id), new ScopeCell({
+  puts.push([narrativeKey(id), {
     windowed: earlier ? prior?.windowed : windowed,
     narrative: confirmNarrative(prior?.narrative ?? null, snapshot, windowed, before),
-  })]);
+  }]);
   updateScopeObjects(cache, puts, removals, query);
 }
 
@@ -299,7 +302,7 @@ export function confirmLiveHistory(cache: ScopeCache, id: string, snapshot: Sess
   batchScopePublication(cache, () => {
     confirmHistorySnapshot(cache, id, snapshot);
     const pendingPermission = snapshot.pendingPermissions?.[0] ?? null;
-    updateScopeCell<TimelineExecution>(cache, executionKey(id), {
+    writeScopeValue<TimelineExecution>(cache, executionKey(id), {
       ...idleTimelineExecution,
       status: pendingPermission && !snapshot.summary.inputSummary ? "waiting" : snapshot.summary.status,
       pendingPermission,

@@ -1,7 +1,7 @@
 import { publishCatalogFixture } from "./agent-inventory";
 import { catalogSourceSnapshot } from "../workspace/directory";
 import type { Client, TimelineEvent, TimelineSnapshot, TimelineStreamRequest } from "../protocol/client";
-import { sourceScopeCache, updateScopeCell } from "../protocol/scope-cache";
+import { sourceScopeCache, writeScopeValue } from "../protocol/scope-cache";
 import { applyExecutionEvent, applyNarrativeEvent, confirmLiveHistory, confirmLiveUpdate, historyKey, type TimelineExecution } from "../protocol/history-cache";
 import { timelineControlChanges, type TimelineRuntime, type TimelineState } from "../session/timeline";
 
@@ -21,7 +21,7 @@ export function splitTimelineFixture({
 }
 
 export function seedTimelineExecution(client: Client, id: string, execution: TimelineExecution): void {
-  updateScopeCell(sourceScopeCache(client), historyKey(id, "execution", ""), execution);
+  writeScopeValue(sourceScopeCache(client), historyKey(id, "execution", ""), execution);
 }
 
 export function fixtureTimeline(

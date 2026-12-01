@@ -1,5 +1,4 @@
 import * as previewTransport from "../protocol/asset-preview";
-import { roundLayerKey } from "../protocol/history-cache";
 import { catalogSources, clearHistory, confirmHistorySnapshot, confirmRoundPage, historyFor, readTrunkObjects, sessionObject, timelineNarrative } from "../protocol/scopes";
 import { clearSourceScopeCache, sourceScopeCache, subscribeScopeCache, updateScopeObjects } from "../protocol/scope-cache";
 import { publishCatalogFixture, setWorkbenchFixture } from "../fixtures/agent-inventory";
@@ -17,7 +16,6 @@ import { setLandingIntent } from "../location/landing";
 import { resolveComposerPhase } from "./Composer";
 import { catalogSession } from "../workspace/directory";
 import { historySource, readSessions, agentPreferencesOf, readAgents, readWorkspaces, timelineOf, useWorkbench, workbenchForClient } from "./store";
-import { emptyTimeline } from "./timeline";
 import { savedInputReceipts, saveInputReceipt } from "./localConversation";
 
 
@@ -101,7 +99,6 @@ beforeEach(() => {
     preferenceEdit: null,
     // Fresh, not carried over: a test that leaves a message pending must not
     // hand it to the next one.
-    sessionTimelines: {},
     tabLimit: 16,
   });
 });
@@ -801,6 +798,7 @@ describe("a message that has been sent and not yet confirmed", () => {
     sends()[1]?.settle.resolve(null);
     await retry;
     expect(sends()).toHaveLength(1);
+    await useWorkbench.getState().selectSession("s1");
     expect(timelineOf(useWorkbench.getState()).inputOutbox?.[0]?.error).toContain("待核对");
     expect(savedInputReceipts("m_send", "s1").map(input => input.messageId)).toContain(messageId);
   });
@@ -835,6 +833,8 @@ describe("a message that has been sent and not yet confirmed", () => {
 
     expect(await inFlight).toBe(false);
     expect(useWorkbench.getState().notice).toBeNull();
+    expect(pending()).toEqual([]);
+    await useWorkbench.getState().selectSession("s1");
     expect(pending()[0]).toMatchObject({ messageId, error: expect.stringContaining("待核对") });
     expect(savedInputReceipts("m_send", "s1").map(receipt => receipt.messageId)).toContain(messageId);
   });
@@ -1656,163 +1656,54 @@ describe("opening a new conversation", () => {
   });
 });
 
-/**
- * "选择思考强度或者权限感觉有延时，是有网络通讯吗？"
- *
- * There is one, and it is unavoidable — the daemon owns the value and an ACP
- * agent may take a round trip of its own to accept it. What is avoidable is
- * waiting for it before the radio the finger is on moves.
- */
 describe("switching a runtime axis mid-conversation", () => {
   const pick = (choice: Partial<SessionAgentTarget>) =>
     useWorkbench.getState().setAgentTarget({ agentId: SESSION.agentId, runtimeValues: {}, ...choice }, []);
-
   const watchScope = () => ({ snapshot: () => undefined, subscribe: () => () => {} });
 
-  function held(confirmed: SessionSummary | null = null) {
-    let settle: (() => void) | null = null;
-    const client = {
-      watchScope,
-      act: (name: string) => name !== "session.configure" ? Promise.resolve(null) :
-        new Promise((resolve) => { settle = () => resolve(confirmed); }),
-    } as unknown as Client;
-    setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
-    return { release: () => settle?.() };
-  }
+  it("shows the confirmed runtime even if an earlier choice later fails", async () => {
+    const earlier = deferred<SessionSummary>(), latest = deferred<SessionSummary>();
+    const client = { watchScope, act: vi.fn().mockReturnValueOnce(earlier.promise).mockReturnValueOnce(latest.promise)
+      .mockResolvedValue(null) } as unknown as Client;
+    setWorkbenchFixture({ client, sessions: [{ ...SESSION, effortId: "low" }], activeSessionId: "s1" });
 
-  it("shows the new level before the machine has answered", async () => {
-    const { release } = held();
+    const first = pick({ effortId: "medium" });
+    const second = pick({ effortId: "high" });
+    expect(timelineOf(useWorkbench.getState()).effortId).toBe("low");
 
-    const sent = pick({ effortId: "high" });
-    expect(timelineOf(useWorkbench.getState()).effortId).toBe("high");
-
-    release();
-    await sent;
-    expect(timelineOf(useWorkbench.getState()).effortId).toBe("high");
+    const confirmed = { ...SESSION, effortId: "medium-high" };
+    publishCatalogFixture(client, { sessions: [confirmed] });
+    latest.resolve(confirmed);
+    await second;
+    earlier.reject(new Error("earlier effort refused"));
+    await first;
+    expect(timelineOf(useWorkbench.getState()).effortId).toBe("medium-high");
+    expect(useWorkbench.getState().notice).toBeNull();
   });
 
-  it("settles an optimistic control on the value the machine confirmed", async () => {
-    const { release } = held({ ...SESSION, effortId: "medium" });
-    const sent = pick({ effortId: "high" });
-    expect(timelineOf(useWorkbench.getState()).effortId).toBe("high");
-    release();
-    await sent;
-    expect(timelineOf(useWorkbench.getState()).effortId).toBe("medium");
-  });
-
-  it("puts the old one back when the machine refuses", async () => {
-    const client = {
-      watchScope,
-      act: () => Promise.reject(new Error("agent rejected the mode")),
-    } as unknown as Client;
-    setWorkbenchFixture({
-      client,
-      sessions: [SESSION],
-      activeSessionId: "s1",
-      sessionTimelines: { s1: { ...emptyTimeline(), modeId: "read-only" } },
-    });
-
+  it("keeps the confirmed mode if changing it is refused", async () => {
+    const client = { watchScope, act: () => Promise.reject(new Error("agent rejected the mode")) } as unknown as Client;
+    setWorkbenchFixture({ client, sessions: [{ ...SESSION, modeId: "read-only" }], activeSessionId: "s1" });
     await pick({ modeId: "full-access" });
-
     expect(timelineOf(useWorkbench.getState()).modeId).toBe("read-only");
     expect(useWorkbench.getState().notice).toBe("agent rejected the mode");
   });
 
-  async function refuseEarlierEffort(earlier: string, refuseLatest = false) {
-    const outcomes: Array<(value: unknown) => void> = [];
-    const rejects: Array<(reason: Error) => void> = [];
-    const client = {
-      watchScope,
-      act: (name: string) => name !== "session.configure" ? Promise.resolve(null) :
-        new Promise((resolve, reject) => {
-          outcomes.push(resolve);
-          rejects.push(reject);
-        }),
-    } as unknown as Client;
-    setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
-
-    const first = pick({ effortId: earlier });
-    const second = pick({ effortId: "high" });
-    rejects[0]!(new Error("too slow"));
-    await first;
-    if (refuseLatest) rejects[1]!(new Error("too high"));
-    else outcomes[1]!(null);
-    await second;
-
-    expect(timelineOf(useWorkbench.getState()).effortId).toBe(refuseLatest ? null : "high");
-  }
-
-  it("leaves a later choice alone when an earlier one fails", () => refuseEarlierEffort("medium"));
-
-  it("does not undo a newer pick of the same value", () => refuseEarlierEffort("high"));
-
-  it("restores the confirmed effort when both overlapping picks are refused", () => refuseEarlierEffort("medium", true));
-
-  it("ignores a delayed refusal after switching to another source", async () => {
-    let refuse!: (reason: Error) => void;
-    const source = { watchScope, act: () => new Promise((_resolve, reject) => { refuse = reject; }) } as unknown as Client;
-    setWorkbenchFixture({ client: source, sessions: [SESSION], activeSessionId: "s1" });
-    const changing = pick({ effortId: "high" });
-    useWorkbench.setState({ client: {} as Client, notice: null });
-    refuse(new Error("first daemon refused"));
-    await changing;
-    expect(timelineOf(useWorkbench.getState()).effortId).toBe("high");
-    expect(useWorkbench.getState().notice).toBeNull();
-  });
-
-  it("does not install runtime replies or preferences after the same client loses its source", async () => {
+  it("retires delayed configuration replies when the source is replaced", async () => {
     const reply = deferred<SessionSummary>();
-    const act = vi.fn((name: string) => name === "session.configure" ? reply.promise : Promise.resolve(null));
+    const act = vi.fn(() => reply.promise);
     const client = { watchScope, act } as unknown as Client;
     setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
-    const changing = pick({ effortId: "high" });
+    const pending = pick({ effortId: "high" });
     clearSourceScopeCache(client);
     reply.resolve({ ...SESSION, effortId: "medium" });
-    await changing;
-    expect(timelineOf(useWorkbench.getState()).effortId).toBe("high");
+    await pending;
+    expect(timelineOf(useWorkbench.getState()).effortId).toBeNull();
     expect(act).toHaveBeenCalledExactlyOnceWith("session.configure", { sessionId: "s1", effortId: "high" });
     expect(useWorkbench.getState().notice).toBeNull();
   });
 
-  it("rolls back only to a confirmed value from the current source", async () => {
-    const earlier = deferred<SessionSummary>(), latest = deferred<SessionSummary>();
-    const client = {
-      watchScope,
-      act: vi.fn().mockReturnValueOnce(earlier.promise).mockReturnValueOnce(latest.promise),
-    } as unknown as Client;
-    setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
-    const old = pick({ effortId: "high" });
-    clearSourceScopeCache(client);
-    useWorkbench.setState({ sessionTimelines: { s1: { ...emptyTimeline(), effortId: "medium" } } });
-    const change = pick({ effortId: "extra-high" });
-    latest.reject(new Error("new source refused the change"));
-    await change;
-    earlier.resolve({ ...SESSION, effortId: "high" });
-    await old;
-    expect(timelineOf(useWorkbench.getState()).effortId).toBe("medium");
-    expect(useWorkbench.getState().notice).toBe("new source refused the change");
-  });
-
-  it("rolls back a refused runtime change in its original warm tab", async () => {
-    let reject!: (error: Error) => void;
-    const response = new Promise((_, fail) => { reject = fail; });
-    const client = { watchScope, act: () => response } as unknown as Client;
-    setWorkbenchFixture({
-      client,
-      sessions: [SESSION],
-      activeSessionId: "s1",
-      sessionTimelines: { s1: { ...emptyTimeline(), modeId: "read-only" } },
-    });
-    const change = pick({ modeId: "full-access" });
-    expect(timelineOf(useWorkbench.getState()).modeId).toBe("full-access");
-    useWorkbench.setState({ activeSessionId: "s2" });
-    reject(new Error("mode refused"));
-    await change;
-    expect(timelineOf(useWorkbench.getState()).modeId).toBeNull();
-    expect(timelineOf(useWorkbench.getState(), "s1").modeId).toBe("read-only");
-  });
-
-  it("switches a generic runtime axis optimistically with opaque ids", async () => {
+  it("sends opaque ids for a generic runtime axis", async () => {
     const calls: unknown[] = [];
     const client = {
       watchScope,
@@ -1825,13 +1716,12 @@ describe("switching a runtime axis mid-conversation", () => {
 
     await pick({ runtimeValues: { fast: "max" } });
 
-    expect(timelineOf(useWorkbench.getState()).runtimeValues).toEqual({ fast: "max" });
     expect(calls).toContainEqual({
       type: "session.configure",
       payload: { sessionId: "s1", axisId: "fast", valueId: "max" },
     });
   });
-  it("rolls back a refused axis without disturbing another confirmed selection", async () => {
+  it("retains a confirmed axis when a concurrent selection is refused", async () => {
     let reject!: (error: Error) => void;
     const client = {
       watchScope: () => ({ snapshot: () => undefined }),
@@ -1841,7 +1731,8 @@ describe("switching a runtime axis mid-conversation", () => {
     setWorkbenchFixture({ client, sessions: [SESSION], activeSessionId: "s1" });
     const failed = pick({ runtimeValues: { speed: "fast" } });
     await pick({ runtimeValues: { detail: "full" } });
-    expect(timelineOf(useWorkbench.getState()).runtimeValues).toEqual({ speed: "fast", detail: "full" });
+    publishCatalogFixture(client, { sessions: [{ ...SESSION, runtimeValues: { detail: "full" } }] });
+    expect(timelineOf(useWorkbench.getState()).runtimeValues).toEqual({ detail: "full" });
 
     reject(new Error("speed refused"));
     await failed;
@@ -2297,6 +2188,10 @@ describe("machine-global model selection", () => {
     const preferencesWrites = calls.filter(request => request.type === "settings.setAgentPreferences");
     expect(preferencesWrites).toHaveLength(1);
     expect(preferencesWrites[0]?.payload).toMatchObject({ selectedTags: ["Pro"] });
+    publishCatalogFixture(client, { sessions: [{
+      ...SESSION, agentId: "codex", modelId: "gpt-5.7", effortId: "high", fast: true,
+      runtimeValues: { verbosity: "brief" },
+    }] });
     expect(timelineOf(useWorkbench.getState())).toMatchObject({
       modelId: "gpt-5.7",
       effortId: "high",
@@ -2553,8 +2448,7 @@ describe("asking the machine about rounds", () => {
     const client = {
       readScope: () => new Promise(resolve => { deliver = resolve; }),
     } as unknown as Client;
-    const timeline = emptyTimeline();
-    useWorkbench.setState({ client, connection: "ready", activeSessionId: "s1", sessionTimelines: { s1: timeline } });
+    useWorkbench.setState({ client, connection: "ready", activeSessionId: "s1" });
     confirmHistorySnapshot(sourceScopeCache(client), "s1", { items: [], historyWindowed: true, historyBefore: "current" });
     const confirmed = publishCatalogFixture(client, { sessions: [SESSION] });
 
@@ -2566,7 +2460,6 @@ describe("asking the machine about rounds", () => {
       items: [{ id: "older", type: "userMessage", text: "No longer accessible", attachments: [] }], historyWindowed: true });
     await pending;
 
-    expect(useWorkbench.getState().sessionTimelines.s1).toBe(timeline);
     expect(timelineNarrative(client, "s1").items).toEqual([]);
     expect(historyFor(client, "s1").rounds).toEqual([]);
   });
@@ -2574,8 +2467,7 @@ describe("asking the machine about rounds", () => {
   it.each(["item", "page"] as const)("discards an in-flight history %s after the selected session cache is cleared", async kind => {
     let deliver!: (value: SessionSnapshot & Pick<SessionNarrativePage, "source">) => void;
     const client = { readScope: () => new Promise(resolve => { deliver = resolve; }) } as unknown as Client;
-    const timeline = emptyTimeline();
-    useWorkbench.setState({ client, connection: "ready", activeSessionId: "s1", sessionTimelines: { s1: timeline } });
+    useWorkbench.setState({ client, connection: "ready", activeSessionId: "s1" });
     confirmHistorySnapshot(sourceScopeCache(client), "s1", { items: [], historyWindowed: true, historyBefore: "current" });
     const state = useWorkbench.getState();
     const pending = kind === "item" ? state.loadNarrativeItem("older") : state.loadHistory();
@@ -2584,7 +2476,6 @@ describe("asking the machine about rounds", () => {
     deliver({ source: narrativeSource(), summary: SESSION, seq: 1, pendingPermissions: [],
       historyWindowed: true, items: [{ id: "older", type: "userMessage", text: "Obsolete history", attachments: [] }] });
     await pending;
-    expect(useWorkbench.getState().sessionTimelines.s1).toBe(timeline);
     expect(timelineNarrative(client, "s1").items).toEqual([]);
   });
 
@@ -2625,7 +2516,6 @@ describe("asking the machine about rounds", () => {
     useWorkbench.setState({ client, connection: "ready" });
     await useWorkbench.getState().selectSession("s1");
     const state = useWorkbench.getState();
-    expect(state.sessionTimelines.s1).not.toHaveProperty("items");
     const admitted: Array<[string | undefined, string[]]> = [];
     const stop = subscribeScopeCache(sourceScopeCache(client), () => admitted.push([
       historyFor(client, "s1").before, timelineNarrative(client, "s1").items.map(item => item.id),
@@ -2636,7 +2526,6 @@ describe("asking the machine about rounds", () => {
     await earlier;
     stop();
     expect(admitted).toEqual([["older", ["older", "current"]]]);
-    expect(useWorkbench.getState().sessionTimelines.s1).toBe(state.sessionTimelines.s1);
     resume?.({ ...snapshot([user("current"), user("newest")], "current"), observation: confirmationFixture(2) });
     expect(historyFor(client, "s1").before).toBe("older");
 
@@ -2668,64 +2557,15 @@ describe("asking the machine about rounds", () => {
     fire?.({ sessionId: "s1", seq: 2, event: { type: "itemDelta", turnId: "turn", itemId: "message", delta: { kind: "text", delta: " missing prefix" } } });
     expect(timelineNarrative(client, "s1").items).toEqual([item("excerpt")]);
     fire?.({ sessionId: "s1", seq: 3, event: { type: "item", turnId: "turn", item: item("latest") } });
-    const runtime = useWorkbench.getState().sessionTimelines.s1;
     fire?.({ sessionId: "s1", seq: 4, event: { type: "itemDelta", turnId: "turn", itemId: "message", delta: { kind: "text", delta: " live" } } });
-    expect(useWorkbench.getState().sessionTimelines.s1).toBe(runtime);
     expect(timelineNarrative(client, "s1").items).toEqual([item("latest live")]);
     deliver({ source: narrativeSource(), items: [item("older full body")] });
     await pending;
     expect(timelineOf(useWorkbench.getState(), "s1").items).toEqual([item("latest live")]);
     fire?.({ sessionId: "s1", seq: 5, event: { type: "sessionStatusChanged", status: "running" } });
     expect(timelineOf(useWorkbench.getState(), "s1").status).toBe("running");
-    expect(useWorkbench.getState().sessionTimelines.s1).not.toHaveProperty("status");
     clearHistory(client, ["s1"]);
     expect(timelineOf(useWorkbench.getState(), "s1").status).toBe("idle");
-  });
-
-  it("keeps older trunks in place when the live page refreshes", async () => {
-    const round = {
-      roundId: "r1",
-      userItemId: "u1",
-      startedAtMs: 1,
-      endedAtMs: 0,
-      outcome: "running" as const,
-      trunkCount: 4,
-    };
-    const trunk = (index: number) => ({
-      index,
-      firstItemId: `t${index}`,
-      blobCount: 1,
-      title: `trunk ${index}`,
-      batches: [],
-    });
-    const timeline = emptyTimeline();
-    const client = {
-      readScope: async (_scope: string, query: { cursor?: string }) => query.cursor
-        ? { round, trunks: [trunk(0), trunk(1)], nextCursor: undefined }
-        : { round, trunks: [trunk(2), trunk(3)], nextCursor: "before:2" },
-    } as unknown as Client;
-    useWorkbench.setState({
-      client,
-      activeSessionId: "s1",
-      sessionTimelines: { s1: timeline },
-    });
-
-    confirmHistorySnapshot(sourceScopeCache(client), "s1", { items: [], rounds: [round] });
-    const cache = sourceScopeCache(client);
-    const pageKey = roundLayerKey("s1", "r1");
-    (cache.queries ??= new Map()).set(pageKey, { ...cache.queries?.get(pageKey), cursor: "before:2" });
-    updateScopeObjects(cache, [[pageKey, { trunks: [trunk(2)] }]], []);
-
-    const loadOlder = () => useWorkbench.getState().loadRound("r1", "before:2");
-    await Promise.all([loadOlder(), loadOlder()]);
-    expect(historyFor(client, "s1").layers.r1?.trunks.map(({ index }) => index)).toEqual([0, 1, 2]);
-
-    await useWorkbench.getState().loadRound("latest");
-
-    expect(historyFor(client, "s1").layers.r1?.trunks.map(({ index }) => index)).toEqual(
-      [0, 1, 2, 3],
-    );
-    expect(historyFor(client, "s1").layers.r1?.nextCursor).toBeUndefined();
   });
 
   it("does not let a slow first page replace the confirmed round observation", async () => {
@@ -2846,14 +2686,12 @@ describe("asking the machine about rounds", () => {
         },
       ],
     };
-    const timeline = emptyTimeline();
     const client = {
       readScope: async () => ({ round, trunks: [nextSummary] }),
     } as unknown as Client;
     useWorkbench.setState({
       client,
       activeSessionId: "s1",
-      sessionTimelines: { s1: timeline },
     });
     confirmHistorySnapshot(sourceScopeCache(client), "s1", { items: [], rounds: [round] });
     updateScopeObjects(sourceScopeCache(client), [
@@ -2885,14 +2723,12 @@ describe("asking the machine about rounds", () => {
       batches: [],
     };
     const detail = { summary, batches: [] };
-    const timeline = emptyTimeline();
     const client = {
       readScope: async () => ({ round: settled, trunks: [{ ...summary, durationMs: 8 }] }),
     } as unknown as Client;
     useWorkbench.setState({
       client,
       activeSessionId: "s1",
-      sessionTimelines: { s1: timeline },
     });
     confirmHistorySnapshot(sourceScopeCache(client), "s1", { items: [], rounds: [running] });
     updateScopeObjects(sourceScopeCache(client), [
@@ -2945,7 +2781,6 @@ describe("asking the machine about rounds", () => {
     useWorkbench.setState({
       client,
       activeSessionId: "s1",
-      sessionTimelines: { s1: emptyTimeline() },
     });
 
     await useWorkbench.getState().loadRound("r1");
@@ -3772,8 +3607,6 @@ describe("a reconnect the daemon could not fill in", () => {
     expect(timelineOf(useWorkbench.getState())).toMatchObject({
       modelId: "current-model", modeId: "plan", effortId: "high", fast: true, runtimeValues: { speed: "max" },
     });
-    expect(useWorkbench.getState().sessionTimelines[SESSION.id]).not.toHaveProperty("runtimeValues");
-    expect(useWorkbench.getState().sessionTimelines[SESSION.id]).not.toHaveProperty("modelId");
     publishCatalogFixture(client, { sessions: [{ ...current, modelId: "updated-by-another-window" }] });
     expect(timelineOf(useWorkbench.getState()).modelId).toBe("updated-by-another-window");
   });

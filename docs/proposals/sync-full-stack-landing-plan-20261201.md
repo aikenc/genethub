@@ -3,7 +3,7 @@
 - **状态**：执行中（已纳入最新主干同步前置步与 5 类门禁/测试工程改造清单）
 - **日期**：2026-12-01
 - **执行槽位**：`spaces/dev-3`
-  - Open 仓：`worktrees/dev-3/genethub`（分支当前在 `96b3517c`；远端最新主干 `origin/main` 已前进 5 个 PR `#95`–`#100` 至 `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2`，`lines.product = 194,433` 行，实际三方合并有 16 个未自动解决的文件）
+  - Open 仓：`worktrees/dev-3/genethub`（分支当前在 `96b3517c`；远端最新主干 `origin/main` 已前进 5 个 PR `#95`–`#100` 至 `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2`，`lines.product = 194,433` 行，涉及 30 个冲突文件）
   - Cloud 仓：`worktrees/dev-3/genethub-cloud`（分支 `2b5ac51995d8a9d4f363312be1b50f0f6c93f5b1`，已包含远端最新主干 `origin/main` `5b4b06a5`，`0` 落后）
 - **配套技术提案**：[sync-full-stack-simplification-proposal-20261201.md](./sync-full-stack-simplification-proposal-20261201.md)
 
@@ -32,10 +32,10 @@
 
 - **双仓主干差异核查结果**：
   - `genethub-cloud`：`dev-3`（`2b5ac519`）已包含最新 `origin/main`（`5b4b06a5`），`0` 落后，无须合并冲突。
-  - `genethub`：`origin/main` 自上次合并点 `1fc916f7` 前进了 **5 个 PR（`#95`、`#96`、`#97`、`#98`、`#100` -> `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2`，+1,786 / -420 行，`lines.product = 194,433`）**，恰好集中改动了独立预览、批注、会话可靠性与路由文件，约 30 个文件同时有改动，实际三方合并产生 **16 个未自动解决的文件**（包括 `file_access.rs`、`hooks/mod.rs`、`preview_feedback.rs`、`router.rs`、`session/store.rs`、`AssetPreviewPage.tsx`、`IndependentPreview*.tsx` 与 `Preview*.tsx`）。
+  - `genethub`：`origin/main` 自上次合并点 `1fc916f7` 前进了 **5 个 PR（`#95`、`#96`、`#97`、`#98`、`#100` -> `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2`，+1,786 / -420 行，`lines.product = 194,433`）**，恰好集中改动了独立预览、批注、会话可靠性与路由文件，与 `dev-3` 存在 **30 个三方冲突文件**（`file_access.rs`、`hooks/mod.rs`、`preview_feedback.rs`、`router.rs`、`session/{manager,preview_review,store}.rs`、`space_descriptor.rs`、`workspace.rs`、`domain.rs`、`AssetPreviewPage.tsx`、`IndependentPreview*.tsx`、`Preview*.tsx`、`session/store.ts` 等）。
 - **防踩坑对齐策略（禁止逐提交回放 643 个历史提交）**：
   - `dev-3` 相对 `1fc916f7` 已有 643 个提交且包含历史合并节点（如 `9c0a0cde`）。直接运行逐提交 `git rebase origin/main` 会把早已被后续提交覆盖的过渡代码重复解冲突数十次，且改写历史基线 SHA 会破坏 GitHub CI 的 `sync-simplicity-gate.py check --verify-adopted`。
-  - **标准做法**：先用 `git stash` 暂存工作树未提交初稿，沿用 `9c0a0cde` 先例执行**一次三方合并 `git merge origin/main`**（或单次树级对齐），**只解 1 次当前顶端与 `28e79c0e` 的冲突**——完整保留主干 `#95`–`#100` 的独立预览同源 frame、启动耗时、返回保活、面板入口修复，同时保留 `dev-3` 的 `sync/call` 内核成果；编译与基础契约测试通过后连同下方门禁调整一起提交并推送到 `origin/dev-3`，以此最新干净 SHA 作为后续两大步重构的对照基线。
+  - **标准做法**：先用 `git stash` 暂存工作树未提交初稿，沿用 `9c0a0cde` 先例执行**一次三方合并 `git merge origin/main`**（或单次树级对齐），**只解 1 次当前顶端与 `28e79c0e` 的 30 个文件冲突**——完整保留主干 `#95`–`#100` 的独立预览同源 frame、启动耗时、返回保活、面板入口修复，同时保留 `dev-3` 的 `sync/call` 内核成果；编译与基础契约测试通过后连同下方门禁调整一起提交并推送到 `origin/dev-3`，以此最新干净 SHA 作为后续两大步重构的对照基线。
 
 ### 阶段 1：5 类门禁与测试工程一次性改齐（解除旧假设与效率干扰）
 
@@ -68,7 +68,7 @@
 
 ### 阶段 3：对照基线 SHA 四维对比收敛（收敛期 —— 防止大改漏掉边界语义）
 
-代码大幅删改并编译全绿后，**先不盲跑重测**，必须拿当前工作树与干净基线 SHA（Open 采用本次主干对齐与门禁调整提交，Cloud 为 `2b5ac519`）逐项完成以下 **4 张收敛对账单**：
+代码大幅删改并编译全绿后，**先不盲跑重测**，必须拿当前工作树与干净基线 SHA（Open `68fa817f` / Cloud `2b5ac519`）逐项完成以下 **4 张收敛对账单**：
 
 1. **保护语义对账单（遍历 `git diff <base>` 删除区逐项勾对）**
    旧代码虽然臃肿，但往往在手写胶水里夹带了真实的边界保护。必须逐模块检查以下 7 类保护语义是否已在统一内核单点接住：
@@ -95,84 +95,96 @@
 四维对比收敛全部勾对完毕后，集中执行一次完整机械验证与受控提交：
 1. 集中运行本步受影响领域的 `cargo test`、`workbench test`（涉及 Cloud 则跑 `server`/`console` 测试）及必要的 `testctl` 关键回归；
 2. 集中修复测试暴露的边界问题（修完复核对应编译与失败项，不扩写无关代码）；
-3. 运行 暂存整步完整候选并运行 `python3 scripts/sync-simplicity-gate.py check --milestone --rev INDEX --message-file <msg>` 确认 `ok: true`；
+3. 运行 `python3 scripts/sync-simplicity-gate.py ratchet` 更新预算上限，暂存整步完整候选并运行 `python3 scripts/sync-simplicity-gate.py check --rev INDEX --message-file <msg>` 确认 `ok: true`；
 4. 执行一次 `reviewctl.py open -> answer -> commit` 产出该里程碑的重大进展提交。
 
 ---
 
-## 三、两大步里程碑详细作战清单
+## 三、四大重锤战役施工单（直扑 26,000 行真实重复深水区 · 整块覆写禁止抠字）
 
-> 默认按「**大步一（本机核心与全端并轨）→ 大步二（产生端/子进程管道统一与端云团队贯通）**」推进；若你希望优先解决 `执行产生端 ↔ Daemon`，大步二的 P1A/P1B 独立性极强，可直接调到第一步执行。
+### 0. 为什么废除旧“第一刀硬凑 2,500 行”死锁并切换为四大垂直重锤（实测复盘修正）
 
-### 大步一：本机内核薄端口 + 磁盘源 + 内部多维派生 + 全端客户端一次性并轨
-- **覆盖范围**：平面 `P2 + P3 + P4`（模块 `M01 + M04 + M05 + M06 + M07 + M08 + M09`，单仓 `genethub` 内闭环）
-- **预计规模变化**：单步预计净减 **`-14,500 ~ -19,200` 行**（以本次主干对齐提交的实测值为起点，必须低于 `174,969` 总上限与全部 5 个代码族上限）
+对 `7976fa0f` 全仓**非测试纯生产代码**逐文件实测后确认：
+- 原“第一刀”里的 `router/views.rs`（仅 `550` 生产行）、`cli_front/generic.rs`（已是单一 `commands!` 宏、`1,277` 生产行）、`dataplane/sync.rs`（纯生产代码仅 `1,157` 行，其余 `1,008` 行为 `#[cfg(test)]`）在前序提交中已完成 75% 的表驱动收敛；6 个文件纯生产代码总和仅 `5,358` 行，强卡 `2,500` 行门槛只会逼出 `+442/-435` 的等长换皮，并把真正的万行重复深水区挡在门外。
+- 全仓真正的 **26,000+ 行纯生产代码肥肉**高度集中在以下 4 个物理边界清晰的深水区，现直接按**单语言栈垂直打穿**重排为四大重锤战役。
 
-#### 1. 具体删改动作清单
-1. **内核薄端口落位与路由去胶水（M01）**
-   - 在 `apps/daemon/src/dataplane/` 落地 `FileTableAdapter<K, V>`（~140 行）、泛型分页游标 `PageScope<Q, A>`、多下游 `Projection` 切片级联与通用 `(op_id, args_digest)` 回执辅助；
-   - 将 `FileTree`、`Git`、`Processes`、`SessionWatch` 统一收敛为标准按需观察源；
-   - 删除 `router.rs` + `router/views.rs` 中仅做二次拆装与 `SessionHistoryQuery::{Window, Layer}` 双轨分流的中转包装，清理 `packages/proto/src/` 中退役的旧快照、专用页与隧道请求枚举。
-2. **磁盘事实源全面并入 `FileTableAdapter`（M04）**
-   - `session/store.rs`（`4,516` 行）：整块删除约 `1,800` 行的 `PageCatalog` 内存窗口、`confirmed_window`/`metadata_window`/`catalog_changes`、`publish_catalog` 及 `creation_intent` 锁表，纯化为 `.genethub` 物理格式读写器；
-   - `workspace.rs`（`2,301` 行）：删除多套重复快照编码（`summary_objects_versioned`/`summary_snapshot`/`catalog_after`），只保留单一 `ObjectView<WorkspaceId, _, WorkspaceRecord>`；
-   - `hooks/*`、`config.rs`、`access.rs`、`devices.rs`、`agent_space.rs`、`file_access.rs`：删除各自手写的指纹扫描、`.lock` 文件与多处手动失效调用，统一挂接 `FileTableAdapter`。
-3. **Daemon 内部单轨历史与声明式多维派生（M05）**
-   - `session/manager.rs`（`7,362` 行）+ `rounds.rs`（`836` 行）：彻底删除 `history_snapshot` 整包叙事组装路径，封存历史唯一走 `RoundSummary` + `RoundTrunk` 节点，`live` 仅推活跃轮增量；
-   - 目录、分页、项目计数、概览、协调摘要与 `agent_routing.rs` 全部改为从基础 `ObjectView` 经多下游 `Projection` 自动级联派生，删除手工扇出；
-   - `inbox.rs`、`provider_control.rs`（移除 `Get` 伪动作）、`artifacts.rs` 全部收敛为对应 `Projection` 下以 `opId` 为键的普通状态对象。
-4. **Workbench 主壳、面板、Preview 全栈与 CLI 彻底去第二缓存（M06 + M07 + M08 + M09）**
-   - **M06 Workbench 核心**：删除 `confirmNarrative`、`readEarlierHistory`、`client.ts` 中的 `openLive`/`readTimeline`/`fillGap` 私有历史拉取及 `localConversation.ts` 回执账本；`TimelineView.tsx` 直接通过 `useScope` 读 `RoundTrunk` + `live` `ScopeCell`；`session/store.ts`（`2,155` 行）砍至 `< 750` 行纯界面态；`workspace/directory.ts` 退为每源 `ScopeCache` 上的纯选择器；合并 `scope-cache.ts` 点读与订阅重复安装管线。
-   - **M07 业务面板与语音前端**：`speech/useSpeechInput.ts`、`ProviderManager.tsx` 等全部改为 `useScope` 订阅对应视图，删除前端自管轮询状态机与所有写后手动 `refresh()`。
-   - **M08 Preview 全栈与沙箱桥**：废除 `preview_feedback.rs` + `fileFeedback.ts` 在单个 `act("preview.feedback")` 内隧道化手写的 `open/draft/upsert/remove` CRUD，改为标准 `native_sync_views!` + `ifToken` 动作；`preview/storage.ts` 的 iframe `postMessage` `localStorage` 桥直接收发 `SyncBatch (Put/Remove/reset)`；`AssetPreviewPage.tsx` 与 `service_preview.rs` 运行态/pin 状态统一走 `useScope`。
-   - **M09 CLI 前端**：删除 `cli_front/{generic,query,rpc}.rs` 中的 CLI 专属分页重试循环与双份命令表，删除 `file.rs` 私有传输回执表，全部收敛为声明式别名行与标准 `sync` 消费。
+### 0.1 三条强制执行手势（违者视为无效空转）
 
-#### 2. 大步一集中收敛验收标准
-- `cargo check --workspace` 与 `workbench build` 零错误；
-- 主干对齐后的新基线四维对比收敛单全部勾对通过；
-- 集中跑通：`cargo test --workspace`、`npm --prefix packages/workbench test`、`node scripts/ci-sync-contract.mjs`、`python3 scripts/sync-simplicity-gate.py check --rev INDEX`；
-- 关键场景实测通过：3 万会话冷热恢复与 `--since` 增量/墓碑同步、流式生成中途断线重连零缺口零重复、并发 `ifToken` 冲突拒绝、同 `opId` 断线重试幂等、主工作台/独立预览页/分享页三端批注实时一致、H5 `localStorage` 持久化、撤权原子清缓存。
+1. **先拔除绑死内部字段的旧白盒单测（明确授权 `Test-Replaced:`）**：
+   - 凡直接读写私有缓存字段或内部碎片辅助函数的旧白盒单测（例如 `packages/workbench/src/session/store.test.ts` 直接塞 `cache.queries`、`machine-source.test.ts` 直接测 `advanceScopeQuery/scopeQueryRevision`、Rust 模块内针对旧扫描包装器的白盒单测），**第一步直接整段删除**，只保留/补齐针对公开 `Client` / Store / RPC 行为的契约测试，并在提交消息中逐条标注 `Test-Replaced: <old> -> <new>`。严禁为迁就旧内部白盒单测而保留冗余导出函数！
+2. **整文件/整段一次性重写，严禁“窥孔式每次抠 1 个小函数”**：
+   - 动手改目标核心文件时，**一次性把该文件覆写到终态大小与终态少量导出签名**，然后用秒级编译器报错（前端 `npm --prefix packages/workbench run build` 仅需 3 秒；后端 `cargo check --workspace`）一次性批量扫平全部调用点。
+   - 随时自检 `git diff --numstat`：凡出现 `+400 / -400` 等长换皮，说明在造新包装壳，必须当场砍掉重来！
+3. **单战役一鼓作气干穿，严禁中途停在百行级改动写阶段汇报**：
+   - 在当前战役纯生产代码未达到千行级真实净减且未完成验证封印前，绝不主动收尾汇报，持续在同一战役内往下深挖直至打穿。
 
 ---
 
-### 大步二：产生端/子进程 `StdioSyncBridge` 统一 + Cloud 端云贯通 + 团队看板简化
-- **覆盖范围**：平面 `P1A + P1B + P5 + P6`（模块 `M02 + M03 + M10 + M11`，跨 `genethub` 与 `genethub-cloud` 双仓）
-- **预计规模变化**：单步预计再净减 **`-6,100 ~ -8,700` 行**（其中 Open 再净减 `-5,250 ~ -7,400` 行，最终落至 **`156,570 ~ 163,390` 行**；Cloud 净减 `-850 ~ -1,310` 行，落至 **`13,968 ~ 14,428` 行**）
-
-#### 1. 具体删改动作清单
-1. **`StdioSyncBridge` 与 Python SDK 统一底座（M01 管道端口 + M02 SDK）**
-   - 在 `dataplane/` 补齐约 `70` 行的 `StdioSyncBridge`（在 `AsyncRead + AsyncWrite` 管道上收发标准 `SyncBatch` / `Call` / `Live` JSON 帧）；
-   - 在 `apps/daemon/builtin-agents/sdk/genehub_agent/` 提供对应轻量 `SyncBatch/Live` 发射器与统一的流式 Turn/Item 状态折叠器。
-2. **Agent 产生端双栈合并与外部包装器去重（M02 — P1A）**
-   - 内置 Rust `apps/agent` 与 Python `serve.py` 统一走 `StdioSyncBridge`：握手首包即推 `SyncBatch(reset=true)`（能力、模型目录、待决 `AgentUserRequest`、已确认轮次项），活跃吐字走 `Live`，并从父进程只读接收已授权 `ProviderConfig` `SyncBatch`；
-   - 合并 `adapter/genet.rs`（`1,413` 行）与 `adapter/script/host.rs`（`1,865` 行）的状态接纳器，直接写入 `RegistryProjection` 与会话 `ObjectRows`，**整块删除** `Snapshot`/`ScriptState`/`SessionLink` 中间态、`script/pending.rs` 独立落盘及 `script/providers.rs` 反向查询；
-   - `claude_family/replay.py`、`cursor_print.py`、`codex/agent.py`、`codex_translate.py` 统一复用 SDK 流折叠器，只保留各 CLI 专属输出词法解析。
-3. **本机工作子进程与宿管控制面统一（M03 — P1B）**
-   - `preview_data.rs` + `static_preview.rs`：删除私有 stdin `register_view`/`revoke_view` 命令流与 `Views` 副本，改由 `StdioSyncBridge` 同步活跃 `PreviewGrant` 表；
-   - `daemon/src/speech/*`：探测缓存、识别阶段状态与用户选词回执并入 `Projection` + `FileTableAdapter`，删除 `speech/feedback.rs`（`667` 行）独立回执存储层；
-   - `apps/capture/src/state.rs` 与 `host`/`cli`/`desktop` 升级状态：统一到共享状态对象 schema 与原子状态表，删除跨四进程的重复状态拼装与轮询胶水。
-4. **Daemon ↔ Cloud Hub ↔ Console 端云贯通与团队看板简化（M10 + M11 — P5 / P6）**
-   - `daemon/src/hub.rs` + Cloud `server/src/http/workspace-catalog.ts` + `machine-directory.ts`：工作区名册上报与 Hub→Console SSE 统一切换为 `SyncBatch { version, baseVersion, reset, ops }`（严格保留 Bearer 鉴权、配额与零本机路径隐私边界）；
-   - Cloud `console/src/`：复用 `@genehub/workbench` 的 `ScopeCache` / `applySyncPart` 接纳 SSE 增量，删除收到空 `"changed"` 后的全量 REST 重拉与 `.then(onRefresh)`；`diagnostics.ts`（`1,542` 行）统一切换为读取单轨 `round.trunk` 节点；
-   - `builtin-skills/genehub/board.py`（`1,182` 行）：整块删除用 Python 标准库手写的 RFC 6455 WebSocket 服务端与定时轮询，改由 `genet sync --watch` 增量流配合原生 Preview 呈现；`team.py` / `tasks.py` 切结构化状态与 `--since` 游标对账，删除错误文案匹配。
-
-#### 2. 大步二集中收敛验收标准
-- Open 与 Cloud 双仓编译、类型检查与构建零错误；
-- 双仓基线对比收敛单（含零本机路径泄漏审计）全部勾对通过；
-- 集中跑通：Open `cargo test --workspace` + `workbench test`、Cloud `server test` + `console test` + `console build`、`sync-simplicity-gate.py complete`；
-- 关键场景实测通过：内置 `genet` Agent 与全部脚本 Agent（Claude/Codex/Cursor/CodeBuddy）冷启动即就绪、子进程强杀重启自动恢复会话与待决审批卡、Preview TLS Worker 授权实时吊销、语音识别与选词回执闭环、Workbench 与 Cloud Console 配对/改名/撤权/离线秒级一致、1+N 团队派单与实时看板更新通过。
+### 战役一：Workbench 前端三层重复状态削平 + 团队看板拔除手写 WebSocket（纯 TS + Python · 秒级构建反馈）
+- **主刀范围与真实基线**：
+  - `packages/workbench/src/protocol/scope-cache.ts`（`836` 生产行）
+  - `packages/workbench/src/workspace/directory.ts`（`688` 生产行）+ `protocol/{scopes,history-cache}.ts`（`623` 生产行）
+  - `packages/workbench/src/session/store.ts`（`2,099` 生产行）+ `protocol/client.ts`（`2,201` 生产行）
+  - `apps/daemon/builtin-skills/genehub/references/team-template/tools/genet_builtin/board.py`（`1,205` 生产行）
+- **目标真实净减**：纯生产代码净减 **`-1,500 ~ -2,400` 行**（单次构建验证仅需 3 秒 `workbench run build` + `python3 -m py_compile`）
+- **精确整块手术指令**：
+  1. **`board.py`（直接整段砍掉 `600+` 行手写 RFC 6455 WS 服务器与后台守护进程）**：
+     - GeneHub Asset Preview 原生支持直接打开静态入口 `datas/board/index.html` 并以同目录相对路径 `fetch("./live.json")` 读取快照，根本不需要后台常驻 Python WebSocket 服务器！
+     - **直接整段删除** `board.py` 中 `WS_GUID`（L26）、`ensure_board_daemon`、`ws_read_frame`、`ws_encode_frame`、`ctrl_frame`、`data_frame`、`handle_ws_client`、`serve_board`（L923–1189）以及 `BOARD_HTML` 内嵌的手写二进制帧解码/WS 握手 JS，仅保留 `build_board_live_data` 生成 `datas/board/live.json` + 轻量静态 `index.html`（轮询/刷新读取 `./live.json`），保持 CLI 子命令入口兼容（`serve`/`ensure` 直接刷新 `live.json` + `index.html` 并登记静态文件预览）。单文件直接从 `1,205` 行压至 **`<= 520` 行**！
+  2. **`scope-cache.ts` + `directory.ts` + `scopes.ts` 整文件重写收口**：
+     - 先删 `store.test.ts`、`machine-source.test.ts`、`client.test.ts` 中直接断言 `cache.queries`、`advanceScopeQuery`、`scopeQueryRevision`、`clearScopeQueryState` 等内部细节的白盒用例；
+     - 将 `scope-cache.ts` L1–679 的 40 个查询游标/围栏/草稿碎片函数一次性整块重写为 **`<= 240` 行**的唯一 `ScopeCache`（仅保留 `objects / version / instance / listeners` + `confirmScopeOps` + `selectScopeView` + IndexedDB 持久化段 L680–836）；
+     - 将 `workspace/directory.ts`（`688` 行）手写的目录分页与重排状态机压扁至 **`<= 280` 行**纯投影选择器。
+  3. **`session/store.ts`（`2,099` 行）与 `protocol/client.ts`（`2,201` 行）去第二缓存**：
+     - 删除 `session/store.ts` 中 `createMachineStore` 维护的平行 `timelines / patchTimeline / runtimeChanges` 第二数据副本与乐观回滚胶水，组件直接从统一缓存投影读取；删除 `client.ts` 中重复的分页/缓存中转包装（严禁新拆 `pending-input.ts` 等搬家文件）。
 
 ---
 
-## 四、防失控护栏（大改不乱的硬约束）
-
-1. **基线锚点不动**：工作树大改期间绝不重写或污染基线 `HEAD`，随时可用 `git diff HEAD -- <path>` 对照改前行为细节；若单步内同时改动 Rust 与 TS 跨度过大，允许在同一工作树内按「先让 `cargo check --workspace` 全绿 → 再让 `workbench/cloud typecheck` 全绿」分两段推进编译检查点，但中间仍不跑重测、不提交半成品。
-2. **禁止新建兼容双轨**：遇到旧调用点一律直接改到终态签名或直接删除，禁止为了少改几个文件而保留 `legacy_*` / `*_v1` 旁路。
-3. **跨仓契约同步验证**：大步二修改 Daemon↔Cloud Hub 协议时，必须在同一轮联调跑通双仓真实收发测试，再分别在两仓执行 `reviewctl` 成对封印提交。
+### 战役二：Daemon 会话双巨兽（`session/store.rs` + `session/manager.rs` + `inbox.rs`）深度合并与历史单轨化
+- **主刀范围与真实基线**：
+  - `apps/daemon/src/session/store.rs`（`4,530` 生产行 / `6,899` 总行，相对 `origin/main` 净膨胀 `+1,970` 行）
+  - `apps/daemon/src/session/manager.rs`（`7,376` 生产行 / `15,618` 总行）+ `session/inbox.rs`（`841` 生产行）+ `session/rounds.rs`（`836` 生产行）
+  - 小配置表：`devices.rs`、`hooks/mod.rs`、`config.rs`、`access.rs`、`agent_space.rs`
+- **目标真实净减**：纯生产代码净减 **`-2,500 ~ -4,200` 行**
+- **精确整块手术指令**：
+  1. **直接铲平 `session/store.rs` L1431–1765 的目录扫描套娃结构体（立减 `600+` 行）**：
+     - 整段压扁 `PageCatalog / HomeSeen / HomeSweep / HomePlan / Look / HomeLooked / SweepCounts / DirectorySeen / CatalogFile / ObservedFile` 这串 `dev-3` 前期叠床架屋的包装层，保留简洁直接的目录 `mtime` 增量索引与行版本产出（绝不新建 `session/page.rs` 搬家文件）。
+  2. **`session/manager.rs` 三份 `SessionMeta` 合一 + 四大待决交互状态机合一**：
+     - 消除 `LiveMeta` 内存副本、`MetadataObservations` 索引副本与磁盘 header 之间的重复锁同步包装（合并 `edit_meta / edit_seeded_meta / edit_user_meta / edit_locked_meta / checkpoint_meta / retry_execution_save`）；
+     - 将 `inbox.rs` 排队消息、权限审批（`respond_permission`）、对话提问（`request_question`）、`provider_control.rs` 收敛为统一的会话待决交互表与恢复驱动。
+  3. **会话历史“自包含单轨新写 + 薄旧读投影” + 小配置表去手写 `.lock`**：
+     - 新轮次直接自包含完整对话项，停止实时双写 `chat.jsonl` 与 `rounds/t-xxxx.jsonl`，存量旧会话文件仅在读取边界经 `~80` 行单向投影兼容；同步简化 `TimelineView.tsx`（`2,288` 行）与 `testing/framework/drivers/client.ts`；
+     - 用 `<= 120` 行薄 `FileTableAdapter` 统一消除 `devices.rs`、`hooks/mod.rs`、`config.rs`、`access.rs` 的重复 `.lock` 文件锁与指纹扫描。
 
 ---
 
-## 五、开工前确认项
+### 战役三：P1A Agent 双宿主合并 + P1B 工作子进程管道统一
+- **主刀范围与真实基线**：
+  - `apps/daemon/src/adapter/genet.rs`（`1,413` 生产行 / `2,297` 总行）
+  - `apps/daemon/src/adapter/script/host.rs`（`1,865` 生产行 / `1,933` 总行）+ `script/{pending,providers,rpc}.rs`
+  - `apps/daemon/builtin-agents/**`（`claude_family`、`cursor`、`codex`、`sdk/genehub_agent/serve.py`）
+  - Preview Worker 管道 + `apps/daemon/src/speech/feedback.rs`（`667` 生产行）
+- **目标真实净减**：纯生产代码净减 **`-2,200 ~ -3,600` 行**
+- **精确整块手术指令**：
+  1. 在 `dataplane/` 落地 `~70` 行 `StdioSyncBridge` 与 Python SDK 唯一流折叠器（保持 `genehub_agent.usage` 与 `scripts/script-agent-usage.test.py` 100% 兼容）；
+  2. **合并 `GenetAdapter` 与 `script::AgentHost` 双宿主为单一子进程宿主**：统一通过 `StdioSyncBridge` 接纳 `SyncBatch + Live`，**整块删除** `ScriptState / Snapshot / SessionLink`、`script/pending.rs`、`script/providers.rs` 及 `claude/cursor/codex` 各自重复的流折叠器；
+  3. Preview Worker 授权视图改走 `StdioSyncBridge`（删除私有 `register_view/revoke_view` 副本），退役 `speech/feedback.rs` 独立回执存储。
 
-1. **两大步执行顺序**：按默认顺序先执行 **大步一（本机核心与全端并轨）** 再执行 **大步二（产生端/子进程与端云贯通）**，还是将 **产生端/子进程 `StdioSyncBridge` 统一（M02 + M03）** 提到第一步优先执行？
-2. **Cloud `workspace-catalog` 兼容窗口**：大步二切换 Daemon↔Cloud 名册同步为 `SyncBatch` 时，是否为旧版桌面端保留一个 Beta 周期的双格式接收兼容，还是随新版本一次性切齐？
+---
+
+### 战役四：端云 Daemon ↔ Cloud Hub ↔ Console `SyncBatch` 贯通 + 同步内核尾项清扫
+- **主刀范围与真实基线**：
+  - Open：`apps/daemon/src/hub.rs`（`1,116` 行）+ `dataplane/sync.rs` / `workspace_views.rs` / `router.rs` 剩余冗余
+  - Cloud：`worktrees/dev-3/genethub-cloud/server/src/**`（`workspace-catalog.ts`、`machine-directory.ts`）+ `console/src/**`（`diagnostics.ts` 等）
+- **目标真实净减**：双仓纯生产代码合计再净减 **`-1,000 ~ -1,800` 行**（严格遵守**先 push Open `dev-3`、再验/推 Cloud `dev-3`**）
+- **精确整块手术指令**：
+  1. Daemon `hub.rs` ↔ Cloud Hub ↔ Console 全链路切换为 `SyncBatch { version, baseVersion, reset, ops }`（严守鉴权与零本机绝对路径泄漏边界），彻底删除收到空 `"changed"` 通知后的全量 REST 重拉与 `console/src/diagnostics.ts` 双轨拉取；
+  2. 清扫 `dataplane/sync.rs`、`workspace_views.rs`、`router.rs` 残留无用辅助函数，更新 `sync-simplicity-budget.json` 与 `sync-kernel-acceptance.json` 终态门禁并完成全部收官验收。
+
+---
+
+## 四、防失控硬护栏（杜绝“等长换皮、抠字空转、越改越多”）
+
+1. **严禁等长换皮（`git diff --numstat` 硬审计）**：任何模块修改后若增删行数接近（如 `+400/-400`），说明只是换名字造新壳，严禁保留！每个战役准备跑全量测试与封印前，纯生产代码必须取得**千行级真实净减（`>= 1,000 ~ 2,500+` 行）**。
+2. **禁止新建搬家小文件与特例路由宏**：除非合入多个旧文件且总行数净减 > 40%，否则禁止拆出 `page.rs`、`pending-input.ts` 等新碎片文件；禁止向 `router/views.rs` 增加模块专属宏分支。
+3. **重构期只跑秒级检查（前端 `workbench run build`，后端 `cargo check --workspace`）**，整个战役切齐后再集中跑一次四维对账、受影响测试与 `reviewctl.py` 封印推送，随即自动推进下一战役直至 `workflowctl` 完成 `completed`。

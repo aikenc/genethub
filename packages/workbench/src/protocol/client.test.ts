@@ -1,3 +1,5 @@
+import { MachineSummaryDirectory } from "../workspace/directory";
+import { MachineConnections } from "./machine-connections";
 import { AssetPreviewError_, fetchPreview } from "./asset-preview";
 import { setTimeout as yieldToIO } from "node:timers/promises";
 import type { TimelineUpdate } from "./client";
@@ -24,914 +26,12 @@ import {
   type FakePeerOptions,
   type FakeSocket,
 } from "./testing/fake-socket";
-import { roundLayerKey, timelineExecution } from "./history-cache";
-import { applySyncPart, confirmSyncBase } from "./sync";
-import { advanceScopeQuery, cachedRecovery, clearScopeObjects, clearScopeQueryState, confirmScopeObject, confirmScopeReadBatch, confirmScopeView, historyPrefix, identifyScopeCache, identifySourceScopeCache, invalidateScopeReads, linkScopeCache, readScopeQuery, reconcileScopeObject, refreshScopeCell, reusableScopeRead, scopeQueryCursor, scopeQueryKey, scopeQueryRevision, scopeReadFence, scopeView, scopeViewObjects, selectScopeView, serializeScopeRead, sourceScopeCache, subscribeScopeCache, type ScopeCache, updateScopeObjects } from "./scope-cache";
+import { timelineExecution } from "./history-cache";
+import { applySyncPart, confirmSyncBase, scopeQueryKey } from "./sync";
+import { confirmScopeObject, confirmScopeReadBatch, identifySourceScopeCache, retireScopeReads, scopeQueryCursor, scopeReadFence, sourceScopeCache, subscribeScopeCache, updateScopeObjects, type ScopeCache } from "./scope-cache";
 import { catalogSources, clearHistory, confirmHistorySnapshot, confirmRoundPage, historyFor, loadRoundTrunks, readBlobObjects, readSessionPage, sessionObject, timelineNarrative, updateTimelineNarrative } from "./scopes";
 
 describe("directory state updates", () => {
-  it("reuses the published view until one of its own confirmed rows changes", () => {
-    const cache: ScopeCache = { objects: new Map() };
-    const view = scopeView(cache, "reader");
-    confirmScopeView(cache, view, new Map([["shared", "first"]]), "1");
-    const project = (rows: ReadonlyMap<string, unknown>) => rows.get("shared");
-    const initial = selectScopeView(cache, view, project);
-    updateScopeObjects(cache, [["elsewhere", "second"]], []);
-    expect(selectScopeView(cache, view, project)).toBe(initial);
-    updateScopeObjects(cache, [["shared", "updated"]], []);
-    expect(selectScopeView(cache, view, project).value()).toBe("updated");
-  });
-
-  it("does not let a stale directory page confirmation overwrite a newer cursor", () => {
-    const cache: ScopeCache = { objects: new Map() };
-    (cache.queries ??= new Map()).set("directory.page", { cursor: "cursor-1" });
-    const page = { key: "directory.page", prefix: "directory.page", expectedCursor: "cursor-stale", nextCursor: "cursor-stale" };
-    const rows = [["session-1", { id: "stale" }]] as const;
-    expect(confirmScopeReadBatch(cache, [{ key: page.key, page: { revision: 1, rows } }], {
-      version: undefined, query: page,
-    })).toBeNull();
-    expect(cache.objects.has("session-1")).toBe(false);
-    expect(scopeQueryCursor(cache, page.key)).toBe("cursor-1");
-    expect(confirmScopeReadBatch(cache, [{ key: page.key, page: { revision: 1, rows } }], {
-      version: undefined, query: { ...page, expectedCursor: "cursor-1", nextCursor: "cursor-2" },
-    })).not.toBeNull();
-    expect(cache.objects.get("session-1")).toEqual({ id: "stale" });
-    expect(scopeQueryCursor(cache, page.key)).toBe("cursor-2");
-  });
-
-  it("confirms a round-page cursor with its objects and invalidates older query reads atomically", () => {
-    const cache: ScopeCache = { objects: new Map() };
-    const key = roundLayerKey("s", "r");
-    const prefix = historyPrefix("s");
-    const before = scopeQueryRevision(cache, key, prefix);
-    expect(confirmScopeReadBatch(cache, [{ key, page: { revision: 0, rows: [["trunk:a", { id: "a" }]] } }], {
-      version: undefined, query: { key, nextCursor: "cursor-1" },
-    })).not.toBeNull();
-    const after = scopeQueryRevision(cache, key, prefix);
-    expect(after).not.toBe(before);
-    expect(scopeQueryCursor(cache, key)).toBe("cursor-1");
-    expect(confirmScopeReadBatch(cache, [{ key, page: { revision: 0, rows: [["trunk:b", { id: "b" }]] } }], {
-      version: undefined, query: { key, expectedCursor: "cursor-stale", nextCursor: "cursor-2" },
-    })).toBeNull();
-    expect(scopeQueryRevision(cache, key, prefix)).toBe(after);
-    expect(scopeQueryCursor(cache, key)).toBe("cursor-1");
-    expect(cache.objects.has("trunk:b")).toBe(false);
-    expect(confirmScopeReadBatch(cache, [{ key, page: { revision: 0, rows: [["trunk:b", { id: "b" }]] } }], {
-      version: undefined, query: { key, expectedCursor: "cursor-1", nextCursor: "cursor-2" },
-    })).not.toBeNull();
-    expect(scopeQueryCursor(cache, key)).toBe("cursor-2");
-    expect(cache.objects.get("trunk:b")).toEqual({ id: "b" });
-  });
-
-  it("discards a superseded continuation in flight or waiting to be sent", async () => {
-    const key = "directory.page";
-    const cache: ScopeCache = { objects: new Map(), queries: new Map([[key, { cursor: "old" }]]) };
-    const query = {
-      prefix: key, source: () => true, continuation: { key, expectedCursor: "old" },
-      confirm: vi.fn(() => true),
-    };
-    let deliver!: (value: string) => void;
-    const response = new Promise<string>(resolve => { deliver = resolve; });
-    const inFlight = vi.fn(() => response);
-    const queued = vi.fn(async () => "late");
-    const first = readScopeQuery(cache, { ...query, read: inFlight });
-    const second = readScopeQuery(cache, { ...query, read: queued });
-    await Promise.resolve();
-    expect(inFlight).toHaveBeenCalledOnce();
-
-    updateScopeObjects(cache, [], [], { ...query.continuation, nextCursor: "new" });
-    deliver("obsolete");
-
-    await expect(Promise.all([first, second])).resolves.toEqual([null, null]);
-    expect(query.confirm).not.toHaveBeenCalled();
-    expect(queued).not.toHaveBeenCalled();
-    expect(scopeQueryCursor(cache, key)).toBe("new");
-  });
-
-  it.each(["reply", "failure"])("discards an obsolete %s and queued reads across a source reset", async outcome => {
-    const cache: ScopeCache = { objects: new Map() };
-    const confirm = vi.fn((value: string) => value);
-    const query = { prefix: historyPrefix("s1"), source: () => true, confirm, attempts: 2 };
-    let deliver!: () => void;
-    const response = new Promise<string>((resolve, reject) => {
-      deliver = () => outcome === "failure" ? reject(new Error("obsolete failure")) : resolve("obsolete in flight");
-    });
-    const inFlight = vi.fn(() => response);
-    const queued = vi.fn(async () => "obsolete queued");
-    const first = readScopeQuery(cache, { ...query, read: inFlight });
-    const second = readScopeQuery(cache, { ...query, read: queued });
-    await Promise.resolve();
-    expect(inFlight).toHaveBeenCalledOnce();
-
-    invalidateScopeReads(cache);
-    const fresh = readScopeQuery(cache, { ...query, read: async () => "new source" });
-    deliver();
-
-    await expect(Promise.all([first, second, fresh])).resolves.toEqual([null, null, "new source"]);
-    expect(inFlight).toHaveBeenCalledOnce();
-    expect(queued).not.toHaveBeenCalled();
-    expect(confirm.mock.calls).toEqual([["new source", undefined]]);
-  });
-
-  it("starts a new daemon's finite read before the retired daemon answers", async () => {
-    const cache: ScopeCache = { objects: new Map(), instance: "previous" };
-    const confirm = vi.fn((value: string) => value);
-    const query = { prefix: historyPrefix("s1"), source: () => true, confirm };
-    let release!: (value: string) => void;
-    const blocked = new Promise<string>(resolve => { release = resolve; });
-    const old = readScopeQuery(cache, { ...query, read: () => blocked });
-    await Promise.resolve();
-
-    identifyScopeCache(cache, "replacement");
-    const read = vi.fn(async () => "new history");
-    const fresh = readScopeQuery(cache, { ...query, read });
-    try {
-      await Promise.resolve();
-      expect(read).toHaveBeenCalledOnce();
-      await expect(fresh).resolves.toBe("new history");
-    } finally {
-      release("obsolete history");
-      await Promise.all([old, fresh]);
-    }
-    await expect(old).resolves.toBeNull();
-    expect(confirm.mock.calls).toEqual([["new history", undefined]]);
-  });
-
-  it("discards a queued history read when its session cache is cleared", async () => {
-    const cache: ScopeCache = { objects: new Map() };
-    const prefix = historyPrefix("session-1");
-    let release!: () => void;
-    const occupied = new Promise<void>(resolve => { release = resolve; });
-    const first = serializeScopeRead(cache, () => occupied);
-    const query = { prefix, source: () => true, confirm: (value: string) => value };
-    const read = vi.fn(async () => "old history");
-    const queued = readScopeQuery(cache, { ...query, read });
-
-    clearScopeQueryState(cache, prefix);
-    const fresh = readScopeQuery(cache, { ...query, read: async () => "new history" });
-    release();
-
-    await first;
-    await expect(Promise.all([queued, fresh])).resolves.toEqual([null, "new history"]);
-    expect(read).not.toHaveBeenCalled();
-  });
-
-  it("discards a queued finite read when its owner changes on the same source", async () => {
-    const cache: ScopeCache = { objects: new Map() };
-    let owner = Symbol();
-    const active = serializeScopeRead(cache, async () => {});
-    const read = vi.fn(async () => "old history");
-    const query = { prefix: historyPrefix("session-1"), source: () => owner, confirm: (v: string) => v };
-    const queued = readScopeQuery(cache, { ...query, read });
-    owner = Symbol();
-    const fresh = readScopeQuery(cache, { ...query, read: async () => "new history" });
-
-    await active;
-    await expect(Promise.all([queued, fresh])).resolves.toEqual([null, "new history"]);
-    expect(read).not.toHaveBeenCalled();
-  });
-
-  it.each(["directory.page", historyPrefix("session-1")])("keeps %s queued through first authentication and retries a scoped refresh", async prefix => {
-    const cache: ScopeCache = { objects: new Map() };
-    const active = serializeScopeRead(cache, async () => {});
-    const read = vi.fn(async () => "current").mockImplementationOnce(async () => {
-      invalidateScopeReads(cache, prefix);
-      return "superseded";
-    });
-    const confirm = vi.fn((value: string) => value);
-    const queued = readScopeQuery(cache, { prefix, source: () => true, read, confirm, attempts: 2 });
-    identifyScopeCache(cache, "first-daemon");
-
-    await active;
-    await expect(queued).resolves.toBe("current");
-    expect(read).toHaveBeenCalledTimes(2);
-    expect(confirm.mock.calls).toEqual([["current", undefined]]);
-  });
-
-  it("reports a query failure while the original source and cursor still own the read", async () => {
-    const cache: ScopeCache = { objects: new Map() };
-    const key = roundLayerKey("s1", "r1");
-    const error = new Error("source read failed");
-    const confirm = vi.fn();
-    advanceScopeQuery(cache, key, "current");
-    await expect(readScopeQuery(cache, {
-      prefix: historyPrefix("s1"), source: () => true, confirm,
-      continuation: { key, expectedCursor: "current" }, read: async () => { throw error; },
-    })).rejects.toBe(error);
-    expect(confirm).not.toHaveBeenCalled();
-    expect(scopeQueryCursor(cache, key)).toBe("current");
-  });
-
-  it("confirms point objects only for the current source instance and scope revision", () => {
-    const key = JSON.stringify(["session", "w", "s"]);
-    const old = { summary: { title: "old" } }, confirmed = { summary: { title: "confirmed" } };
-    const cache: ScopeCache = {
-      objects: new Map([[key, old]]), instance: "daemon-a", version: "7",
-      observed: new Map([[key, { revision: 8, at: 1 }]]),
-    };
-    let notifications = 0;
-    subscribeScopeCache(cache, () => notifications++);
-
-    expect(confirmScopeObject(cache, key, 8, confirmed, "daemon-b")).toBe(false);
-    expect(confirmScopeObject(cache, key, 7, confirmed, "daemon-a")).toBe(false);
-    expect(confirmScopeObject(cache, key, 8, confirmed, "daemon-a")).toBe(false);
-    expect(cache.objects.get(key)).toBe(old);
-
-    cache.observed!.delete(key);
-    expect(confirmScopeObject(cache, key, 8, confirmed, "daemon-a")).toBe(true);
-    expect(cache.objects.get(key)).toBe(confirmed);
-    expect(cache.observed?.get(key)?.revision).toBe(8);
-    expect(notifications).toBe(1);
-    expect(confirmScopeObject(cache, key, 9, confirmed, "daemon-a")).toBe(true);
-    expect(cache.objects.get(key)).toBe(confirmed);
-    expect(cache.observed?.get(key)?.revision).toBe(9);
-    expect(cache.observed?.get(key)?.at).toBeDefined();
-    expect(notifications).toBe(2);
-  });
-
-  it("confirms page rows through the shared batch owner without overwriting a newer point read", () => {
-    const key = JSON.stringify(["session", "w", "s"]);
-    const point = { summary: { title: "point" } }, page = { summary: { title: "page" } };
-    const cache: ScopeCache = { objects: new Map(), version: "7" };
-    let notifications = 0;
-    subscribeScopeCache(cache, () => notifications++);
-    cache.objects = new Map([[key, reconcileScopeObject(cache, key, 8, point, 123)]]);
-
-    const first = confirmScopeReadBatch(cache, [{ key: "query", page: {
-      revision: 8, rows: [[key, page]],
-    } }])!;
-    expect(first[0]).toEqual([point]);
-    expect(cache.objects.get(key)).toBe(point);
-    expect(cache.observed?.get(key)).toEqual({ revision: 8, at: 123 });
-    expect(notifications).toBe(0);
-
-    const newer = { summary: { title: "newer" } };
-    confirmScopeReadBatch(cache, [{ key: "query", page: {
-      revision: 9, rows: [[key, newer]],
-    } }]);
-    expect(cache.objects.get(key)).toBe(newer);
-    expect(notifications).toBe(1);
-  });
-
-  it("reuses a page ETag only while its confirmed objects are still current", () => {
-    const key = "page-query", objectKey = JSON.stringify(["session", "w", "s"]);
-    const first = { title: "first" }, newer = { title: "newer" };
-    const cache: ScopeCache = { objects: new Map(), version: "7" };
-    const confirmed = confirmScopeReadBatch(cache, [{ key, page: {
-      revision: 8, etag: "page-v8", rows: [[objectKey, first]],
-    } }])![0]!;
-    expect(confirmed).toEqual([first]);
-    expect(reusableScopeRead(cache, key)?.version).toBe("page-v8");
-
-    cache.observed!.set(objectKey, { revision: 9, at: 1 });
-    expect(reusableScopeRead(cache, key)).toBeUndefined();
-    confirmScopeReadBatch(cache, [{ key, page: {
-      revision: 10, etag: "page-v10", rows: [[objectKey, newer]],
-    } }])![0]!;
-    expect(cache.objects.get(objectKey)).toBe(newer);
-    expect(reusableScopeRead(cache, key)?.version).toBe("page-v10");
-
-    cache.objects = new Map();
-    expect(reusableScopeRead(cache, key)).toBeUndefined();
-    expect(() => confirmScopeReadBatch(cache, [{ key, page: { revision: 9, notModified: true } }])).toThrow("会话页缺少已确认的缓存。");
-  });
-
-  it("compares overlapping pages with the rows already staged in the same batch", () => {
-    const key = "session", newRow = { title: "new" }, oldRow = { title: "stale" };
-    const cache: ScopeCache = { objects: new Map([[key, { title: "previous" }]]), version: "7" };
-    const publications: unknown[] = [];
-    subscribeScopeCache(cache, () => publications.push(cache.objects.get(key)));
-
-    const pages = confirmScopeReadBatch(cache, [
-      { key: "wide", page: { revision: 9, rows: [[key, newRow]], etag: "new" } },
-      { key: "narrow", page: { revision: 8, rows: [[key, oldRow]], etag: "old" } },
-    ]);
-
-    expect(pages).toEqual([[newRow], [newRow]]);
-    expect(publications).toEqual([newRow]);
-    expect(cache.observed?.get(key)?.revision).toBe(9);
-    expect(reusableScopeRead(cache, "narrow")).toBeUndefined();
-  });
-
-  it("publishes a confirmed page batch as one canonical cache update", () => {
-    const firstKey = "workspace-a", secondKey = "workspace-b";
-    const firstObject = "session-a", secondObject = "session-b";
-    const cache: ScopeCache = { objects: new Map(), version: "7" };
-    const observed: string[][] = [];
-    subscribeScopeCache(cache, () => observed.push([...cache.objects.keys()]));
-
-    const pages = confirmScopeReadBatch(cache, [
-      { key: firstKey, page: { revision: 8, etag: "a-v8", rows: [[firstObject, "A"]] } },
-      { key: secondKey, page: { revision: 8, etag: "b-v8", rows: [[secondObject, "B"]] } },
-    ]);
-
-    expect(observed).toEqual([[firstObject, secondObject]]);
-    if (!pages) throw new Error("confirmed page batch was cancelled without a version fence");
-    expect(pages).toEqual([["A"], ["B"]]);
-    expect(cache.objects).toEqual(new Map([[firstObject, "A"], [secondObject, "B"]]));
-    expect(reusableScopeRead(cache, firstKey)?.version).toBe("a-v8");
-    expect(reusableScopeRead(cache, secondKey)?.version).toBe("b-v8");
-    expect(() => confirmScopeReadBatch(cache, [
-      { key: "missing-cache", page: { revision: 9, notModified: true } },
-      { key: "would-write", page: { revision: 9, rows: [["partial", "must-not-publish"]] } },
-    ])).toThrow("会话页缺少已确认的缓存。");
-    expect(observed).toHaveLength(1);
-    expect(cache.objects.has("partial")).toBe(false);
-    expect(() => confirmScopeReadBatch(cache, [
-      { key: "would-write", page: { revision: 9, rows: [["partial", "must-not-publish"]] } },
-      { key: firstKey, page: { revision: 9, requestedEtag: "a-v7", etag: "a-v7", notModified: true } },
-    ], { version: "7", query: { key: "cursor", nextCursor: "stale" } })).toThrow("会话页缺少已确认的缓存。");
-    expect(reusableScopeRead(cache, firstKey)?.version).toBe("a-v8");
-    expect(scopeQueryCursor(cache, "cursor")).toBeUndefined();
-    expect(observed).toHaveLength(1);
-    expect(cache.objects.has("partial")).toBe(false);
-  });
-
-  it.each(["another publication", "source retirement"])("keeps a page reply tied to its own confirmation during %s", async change => {
-    const cache: ScopeCache = { objects: new Map() };
-    let active = true;
-    const stop = subscribeScopeCache(cache, () => {
-      stop();
-      if (change === "source retirement") {
-        active = false;
-        updateScopeObjects(cache, [], ["object"]);
-      } else {
-        updateScopeObjects(cache, [["object", "later"]], []);
-      }
-    });
-
-    const result = await readScopeQuery(cache, {
-      prefix: "directory.page", source: () => active, read: async () => "confirmed",
-      confirm: value => confirmScopeReadBatch(cache, [{ key: "page", page: {
-        revision: 1, rows: [["object", value]],
-      } }]),
-    });
-
-    if (change === "source retirement") {
-      expect(result).toBeNull();
-      expect(cache.objects.has("object")).toBe(false);
-    } else {
-      expect(result).toEqual([["confirmed"]]);
-      expect(cache.objects.get("object")).toBe("later");
-    }
-  });
-
-  it("discards a point refresh when a cache observer retires its source", async () => {
-    const cache: ScopeCache = { instance: "first", objects: new Map() };
-    const stop = subscribeScopeCache(cache, () => {
-      stop();
-      identifyScopeCache(cache, "replacement");
-    });
-
-    await expect(refreshScopeCell(cache, "ui.receipt", "first",
-      async () => "retired receipt", () => true)).resolves.toBeUndefined();
-    expect(cache.objects.has("ui.receipt")).toBe(false);
-  });
-
-  it("does not admit an earlier point receipt when its panel regains ownership", async () => {
-    const cache: ScopeCache = { instance: "first", objects: new Map() };
-    let ownsPanel = false;
-    const pending = refreshScopeCell(cache, "ui.receipt", "first", async () => "old receipt", () => ownsPanel);
-    ownsPanel = true;
-    await expect(pending).resolves.toBeUndefined();
-    expect(cache.objects.has("ui.receipt")).toBe(false);
-  });
-
-  it("does not confirm a page batch after its source version changes", () => {
-    const cache: ScopeCache = { objects: new Map(), version: "7" };
-    const observed: string[][] = [];
-    subscribeScopeCache(cache, () => observed.push([...cache.objects.keys()]));
-    const fence = { version: cache.version };
-    cache.version = "8";
-
-    const result = confirmScopeReadBatch(cache, [
-      { key: "page", page: { revision: 8, etag: "stale", rows: [["object", "stale"]] } },
-    ], fence);
-
-    expect(result).toBeNull();
-    expect(cache.objects.size).toBe(0);
-    expect(observed).toEqual([]);
-  });
-
-  it("rejects a page batch older than the confirmed source revision", () => {
-    const cache: ScopeCache = { objects: new Map(), version: "8" };
-    const observed: string[][] = [];
-    subscribeScopeCache(cache, () => observed.push([...cache.objects.keys()]));
-
-    const result = confirmScopeReadBatch(cache, [
-      { key: "page", page: { revision: 7, etag: "stale", rows: [["object", "stale"]] } },
-    ], { version: "8", minimumRevision: 8 });
-
-    expect(result).toBeNull();
-    expect(cache.objects.size).toBe(0);
-    expect(observed).toEqual([]);
-    expect(reusableScopeRead(cache, "page")).toBeUndefined();
-  });
-
-  it("retains confirmed rows across continuation resets until their daemon changes", () => {
-    const cache: ScopeCache = { objects: new Map(), instance: "old" };
-    const key = "directory.page";
-    confirmScopeReadBatch(cache, [{ key, page: {
-      revision: 1, etag: "confirmed-page", rows: [["row", "confirmed"]],
-    } }]);
-    advanceScopeQuery(cache, key, "next");
-    expect(scopeQueryCursor(cache, key)).toBe("next");
-    expect(reusableScopeRead(cache, key)?.version).toBe("confirmed-page");
-
-    clearScopeQueryState(cache, key);
-    expect(scopeQueryCursor(cache, key)).toBeUndefined();
-    expect(reusableScopeRead(cache, key)?.version).toBe("confirmed-page");
-    expect(confirmScopeReadBatch(cache, [{ key, page: {
-      revision: 1, requestedEtag: "confirmed-page", etag: "confirmed-page", notModified: true,
-    } }])).toEqual([["confirmed"]]);
-
-    identifyScopeCache(cache, "replacement");
-    expect(reusableScopeRead(cache, key)).toBeUndefined();
-    expect(cache.objects.has("row")).toBe(false);
-  });
-
-  it("publishes a directory page and its next cursor in one cache notification", () => {
-    const key = "directory.page", rowKey = "session-row";
-    const cache: ScopeCache = {
-      objects: new Map(), version: "7", queries: new Map([[key, { cursor: "cursor-1" }]]),
-    };
-    const observed: Array<[string | null, unknown, string]> = [];
-    subscribeScopeCache(cache, () => observed.push([
-      scopeQueryCursor(cache, key) ?? null, cache.objects.get(rowKey), scopeQueryRevision(cache, key, key),
-    ]));
-
-    const stale = confirmScopeReadBatch(cache, [
-      { key: "page:stale", page: { revision: 8, rows: [[rowKey, "stale"]] } },
-    ], { version: "7", minimumRevision: 7, query: {
-      key, expectedCursor: "expired", nextCursor: "cursor-2",
-    } });
-    expect(stale).toBeNull();
-    expect(cache.objects.has(rowKey)).toBe(false);
-    expect(scopeQueryCursor(cache, key)).toBe("cursor-1");
-    expect(observed).toEqual([]);
-
-    const confirmed = confirmScopeReadBatch(cache, [
-      { key: "page:current", page: { revision: 8, rows: [[rowKey, "confirmed"]] } },
-    ], { version: "7", minimumRevision: 7, query: {
-      key, expectedCursor: "cursor-1", nextCursor: "cursor-2",
-    } });
-    expect(confirmed?.[0]).toEqual(["confirmed"]);
-    expect(observed).toEqual([["cursor-2", "confirmed", "0:0:1"]]);
-  });
-
-  it("clears multiple history windows and their cursors in one source-cache confirmation", () => {
-    const cache: ScopeCache = { objects: new Map([
-      ['["session-history","s1","rounds","old"]', { id: "old" }],
-      ['["session-history","s2","rounds","old"]', { id: "old" }],
-      ['["session-history","s3","rounds","keep"]', { id: "keep" }],
-    ]) };
-    const sessions = ["s1", "s2", "s3"];
-    const cursors = sessions.map(session => roundLayerKey(session, "r1"));
-    cache.queries = new Map(cursors.map(key => [key, { cursor: "older" }]));
-    const reads = sessions.map(session => scopeReadFence(cache, historyPrefix(session)));
-    const seen = vi.fn(() => ({
-      keys: [...cache.objects.keys()],
-      cursors: cursors.map(key => scopeQueryCursor(cache, key)),
-    }));
-    subscribeScopeCache(cache, seen);
-
-    clearScopeObjects(cache, []);
-    expect(seen).not.toHaveBeenCalled();
-    expect(reads.map(current => current())).toEqual([true, true, true]);
-
-    clearScopeObjects(cache, [historyPrefix("s1"), historyPrefix("s2")]);
-
-    expect(seen).toHaveBeenCalledTimes(1);
-    expect(seen.mock.results[0]?.value).toEqual({
-      keys: ['["session-history","s3","rounds","keep"]'],
-      cursors: [undefined, undefined, "older"],
-    });
-    expect(reads.map(current => current())).toEqual([false, false, true]);
-  });
-
-  it("reconciles watched membership without deleting keys retained by another view", () => {
-    const shared = "shared", removed = "removed", added = "added";
-    const cache: ScopeCache = { objects: new Map([[shared, "old"], [removed, "old"]]) };
-    let notifications = 0;
-    subscribeScopeCache(cache, () => notifications++);
-    const first = scopeView(cache, "first", { objects: cache.objects, version: "4" });
-    const second = scopeView(cache, "second", { objects: new Map([[shared, "old"]]), version: "4" });
-
-    confirmScopeView(cache, first, new Map([[shared, "new"], [added, "added"]]), "5");
-
-    expect(first.keys).toEqual(new Set([shared, added]));
-    expect(first.version).toBe("5");
-    expect(second.keys).toEqual(new Set([shared]));
-    expect(scopeViewObjects(cache, first).get(shared)).toBe("new");
-    expect(cache.objects).toEqual(new Map([[shared, "new"], [added, "added"]]));
-    expect(notifications).toBe(1);
-
-    confirmScopeView(cache, first, new Map([[added, "added"]]), "6");
-    expect(first.keys.has(shared)).toBe(false);
-    expect(scopeViewObjects(cache, second).get(shared)).toBe("new");
-    expect(notifications).toBe(2);
-    confirmScopeView(cache, first, new Map([[added, "added"]]), "6");
-    expect(notifications).toBe(2);
-    expect(confirmScopeReadBatch(cache, [{ key: "directory.page", page: { revision: 7, rows: [[shared, "finite"]] } }]))
-      .toEqual([["finite"]]);
-    expect(scopeViewObjects(cache, second).get(shared)).toBe("finite");
-    expect(first.keys).toEqual(new Set([added]));
-    expect(first.version).toBe("6");
-  });
-
-  it("applies watched membership and row values against the same confirmed revision", () => {
-    const cache: ScopeCache = { objects: new Map() };
-    const view = scopeView(cache, "directory");
-    confirmScopeView(cache, view, new Map([["missing", "old"], ["present", "old"]]), "5");
-    confirmScopeObject(cache, "missing", 9, "newer");
-    confirmScopeObject(cache, "present", 9, "newer");
-
-    confirmScopeView(cache, view, new Map([["present", "older"]]), "7");
-    expect(scopeViewObjects(cache, view)).toEqual(new Map([["present", "newer"], ["missing", "newer"]]));
-    expect(view.keys).toEqual(new Set(["present", "missing"]));
-
-    confirmScopeView(cache, view, new Map([["present", "watched"]]), "9");
-    expect(cache.objects).toEqual(new Map([["present", "watched"]]));
-    expect(view.keys).toEqual(new Set(["present"]));
-  });
-
-  it("publishes watched page objects, version and continuation together", () => {
-    const cache: ScopeCache = { objects: new Map() };
-    const view = scopeView(cache, "directory");
-    const query = { key: "directory.page", prefix: "directory.page", objectKey: '["page"]' };
-    const seen: Array<[string | undefined, string | null, unknown]> = [];
-    subscribeScopeCache(cache, () => seen.push([
-      cache.version, scopeQueryCursor(cache, query.key) ?? null, cache.objects.get(query.objectKey),
-    ]));
-
-    confirmScopeView(cache, view, new Map<string, unknown>([[query.objectKey, "cursor-1"], ["session-1", { id: "one" }]]), "1", query);
-    expect(seen).toEqual([["1", "cursor-1", "cursor-1"]]);
-    const revision = scopeQueryRevision(cache, query.key, query.prefix);
-    expect(revision).toBe("0:0:1");
-
-    confirmScopeView(cache, view, new Map<string, unknown>([[query.objectKey, null], ["session-1", { id: "one" }]]), "2", query);
-    expect(seen).toEqual([["1", "cursor-1", "cursor-1"], ["2", null, null]]);
-    expect(scopeQueryRevision(cache, query.key, query.prefix)).not.toBe(revision);
-
-    (cache.queries ??= new Map()).set(query.key, { ...cache.queries?.get(query.key), cursor: "load-more-cursor" });
-    confirmScopeView(cache, view, new Map<string, unknown>([[query.objectKey, "cursor-1"]]), "3", {
-      ...query, expectedCursor: "cursor-0",
-    });
-    expect(scopeQueryCursor(cache, query.key)).toBe("load-more-cursor");
-  });
-
-  it("shares confirmed page rows without taking over the watched membership or base", () => {
-    const retained = "[\"session\",\"w\",\"retained\"]";
-    const newer = "[\"session\",\"w\",\"newer\"]";
-    const cache: ScopeCache = {
-      version: "7",
-      objects: new Map([[retained, { title: "old" }], [newer, { title: "point-confirmed" }]]),
-      observed: new Map([[newer, { revision: 9, at: 10 }]]),
-    };
-    const view = scopeView(cache, "sessions:w", { objects: new Map([
-      [retained, cache.objects.get(retained)], ["layout", { rows: [retained] }],
-    ]), version: "7" });
-    let notifications = 0;
-    subscribeScopeCache(cache, () => notifications++);
-
-    expect(confirmScopeReadBatch(cache, [{ key: "directory.page", page: { revision: 8, rows: [
-      [retained, { title: "read-confirmed" }], [newer, { title: "stale-read" }],
-    ] } }], { version: "7", minimumRevision: 7 }))
-      .toEqual([[{ title: "read-confirmed" }, { title: "point-confirmed" }]]);
-
-    expect(cache.objects.get(retained)).toEqual({ title: "read-confirmed" });
-    expect(cache.objects.get(newer)).toEqual({ title: "point-confirmed" });
-    expect(cache.objects.has("layout")).toBe(false);
-    expect(cache.objects.get(view.objectKey("layout"))).toEqual({ rows: [retained] });
-    expect(view.keys).toEqual(new Set([retained]));
-    expect(view.version).toBe("7");
-    expect(notifications).toBe(1);
-
-    expect(confirmScopeReadBatch(cache, [{ key: "directory.page", page: { revision: 6, rows: [
-      [retained, { title: "outdated" }],
-    ] } }], { version: "7", minimumRevision: 7 })).toBeNull();
-    expect(scopeViewObjects(cache, view).get("layout")).toEqual({ rows: [retained] });
-    expect(notifications).toBe(1);
-  });
-
-  it("keeps scope-owned metadata isolated between watched scopes", () => {
-    const cache: ScopeCache = { objects: new Map() };
-    const drafts = scopeView(cache, "session.drafts", undefined, ["layout", "error", "drafts"]);
-    const preview = scopeView(cache, "session.previewAnnotations.get", undefined, ["layout", "error", "review"]);
-    const hubStatus = scopeView(cache, "hub-status", undefined, ["layout", "error", "status"]);
-    const gitStatus = scopeView(cache, "git-status", undefined, ["layout", "error", "status"]);
-
-    confirmScopeView(cache, drafts, new Map([
-      ["drafts", [{ id: "d1" }]],
-      ["layout", { "": ["drafts"] }],
-    ]), "1");
-    confirmScopeView(cache, preview, new Map([
-      ["review", { id: "review-1" }],
-      ["layout", { annotations: ["review-row"] }],
-      ["review-row", { id: "annotation-1" }],
-    ]), "1");
-    confirmScopeView(cache, hubStatus, new Map([["status", { state: "connected" }]]), "1");
-    confirmScopeView(cache, gitStatus, new Map([
-      ["status", { changes: [{ path: "file.txt" }] }],
-      ["layout", { changes: ["change-row"] }],
-      ["change-row", { path: "file.txt" }],
-    ]), "1");
-
-    expect(scopeViewObjects(cache, drafts).get("layout")).toEqual({ "": ["drafts"] });
-    expect(scopeViewObjects(cache, preview).get("layout")).toEqual({ annotations: ["review-row"] });
-    expect(scopeViewObjects(cache, hubStatus).get("status")).toEqual({ state: "connected" });
-    expect(scopeViewObjects(cache, gitStatus).get("status")).toEqual({ changes: [{ path: "file.txt" }] });
-    expect(cache.objects.has("layout")).toBe(false);
-    expect(cache.objects.has("status")).toBe(false);
-    expect(cache.objects.get(gitStatus.objectKey("status"))).toEqual({ changes: [{ path: "file.txt" }] });
-    confirmScopeView(cache, gitStatus, new Map(), "2");
-    expect(cache.objects.has(gitStatus.objectKey("status"))).toBe(false);
-    expect(scopeViewObjects(cache, hubStatus).get("status")).toEqual({ state: "connected" });
-  });
-
-  it("notifies canonical readers when a replaced daemon invalidates its objects", () => {
-    const cache: ScopeCache = {
-      objects: new Map([["history", { rounds: ["old"] }]]), instance: "daemon-a", version: "4",
-    };
-    let notifications = 0;
-    subscribeScopeCache(cache, () => notifications++);
-
-    expect(identifyScopeCache(cache, "daemon-b")).toBe(true);
-    expect(cache.objects).toEqual(new Map());
-    expect(notifications).toBe(1);
-    expect(identifyScopeCache(cache, "daemon-b")).toBe(false);
-    expect(notifications).toBe(1);
-  });
-
-  it("invalidates only the replaced source's linked canonical cache", () => {
-    const firstSource = {}, secondSource = {};
-    const firstLocal: ScopeCache = {
-      objects: new Map([["session", { title: "first" }]]), instance: "first-daemon", version: "4",
-      queries: new Map([["directory", { cursor: "first-cursor" }]]),
-    };
-    const secondLocal: ScopeCache = {
-      objects: new Map([["session", { title: "second" }]]), instance: "second-daemon", version: "9",
-      queries: new Map([["directory", { cursor: "second-cursor" }]]),
-    };
-    const first = linkScopeCache(firstSource, firstLocal);
-    const second = linkScopeCache(secondSource, secondLocal);
-    let firstNotifications = 0, secondNotifications = 0;
-    subscribeScopeCache(first, () => firstNotifications++);
-    subscribeScopeCache(second, () => secondNotifications++);
-
-    expect(sourceScopeCache(firstSource)).toBe(first);
-    expect(sourceScopeCache(secondSource)).toBe(second);
-    expect(first).not.toBe(second);
-    expect(identifyScopeCache(firstLocal, "restarted-first-daemon")).toBe(true);
-
-    expect(firstLocal.objects).toEqual(new Map());
-    expect(scopeQueryCursor(firstLocal, "directory")).toBeUndefined();
-    expect(firstNotifications).toBe(1);
-    expect(secondLocal.objects.get("session")).toEqual({ title: "second" });
-    expect(scopeQueryCursor(secondLocal, "directory")).toBe("second-cursor");
-    expect(secondNotifications).toBe(0);
-  });
-
-  it("does not seed confirmed objects or continuations from an older daemon instance", () => {
-    const source = {};
-    const previous: ScopeCache = {
-      objects: new Map([["old-session", { title: "removed" }]]),
-      instance: "before-restart",
-      version: "18",
-      queries: new Map([["directory.page", { cursor: "expired-cursor" }]]),
-    };
-    identifySourceScopeCache(source, "after-restart");
-    const current = linkScopeCache(source, previous);
-    expect(current.instance).toBe("after-restart");
-    expect(current).not.toBe(previous);
-    expect(linkScopeCache(source, previous)).toBe(current);
-    expect(current.objects.size).toBe(0);
-    expect(current.version).toBeUndefined();
-    expect(scopeQueryCursor(current, "directory.page")).toBeUndefined();
-  });
-
-  it("does not restore deleted rows or continuations from an older revision of the same daemon", () => {
-    const source = {};
-    const current = sourceScopeCache(source);
-    identifyScopeCache(current, "daemon");
-    const view = scopeView(current, "directory");
-    const query = { key: "directory.page", prefix: "directory.page", objectKey: "page" };
-    confirmScopeView(current, view, new Map([["session", "original"]]), "3", query);
-    confirmScopeView(current, view, new Map(), "4", query);
-    const previous: ScopeCache = {
-      objects: new Map([["session", "original"]]), instance: "daemon", version: "3",
-      queries: new Map([["directory.page", { cursor: "old-cursor" }]]),
-    };
-
-    linkScopeCache(source, previous);
-    expect(current.objects.has("session")).toBe(false);
-    expect(scopeQueryCursor(current, "directory.page")).toBeUndefined();
-    expect(current.version).toBe("4");
-  });
-
-  it("copies confirmed recovery facts without sharing their mutable indexes", () => {
-    const source = {};
-    const cache = sourceScopeCache(source);
-    const seed: ScopeCache = { objects: new Map(), instance: "daemon" };
-    const directory = scopeView(seed, "directory");
-    confirmScopeView(seed, directory, new Map([["session", "original"]]), "3");
-    confirmScopeObject(seed, "session", 4, "confirmed");
-    confirmScopeReadBatch(seed, [{ key: "page", page: {
-      revision: 4, etag: "page-4", rows: [["session", "confirmed"]],
-    } }]);
-
-    linkScopeCache(source, seed);
-    const current = scopeView(cache, "directory");
-    confirmScopeView(seed, directory, new Map(), "5");
-    confirmScopeReadBatch(seed, [{ key: "page", page: { revision: 5, etag: "page-5" } }]);
-    identifyScopeCache(seed, "restarted");
-
-    expect(current.version).toBe("3");
-    expect(scopeViewObjects(cache, current).get("session")).toBe("confirmed");
-    expect(cache.observed?.get("session")?.revision).toBe(4);
-    expect(reusableScopeRead(cache, "page")?.version).toBe("page-4");
-  });
-
-  it("keeps observers and in-flight reads with their source while adopting recovery facts", async () => {
-    const source = {};
-    const current = sourceScopeCache(source);
-    const seed: ScopeCache = { objects: new Map([["history", "confirmed"]]) };
-    identifyScopeCache(current, "daemon");
-    seed.instance = "daemon";
-    const accepted = scopeReadFence(current, "history");
-    const retired = scopeReadFence(seed, "history");
-    invalidateScopeReads(seed, "history");
-    let notifyOld = 0;
-    let notifyCurrent = 0;
-    const stop = subscribeScopeCache(seed, () => notifyOld++);
-    subscribeScopeCache(current, () => notifyCurrent++);
-    let release: () => void = () => {};
-    const oldRead = serializeScopeRead(seed, () => new Promise<void>(resolve => { release = resolve; }));
-    await Promise.resolve();
-    linkScopeCache(source, seed);
-    stop();
-    try {
-      expect(current.objects.get("history")).toBe("confirmed");
-      expect(accepted()).toBe(true);
-      expect(retired()).toBe(false);
-      expect(current.readQueue).toBeUndefined();
-      expect(await serializeScopeRead(current, async () => "ready")).toBe("ready");
-      confirmScopeObject(current, "history", 1, "current");
-      expect(notifyCurrent).toBe(1);
-      expect(notifyOld).toBe(0);
-    } finally {
-      release();
-      await oldRead;
-    }
-  });
-
-  it("keeps the local narrative out of resumed directory membership and merged seeds", () => {
-    const client = {} as Client;
-    const cache = sourceScopeCache(client);
-    updateTimelineNarrative(sourceScopeCache(client), "s1", () => ({ items: [{ type: "assistantMessage", id: "history", text: "shown in the session" }] }));
-    const key = sessionObject("w1", "s1");
-    confirmScopeObject(cache, key, 1, { title: "directory row" });
-    const view = scopeView(cache, "directory", cache);
-    expect([...scopeViewObjects(cache, view).keys()]).toEqual([key]);
-    confirmScopeView(cache, view, new Map(), "2");
-    expect(timelineNarrative(client, "s1").items[0]?.id).toBe("history");
-
-    const other = {} as Client;
-    sourceScopeCache(other);
-    linkScopeCache(other, cache);
-    expect(timelineNarrative(other, "s1").items).toEqual([]);
-  });
-
-  it("keeps history selection stable across live text and publishes a cursor-only clear", () => {
-    const client = {} as Client;
-    const cache = sourceScopeCache(client);
-    const updateText = (text: string) =>
-      updateTimelineNarrative(sourceScopeCache(client), "s1", () => ({ items: [{ type: "assistantMessage", id: "history", text }] }));
-    updateText("one");
-    const first = historyFor(client, "s1");
-    updateText("two");
-    expect(historyFor(client, "s1")).toBe(first);
-    expect(timelineNarrative(client, "s1").items[0]).toMatchObject({ text: "two" });
-
-    advanceScopeQuery(cache, '["session-history","s2","window",""]', "earlier");
-    expect(historyFor(client, "s2").before).toBe("earlier");
-    const observed = vi.fn(() => historyFor(client, "s2").before);
-    const stop = subscribeScopeCache(cache, observed);
-    clearHistory(client, ["s2"]);
-    stop();
-    expect(observed).toHaveBeenCalledTimes(1);
-    expect(observed).toHaveReturnedWith(undefined);
-  });
-
-  it("filters recovery hints without mutating the shared query snapshot", () => {
-    const objects = new Map([
-      ["ok", { version: "a".repeat(64) }],
-      ["invalid", { version: "legacy" }],
-      ["x".repeat(901), { version: "b".repeat(64) }],
-    ]);
-
-    const recovery = cachedRecovery(objects);
-
-    expect(recovery.known).toEqual({ ok: "a".repeat(64) });
-    expect([...recovery.rows()]).toEqual([["ok", objects.get("ok")]]);
-    expect([...objects.keys()]).toEqual(["ok", "invalid", "x".repeat(901)]);
-  });
-
-  it("routes history object mutations through the canonical cache owner", () => {
-    const observed = { revision: 4, at: 12 };
-    const cache: ScopeCache = {
-      objects: new Map<string, unknown>([["kept", 1], ["removed", 2]]),
-      observed: new Map([["kept", observed], ["removed", observed]]),
-    };
-    let notifications = 0;
-    subscribeScopeCache(cache, () => notifications++);
-
-    updateScopeObjects(cache, [["history", { rounds: [] }]], []);
-    expect(cache.objects).toEqual(new Map<string, unknown>([["kept", 1], ["removed", 2], ["history", { rounds: [] }]]));
-    expect(updateScopeObjects(cache, [], ["removed", "missing"])).toBe(true);
-    expect(updateScopeObjects(cache, [], ["missing"])).toBe(false);
-    expect(cache.objects).toEqual(new Map<string, unknown>([["kept", 1], ["history", { rounds: [] }]]));
-    expect(cache.observed).toEqual(new Map([["kept", observed]]));
-    expect(notifications).toBe(2);
-    const objects = cache.objects;
-    expect(updateScopeObjects(cache, [["kept", 1]], [])).toBe(false);
-    expect(cache.objects).toBe(objects);
-    expect(notifications).toBe(2);
-    expect(updateScopeObjects(cache, [["kept", 1]], [], { key: "history", nextCursor: "earlier" })).toBe(false);
-    expect(cache.objects).toBe(objects);
-    expect(scopeQueryCursor(cache, "history")).toBe("earlier");
-    expect(notifications).toBe(3);
-    expect(confirmScopeObject(cache, "removed", observed.revision, 3)).toBe(true);
-    expect(cache.objects.get("removed")).toBe(3);
-  });
-
-  it("reuses the canonical rows for unchanged watch and finite confirmations", () => {
-    const value = { counted: true };
-    const watchRows = new Map([["known", value]]);
-    const cache: ScopeCache = { objects: new Map() };
-    const view = scopeView(cache, "directory");
-    confirmScopeView(cache, view, watchRows, "1");
-    const original = cache.objects;
-    const copied = vi.spyOn(original, Symbol.iterator);
-
-    confirmScopeView(cache, view, watchRows, "2");
-    confirmScopeReadBatch(cache, [{ key: "page", page: { revision: 2, rows: [["known", value]] } }]);
-
-    expect(cache.objects).toBe(original);
-    expect(copied).not.toHaveBeenCalled();
-  });
-
-  it("serializes source reads on the canonical owner and continues after a failed read", async () => {
-    const cache: ScopeCache = { objects: new Map() };
-    const order: string[] = [];
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const first = serializeScopeRead(cache, async () => {
-      order.push("first:start");
-      await gate;
-      order.push("first:end");
-      throw new Error("first read failed");
-    });
-    const second = serializeScopeRead(cache, async () => {
-      order.push("second");
-      return "confirmed";
-    });
-
-    await Promise.resolve();
-    expect(order).toEqual(["first:start"]);
-    release();
-    await expect(first).rejects.toThrow("first read failed");
-    await expect(second).resolves.toBe("confirmed");
-    await expect(cache.readQueue).resolves.toBeUndefined();
-    expect(order).toEqual(["first:start", "first:end", "second"]);
-  });
-
-  it("keeps a newer watch value or clear when a trunk point read returns late", () => {
-    const old = { text: "old" }, late = { text: "late-read" }, live = { text: "live" };
-    const cache: ScopeCache = { objects: new Map([["trunk", old]]) };
-    let notifications = 0;
-    subscribeScopeCache(cache, () => notifications++);
-    const before = cache.objects;
-
-    updateScopeObjects(cache, [["trunk", live]], []);
-    const confirmed = confirmScopeReadBatch(cache, [{ key: "point-read", page: {
-      revision: 0, rows: [["trunk", late]], before,
-    } }])![0]!;
-
-    expect(confirmed).toEqual([live]);
-    expect(cache.objects.get("trunk")).toBe(live);
-    expect(notifications).toBe(1);
-
-    const beforeClear = cache.objects;
-    updateScopeObjects(cache, [], ["trunk"]);
-    const afterClear = confirmScopeReadBatch(cache, [{ key: "point-read", page: {
-      revision: 0, rows: [["trunk", late]], before: beforeClear,
-    } }])![0]!;
-    expect(afterClear).toEqual([]);
-    expect(cache.objects.has("trunk")).toBe(false);
-    expect(notifications).toBe(2);
-  });
-
   it("keeps a newer confirmed blob and refuses to restore a cleared blob after a late stream read", async () => {
     const releases: ((rows: { id: string; value: unknown }[]) => void)[] = [];
     const client = { stream: async () => new Promise<{ id: string; value: unknown }[]>(resolve => releases.push(resolve)) } as unknown as Client;
@@ -984,88 +84,6 @@ describe("directory state updates", () => {
     confirmHistorySnapshot(cache, "s1", { items: [], rounds: [earlier] });
     expect(historyFor(client, "s1").rounds).toEqual([earlier]);
     expect(historyFor(client, "s2").rounds).toEqual([current]);
-  });
-
-  it.each(["same query", "another query", "seeded query", "completed query"])("fences in-flight pages when confirming %s", async change => {
-    const owner = {};
-    const cache = sourceScopeCache(owner);
-    const prefix = historyPrefix("session-1");
-    const key = roundLayerKey("session-1", "round-1");
-    if (change === "completed query") {
-      confirmScopeReadBatch(cache, [], { version: undefined, query: { key, nextCursor: null } });
-    }
-    let release!: (value: { round: string }) => void;
-    const response = new Promise<{ round: string }>(resolve => { release = resolve; });
-    const accepted: string[] = [];
-    const pending = readScopeQuery(cache, {
-      prefix, source: () => true, read: () => response,
-      keyOf: value => value.round === "round-1" ? key : null,
-      confirm: value => accepted.push(value.round),
-    });
-
-    await Promise.resolve();
-    if (change === "seeded query" || change === "completed query") {
-      const seed: ScopeCache = { objects: new Map(), queries: new Map([[key, { cursor: "cached" }]]) };
-      linkScopeCache(owner, seed);
-      expect(scopeQueryCursor(cache, key)).toBe(change === "seeded query" ? "cached" : undefined);
-    } else {
-      const otherKey = roundLayerKey("session-1", "round-2");
-      advanceScopeQuery(cache, change === "same query" ? key : otherKey);
-    }
-    release({ round: "round-1" });
-    await pending;
-    expect(accepted).toEqual(change === "another query" || change === "completed query" ? ["round-1"] : []);
-  });
-
-  it.each([undefined, '["session-history",'])("rejects an in-flight page after query reset %s", async (cleared) => {
-    const cache: ScopeCache = { objects: new Map() };
-    const prefix = historyPrefix("session-1");
-    const key = roundLayerKey("session-1", "round-1");
-    let release!: (value: { round: string }) => void;
-    const response = new Promise<{ round: string }>(resolve => { release = resolve; });
-    const accepted: string[] = [];
-    const pending = readScopeQuery(cache, {
-      prefix, source: () => true, read: () => response,
-      keyOf: value => value.round === "round-1" ? key : null,
-      confirm: value => accepted.push(value.round),
-    });
-
-    await Promise.resolve();
-    clearScopeQueryState(cache, cleared);
-    release({ round: "round-1" });
-    await pending;
-    expect(accepted).toEqual([]);
-  });
-
-  it("keeps historical paging cursors in the shared cache owner", () => {
-    const client = {} as Client, sessionId = "session-1", roundId = "round-1";
-    const cache = sourceScopeCache(client), pageKey = roundLayerKey(sessionId, roundId);
-    const round = { roundId, startedAtMs: 1, endedAtMs: 2, outcome: "completed" };
-    cache.version = "19";
-    const observed: [string | undefined, unknown][] = [];
-    const stop = subscribeScopeCache(cache, () => observed.push([
-      scopeQueryCursor(cache, pageKey), historyFor(client, sessionId).layers[roundId]?.trunks,
-    ]));
-    confirmRoundPage(client, sessionId, { round, trunks: [{ index: 0 }], nextCursor: "cursor-1" } as never);
-    confirmRoundPage(client, sessionId, { round, trunks: [{ index: 9 }] } as never, { cursor: "stale" });
-    stop();
-
-    expect(cache.version).toBe("19");
-    expect(observed).toEqual([["cursor-1", [{ index: 0 }]]]);
-    expect(historyFor(client, sessionId).layers[roundId]?.nextCursor).toBe("cursor-1");
-    expect(scopeQueryCursor(sourceScopeCache(client), pageKey)).toBe("cursor-1");
-    const prefix = historyPrefix("session-1");
-    const revision = scopeQueryRevision(sourceScopeCache(client), pageKey, prefix);
-    expect(revision).toBe("0:0:1");
-    const storedLayer = [...sourceScopeCache(client).objects.entries()]
-      .find(([key]) => key.includes('"layers"'))?.[1];
-    expect(storedLayer).not.toHaveProperty("nextCursor");
-    clearHistory(client, [sessionId]);
-    expect(historyFor(client, sessionId).layers[roundId]?.nextCursor).toBeUndefined();
-    expect(scopeQueryCursor(sourceScopeCache(client), pageKey)).toBeUndefined();
-    expect(scopeQueryRevision(sourceScopeCache(client), pageKey, prefix)).toBe("0:1:0");
-    const otherPrefix = historyPrefix("session-2");
-    expect(scopeQueryRevision(sourceScopeCache(client), pageKey, otherPrefix)).toBe("0:0:0");
   });
 
   it("does not install latest-round rows or a cursor from a superseded daemon", () => {
@@ -1122,26 +140,6 @@ describe("directory state updates", () => {
     confirmRoundPage(client, sessionId, { round, trunks: [{ index: 1 }], nextCursor: "next" } as never);
     await expect(loadRoundTrunks(client, sessionId, roundId, () => true)).rejects.toThrow("会话分页游标未推进。");
     expect(readScope).toHaveBeenCalledExactlyOnceWith("round.trunk.list", { sessionId, roundId, cursor: "next", limit: 100 });
-  });
-
-  it("publishes a confirmed history cursor and its object rows together", () => {
-    const cache: ScopeCache = { objects: new Map() };
-    const key = roundLayerKey("session-1", "round-1");
-    let notifications = 0;
-    subscribeScopeCache(cache, () => notifications++);
-    expect(confirmScopeReadBatch(cache, [{ key, page: { revision: 0, rows: [["round-1", { trunks: [1] }]] } }], {
-      version: undefined, query: { key, nextCursor: "next" },
-    })).not.toBeNull();
-    expect(scopeQueryCursor(cache, key)).toBe("next");
-    expect(cache.objects.get("round-1")).toEqual({ trunks: [1] });
-    expect(notifications).toBe(1);
-
-    expect(confirmScopeReadBatch(cache, [{ key, page: { revision: 0, rows: [["round-1", { trunks: [2] }]] } }], {
-      version: undefined, query: { key, expectedCursor: "stale", nextCursor: "ignored" },
-    })).toBeNull();
-    expect(scopeQueryCursor(cache, key)).toBe("next");
-    expect(cache.objects.get("round-1")).toEqual({ trunks: [1] });
-    expect(notifications).toBe(1);
   });
 
   it("replaces a whole row only against the immediately preceding version", () => {
@@ -1308,19 +306,13 @@ describe("the logical peer connection", () => {
       await waitFor(() => first.mock.calls.length === 1 && second.mock.calls.length === 1);
       expect(watches()).toHaveLength(1);
 
-      const cache = sourceScopeCache(client);
-      const [key, view] = [...cache.views!.entries()][0]!;
-      const root = view.objectKey("root");
       stopFirst();
       expect(right.snapshot()?.get("root")).toBe("old");
-      expect(cache.objects.get(root)).toBe("old");
       stopSecond();
-      expect(cache.views?.has(key)).toBe(false);
-      expect(cache.objects.has(root)).toBe(false);
+      expect(right.snapshot()).toBeUndefined();
 
       stopReopened = right.subscribe(() => {});
       await waitFor(() => watches().length === 2);
-      expect(cache.views?.get(key)?.version).toBeNull();
       expect(right.snapshot()).toBeUndefined();
       socket.replyScope(watches()[1]!.id, new Map([["root", "new"]]), "2", { keepOpen: true });
       await right.ready();
@@ -1338,11 +330,8 @@ describe("the logical peer connection", () => {
     const key = JSON.stringify(["session", "w", "s"]);
     const other = JSON.stringify(["session", "w", "other"]);
     const newer = { summary: { title: "confirmed" } };
-    const cache = {
-      objects: new Map<string, unknown>([[key, newer]]),
-      observed: new Map([[key, { revision: 7, at: 1 }]]),
-    };
-    const scope = client.watchScope("directory", { cache });
+    expect(confirmScopeObject(sourceScopeCache(client), key, 7, newer, client.identity?.daemonInstanceId)).toBe(true);
+    const scope = client.watchScope("directory");
     const stop = scope.subscribe(() => {});
     try {
       await waitFor(() => socket.sent.some(message => message.type === "sync"));
@@ -1357,7 +346,6 @@ describe("the logical peer connection", () => {
       socket.replyScope(socket.lastOf("sync").id, new Map([[other, {}]]), "8");
       await refreshed;
       expect(scope.snapshot()?.has(key)).toBe(false);
-      expect(cache.observed.has(key)).toBe(false);
     } finally {
       stop();
       client.close();
@@ -1367,7 +355,7 @@ describe("the logical peer connection", () => {
   it("delivers the selected directory value and its rows from one cache cut", async () => {
     const { client, socket } = await connected();
     const key = sessionObject("w", "s");
-    const cache: ScopeCache = { objects: new Map() };
+    const cache = sourceScopeCache(client);
     const newer = { summary: { title: "updated during notification" } };
     const stopCache = subscribeScopeCache(cache, () => {
       if (cache.objects.has(key) && cache.objects.get(key) !== newer) {
@@ -1398,7 +386,7 @@ describe("the logical peer connection", () => {
     const stopCache = subscribeScopeCache(cache, () => {
       if (reset || !cache.objects.has(key)) return;
       reset = true;
-      identifyScopeCache(cache, "replacement");
+      identifySourceScopeCache(client, "replacement");
     });
     const seen = vi.fn();
     const failed = vi.fn();
@@ -1437,7 +425,7 @@ describe("the logical peer connection", () => {
       await waitFor(() => ["sync", "session.page", "live"].every(type =>
         socket.sent.some(message => message.type === type)));
       const first = socket.lastOf("sync").id;
-      identifyScopeCache(cache, "replacement");
+      identifySourceScopeCache(client, "replacement");
       const stale = { summary: { id: "s1", workspaceId: "w", title: "obsolete" } };
       socket.replyScope(first, new Map([[key, stale]]), "6");
       socket.replyScope(socket.lastOf("session.page").id,
@@ -1467,7 +455,7 @@ describe("the logical peer connection", () => {
   it("does not fan out a view after its query generation changes", async () => {
     const { client, socket } = await connected();
     const cache = sourceScopeCache(client), key = scopeQueryKey("directory", undefined);
-    const retire = vi.fn(() => invalidateScopeReads(cache, key));
+    const retire = vi.fn(() => retireScopeReads(cache, key));
     const remaining = vi.fn();
     const scope = client.watchScope("directory");
     const stopRetire = scope.subscribe(retire);
@@ -1605,18 +593,20 @@ describe("the logical peer connection", () => {
   it("preserves rows confirmed by a finite page ahead of its directory subscription", async () => {
     const { client, socket } = await connected();
     const key = JSON.stringify(["session", "w", "s"]);
-    const older = { summary: { title: "old" } }, newer = { summary: { title: "new" } };
+    const older = { summary: { id: "s", workspaceId: "w", title: "old" } }, newer = { summary: { id: "s", workspaceId: "w", title: "new" } };
     const cache: ScopeCache = { objects: new Map(), version: "6" };
     const scope = client.watchScope("directory", { cache });
     const stop = scope.subscribe(() => {});
     try {
       await waitFor(() => socket.sent.some(message => message.type === "sync"));
       const id = socket.lastOf("sync").id;
-      cache.objects = new Map([[key, reconcileScopeObject(cache, key, 8, newer)]]);
-      expect(cache.observed?.get(key)).toEqual({ revision: 8 });
+      const read = readSessionPage(client, { workspaceId: "w", cursor: null, limit: 10 }, false);
+      await waitFor(() => socket.sent.some(message => message.type === "session.page"));
+      socket.replyScope(socket.lastOf("session.page").id, new Map([["pages", [{ workspaceId: "w", rows: [newer], catalogRevision: 8 }]]]));
+      const page = await read;
       socket.replyScope(id, new Map([[key, older]]), "7");
       await scope.ready();
-      expect(scope.snapshot()?.get(key)).toBe(newer);
+      expect(scope.snapshot()?.get(key)).toBe(page.rows[0]);
 
       const refresh = scope.refresh();
       await waitFor(() => socket.lastOf("sync").id !== id);
@@ -1650,10 +640,7 @@ describe("the logical peer connection", () => {
         await (index === 0 ? first : second).ready();
       }
       const cache = sourceScopeCache(client);
-      const viewKey = JSON.stringify(["round.trunk.list", { sessionId: "first" }]);
-      const firstView = cache.views!.get(viewKey)!;
-      expect(firstView).toBeDefined();
-      expect(scopeViewObjects(cache, firstView).get(key)).toEqual({ index: 0, note: "first" });
+      expect(first.snapshot()?.trunks).toEqual([{ index: 0, note: "first" }]);
       expect(second.snapshot()?.trunks).toEqual([{ index: 0, note: "second" }]);
       const confirmed = { index: 0, note: "finite read" };
       const extra = '["trunks",1]';
@@ -1661,27 +648,20 @@ describe("the logical peer connection", () => {
       await waitFor(() => finiteReads().length === 1);
       socket.replyScope(finiteReads()[0]!.id, rows("first", confirmed).set(extra, { index: 1 }), "2");
       await expect(finite).resolves.toMatchObject({ trunks: [confirmed] });
-      expect(cache.objects.has(firstView.objectKey(extra))).toBe(false);
-      expect(cache.observed?.get(firstView.objectKey(key))).toEqual({ revision: 1 });
       updateTimelineNarrative(cache, "first", () => ({ items: [{ type: "assistantMessage", id: "history", text: "confirmed" }] }));
-      const historyKeys = [...cache.objects.keys()].filter(key => key.startsWith(historyPrefix("first")));
-      expect(historyKeys.length).toBeGreaterThan(0);
 
       stopFirst();
       expect(first.snapshot()?.trunks).toEqual([{ index: 0, note: "first" }]);
       const late = client.readScope("round.trunk.list", { sessionId: "first" });
       await waitFor(() => finiteReads().length === 2);
       stopShared();
-      expect(cache.views?.has(viewKey)).toBe(false);
-      expect(cache.observed?.has(firstView.objectKey(key))).toBe(false);
-      expect(cache.objects.has(firstView.objectKey(key))).toBe(false);
+      expect(first.snapshot()).toBeUndefined();
       expect(second.snapshot()?.trunks).toEqual([{ index: 0, note: "second" }]);
-      expect(historyKeys.every(key => cache.objects.has(key))).toBe(true);
+      expect(timelineNarrative(client, "first").items).toMatchObject([{ id: "history" }]);
 
       stopReopened = first.subscribe(() => {});
       await waitFor(() => requests().length === 3);
       expect(requests()[2]?.payload).toMatchObject({ sessionId: "first" });
-      expect(cache.views?.get(viewKey)?.version).toBeNull();
       expect(first.snapshot()).toBeUndefined();
       const fresh = { index: 0, note: "fresh" };
       socket.replyScope(requests()[2]!.id, rows("new", fresh), "3", { keepOpen: true });
@@ -1698,23 +678,13 @@ describe("the logical peer connection", () => {
     }
   });
 
-  it("keeps point-confirmed metadata when a same-version finite page arrives late", () => {
-    const key = JSON.stringify(["session", "w", "s"]);
-    const old = { summary: { title: "old" } }, edited = { summary: { title: "edited" } };
-    const cache: ScopeCache = { objects: new Map(), version: "7" };
-    cache.objects = new Map([[key, reconcileScopeObject(cache, key, 8, edited, 123)]]);
-    expect(reconcileScopeObject(cache, key, 8, old, "page")).toBe(edited);
-    expect(cache.observed?.get(key)).toEqual({ revision: 8, at: 123 });
-    expect(reconcileScopeObject(cache, key, 9, undefined)).toBeUndefined();
-    expect(cache.observed?.has(key)).toBe(false);
-  });
-
   it("admits finite reads and conditional replies through one authenticated row cache", async () => {
     const { client, socket } = await connected();
     const key = sessionObject("w", "s"), request = { workspaceId: "w", cursor: null, limit: 10 };
     const confirmed = { summary: { id: "s", workspaceId: "w", title: "edited" }, active: false, version: "edit" };
     const old = { ...confirmed, summary: { ...confirmed.summary, title: "old" } };
-    const cache = linkScopeCache(client, { objects: new Map([[key, confirmed]]), version: "7", observed: new Map([[key, { revision: 8, at: 1 }]]) });
+    const cache = sourceScopeCache(client);
+    confirmScopeObject(cache, key, 8, confirmed, client.identity?.daemonInstanceId);
     let active = true;
     const accepted = vi.fn();
     catalogSources.set(client, { pages: { active: () => active, accepted } });
@@ -1743,7 +713,7 @@ describe("the logical peer connection", () => {
       const interrupted = readSessionPage(client, request, false);
       await waitFor(() => requests().length === 4);
       expect(socket.lastOf("session.page").payload?.requests).toEqual([{ ...request, ifNoneMatch: "page" }]);
-      invalidateScopeReads(cache, "directory.page");
+      retireScopeReads(cache, "directory.page");
       reply([old]);
       await waitFor(() => requests().length === 5);
       expect(accepted).toHaveBeenCalledTimes(2);
@@ -1838,9 +808,12 @@ describe("the logical peer connection", () => {
   it("publishes directory page rows and its continuation before notifying the directory owner", async () => {
     const { client, socket } = await connected();
     const request = { workspaceId: null, cursor: "cursor-1", limit: 100 };
-    const cache = linkScopeCache(client, {
-      objects: new Map(), version: "7", queries: new Map([["directory.page", { cursor: "cursor-1" }]]),
-    });
+    const cache = sourceScopeCache(client);
+    const scope = client.watchScope("directory", { queryCursor: { key: "directory.page", objectKey: '["page"]' } });
+    const stop = scope.subscribe(() => {});
+    await waitFor(() => socket.sent.some(message => message.type === "sync"));
+    socket.replyScope(socket.lastOf("sync").id, new Map([['["page"]', "cursor-1"]]), "7", { keepOpen: true });
+    await scope.ready();
     const observed: Array<[string | null, unknown]> = [];
     const accepted = vi.fn(() => {
       expect(scopeQueryCursor(cache, "directory.page")).toBe("cursor-2");
@@ -1866,8 +839,54 @@ describe("the logical peer connection", () => {
       expect(accepted).toHaveBeenCalledExactlyOnceWith(true);
       expect(observed).toEqual([["cursor-2", expect.objectContaining({ summary: { id: "s", workspaceId: "w", title: "confirmed" } })]]);
     } finally {
+      stop();
       catalogSources.delete(client);
       client.close();
+    }
+  });
+
+  it("publishes a page and its continuation together during a fragmented directory update", async () => {
+    const { client, socket } = await connected();
+    const target = { id: "m_local", label: "fixture", kind: "local" } as const;
+    const pool = new MachineConnections({
+      targets: async () => [target],
+      openTarget: async () => ({ url: "ws://127.0.0.1:42123/ws", via: "loopback", label: target.label }),
+    }, { connect: () => client });
+    const directory = new MachineSummaryDirectory(pool);
+    const observed = vi.fn();
+    const stop = directory.subscribe(observed);
+    const page = '["page"]';
+    try {
+      const ready = directory.refresh();
+      await waitFor(() => socket.sent.some(message => message.type === "sync"));
+      const append = socket.replyScope(socket.lastOf("sync").id, new Map([[page, "cursor-1"]]), "7", { keepOpen: true });
+      await ready;
+
+      const loading = directory.loadMore(target);
+      await waitFor(() => socket.sent.some(message => message.type === "session.page"));
+      expect(socket.lastOf("session.page").payload?.requests).toMatchObject([{ cursor: "cursor-1" }]);
+
+      append({ baseVersion: "7", version: "8", reset: false, complete: false,
+        ops: [{ op: "put", key: page, value: "cursor-1" }] });
+      // Wait for the part to reach the real Client before replying to the page.
+      await settle();
+      const summary = { id: "s", workspaceId: "w", title: "next page" };
+      socket.replyScope(socket.lastOf("session.page").id, new Map([["pages", [{
+        workspaceId: null, catalogRevision: 8, nextCursor: "cursor-2",
+        rows: [{ summary, active: false, version: "page-v8" }],
+      }]]]));
+      await loading;
+      expect(observed).toHaveBeenLastCalledWith(expect.objectContaining({ sources: [
+        expect.objectContaining({ sessions: [summary], nextCursor: "cursor-2" }),
+      ] }));
+
+      append({ baseVersion: "7", version: "8", reset: false, complete: true, ops: [] });
+      await waitFor(() => directory.snapshot().sources[0]?.catalogRevision === 8);
+      expect(directory.snapshot().sources[0]).toMatchObject({ sessions: [summary], nextCursor: "cursor-2" });
+    } finally {
+      stop();
+      directory.close();
+      pool.close();
     }
   });
 
@@ -2054,7 +1073,7 @@ describe("the logical peer connection", () => {
       rtcEnabled: false,
     });
     const cache = sourceScopeCache(client);
-    const view = scopeView(cache, "agents", { objects: new Map([["a", "previously authorized"]]), version: "1" });
+    updateScopeObjects(cache, [["a", "previously authorized"]]);
     client.connect();
     queue.latest().open();
     await waitFor(() => queue.latest().sent.length === 1);
@@ -2063,7 +1082,6 @@ describe("the logical peer connection", () => {
 
     expect(client.failure?.message).toContain("相同版本");
     expect(cache.objects.size).toBe(0);
-    expect(view.keys.size).toBe(0);
   });
 
   it("skips protocol.identity on the invite/claim path", async () => {
@@ -2202,18 +1220,23 @@ describe("the logical peer connection", () => {
     });
     const { client, queue } = await connected({ redial, backoffMs: () => 0 });
     const cache = sourceScopeCache(client);
-    const view = scopeView(cache, "agents", {
-      objects: new Map([["agent", "previously authorized"]]), version: "1",
-    });
+    const agents = client.watchScope("agents");
+    const unsubscribe = agents.subscribe(() => {});
+    const socket = queue.latest();
     try {
+      await waitFor(() => socket.sent.some(message => message.type === "sync"));
+      socket.replyScope(socket.lastOf("sync").id, new Map([["agents", [{ id: "previously-authorized" }]]]), "1", { keepOpen: true });
+      await agents.ready();
+      expect(agents.snapshot()).toEqual([{ id: "previously-authorized" }]);
       queue.latest().close(1012, "restart");
       await waitFor(() => client.connectionState === "closed");
 
       expect(redial).toHaveBeenCalledTimes(1);
       expect(client.failure?.code).toBe("unauthorized");
       expect(cache.objects.size).toBe(0);
-      expect(view.keys.size).toBe(0);
-    } finally {
+      expect(agents.snapshot()).toBeUndefined();
+      } finally {
+      unsubscribe();
       client.close();
     }
   });
@@ -2602,9 +1625,7 @@ describe("RPC exchanges are independent logical streams", () => {
     const cache = sourceScopeCache(client);
     const key = "directory.page";
     cache.version = "1";
-    confirmScopeReadBatch(cache, [{ key, page: { revision: 1, rows: [["session-1", { id: "session-1" }]] } }], {
-      version: "1", query: { key, nextCursor: "next" },
-    });
+    confirmScopeReadBatch(cache, [{ key, page: { revision: 1, rows: [["session-1", { id: "session-1" }]] } }], "1", { key, nextCursor: "next" });
     const readIsCurrent = scopeReadFence(cache, key);
 
     client.close();
@@ -2784,7 +1805,6 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
     });
     await waitFor(() => socket.sent.some((message) => message.type === "live"));
     clearHistory(client, ["other-session"]);
-    identifyScopeCache(sourceScopeCache(client), client.identity?.daemonInstanceId);
     const snapshot = { seq: 4, items: [{ type: "assistantMessage", id: "confirmed", text: "history" }], summary: { id: "s1" } };
     socket.reply(socket.lastOf("live").id, {
       type: "history",
