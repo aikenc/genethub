@@ -77,7 +77,8 @@ function anchorLabel(item: PreviewAnnotation): string {
     const range = target.startLine === target.endLine
       ? `第 ${target.startLine} 行`
       : `第 ${target.startLine}–${target.endLine} 行`;
-    return `${range}；摘录：「${target.excerpt}」`;
+    const position = target.column ? `${range}第 ${target.column} 列` : range;
+    return `${position}；摘录：「${target.excerpt}」`;
   }
   if (target.kind === "htmlElement") {
     return `元素 ${target.tag} ${target.selector}；摘录：「${target.excerpt}」`;

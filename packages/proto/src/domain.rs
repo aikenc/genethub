@@ -859,6 +859,9 @@ pub enum PreviewAnnotationTarget {
         start_line: u32,
         #[ts(type = "number")]
         end_line: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        column: Option<u32>,
         excerpt: String,
     },
     HtmlElement {

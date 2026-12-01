@@ -912,6 +912,12 @@ impl SessionManager {
         mac
     }
 
+    pub(crate) async fn fork_source_location(&self, session_id: &str) -> Result<(String, PathBuf)> {
+        let live = self.live(session_id).await?;
+        let meta = live.meta.lock().await;
+        Ok((meta.workspace_id.clone(), meta.cwd.clone()))
+    }
+
     pub async fn fork(
         &self,
         session_id: &str,
@@ -8681,6 +8687,7 @@ mod tests {
             target: genehub_proto::PreviewAnnotationTarget::MarkdownLines {
                 start_line: 1,
                 end_line: 2,
+                column: None,
                 excerpt: "alpha".into(),
             },
             marker_no: None,

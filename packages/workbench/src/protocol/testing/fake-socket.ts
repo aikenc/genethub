@@ -14,17 +14,17 @@ import {
   deriveChannelSessionKey,
   deviceChannelContext,
   hostedChannelContext,
-} from "../devices/proof";
+} from "../../devices/proof";
 import {
   DATA_PLANE_VERSION,
   DataEndpoint,
   collectBody,
   type DataStream,
   type RecordCarrier,
-} from "../dataplane";
-import { CALL_METHOD, WEB_PROTOCOL_VERSION, callRequest, type CallReply } from "./codec";
-import type { Client, WebSocketLike } from "./client";
-import type { MachineSummary } from "../workspace/directory";
+} from "../../dataplane";
+import { CALL_METHOD, WEB_PROTOCOL_VERSION, callRequest, type CallReply } from "../codec";
+import type { Client, WebSocketLike } from "../client";
+import type { MachineSummary } from "../../workspace/directory";
 
 interface Sent {
   id: string;
@@ -215,7 +215,7 @@ export class FakeSocket implements WebSocketLike {
   }
 
   /** Pushes an event on the encrypted stream for this session. */
-  event(sessionId: string, event: import("./client").TimelineEvent): void {
+  event(sessionId: string, event: import("../client").TimelineEvent): void {
     const source = this.live.get(sessionId);
     if (!source) throw new Error("the client has not opened the session stream");
     source.pending = source.pending.then(() => source.stream.write(lengthFrame(event)));
@@ -470,7 +470,7 @@ export async function fixtureCatalogSource(client: Client): Promise<MachineSumma
     sessions, workspaces,
   };
   fixtureCatalogSnapshots.set(client, row);
-  const { notifyCatalogSource } = await import("../workspace/directory");
+  const { notifyCatalogSource } = await import("../../workspace/directory");
   notifyCatalogSource(client, row);
   return row;
 }

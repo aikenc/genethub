@@ -71,9 +71,8 @@ jobs:
         run: |
           node --test scripts/ci-sync-contract.test.mjs scripts/sync-kernel-completion.test.mjs
           node scripts/ci-sync-contract.mjs
-      # Code and protocol size may only go down: each budgeted metric must stay
-      # at or below its ratcheted ceiling. See docs/sync-framework-guide.md.
-      - name: Sync budget, ownership, published schema, and test retention must not regress
+      # Milestone size checks use the same ledger with --milestone.
+      - name: Sync structure, published schema, and test retention must not regress
         run: |
           python3 scripts/sync-simplicity-gate.test.py
           python3 scripts/sync-simplicity-gate.py check --verify-adopted

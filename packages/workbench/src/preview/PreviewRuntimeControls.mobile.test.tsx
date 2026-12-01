@@ -15,16 +15,16 @@ it("keeps the inspector count and the current frame's bounded artifact log in on
   const log = createPreviewRuntimeLog();
   const event = { at: 1, kind: "log", detail: {} };
   for (let i = 0; i < 1_001; i++) log.record({ ...event, at: i });
-  const paused = log.state.getState().events;
+  const paused = log.events(1_000);
   expect(paused.map(row => row.at)).toHaveLength(1_000);
   expect(paused[0]?.at).toBe(1);
 
   log.record(event, { fresh: true });
   log.record({ ...event, kind: "error" }, { counted: false });
-  expect(log.state.getState()).toMatchObject({ count: 1_002, events: [event, { kind: "error" }] });
+  expect({ count: log.count, events: log.events() }).toMatchObject({ count: 1_002, events: [event, { kind: "error" }] });
   expect(paused).toHaveLength(1_000);
   log.reset();
-  expect(log.state.getState()).toEqual({ count: 0, events: [] });
+  expect({ count: log.count, events: log.events() }).toEqual({ count: 0, events: [] });
 });
 
 describe("Preview runtime artifacts without display capture", () => {

@@ -20,7 +20,7 @@ const fixture = {
         const STREAMS: &[(&str, StreamMethod, bool)] = &[];
     }
 }`,
-  router: 'features: Some(vec!["fabric.channels.v1"].into_iter().collect())',
+  router: 'const PEER_FEATURES_BASE: &[&str] = &["fabric.channels.v1"];',
 };
 
 function rejected(field, previous, next, finding) {
@@ -53,5 +53,5 @@ test("state reads cannot come back through the action decoder", () => {
 });
 
 test("renumbering a retired capability still fails", () => {
-  rejected("router", "features: Some(vec![", 'features: Some(vec!["catalog.sync.v2",', "retired capability catalog.sync.v2");
+  rejected("router", '&["fabric.channels.v1"]', '&[\n"catalog.sync.v2", "fabric.channels.v1"\n]', "retired capability catalog.sync.v2");
 });

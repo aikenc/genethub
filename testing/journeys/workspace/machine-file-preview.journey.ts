@@ -9,9 +9,9 @@ import { defineJourney, runGenetAsync, openWorkspacePeer } from "../../framework
 
 defineJourney({
   id: "journey.workspace.machine-file-preview",
-  title: "Full connections use live machine directories across workspace routes",
-  oracle: "Real local WASI daemon returns exact absolute-path bytes, merges project/manual roots with CAS, revokes the last directory source, denies prefix/symlink escapes and operates on machine feedback across project locators",
-  catches: ["absolute path bypasses directory policy", "removed project remains authorized", "one duplicate source revokes another", "CAS overwrites a newer policy", "symlink escapes the allowed root", "feedback still depends on workspace mapping"],
+  title: "Full connections preview ordinary absolute files and preserve evidence scope",
+  oracle: "A real local WASI daemon previews ordinary files outside the workspace registry, merges project/manual roots with CAS, confines registered-root symlinks, and keeps unpublished and retired evidence private",
+  catches: ["unregistered file denied to the full connection", "removed project remains in the directory", "one duplicate source revokes another", "CAS overwrites a newer policy", "symlink escapes a registered root", "private data exposed through preview", "feedback still depends on workspace mapping"],
   tags: ["core", "workspace", "filesystem", "authorization", "machine-preview"],
   llm: {default: "none"}, expectedDurationMs: 45_000, timeoutMs: 150_000, requiredRepos: ["cloud"],
   surfaces: ["daemon", "workbench-client", "genet-cli"],
@@ -28,7 +28,7 @@ defineJourney({
     const denied = async (file: string) => {
       let refused = false;
       try { await read(file); } catch (error) { refused = error instanceof AssetPreviewError_ && [403, 404].includes(error.status); }
-      t.assertions.assert(refused, "file outside the effective directory policy was not refused");
+      t.assertions.assert(refused, "preview did not refuse a private or out-of-scope path");
     };
     const directories = () => client.readScope<FileAccessInfo>("file-access");
     t.assertions.assert(client.identity?.features?.includes("asset.preview.machine-file.v1"), "machine-file capability absent");
@@ -44,7 +44,11 @@ defineJourney({
     await mkdir(extra); await mkdir(similar);
     const external = path.join(extra, "outside.txt"), secret = path.join(similar, "secret.txt");
     await writeFile(external, "manual bytes"); await writeFile(secret, "not shared");
-    await denied(external); await denied(secret);
+    const readText = async (file: string) => new TextDecoder().decode((await read(file)).bytes);
+    t.assertions.assert(await readText(external) === "manual bytes" && await readText(secret) === "not shared",
+      "full connection could not preview unregistered ordinary files");
+    t.assertions.assert(!(await directories()).directories.some(row => [extra, similar].includes(row.absolutePath)),
+      "preview added unregistered directories to the share policy");
     const directory = client.watchScope("directory", { query: true });
     const workspaceKey = JSON.stringify(["workspace", opened.workspaceId]);
     const stopDirectory = directory.subscribe(() => {});
@@ -73,7 +77,6 @@ defineJourney({
       t.assertions.assert(conflict && (await directories()).additionalDirectories.includes(extra), "stale CAS changed policy");
     } finally { stopDirectory(); }
     t.assertions.assert(new TextDecoder().decode((await read(external)).bytes) === "manual bytes", "manual directory did not authorize its file");
-    await denied(secret);
 
     // The WASI product must keep the capability boundary, not merely pass a
     // native helper test while its deployed guest opens an ambient path.
@@ -100,7 +103,9 @@ defineJourney({
       "CLI did not return the confirmed policy revision after its successful write");
     t.assertions.assert(new TextDecoder().decode((await read(external)).bytes) === "manual bytes", "removing two sources revoked the remaining project source");
     await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: second.id});
-    await denied(external);
+    t.assertions.assert(!(await directories()).directories.some(row => row.absolutePath === extra),
+      "removing the last source left its directory registered");
+    t.assertions.assert(await readText(external) === "manual bytes", "removal restricted full OS access");
 
     const info = await act(client, "preview.feedback", {workspaceId: "", operation: {kind: "source", path: entry}});
     if (info.kind !== "source") throw new Error("absolute feedback source absent");
@@ -197,6 +202,6 @@ defineJourney({
     await act(client, "workspace.lifecycle", { operation: "remove",workspaceId: second.id});
     await denied(submitted.data.workspacePath);
     await refuse(() => fetchPreview(scoped, "", scopeReceipt.data.workspacePath));
-    t.note("Real public Client/CLI with local WASI: v2/v3 file identity, manual roots, live source union/revocation, CAS, prefix/symlink confinement, cross-project full connection feedback and bounded explicit share manifests. Anonymous share rejection and revocation are exercised independently by specialty.page-experience.preview-sharing.");
+    t.note("Real public Client/CLI with local WASI: v2/v3 file identity, unregistered files for full connections, live source union/removal, CAS, registered-root symlink confinement, cross-project full connection feedback and bounded explicit share manifests. Anonymous share rejection and revocation are exercised independently by specialty.page-experience.preview-sharing.");
   } finally { await peer?.close(); opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
 });

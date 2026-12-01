@@ -9,7 +9,7 @@ import { AgentConfigDialog } from "../agents/AgentConfigDialog";
 import { ChangesPanel } from "../changes/ChangesPanel";
 import { FilesPanel } from "../files/FilesPanel";
 import { LogsPanel } from "../logs/LogsPanel";
-import { fileViewObjects } from "../protocol/fake-socket";
+import { fileViewObjects } from "../protocol/testing/fake-socket";
 import type { Client, RtcState } from "../protocol/client";
 import { clearSourceScopeCache } from "../protocol/scope-cache";
 import { SettingsPanel } from "../settings/SettingsPanel";

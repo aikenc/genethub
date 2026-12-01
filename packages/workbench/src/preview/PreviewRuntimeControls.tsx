@@ -1,7 +1,7 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { createStore, useStore } from "zustand";
+import { Camera } from "lucide-react";
+import { useCallback, useContext, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 
-import { PreviewProductFeedbackContext, previewTextButton, PreviewToolbarPortal } from "./PreviewToolbar";
+import { PreviewLogsVisibleContext, PreviewProductFeedbackContext, previewTextButton, PreviewToolbarPortal } from "./PreviewToolbar";
 import {
   PreviewPixelCapture,
   supportsDisplayCapture,
@@ -9,11 +9,8 @@ import {
   type PixelSnapshot,
 } from "./runtimeCapture";
 
-export type PreviewRuntimeEvent = {
-  at: number;
-  kind: string;
-  detail: Record<string, string | number | boolean | null>;
-};
+import { PreviewRuntimeLog, type PreviewRuntimeEvent } from "./PreviewRuntimeLog";
+export type { PreviewRuntimeEvent } from "./PreviewRuntimeLog";
 
 export function isPreviewDiagnosticKind(kind: unknown): kind is string {
   return kind === "console" || kind === "error" || kind === "resource" || kind === "csp" || kind === "log";
@@ -21,19 +18,8 @@ export function isPreviewDiagnosticKind(kind: unknown): kind is string {
 
 /** One bounded log for the on-screen inspector and the submitted artifacts. */
 export function createPreviewRuntimeLog() {
-  const state = createStore(() => ({ events: [] as PreviewRuntimeEvent[], count: 0 }));
-  return {
-    state,
-    record(event: PreviewRuntimeEvent, { fresh = false, counted = true } = {}) {
-      state.setState(({ events, count }) => ({
-        events: [...(fresh ? [] : events.slice(-999)), event],
-        count: count + Number(counted),
-      }));
-    },
-    reset: () => state.setState(state.getInitialState()),
-  };
+  return new PreviewRuntimeLog();
 }
-type PreviewRuntimeLog = ReturnType<typeof createPreviewRuntimeLog>;
 
 export type PreviewDomSnapshot = {
   capturedAt: number;
@@ -441,7 +427,7 @@ export function PreviewRuntimeControls({
       const artifact = await buildRuntimeArtifactSubmission({
         entryPath,
         sourceVersion,
-        events: runtimeLog.state.getState().events,
+        events: runtimeLog.events(1_000),
         frames: framesRef.current,
         recording: recordingForReport,
       });
@@ -493,7 +479,10 @@ export function PreviewRuntimeControls({
           event.currentTarget.querySelector("summary")?.focus();
         }
       }}>
-      <summary aria-label="采集" title="截图、录制和采集记录" className="flex h-8 px-1 cursor-pointer list-none items-center justify-center rounded-md border border-line bg-surface text-fg hover:bg-raised [&::-webkit-details-marker]:hidden">采集</summary>
+      <summary aria-label="采集" title="截图、录制和采集记录" className="flex h-8 px-2 cursor-pointer list-none items-center justify-center rounded-md border border-line bg-surface text-fg hover:bg-raised [&::-webkit-details-marker]:hidden">
+        <Camera size={14} className="hidden max-[359px]:block" aria-hidden="true" />
+        <span className="max-[359px]:hidden">采集</span>
+      </summary>
       <div className="absolute right-0 top-full z-50 mt-1 flex max-h-[calc(100dvh-4rem)] w-48 max-w-[calc(100vw-1rem)] flex-col overflow-y-auto gap-1 rounded-lg border border-line bg-surface p-2 text-fg shadow-lg">
       {idleNotice ? null : <span className="break-words px-2 py-1 text-muted" role="status">{notice}</span>}
       {captureActive && !recording ? (
@@ -590,16 +579,51 @@ function PreviewRuntimeLogList({ log, onAttach }: {
   log: PreviewRuntimeLog;
   onAttach?: (event: PreviewRuntimeEvent) => Promise<void>;
 }) {
+  const visible = useContext(PreviewLogsVisibleContext);
+  const [snapshot, setSnapshot] = useState({ version: 0, events: [] as PreviewRuntimeEvent[], discarded: 0, count: 0 });
+  const [paused, setPaused] = useState(false);
   const [query, setQuery] = useState("");
   const [errorsOnly, setErrorsOnly] = useState(false);
-  const [frozen, setFrozen] = useState<PreviewRuntimeEvent[]>();
+  const [offset, setOffset] = useState(0);
+  const needle = useDeferredValue(query.trim().toLowerCase());
   const [status, setStatus] = useState("");
   const [attaching, setAttaching] = useState(false);
-  const { events, count } = useStore(log.state);
-  const rows = (frozen ?? events).filter(event =>
-    (!errorsOnly || ["error", "resource", "csp"].includes(event.kind))
-    && JSON.stringify(event.detail).toLowerCase().includes(query.toLowerCase())
-  ).slice(-100).reverse();
+  useEffect(() => {
+    if (!visible || paused || offset > 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => {
+      timer = undefined;
+      setSnapshot({ version: log.version(), events: log.events(), discarded: log.discarded, count: log.count });
+    };
+    refresh();
+    const stop = log.subscribe(() => { timer ??= setTimeout(refresh, 200); });
+    return () => { stop(); clearTimeout(timer); };
+  }, [log, offset, paused, visible]);
+  const rows = useMemo(() => {
+    if (!visible) return [];
+    const matches: { event: PreviewRuntimeEvent; key: number }[] = [];
+    let skip = offset;
+    for (let index = snapshot.events.length - 1; index >= 0 && matches.length <= 50; index--) {
+      const event = snapshot.events[index]!;
+      if (errorsOnly && !["error", "resource", "csp"].includes(event.kind)) continue;
+      if (needle && !Object.values(event.detail).some(value => String(value).toLowerCase().includes(needle))
+        && !event.kind.toLowerCase().includes(needle)) continue;
+      if (skip > 0) {
+        skip--;
+        continue;
+      }
+      matches.push({ event, key: snapshot.version - snapshot.events.length + index });
+    }
+    return matches;
+  }, [errorsOnly, needle, offset, snapshot, visible]);
+  const download = () => {
+    const url = URL.createObjectURL(log.export());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "preview-runtime.jsonl";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  };
   const attach = async (event: PreviewRuntimeEvent) => {
     if (attaching || !onAttach) return;
     setAttaching(true);
@@ -614,23 +638,45 @@ function PreviewRuntimeLogList({ log, onAttach }: {
   };
   return <>
     <input type="search" aria-label="搜索运行日志" placeholder="搜索本次运行日志" value={query}
-      onChange={event => setQuery(event.target.value)} className="w-full rounded border border-line bg-bg p-2" />
+      onChange={event => { setQuery(event.target.value); setOffset(0); }} className="w-full rounded border border-line bg-bg p-2" />
     <div className="my-1 flex flex-wrap items-center gap-1">
-      <button type="button" className={previewTextButton} aria-pressed={errorsOnly} onClick={() => setErrorsOnly(!errorsOnly)}>错误</button>
-      <button type="button" className={previewTextButton} onClick={() => setFrozen(frozen ? undefined : events)}>{frozen ? "继续更新" : "暂停更新"}</button>
-      <span className="text-muted">{frozen?.length ?? count} 条</span>
+      <button type="button" className={previewTextButton} aria-pressed={errorsOnly} onClick={() => { setErrorsOnly(!errorsOnly); setOffset(0); }}>错误</button>
+      <button type="button" className={previewTextButton} onClick={() => setPaused(!paused)}>{paused ? "继续更新" : "暂停更新"}</button>
+      <button type="button" className={previewTextButton} onClick={download}>导出日志</button>
+      <span className="text-muted">{snapshot.count} 条{snapshot.discarded > 0 ? ` · 已丢弃 ${snapshot.discarded} 条` : ""}</span>
     </div>
     {status ? <p className="my-2 text-muted" role="status">{status}</p> : null}
     {rows.length === 0 ? <p className="text-muted">暂无匹配日志</p> : null}
-    {rows.map((event, index) => {
-      const summary = String(event.detail.message ?? event.detail.topic ?? event.kind).slice(0, 160);
-      return <details key={`${event.at}-${index}`} className="border-b border-line py-2">
+    {rows.slice(0, 50).map(({ event, key }) => {
+      const summary = String(event.detail.message ?? event.detail.text ?? event.detail.topic ?? event.kind).slice(0, 160);
+      return <details key={`${event.at}-${key}`} className="border-b border-line py-2">
         <summary className="cursor-pointer break-words"><time>{new Date(event.at).toLocaleTimeString()}</time> · {summary}</summary>
-        <pre className="my-2 whitespace-pre-wrap break-all">{JSON.stringify(event.detail, null, 2)}</pre>
-        {onAttach ? <button type="button" className={previewTextButton} disabled={attaching} onClick={() => void attach(event)}>附进反馈</button> : null}
+        <PreviewRuntimeLogDetail event={event} attach={onAttach ? attach : undefined} attaching={attaching} />
       </details>;
     })}
+    {offset > 0 ? <button type="button" className={previewTextButton} onClick={() => setOffset(offset - 50)}>较新日志</button> : null}
+    {rows.length > 50 ? <button type="button" className={previewTextButton} onClick={() => setOffset(offset + 50)}>较早日志</button> : null}
   </>;
+}
+
+function PreviewRuntimeLogDetail({ event, attach, attaching }: {
+  event: PreviewRuntimeEvent;
+  attach?: (event: PreviewRuntimeEvent) => Promise<void>;
+  attaching: boolean;
+}) {
+  const [detail, setDetail] = useState<string>();
+  const view = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const parent = view.current?.parentElement;
+    const format = () => setDetail(parent?.hasAttribute("open") ? JSON.stringify(event.detail, null, 2) : undefined);
+    format();
+    parent?.addEventListener("toggle", format);
+    return () => parent?.removeEventListener("toggle", format);
+  }, [event]);
+  return <div ref={view}>
+    {detail ? <pre className="my-2 whitespace-pre-wrap break-all">{detail}</pre> : null}
+    {attach ? <button type="button" className={previewTextButton} disabled={attaching} onClick={() => void attach(event)}>附进反馈</button> : null}
+  </div>;
 }
 
 export async function buildRuntimeArtifactSubmission({

@@ -1,7 +1,8 @@
-import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { join } from "node:path";
+import { ServicePreviewClient } from "@genehub/workbench/client";
 import { daemonEndpoint, defineSpecialty, openBrowser, openPreviewBrowser } from "../../framework/public.ts";
 
 function generateBoard(root: string, openRoot: string, env: NodeJS.ProcessEnv) {
@@ -23,6 +24,58 @@ const metadata = {
   productInterfaces: ["pm_board_server.py --once", "@genehub/workbench", "asset.preview"],
   expectedDurationMs: 30_000, timeoutMs: 180_000,
 };
+
+defineSpecialty({
+  ...metadata,
+  id: "specialty.page-experience.team-board-on-demand",
+  title: "The registered Team board collects data only when a viewer requests it",
+  oracle: "A real registered board starts with no CLI reads or snapshot writes while idle, serves concurrent authenticated readers from one collection, and leaves a usable disk snapshot",
+  catches: ["idle board scans the daemon", "concurrent viewers multiply scans", "live service loses the static fallback"],
+  productInterfaces: ["pm_board_server.py --serve", "@genehub/workbench/client", "asset.preview"],
+}, async t => {
+  const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+  const root = join(t.env.data, "spaces", "board-fixture"), python = process.env.GENEHUB_PYTHON!;
+  const snapshot = join(root, "datas/board/live.json");
+  const calls = join(t.env.root, "board-calls.jsonl"), recorder = join(t.env.root, "board-cli-recorder");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(calls, "");
+  writeFileSync(join(root, "agent-space.genet.json"), JSON.stringify({ schema: "agent-space.v1", name: "on-demand-board-fixture", folders: [{ path: "." }] }));
+  writeFileSync(recorder, `#!${python}
+import json, os, sys
+with open(${JSON.stringify(calls)}, 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')
+os.execv(${JSON.stringify(opened.daemon.genet)}, [${JSON.stringify(opened.daemon.genet)}, *sys.argv[1:]])
+`, { mode: 0o755 });
+  const runner = spawn(python, [join(t.openRoot, "apps/daemon/builtin-skills/genehub/references/team-template/tools/pm_board_server.py"), "--serve", "--team-root", root], {
+    env: { ...opened.daemon.env, GENEHUB_CLI: recorder }, stdio: "ignore",
+  });
+  let service: ServicePreviewClient | null = null;
+  try {
+    const team = await opened.client.call({ type: "workspace.open", payload: { root } });
+    if (team?.type !== "workspace" || !team.data.folders[0]?.rootHandle) throw new Error("Board team did not register");
+    const entry = `${team.data.folders[0].rootHandle}/datas/board/index.html`;
+    const state = join(root, ".genethub/team/board-service.json");
+    await t.tools.waitUntil(async () => {
+      if (runner.exitCode !== null) throw new Error(`Board service exited with ${runner.exitCode}`);
+      return existsSync(state);
+    }, 15_000);
+    service = await ServicePreviewClient.discover(opened.client, team.data.id, entry);
+    const active = service as ServicePreviewClient | null;
+    if (!active) throw new Error("Board service did not register");
+    await new Promise(resolve => setTimeout(resolve, 6500));
+    t.assertions.assert(readFileSync(calls, "utf8") === "", "Idle board queried the daemon without a viewer");
+    const responses = await Promise.all(Array.from({ length: 3 }, () => active.fetch("/api/board/live")));
+    const results = await Promise.all(responses.map(response => response.json()));
+    const disk = JSON.parse(readFileSync(snapshot, "utf8"));
+    const reads = readFileSync(calls, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]);
+    t.assertions.assert(responses.every(response => response.status === 200) && results.every(data => data.teamName === "on-demand-board-fixture" && data.updatedAtMs === disk.updatedAtMs), "Live viewers and the persisted fallback did not receive the same snapshot");
+    t.assertions.assert(reads.filter(argv => argv[0] === "workspace" && argv[1] === "list").length === 1 && reads.filter(argv => argv[0] === "session" && argv[1] === "list").length === 1, `Concurrent viewers multiplied daemon queries: ${JSON.stringify(reads)}`);
+    t.note(JSON.stringify({ idleCalls: 0, concurrentViewers: responses.length, collectionCalls: reads.length, staticFallback: true }));
+  } finally {
+    (service as ServicePreviewClient | null)?.close();
+    runner.kill();
+    opened.client.close(); opened.daemon.stop(); await opened.mock.stop();
+  }
+});
 
 defineSpecialty({
   ...metadata,

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { Endpoint } from "../host";
 import type { WebSocketLike } from "../protocol/client";
-import { FakeSocket } from "../protocol/fake-socket";
+import { FakeSocket } from "../protocol/testing/fake-socket";
 import { useWorkbench } from "../session/store";
 import { claimMachine } from "./claim";
 import { forgetMachine, listMachines, pairingLink, readPairingLink } from "./machines";

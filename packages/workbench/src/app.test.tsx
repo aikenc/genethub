@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
 import { Client } from "./protocol/client";
-import { socketQueue } from "./protocol/fake-socket";
+import { socketQueue } from "./protocol/testing/fake-socket";
 import { useWorkbench } from "./session/store";
 
 /**

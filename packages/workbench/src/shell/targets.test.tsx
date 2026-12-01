@@ -1,6 +1,6 @@
 import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { fixtureTimeline } from "../fixtures/timeline";
-import { fixtureSessionPage } from "../protocol/fake-socket";
+import { fixtureSessionPage } from "../protocol/testing/fake-socket";
 import { Client } from "../protocol/client";
 import { seedScopeObjects, type ScopeCache } from "../protocol/scope-cache";
 import { sessionObject } from "../protocol/scopes";
@@ -23,7 +23,7 @@ import { useWorkbench } from "../session/store";
 
 vi.mock("../workspace/directory", async (original) => {
   const actual = await original<typeof import("../workspace/directory")>();
-  const { fixtureCatalogSource } = await import("../protocol/fake-socket");
+  const { fixtureCatalogSource } = await import("../protocol/testing/fake-socket");
   return {
     ...actual,
     readCatalogSource: (client: Client) => client instanceof Client ? actual.readCatalogSource(client) : fixtureCatalogSource(client),

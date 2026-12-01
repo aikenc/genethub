@@ -9,7 +9,7 @@ import {
   useState,
 } from "react";
 
-import { previewIconButton } from "./PreviewToolbar";
+import { PreviewShell, previewIconButton } from "./PreviewToolbar";
 import { CornerUpLeft } from "lucide-react";
 import { PreviewShareButton } from "./PreviewShareButton";
 import type { Host } from "../host";
@@ -30,8 +30,9 @@ import {
 } from "./popout";
 import type { RuntimeArtifactSubmit } from "./PreviewRuntimeControls";
 import { runtimeArtifactDraftLine, uploadSessionArtifact } from "./sessionArtifactUpload";
-import { assetPreviewUrl, independentPreviewUrl } from "./url";
+import { assetPreviewUrl, isAbsoluteFilePath } from "./url";
 import { ServicePreviewClient } from "./serviceClient";
+import { canOpenIndependentPreview, cancelIndependentPreviewTab, openIndependentPreviewTab, reserveIndependentPreviewTab, supportsIndependentPreview } from "./independentPreviewTab";
 
 export function PreviewFloat({
   source,
@@ -65,43 +66,51 @@ export function PreviewFloat({
     });
     return () => { controller.abort(); lease?.release(); };
   }, [connections, sameSource, source.deviceHandle]);
-  // An isolated document must be the top-level main-domain page for
-  // threaded WASM. Enable this navigation in the configured Dev pilot.
-  const prefersIndependent = import.meta.env.VITE_GENEHUB_DEV_NAME === "dev-preview"
-    && location.protocol === "https:"
-    && /\.html?$/i.test(source.path)
-    && !new URLSearchParams(location.search).has("previewCompatibility")
-    && !source.docQuery && !source.docFragment
-    && (!source.siteEntryPath || source.siteEntryPath === source.path)
-    && !!client?.identity?.features?.includes("asset.preview.independent.storage.v1");
+  // Threaded WASM needs a top-level isolated preview on every web channel.
+  const canOpenIndependent = canOpenIndependentPreview(source);
+  const features = client?.identity?.features;
+  const independentCapable = supportsIndependentPreview(features);
+  const prefersIndependent = canOpenIndependent && independentCapable;
+  const showCompatibilityNotice = canOpenIndependent && Array.isArray(features) && !independentCapable;
   const [stayEmbedded, setStayEmbedded] = useState(false);
+  const [offerIndependent, setOfferIndependent] = useState(false);
   useEffect(() => {
     setStayEmbedded(false);
-    if (!prefersIndependent || !client) return;
+    setOfferIndependent(false);
+    const tab = source.independentTab;
+    if (!prefersIndependent || !client) {
+      cancelIndependentPreviewTab(tab);
+      return;
+    }
     let active = true;
     const probe = async () => {
       // Keep the established service/stream discovery UI when this file
       // has an active registration.
-      const service = await ServicePreviewClient.discover(client, source.workspaceHandle, source.path);
+      const workspace = isAbsoluteFilePath(source.path) ? "" : source.workspaceHandle;
+      const service = await ServicePreviewClient.discover(client, workspace, source.path);
       if (service) {
         service.close();
-        if (active) setStayEmbedded(true);
+        if (active) {
+          cancelIndependentPreviewTab(tab);
+          setStayEmbedded(true);
+        }
         return;
       }
       if (!active) return;
-      const url = new URL(independentPreviewUrl(source));
-      url.searchParams.set("review", "1");
-      const conversation = new URL(location.href);
-      conversation.searchParams.delete("preview");
-      url.searchParams.set("workbenchReturn", conversation.pathname + conversation.search);
-      // Workbench URL sync may already have pushed the file locator. Remove
-      // it from the back entry so browser Back returns to the conversation.
-      history.replaceState(history.state, "", conversation.href);
-      location.assign(url.href);
+      if (tab && openIndependentPreviewTab(tab, source, true)) {
+        onClose();
+        return;
+      }
+      setOfferIndependent(true);
+      setStayEmbedded(true);
     };
-    void probe().catch(() => { if (active) setStayEmbedded(true); });
+    void probe().catch(() => {
+      if (!active) return;
+      cancelIndependentPreviewTab(tab);
+      setStayEmbedded(true);
+    });
     return () => { active = false; };
-  }, [client, prefersIndependent, source]);
+  }, [client, onClose, prefersIndependent, source]);
   const appendComposerDraftLine = useWorkbench((state) => state.appendComposerDraftLine);
   const [meta, setMeta] = useState<PreviewMeta | null>(null);
   const [popupBlocked, setPopupBlocked] = useState<string>();
@@ -246,12 +255,22 @@ export function PreviewFloat({
                 {copyLinkMode ? <LinkIcon /> : <ExternalLinkIcon />}
               </button>;
 
-  if (prefersIndependent && !stayEmbedded) return <div role="status" className="safe-area-page fixed inset-0 z-40 flex items-center justify-center bg-bg p-6 text-fg">
-    <div className="space-y-2 text-center text-sm">
-      <p>正在打开独立预览…</p>
-      <button type="button" className="underline" onClick={onClose}>返回对话</button>
-    </div>
-  </div>;
+  if (prefersIndependent && source.independentTab && !stayEmbedded) {
+    const close = () => {
+      cancelIndependentPreviewTab(source.independentTab);
+      onClose();
+    };
+    return <div role="dialog" aria-modal="true" aria-label="文件预览"
+      className="safe-area-page fixed inset-0 z-40 flex flex-col bg-bg text-fg"
+      onKeyDown={event => { if (event.key === "Escape" && !event.defaultPrevented) close(); }}>
+      <PreviewShell showFeedback={false} information="正在检查源机上的预览方式。"
+        navigation={<button type="button" aria-label="返回对话" title="返回对话" className={previewIconButton} onClick={close}>
+          <CornerUpLeft size={16} />
+        </button>}>
+        <p role="status" className="m-auto text-sm text-muted">正在打开独立预览…</p>
+      </PreviewShell>
+    </div>;
+  }
 
   return <div role="dialog" aria-modal="true" aria-label="文件预览"
     className="safe-area-page fixed inset-0 z-40 flex flex-col bg-bg text-fg"
@@ -260,6 +279,13 @@ export function PreviewFloat({
       浏览器阻止了新窗口。 <a className="underline" href={popupBlocked} target="_blank" rel="noopener">打开预览链接</a>
     </p> : null}
     {connectionError ? <p role="alert" className="px-2 py-1 text-xs text-danger">{connectionError}</p> : null}
+    {showCompatibilityNotice ? <p role="status" className="px-2 py-1 text-xs text-muted">
+      此设备未启用独立预览，已使用兼容预览；Worker / 共享内存 / WASM 多线程不可用。
+    </p> : null}
+    {offerIndependent ? <button type="button" className="px-2 py-1 text-xs text-accent underline" onClick={() => {
+      const tab = reserveIndependentPreviewTab();
+      if (tab && openIndependentPreviewTab(tab, source, true)) onClose();
+    }}>在新标签页打开独立预览</button> : null}
     <AssetPreviewPage
       source={source}
       host={host}

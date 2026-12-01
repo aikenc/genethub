@@ -1,10 +1,10 @@
 # GeneHub 全栈状态同步统一简化落地执行计划
 
-- **状态**：落地执行计划
+- **状态**：执行中（已纳入最新主干同步前置步与 5 类门禁/测试工程改造清单）
 - **日期**：2026-12-01
 - **执行槽位**：`spaces/dev-3`
-  - Open 仓：`worktrees/dev-3/genethub`（代码基线 `68fa817f3bcb7a4e44dcd90ba166d9602efc91ed`，当前 `183,190` 行；相对主干 `1fc916f7` `193,475` 行）
-  - Cloud 仓：`worktrees/dev-3/genethub-cloud`（代码基线 `2b5ac51995d8a9d4f363312be1b50f0f6c93f5b1`，当前 `15,278` 行）
+  - Open 仓：`worktrees/dev-3/genethub`（分支当前在 `96b3517c`；远端最新主干 `origin/main` 已前进 5 个 PR `#95`–`#100` 至 `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2`，`lines.product = 194,433` 行，实际三方合并有 16 个未自动解决的文件）
+  - Cloud 仓：`worktrees/dev-3/genethub-cloud`（分支 `2b5ac51995d8a9d4f363312be1b50f0f6c93f5b1`，已包含远端最新主干 `origin/main` `5b4b06a5`，`0` 落后）
 - **配套技术提案**：[sync-full-stack-simplification-proposal-20261201.md](./sync-full-stack-simplification-proposal-20261201.md)
 
 ---
@@ -24,19 +24,32 @@
 
 ---
 
-## 二、核心执行纪律：四阶段「解绑 → 大步重构 → 基线对比收敛 → 集中验证封印」
+## 二、核心执行纪律：前置对齐新主干 + 四阶段「门禁改齐 → 大步重构 → 基线对比收敛 → 集中验证封印」
 
-全栈简化压缩为 **2 个万行级大步里程碑**，彻底取消几十行的碎步提交。每一个大步内部严格按以下四个阶段推进：
+全栈简化在大动代码前先完成**前置阶段 0（对齐最新 `origin/main`）**与**阶段 1（5 类门禁与测试工程全面改齐）**，随后压缩为 **2 个万行级大步里程碑**推进，彻底取消几十行的碎步提交：
 
-### 阶段 1：前置松绑（去中间态水泥正则，留外部硬契约）
+### 前置阶段 0：先对齐最新主干 `origin/main`（`28e79c0e`），解决冲突后再开工
 
-在同一工作树动手删改业务模块前，先对 `scripts/sync-simplicity-gate.py` 做一次精准手术：
+- **双仓主干差异核查结果**：
+  - `genethub-cloud`：`dev-3`（`2b5ac519`）已包含最新 `origin/main`（`5b4b06a5`），`0` 落后，无须合并冲突。
+  - `genethub`：`origin/main` 自上次合并点 `1fc916f7` 前进了 **5 个 PR（`#95`、`#96`、`#97`、`#98`、`#100` -> `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2`，+1,786 / -420 行，`lines.product = 194,433`）**，恰好集中改动了独立预览、批注、会话可靠性与路由文件，约 30 个文件同时有改动，实际三方合并产生 **16 个未自动解决的文件**（包括 `file_access.rs`、`hooks/mod.rs`、`preview_feedback.rs`、`router.rs`、`session/store.rs`、`AssetPreviewPage.tsx`、`IndependentPreview*.tsx` 与 `Preview*.tsx`）。
+- **防踩坑对齐策略（禁止逐提交回放 643 个历史提交）**：
+  - `dev-3` 相对 `1fc916f7` 已有 643 个提交且包含历史合并节点（如 `9c0a0cde`）。直接运行逐提交 `git rebase origin/main` 会把早已被后续提交覆盖的过渡代码重复解冲突数十次，且改写历史基线 SHA 会破坏 GitHub CI 的 `sync-simplicity-gate.py check --verify-adopted`。
+  - **标准做法**：先用 `git stash` 暂存工作树未提交初稿，沿用 `9c0a0cde` 先例执行**一次三方合并 `git merge origin/main`**（或单次树级对齐），**只解 1 次当前顶端与 `28e79c0e` 的冲突**——完整保留主干 `#95`–`#100` 的独立预览同源 frame、启动耗时、返回保活、面板入口修复，同时保留 `dev-3` 的 `sync/call` 内核成果；编译与基础契约测试通过后连同下方门禁调整一起提交并推送到 `origin/dev-3`，以此最新干净 SHA 作为后续两大步重构的对照基线。
 
-| 类别 | 具体处置项 |
-|---|---|
-| **必须清除的过渡期水泥正则** | 移除 `ownership_report`（第 `517–958` 行）和 `final_phase_exits` 中绑定过渡函数名/语句顺序的白盒字符串匹配（如 `SessionHistoryQuery::Window`、`history_snapshot`、`openLive`、`readTimeline`、`fillGap`、`read_catalog`、`confirmed_window`、单下游 `source.0.dependent` 等），改为终态反模式静态扫描（见下）。 |
-| **必须 100% 保留的真契约门禁** | ① 公开 CLI `schema` 基线（`d3ac1303` / `published_cli_schemas_preserve_baseline`）零破坏；② `ci-sync-contract.mjs` 已退役 `Request`/`Reply`/`ServerFrame`/禁用符号零回潮；③ `dataplane/` 内零业务特例词汇（禁止出现具体面板/业务表硬编码分支）且外部模块 `daemon.stateBroadcasts == 0`、`daemon.cursorCodecs == 0`、`workbench.stateTimers == 0`；④ `test_retention` 测试保留守卫（随被删旧内部模块退出的单测须显式登记 `Test-Replaced: <旧单测> -> <新契约测试>`）；⑤ 各代码族与 `lines.product` 在里程碑提交点大幅净减。 |
-| **度量噪音归位** | 将纯测试桩 `packages/workbench/src/protocol/fake-socket.ts`（`476` 行）移入测试辅助命名（如 `fake-socket.test-helper.ts` 或测试目录），并同步等额下调预算基线 `476` 行，不拿测试桩充抵业务减量。 |
+### 阶段 1：5 类门禁与测试工程一次性改齐（解除旧假设与效率干扰）
+
+新提案涉及 7 大同步平面重构与 `origin/main` 新功能合入，现有仓库中有 **5 类门禁/测试工程约束**如果不提前改齐，会在中途或 CI 直接误杀大步落地，必须在阶段 1 一次性改到位：
+
+| 门禁 / 测试工程模块 | 旧约束对新提案的干扰点 | 具体改造方案 |
+|---|---|---|
+| **1. 同步简化门禁与账本**<br>`scripts/sync-kernel-ledger.py`<br>`scripts/sync-simplicity-gate.py`（+ `.test.py`）<br>`docs/proposals/sync-simplicity-budget.json` | ① `MAIN` 写死旧 `1fc916f7`（`193,475` 行），合入新主干 `28e79c0e`（`194,433` 行）后 `validate_budget`/`validate_ratchet` 立即报错；<br>② `protocol.entryPoints <= 91` / `callNames <= 54` 死上限逆向惩罚“把 `preview.feedback` 1,281 行单入口多动作隧道拆成诚实的声明式视图”；<br>③ `ownership_report`（`517–958` 行）硬编码 `history_snapshot`/`openLive`/`read_catalog`/`source.0.dependent` 等过渡函数名；<br>④ `FINAL_PHASE_DIGEST` 绑死已作废的 24h 计划 `sync-final-phase-budget.json`。 | ① 将 `MAIN` 重锚定至最新主干 `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2`，解除逐提交单族死棘轮，只在里程碑节点校验相对新主干大幅净减（同时保留 `--verify-adopted` 对历史 `ADOPTED` 节点的只读测量兼容）；<br>② 取消 `entryPoints`/`callNames` 僵化数字封顶，改为静态禁止隧道式 `Get/Open/List` 伪动作；<br>③ 删除 `ownership_report` 过渡函数名正则与 `FINAL_PHASE_DIGEST` 死锁；<br>④ 将纯测试桩 `fake-socket.ts`（`476` 行）归入测试辅助目录并等额扣减预算基线。 |
+| **2. CI 协议契约门禁**<br>`scripts/ci-sync-contract.mjs`（+ `.test.mjs`） | 第 `96–98` 行用 `router.indexOf("features: Some(")` + `indexOf(".collect()")` 硬截取字符串，M01 化简 `router.rs` 时会直接抛异常炸断 GitHub CI `changes` 任务。 | 改为稳健语法提取或直接读取协议特性常量表；同时在大步一/二退役旧隧道动作（如 `preview.feedback` 旧隧道变体、`provider.operation` `Get`）时同步写入防回潮列表。 |
+| **3. 整案完成度门禁**<br>`scripts/sync-kernel-completion.mjs`（+ `.test.mjs`）<br>`docs/proposals/sync-kernel-acceptance.json` | 硬编码旧 v9 练习题的 14 文件白名单（`auditGuideFiles`）及测旧 `PageCatalog`/`activity-pages` 内部实现的 `requiredOwnershipCases`。 | 更新 `sync-kernel-acceptance.json` 与 `.test.mjs`，对齐本次全栈 7 大同步平面终态验收准则，移除旧内部白名单绑定。 |
+| **4. `testing/` 测试工程与律法门禁**<br>`testing/framework/drivers/client.ts`<br>`testing/{journeys,specialties}/**`<br>`testctl lint` / `testctl governance check` | ① `drivers/client.ts` 的 `openTimeline` 依赖旧双轨 `TimelineSnapshot`，`testing/{journeys,specialties}` 约 **30 个文件、220+ 处**直接调旧 `readScope("session.history", { recentRounds, beforeItemId })`、`layer: "narrative"` 与 `act("preview.feedback", { operation })`；<br>② `testctl governance check` 机械强检 `L03`（禁跨层互引）、`L04`（禁逆向引基建）、`L16`（禁引 `packages/workbench/src/**`）；`L11` 约束测试提交边界；`test_retention` 拦截无声明删单测。 | ① 大步一删双轨与预览隧道时，统一在 `testing/framework/drivers/client.ts`（仅通过公开 `@genehub/workbench/client` 与 `@genehub/proto`，严守 `L16`）封装单轨 `round.trunk.*` + `session.summary` + `live` 辅助，一次性批量更新 ~30 个 journey/specialty 用例；<br>② 收敛期用秒级 `npm --prefix testing run testctl -- lint` 与 `governance check` 校验零违规（注：`rust-parity.json` 中 86 条已 `retired`，无活跃 `deprecated/rust` Cargo 套件阻断 `L13`）；<br>③ 随旧内部模块退出的 `.rs`/`.test.ts` 就近单测在提交信息写明 `Test-Replaced: <old> -> <new>`；若按 `L11` 严格分提，将 `testing/` 适配紧随产品提交单独成提。 |
+| **5. 跨包与双仓隐性 CI 门禁**<br>`.github/workflows/ci.yml`（Open & Cloud） | ① Open CI `changes` 必跑 `scripts/script-agent-usage.test.py`；桌面端测试含 `apps/desktop/src-tauri/tests/{wiring,supervision}.rs`；<br>② Cloud CI 通过 `git ls-remote origin refs/heads/dev-3` 强制拉取同名 Open 远端分支联调构建。 | ① 大步二改 Python SDK 时保持 `genehub_agent.usage` 兼容并通过 `script-agent-usage.test.py`，改 `host`/`cli`/`desktop` 时同步编译 `--workspace` 含桌面测试目标；<br>② 任何跨仓变更坚持**先 push Open `dev-3`、再推/验 Cloud `dev-3`**。 |
+
+> **必须 100% 保留的真契约底线**：① 公开 CLI `schema` 基线（`d3ac1303` / `published_cli_schemas_preserve_baseline`）零破坏；② 已退役旧协议帧与禁用符号零回潮；③ `dataplane/` 内零业务特例词汇且外部模块 `daemon.stateBroadcasts == 0`、`daemon.cursorCodecs == 0`、`workbench.stateTimers == 0`；④ 各代码族与总行数相对新主干 `28e79c0e`（`194,433` 行）大幅净减。
 
 ### 阶段 2：面向终态整块重构（重构期 —— 只跑秒级编译/类型检查，零重测、零微提交）
 
@@ -55,7 +68,7 @@
 
 ### 阶段 3：对照基线 SHA 四维对比收敛（收敛期 —— 防止大改漏掉边界语义）
 
-代码大幅删改并编译全绿后，**先不盲跑重测**，必须拿当前工作树与干净代码基线 SHA（Open `68fa817f` / Cloud `2b5ac519`）逐项完成以下 **4 张收敛对账单**：
+代码大幅删改并编译全绿后，**先不盲跑重测**，必须拿当前工作树与干净基线 SHA（Open 采用本次主干对齐与门禁调整提交，Cloud 为 `2b5ac519`）逐项完成以下 **4 张收敛对账单**：
 
 1. **保护语义对账单（遍历 `git diff <base>` 删除区逐项勾对）**
    旧代码虽然臃肿，但往往在手写胶水里夹带了真实的边界保护。必须逐模块检查以下 7 类保护语义是否已在统一内核单点接住：
@@ -82,18 +95,18 @@
 四维对比收敛全部勾对完毕后，集中执行一次完整机械验证与受控提交：
 1. 集中运行本步受影响领域的 `cargo test`、`workbench test`（涉及 Cloud 则跑 `server`/`console` 测试）及必要的 `testctl` 关键回归；
 2. 集中修复测试暴露的边界问题（修完复核对应编译与失败项，不扩写无关代码）；
-3. 运行 `python3 scripts/sync-simplicity-gate.py ratchet` 更新预算上限，暂存整步完整候选并运行 `python3 scripts/sync-simplicity-gate.py check --rev INDEX --message-file <msg>` 确认 `ok: true`；
+3. 运行 暂存整步完整候选并运行 `python3 scripts/sync-simplicity-gate.py check --milestone --rev INDEX --message-file <msg>` 确认 `ok: true`；
 4. 执行一次 `reviewctl.py open -> answer -> commit` 产出该里程碑的重大进展提交。
 
 ---
 
 ## 三、两大步里程碑详细作战清单
 
-> 默认按「**大步一（本机核心与全端并轨）→ 大步二（产生端/子进程管道统一与端云团队贯通）**」推进；若优先解决 `执行产生端 ↔ Daemon`，大步二的 P1A/P1B 独立性极强，可直接调到第一步执行。
+> 默认按「**大步一（本机核心与全端并轨）→ 大步二（产生端/子进程管道统一与端云团队贯通）**」推进；若你希望优先解决 `执行产生端 ↔ Daemon`，大步二的 P1A/P1B 独立性极强，可直接调到第一步执行。
 
 ### 大步一：本机内核薄端口 + 磁盘源 + 内部多维派生 + 全端客户端一次性并轨
 - **覆盖范围**：平面 `P2 + P3 + P4`（模块 `M01 + M04 + M05 + M06 + M07 + M08 + M09`，单仓 `genethub` 内闭环）
-- **预计规模变化**：单步预计净减 **`-14,500 ~ -19,200` 行**（一步直接将 Open `lines.product` 从 `183,190` 压至 **`~164,000 ~ 168,700` 行**，直接打穿 `174,969` 总上限与全部 5 个既有代码族上限）
+- **预计规模变化**：单步预计净减 **`-14,500 ~ -19,200` 行**（以本次主干对齐提交的实测值为起点，必须低于 `174,969` 总上限与全部 5 个代码族上限）
 
 #### 1. 具体删改动作清单
 1. **内核薄端口落位与路由去胶水（M01）**
@@ -116,7 +129,7 @@
 
 #### 2. 大步一集中收敛验收标准
 - `cargo check --workspace` 与 `workbench build` 零错误；
-- 基线 `68fa817f` 四维对比收敛单全部勾对通过；
+- 主干对齐后的新基线四维对比收敛单全部勾对通过；
 - 集中跑通：`cargo test --workspace`、`npm --prefix packages/workbench test`、`node scripts/ci-sync-contract.mjs`、`python3 scripts/sync-simplicity-gate.py check --rev INDEX`；
 - 关键场景实测通过：3 万会话冷热恢复与 `--since` 增量/墓碑同步、流式生成中途断线重连零缺口零重复、并发 `ifToken` 冲突拒绝、同 `opId` 断线重试幂等、主工作台/独立预览页/分享页三端批注实时一致、H5 `localStorage` 持久化、撤权原子清缓存。
 
@@ -159,7 +172,7 @@
 
 ---
 
-## 五、开工前默认口径
+## 五、开工前确认项
 
-1. **两大步执行顺序**：默认先执行 **大步一（本机核心与全端并轨）**，完成后紧接 **大步二（产生端/子进程与端云贯通）**。
-2. **Cloud `workspace-catalog` 兼容窗口**：双仓 `dev-3` 先按 `SyncBatch` 跑通端到端协议与测试，接收侧视现网桌面端版本需要保留薄 v2 入参兼容或按协议版本分流。
+1. **两大步执行顺序**：按默认顺序先执行 **大步一（本机核心与全端并轨）** 再执行 **大步二（产生端/子进程与端云贯通）**，还是将 **产生端/子进程 `StdioSyncBridge` 统一（M02 + M03）** 提到第一步优先执行？
+2. **Cloud `workspace-catalog` 兼容窗口**：大步二切换 Daemon↔Cloud 名册同步为 `SyncBatch` 时，是否为旧版桌面端保留一个 Beta 周期的双格式接收兼容，还是随新版本一次性切齐？

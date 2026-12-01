@@ -104,12 +104,13 @@ export function PreviewReviewChrome({
 
   const pickMarkdown = useCallback((pick: MarkdownBlockPick) => {
     setLineRange({ start: pick.startLine, end: pick.endLine, baseStart: pick.startLine, baseEnd: pick.endLine });
-    const excerpt = lineExcerpt(sourceText, pick.startLine, pick.endLine) || pick.excerpt;
+    const excerpt = pick.excerpt || lineExcerpt(sourceText, pick.startLine, pick.endLine);
+    const target = { kind: "markdownLines" as const, startLine: pick.startLine, endLine: pick.endLine, column: pick.column, excerpt };
     setPending({
       mode: "create",
       id: `ann-${crypto.randomUUID()}`,
-      label: lineLabel(pick.startLine, pick.endLine),
-      target: { kind: "markdownLines", startLine: pick.startLine, endLine: pick.endLine, excerpt },
+      label: describeTarget(target),
+      target,
     });
     setComment("");
     setProblem(null);
@@ -120,7 +121,7 @@ export function PreviewReviewChrome({
     setPending({
       mode: "create",
       id: `ann-${crypto.randomUUID()}`,
-      label: `${hit.tag} ${hit.selector}`,
+      label: withExcerpt(`${hit.tag} ${hit.selector}`, hit.excerpt),
       target: {
         kind: "htmlElement",
         selector: hit.selector,
@@ -233,7 +234,7 @@ export function PreviewReviewChrome({
   };
   const markdownMarks = {
     notes: notes.flatMap((item) => item.target.kind === "markdownLines"
-      ? [{ id: item.id, startLine: item.target.startLine, endLine: item.target.endLine }]
+      ? [{ id: item.id, startLine: item.target.startLine, endLine: item.target.endLine, column: item.target.column }]
       : []),
     open: openNote,
   };
@@ -268,7 +269,7 @@ export function PreviewReviewChrome({
                       setPending({
                         mode: "create",
       id: `ann-${crypto.randomUUID()}`,
-                        label: lineLabel(start, end),
+                        label: withExcerpt(lineLabel(start, end), lineExcerpt(sourceText, start, end)),
                         target: { ...pending.target, startLine: start, endLine: end, excerpt: lineExcerpt(sourceText, start, end) },
                       });
                     }}
@@ -626,9 +627,29 @@ function lineExcerpt(text: string, start: number, end: number): string {
 }
 
 function describe(item: PreviewAnnotation): string {
-  const target = item.target;
-  if (target.kind === "markdownLines") return lineLabel(target.startLine, target.endLine);
-  if (target.kind === "htmlElement") return `${target.tag} ${target.selector}`;
+  return describeTarget(item.target, item.markerNo);
+}
+
+function withExcerpt(label: string, excerpt: string): string {
+  const text = excerpt.trim();
+  if (!text) return label;
+  if (typeof Intl.Segmenter !== "function") return `${label} ·「${Array.from(text).slice(0, 10).join("")}」`;
+  const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text);
+  let short = "";
+  let count = 0;
+  for (const { segment } of segments) {
+    if (count++ === 10) break;
+    short += segment;
+  }
+  return short ? `${label} ·「${short}」` : label;
+}
+
+function describeTarget(target: PreviewAnnotationTarget, markerNo?: number | null): string {
+  if (target.kind === "markdownLines") {
+    const line = lineLabel(target.startLine, target.endLine);
+    return withExcerpt(target.column ? `${line} · 第 ${target.column} 列` : line, target.excerpt);
+  }
+  if (target.kind === "htmlElement") return withExcerpt(`${target.tag} ${target.selector}`, target.excerpt);
   if (target.kind === "videoTime") return previewTimeLabel(target.timeMs);
-  return `#${item.markerNo ?? "?"} 区域`;
+  return `#${markerNo ?? "?"} 区域`;
 }

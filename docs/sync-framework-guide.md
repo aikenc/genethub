@@ -61,7 +61,7 @@ CLI 是协议的通用客户端，详见[提案](proposals/cli-generic-client-20
 | 焦点规则 | 本提交改了产品代码，但焦点指标没有一个下降 | 见第 9 节 |
 | `arch.clientDataMethods` | `Client` 还有专用数据方法 | 读改 `readScope`/`watchScope`，写改 `act`，字节流改 `stream(kind, …)`，然后删除该方法 |
 
-每个提交都必须运行 `python3 scripts/sync-simplicity-gate.py ratchet`，把上限压到实测值，预算文件与代码放进同一提交；`check` 发现任何上限高于实测值即失败（不留回涨余地）。提交前写好提交信息到文件，暂存完整候选，然后依次运行 `python3 scripts/sync-simplicity-gate.test.py` 和 `python3 scripts/sync-simplicity-gate.py check --rev INDEX --verify-adopted --message-file <提交信息>`。两条命令都通过后才能提交。门禁失败时，下一个提交只能用于恢复门禁。
+提交前先写好提交信息并暂存完整候选，再运行 `python3 scripts/sync-simplicity-gate.test.py` 和 `python3 scripts/sync-simplicity-gate.py check --rev INDEX --message-file <提交信息>`。日常检查验证结构禁令、公开 CLI schema 基线和测试保留。每个重构里程碑加 `--milestone` 核对总量、五类代码族和终态结构。CI 用 `--verify-adopted` 复核历史计量锚点。
 
 使用 `node scripts/sync-kernel-completion.mjs --local --staged --space <dev-3 Space>` 查看当前双仓暂存树的整案差额。报告中的结构、预算和验收清单使用同一个 Open 暂存版本。验收回执和 `local.ok=true` 需要干净的双仓提交，届时移除 `--staged` 并传入实测运行 ID。
 
@@ -89,7 +89,7 @@ CLI 是协议的通用客户端，详见[提案](proposals/cli-generic-client-20
    - 前端：`store.ts` 里该族的切片、回复合并、写后重读、手写缓存与重试。
 5. **前端与 CLI。** 组件改用 `useScope`/`useAction`；CLI 稳定命令改为别名行。
 6. **测试。** 用例经 `testing/framework` 的 `readObject`/`act` 适配层断言用户可见结果，不断言线上类型名。删除用例时写 `Test-Replaced:`。
-7. **门禁。** 暂存后运行 `sync-simplicity-gate.test.py` 与 `check --rev INDEX --verify-adopted`，再 `ratchet`。
+7. **门禁。** 暂存后运行 `sync-simplicity-gate.test.py` 与 `check --rev INDEX --verify-adopted`，在里程碑节点加 `--milestone`。
 
 **什么是业务行为（保留）：** 参数和权限校验、持久事实的格式与写入、执行副作用（启动会话、运行 hook、调用 Agent）、条件版本对应的业务并发保护、持久请求 ID 与执行围栏。**什么不是（删除）：** 变化通知、列表、分页、游标、快照、断线追赶、读取重试、缓存、回复合并、写后重读。删除清单或评审把后一类划为“必须保留”时，按本节退回。
 

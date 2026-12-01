@@ -1,3 +1,4 @@
+import * as previewTransport from "../protocol/asset-preview";
 import { roundLayerKey } from "../protocol/history-cache";
 import { catalogSources, clearHistory, confirmHistorySnapshot, confirmRoundPage, historyFor, readTrunkObjects, sessionObject, timelineNarrative } from "../protocol/scopes";
 import { clearSourceScopeCache, sourceScopeCache, subscribeScopeCache, updateScopeObjects } from "../protocol/scope-cache";
@@ -6,7 +7,7 @@ import type { TimelineSnapshot, TimelineUpdate } from "../protocol/client";
 import { confirmationFixture, fixtureTimeline } from "../fixtures/timeline";
 import { normalizeAgentPreferences, resolveTagRoute } from "./capability-preferences";
 import { fixtureAgentInventory, publishWorkspaceFixture, setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
-import { fixtureCatalogSnapshots, fixtureSessionPage } from "../protocol/fake-socket";
+import { fixtureCatalogSnapshots, fixtureSessionPage } from "../protocol/testing/fake-socket";
 import type { AgentInfo, AgentSelectionPreferences, RoundLayer, RoundTrunk, SessionAgentTarget, SessionNarrativePage, SessionSnapshot, SessionSummary, WorkspaceInfo } from "@genehub/proto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -22,7 +23,7 @@ import { savedInputReceipts, saveInputReceipt } from "./localConversation";
 
 vi.mock("../workspace/directory", async (original) => {
   const actual = await original<typeof import("../workspace/directory")>();
-  const { fixtureCatalogSource, fixtureCatalogSnapshots } = await import("../protocol/fake-socket");
+  const { fixtureCatalogSource, fixtureCatalogSnapshots } = await import("../protocol/testing/fake-socket");
   return {
     ...actual,
     catalogSourceSnapshot: (client: Client | null) => client && (fixtureCatalogSnapshots.get(client) ?? actual.catalogSourceSnapshot(client)),
@@ -225,6 +226,33 @@ describe("AgentSpace configuration receipts", () => {
       "agentSpace.configure", { workspaceId: "w1", expectedRevision: 3, operation, actionId: expect.any(String) },
     ]);
     expect(act.mock.calls[1]).toEqual(first);
+  });
+});
+
+describe("opening a relative chat preview", () => {
+  it.each([
+    ["notFound", 404, "/p/front/demos/index.html"],
+    ["forbidden", 403, "/p/demos/index.html"],
+  ] as const)("handles %s from the workspace-relative path", async (detail, status, path) => {
+    const preview = vi.spyOn(previewTransport, "fetchPreview")
+      .mockRejectedValueOnce(new previewTransport.AssetPreviewError_(detail, status));
+    const client = {
+      identity: {machineId: "m_device", features: ["asset.preview.machine-file.v1"]},
+    } as unknown as Client;
+    useWorkbench.setState({client, previewFloat: null});
+    useWorkbench.getState().openPreviewFloat({
+      deviceHandle: "m_device",
+      workspaceHandle: "w1",
+      path: "/p/demos/index.html",
+      fallbackPath: "/p/front/demos/index.html",
+      docFragment: "#animation",
+    });
+    try {
+      await vi.waitFor(() => expect(useWorkbench.getState().previewFloat).toMatchObject({path, docFragment: "#animation"}));
+      expect(preview).toHaveBeenCalledOnce();
+    } finally {
+      preview.mockRestore();
+    }
   });
 });
 

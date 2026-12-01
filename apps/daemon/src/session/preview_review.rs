@@ -81,10 +81,14 @@ pub fn validate_shape(annotation: &PreviewAnnotation) -> Result<()> {
         PreviewAnnotationTarget::MarkdownLines {
             start_line,
             end_line,
+            column,
             excerpt,
         } => {
             if *start_line == 0 || *end_line < *start_line {
                 bail!("Markdown 行号无效");
+            }
+            if column.is_some_and(|column| column == 0 || start_line != end_line) {
+                bail!("Markdown 表格列号无效");
             }
             if excerpt.chars().count() > MAX_EXCERPT_CHARS {
                 bail!("摘录过长");
@@ -368,6 +372,7 @@ mod tests {
             target: PreviewAnnotationTarget::MarkdownLines {
                 start_line: 2,
                 end_line: 4,
+                column: None,
                 excerpt: "恢复".into(),
             },
             marker_no: None,
@@ -452,6 +457,7 @@ mod tests {
         moved.target = PreviewAnnotationTarget::MarkdownLines {
             start_line: 9,
             end_line: 9,
+            column: None,
             excerpt: "别的".into(),
         };
         let revision = stored.revision;

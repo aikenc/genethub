@@ -17,8 +17,8 @@ defineSpecialty({
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
 }, async t => {
   const paragraphs = Array.from({ length: 20 }, (_, n) => `<p id="paragraph-${n}" style="margin:24px 0;min-height:100px">Section ${n}: content for scrolling and annotation.</p>`).join("");
-  await writeFile(path.join(t.env.workspace, "review.html"), `<!doctype html><html><head><title>Review</title></head><body style="margin:24px"><p id="stored"></p><button id="persist" onclick="localStorage.setItem('entry-identity','same-site')">Save identity</button><script>document.getElementById('stored').textContent=localStorage.getItem('entry-identity')||'empty';</script><button id="action" onclick="this.textContent='Activated'">Action</button><a href="review.md?view=raw#review-notes">Read notes</a>${paragraphs}</body></html>`);
-  await writeFile(path.join(t.env.workspace, "review.md"), "# Review notes\n\nFirst paragraph.\n\n" + Array.from({ length: 20 }, (_, n) => `## Section ${n}\n\nContent for scrolling.\n`).join("\n"));
+  await writeFile(path.join(t.env.workspace, "review.html"), `<!doctype html><html><head><title>Review</title></head><body style="margin:24px"><p id="stored"></p><button id="persist" onclick="localStorage.setItem('entry-identity','same-site')">Save identity</button><script>document.getElementById('stored').textContent=localStorage.getItem('entry-identity')||'empty';</script><button id="action" onclick="this.textContent='Activated'">Action</button><a href="review.md?view=raw#review-notes">Read notes</a><button id="flood" onclick="if (window.logFlood) { clearInterval(window.logFlood); window.logFlood = 0; } else window.logFlood = setInterval(() => { for (let i = 0; i < 50; i++) console.log('preview-burst-' + i); }, 20);">Start logs</button>${paragraphs}</body></html>`);
+  await writeFile(path.join(t.env.workspace, "review.md"), "# Review notes\n\nFirst paragraph.\n\n| Topic | Value |\n| --- | --- |\n| Room | ABCDEFGHIJK-configuration |\n\n" + Array.from({ length: 20 }, (_, n) => `## Section ${n}\n\nContent for scrolling.\n`).join("\n"));
   const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   let browser: Awaited<ReturnType<typeof openWorkbenchPage>> | undefined;
   try {
@@ -92,11 +92,56 @@ defineSpecialty({
     const heading = page.getByRole("heading", { name: "Review notes", exact: true });
     const header = await page.getByLabel("预览工具栏", { exact: true }).boundingBox();
     t.assertions.assert((await heading.boundingBox())!.y >= header!.y + header!.height, "MD controls cover the heading");
+    await page.getByRole("button", {name: "预览信息", exact: true}).click();
+    const reader = page.getByLabel("预览字号");
+    await reader.selectOption("xlarge");
+    const font = await heading.evaluate(node => parseFloat(getComputedStyle(node).fontSize));
+    await reader.selectOption("xsmall");
+    t.assertions.assert(await heading.evaluate(node => parseFloat(getComputedStyle(node).fontSize)) < font, "reader size did not affect Markdown");
+    await reader.selectOption("system");
+    await page.getByRole("button", {name: "关闭信息", exact: true}).click();
+    await page.getByRole("button", { name: "反馈", exact: true }).click();
+    await page.getByRole("button", { name: "点选批注", exact: true }).click();
+    const noteBox = page.getByRole("textbox", { name: "批注", exact: true });
+    await page.getByRole("cell", { name: "ABCDEFGHIJK-configuration" }).click();
+    await page.getByText(/第 2 列 ·「ABCDEFGHIJ」/).waitFor();
+    await noteBox.fill("Cell note");
+    await page.getByRole("button", { name: "添加批注", exact: true }).click();
+    const tableRow = page.getByRole("row").filter({ hasText: "ABCDEFGHIJK-configuration" });
+    await tableRow.getByRole("button", { name: "选整行" }).click();
+    await noteBox.fill("Row note");
+    await page.getByRole("button", { name: "添加批注", exact: true }).click();
+    await tableRow.getByRole("button", { name: "查看单元格批注" }).waitFor();
+    await tableRow.getByRole("button", { name: "查看行批注" }).waitFor();
+    await page.getByRole("button", { name: "完成批注", exact: true }).click();
     await page.getByRole("button", { name: "返回对话", exact: true }).click();
     await openFile("review.html");
     const frame = page.frameLocator('iframe[title="HTML 文件预览"]');
     await frame.locator("#paragraph-0").waitFor();
     await frame.locator("#persist").click();
+    for (const uiScale of ["xsmall", "small", "medium", "large", "xlarge"]) {
+      await page.evaluate(scale => { document.documentElement.dataset.uiScale = scale; }, uiScale);
+      const outer = (await page.locator('iframe[title="HTML 文件预览"]').boundingBox())!;
+      const inner = await frame.locator("body").evaluate(() => ({ width: innerWidth, height: innerHeight }));
+      t.assertions.assert(Math.abs(outer.width - inner.width) <= 3 && Math.abs(outer.height - inner.height) <= 3,
+        `preview viewport was scaled at ${uiScale}: ${JSON.stringify({outer, inner})}`);
+    }
+    await page.evaluate(() => { delete document.documentElement.dataset.uiScale; });
+    await frame.locator("#flood").click();
+    await page.getByRole("button", { name: "反馈", exact: true }).click();
+    await page.getByRole("button", { name: "运行日志", exact: true }).click();
+    await page.getByText(/preview-burst-/).first().waitFor();
+    await page.getByRole("button", { name: "暂停更新", exact: true }).click();
+    const log = page.getByLabel("反馈与日志");
+    const frozenLogs = await log.innerText();
+    await page.waitForTimeout(550);
+    t.assertions.assert(await log.innerText() === frozenLogs, "the paused log list still changed");
+    const capture = page.waitForEvent("download");
+    await page.getByRole("button", { name: "导出日志", exact: true }).click();
+    t.assertions.assert((await capture).suggestedFilename() === "preview-runtime.jsonl", "log export did not download JSONL");
+    await page.getByRole("button", { name: "意见", exact: true }).click();
+    await page.getByRole("button", { name: "关闭反馈面板", exact: true }).click();
+    await frame.locator("#flood").click();
     for (const width of [320, 430]) { await page.setViewportSize({ width, height: 775 }); await checkRow(); }
     t.assertions.assert(!(await page.getByRole("button", { name: "截图", exact: true }).isVisible()), "low frequency action remains on toolbar");
     t.assertions.assert(await page.getByRole("button", { name: "分享", exact: true }).isVisible(), "share stays on the toolbar");

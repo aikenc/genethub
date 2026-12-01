@@ -12,7 +12,7 @@ import { AgentRequestCard, AgentRequestDialog } from "./AgentRequestDialog";
 
 vi.mock("../workspace/directory", async (original) => {
   const actual = await original<typeof import("../workspace/directory")>();
-  const { fixtureCatalogSource, fixtureCatalogSnapshots } = await import("../protocol/fake-socket");
+  const { fixtureCatalogSource, fixtureCatalogSnapshots } = await import("../protocol/testing/fake-socket");
   return {
     ...actual,
     catalogSourceSnapshot: (client: Client | null) => client && (fixtureCatalogSnapshots.get(client) ?? actual.catalogSourceSnapshot(client)),

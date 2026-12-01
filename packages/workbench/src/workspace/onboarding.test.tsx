@@ -2,7 +2,7 @@ import { seedTimelineExecution, splitTimelineFixture } from "../fixtures/timelin
 import { setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { fixtureTimeline } from "../fixtures/timeline";
 import { fixtureAgentInventory } from "../fixtures/agent-inventory";
-import { fixtureSessionPage } from "../protocol/fake-socket";
+import { fixtureSessionPage } from "../protocol/testing/fake-socket";
 import type { AgentInfo, NativeAction, WorkspaceInfo } from "@genehub/proto";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -19,7 +19,7 @@ import { readAgents, timelineOf, useWorkbench } from "../session/store";
 
 vi.mock("./directory", async (original) => {
   const actual = await original<typeof import("./directory")>();
-  const { fixtureCatalogSource, fixtureCatalogSnapshots } = await import("../protocol/fake-socket");
+  const { fixtureCatalogSource, fixtureCatalogSnapshots } = await import("../protocol/testing/fake-socket");
   return {
     ...actual,
     catalogSourceSnapshot: (client: Client | null) => client && (fixtureCatalogSnapshots.get(client) ?? actual.catalogSourceSnapshot(client)),

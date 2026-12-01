@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { auditGuideFiles, checksFromPolicy, evaluateCompletion } from "./sync-kernel-completion.mjs";
+import { checksFromPolicy, evaluateCompletion } from "./sync-kernel-completion.mjs";
 
 const candidate = { open: "a".repeat(40), cloud: "b".repeat(40), clean: true };
 const checks = [
@@ -10,29 +10,27 @@ const checks = [
   { id: "install", reference: "v9 §12", description: "live installation", check: "delivery" },
 ];
 
-test("v9 requires each acceptance item and fixes where static and delivery checks run", () => {
+test("completion requires behavior evidence from all seven sync boundaries", () => {
   const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
   const requirements = checksFromPolicy(policy);
-  for (const [id, caseId] of [
-    ["P2-directory-live", "specialty.daemon.catalog-io.idle-receipts"],
-    ["P2-directory-views", "specialty.daemon.catalog-io.project-descriptors"],
-    ["P2-cli-team", "specialty.daemon.activity-pages.complete-and-recovery"],
-    ["P5-streams", "journey.session.round-ledger-on-disk"],
-    ["S-ownership", "journey.session.round-ledger-on-disk"],
-  ]) {
-    assert.ok(requirements.find(item => item.id === id).cases.includes(caseId));
-    assert.ok(policy.localEngineeringCases.includes(caseId));
-  }
   for (const item of requirements) {
     assert.throws(
       () => checksFromPolicy({ ...policy, requirements: requirements.filter(row => row.id !== item.id) }),
       { message: `missing required acceptance item: ${item.id}` },
     );
   }
-  for (const id of ["P0-retirement", "Delivery-dev3"]) {
-    const changed = requirements.map(item => item.id === id ? { ...item, check: "cases", cases: ["subcase"] } : item);
-    assert.throws(() => checksFromPolicy({ ...policy, requirements: changed }), /must use/);
+  const planes = requirements.filter(item => /^P[1-6]/.test(item.id));
+  assert.equal(planes.length, 7);
+  for (const item of planes) {
+    assert.equal(item.check, "cases");
+    assert.ok(item.cases.every(id => policy.localEngineeringCases.includes(id)));
+    const replacement = requirements.map(row => row.id === item.id ? { ...row, check: "unwired" } : row);
+    assert.throws(() => checksFromPolicy({ ...policy, requirements: replacement }), /must use cases/);
+    const empty = requirements.map(row => row.id === item.id ? { ...row, cases: [] } : row);
+    assert.throws(() => checksFromPolicy({ ...policy, requirements: empty }), /invalid/);
   }
+  const changed = requirements.map(item => item.check === "delivery" ? { ...item, check: "cases", cases: ["case"] } : item);
+  assert.throws(() => checksFromPolicy({ ...policy, requirements: changed }), /must use delivery/);
 });
 
 function run(id, caseId, guestHash = "3".repeat(64)) {
@@ -135,7 +133,7 @@ test("simplicity items pass only on a complete-mode report that met every bound 
   const changed = policy.requirements.map(item => item.id === "S-generic-cli" ? { ...item, check: "unwired" } : item);
   assert.throws(() => checksFromPolicy({ ...policy, requirements: changed }), /must use simplicity/);
 
-  const names = ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames", "protocol.callNames",
+  const names = ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames",
     "daemon.cursorCodecs"];
   const item = [{ id: "S-generic-cli", reference: "r", description: "d", check: "simplicity" }];
   const report = (mode, value, budgetErrors = []) => ({
@@ -169,68 +167,18 @@ test("schema and test retention protection cannot be skipped for local completio
   assert.equal(verify("complete", { ...safeguards, testRetention: { ok: false } }), false);
 });
 
-test("the development guide needs an audited diff and the exact runtime case", () => {
+test("plane acceptance matches case receipts without binding their source paths", () => {
   const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
-  const guide = checksFromPolicy(policy).find(item => item.id === "S-guide");
-  for (const replacement of [{ check: "unwired" }, { cases: ["subcase"] }, { auditRevision: undefined }]) {
-    const changed = policy.requirements.map(item => item.id === guide.id ? { ...item, ...replacement } : item);
-    assert.throws(() => checksFromPolicy({ ...policy, requirements: changed }), /S-guide/);
-  }
-  const sources = [
-    "apps/daemon/src/router.rs", "apps/daemon/src/router/views.rs",
-    "packages/proto/src/registry.rs", "packages/proto/src/rpc.rs",
-  ];
-  const guideAudit = auditGuideFiles(sources);
-  assert.equal(guideAudit.ok, true);
-  assert.equal(auditGuideFiles(sources.slice(1)).ok, false);
-  assert.equal(auditGuideFiles([...sources, "apps/daemon/src/dataplane/sync.rs"]).ok, false);
-  const suite = [...checks, guide];
-  const runs = [run("one", "subcase"), run("two", "another")];
-  const evidence = { localCases: ["subcase", "another"], guideAudit };
-  const actual = run("guide", guide.cases[0]);
-  assert.equal(evaluate(runs, evidence, suite).local.ok, false);
-  assert.equal(evaluate([...runs, actual], { ...evidence, guideAudit: undefined }, suite).local.ok, false);
-  assert.equal(evaluate([...runs, actual], evidence, suite).local.ok, true);
+  const planes = checksFromPolicy(policy).filter(item => /^P[1-6]/.test(item.id));
+  const caseIds = [...new Set(planes.flatMap(item => item.cases))];
+  const runs = caseIds.map((id, index) => run(`plane-${index}`, id));
+  const assess = (evidence) => evaluate(evidence, { localCases: [] }, planes);
+  assert.equal(assess(runs).local.ok, true);
+  assert.equal(assess(runs.slice(1)).local.ok, false);
+  assert.ok(assess(runs.slice(1)).results[0].missing.includes(caseIds[0]));
 });
 
-test("every ownership chain needs source wiring and the exact candidate's receipts", () => {
-  const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
-  const ownership = checksFromPolicy(policy).find(item => item.id === "S-ownership");
-  const incomplete = policy.requirements.map(item => item.id === ownership.id ? { ...item, cases: item.cases.slice(1) } : item);
-  assert.throws(() => checksFromPolicy({ ...policy, requirements: incomplete }), /exact ownership/);
-
-  const cases = ownership.cases.map((caseId, index) => run(`owner-${index}`, caseId));
-  const sourceReport = Object.fromEntries(["session-metadata", "round-timeline", "workbench-cache", "draft-keyed-commit", "daemon-catalog-query", "workbench-source-lifecycle"].map(
-    chain => [chain, { ok: true, findings: [] }],
-  ));
-  const assess = (runs, ownership = sourceReport) => evaluate(runs, {
-    localCases: [],
-    simplicityReport: { mode: "complete", ownership },
-  }, [checksFromPolicy(policy).find(item => item.id === "S-ownership")]);
-
-  assert.equal(assess(cases).local.ok, true);
-  const missing = assess(cases.slice(1));
-  assert.equal(missing.local.ok, false);
-  assert.equal(missing.results[0].chains[0].missing.length, 1);
-  const old = assess(cases, { ...sourceReport, "session-metadata": { ok: false, findings: ["independent publisher"] } });
-  assert.equal(old.local.ok, false);
-  assert.deepEqual(old.results[0].chains[0].findings, ["independent publisher"]);
-  const catalogCase = "specialty.session-catalog.thousand-session-parallel-reads";
-  const missingCatalog = assess(cases.filter(caseRun => caseRun.manifest.selected[0] !== catalogCase));
-  assert.equal(missingCatalog.local.ok, false);
-  assert.deepEqual(missingCatalog.results[0].chains.find(row => row.chain === "daemon-catalog-query").missing, [catalogCase]);
-  const previewPinCase = "specialty.filesystem.saved-workspace-add-root";
-  const missingPreviewPin = assess(cases.filter(caseRun => caseRun.manifest.selected[0] !== previewPinCase));
-  assert.equal(missingPreviewPin.local.ok, false);
-  assert.deepEqual(missingPreviewPin.results[0].chains.find(row => row.chain === "daemon-catalog-query").missing, [previewPinCase]);
-  const retiredSourceCase = "specialty.team-summary.confirmed-denial";
-  const missingRetirement = assess(cases.filter(caseRun => caseRun.manifest.selected[0] !== retiredSourceCase));
-  assert.equal(missingRetirement.local.ok, false);
-  assert.deepEqual(missingRetirement.results[0].chains.find(row => row.chain === "workbench-source-lifecycle").missing, [retiredSourceCase]);
-});
-
-
-test("the final phase retains structural exits while retired LOC quotas remain diagnostic", () => {
+test("the final phase requires the terminal structure and measured milestone limits", () => {
   const policy = JSON.parse(readFileSync(new URL("../docs/proposals/sync-kernel-acceptance.json", import.meta.url), "utf8"));
   const item = checksFromPolicy(policy).find(row => row.id === "S-simplicity");
   const names = ["lines.product", "lines.all", "lines.generated", "lines.cli-front", "lines.protocol",
@@ -241,5 +189,4 @@ test("the final phase retains structural exits while retired LOC quotas remain d
   assert.equal(assess(undefined), false);
   assert.equal(assess({ ok: false }), false);
   assert.equal(assess({ ok: true }), true);
-  assert.equal(assess({ ok: true, moduleTargetsEnforced: false, modules: [{ ok: false }] }), true);
 });

@@ -45,7 +45,7 @@ export function PreviewVideo({ url, path, version, allowCapture, onSubmit }: {
     return { blob, width: canvas.width, height: canvas.height, mode: "dom-render", capturedAt: Date.now() };
   }, [player]);
 
-  return <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black p-4">
+  return <div className="gh-preview-viewport relative flex min-h-0 min-w-0 flex-1 items-center justify-center bg-black p-4">
     <video ref={setVideo} src={url} controls playsInline className="max-h-full max-w-full"
       onLoadedData={event => { setReady(true); log(event.currentTarget, "视频首帧已加载"); }}
       onPlay={event => log(event.currentTarget, "播放")}

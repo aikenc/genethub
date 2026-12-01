@@ -23,7 +23,7 @@ import {
   TEST_PEER_SECRET,
   type FakePeerOptions,
   type FakeSocket,
-} from "./fake-socket";
+} from "./testing/fake-socket";
 import { roundLayerKey, timelineExecution } from "./history-cache";
 import { applySyncPart, confirmSyncBase } from "./sync";
 import { advanceScopeQuery, cachedRecovery, clearScopeObjects, clearScopeQueryState, confirmScopeObject, confirmScopeReadBatch, confirmScopeView, historyPrefix, identifyScopeCache, identifySourceScopeCache, invalidateScopeReads, linkScopeCache, readScopeQuery, reconcileScopeObject, refreshScopeCell, reusableScopeRead, scopeQueryCursor, scopeQueryKey, scopeQueryRevision, scopeReadFence, scopeView, scopeViewObjects, selectScopeView, serializeScopeRead, sourceScopeCache, subscribeScopeCache, type ScopeCache, updateScopeObjects } from "./scope-cache";

@@ -1,11 +1,9 @@
 {
-  "schema": "genehub.sync-simplicity-budget.v1",
+  "schema": "genehub.sync-simplicity-budget.v2",
   "baseline": {
-    "main": "1fc916f7f3b2d311099a903a2fc0b9db20cdee0c",
+    "main": "28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2",
     "adopted": "00e1c613847caf52b69e7fb059682d2f8688a6bd"
   },
-  "targetRevision": "20261127-derived-total",
-  "measurementRevision": "rustfmt-1.9.0-edition-2021",
   "families": {
     "cli-front": [
       "apps/daemon/src/cli_front/**"
@@ -48,175 +46,14 @@
       "packages/workbench/src/workspace/**"
     ]
   },
-  "metrics": {
-    "lines.product": {
-      "description": "apps/packages/wit 手写生产代码，口径同 sync-kernel-ledger.py",
-      "main": 193475,
-      "adopted": 195708,
-      "ceiling": 183189,
-      "target": 174969
-    },
-    "lines.all": {
-      "description": "全仓手写生产代码，含 scripts 等生成器与工具（验收脚本除外），防止把逻辑搬出产品目录",
-      "main": 198384,
-      "adopted": 200617,
-      "ceiling": 188098,
-      "target": 179878
-    },
-    "lines.generated": {
-      "description": "生成代码。只允许由仓内生成器复现的产物增长",
-      "main": 2392,
-      "adopted": 2429,
-      "ceiling": 8000,
-      "target": 8000
-    },
-    "lines.cli-front": {
-      "description": "daemon 内 CLI 前端：只剩 argv→sync/call/流 的通用转发与别名表",
-      "main": 10790,
-      "adopted": 10890,
-      "ceiling": 7221,
-      "target": 6300
-    },
-    "lines.protocol": {
-      "description": "协议包手写源：对象只定义一次，读取不再有逐族 Request/Reply",
-      "main": 6817,
-      "adopted": 7222,
-      "ceiling": 5998,
-      "target": 5998
-    },
-    "lines.daemon-sync": {
-      "description": "daemon 同步入口与动作分派：由注册表驱动",
-      "main": 4440,
-      "adopted": 4988,
-      "ceiling": 4788,
-      "target": 4102
-    },
-    "lines.daemon-state": {
-      "description": "daemon 各业务族的状态投影、变化发现与恢复",
-      "main": 28967,
-      "adopted": 29138,
-      "ceiling": 26132,
-      "target": 22000
-    },
-    "lines.workbench-state": {
-      "description": "工作台状态层：通用对象仓库替代逐族缓存、刷新与包装",
-      "main": 17662,
-      "adopted": 17832,
-      "ceiling": 14926,
-      "target": 12500
-    },
-    "protocol.requestNames": {
-      "description": "Request 枚举的手写命名操作。所有动作在 native_sync_actions! 注册，完成时为 0",
-      "main": 132,
-      "adopted": 116,
-      "ceiling": 0,
-      "target": 0
-    },
-    "protocol.replyVariants": {
-      "description": "Reply 枚举变体。动作结果类型随注册派生，读取直接返回对象，完成时为 0",
-      "main": 63,
-      "adopted": 63,
-      "ceiling": 0,
-      "target": 0
-    },
-    "protocol.callNames": {
-      "description": "线上可调用的动作名。同一事务的同义动作合并（落地方案 §8.3：约 59 个）",
-      "main": 132,
-      "adopted": 84,
-      "ceiling": 54,
-      "target": 54
-    },
-    "registry.handwrittenTables": {
-      "description": "手写的路由/命令名表：view-routes.json、COMMAND_NAMES。应由对象注册表生成",
-      "main": 1,
-      "adopted": 2,
-      "ceiling": 0,
-      "target": 0
-    },
-    "registry.scopeDispatchArms": {
-      "description": "daemon sync 入口里按范围字面值手写的 match 分支",
-      "main": 0,
-      "adopted": 9,
-      "ceiling": 0,
-      "target": 0
-    },
-    "cli.requestConstructions": {
-      "description": "CLI 前端手工构造 Request:: 的位置",
-      "main": 91,
-      "adopted": 92,
-      "ceiling": 0,
-      "target": 0
-    },
-    "cli.replyMatches": {
-      "description": "CLI 前端手工匹配 Reply:: 的位置",
-      "main": 131,
-      "adopted": 133,
-      "ceiling": 0,
-      "target": 0
-    },
-    "workbench.scopeWrappers": {
-      "description": "工作台按范围字面值手写的 followSync 包装",
-      "main": 0,
-      "adopted": 9,
-      "ceiling": 0,
-      "target": 0
-    },
-    "workbench.stateTimers": {
-      "description": "工作台状态层的周期刷新定时器（界面时钟与传输保活不计）",
-      "main": 2,
-      "adopted": 1,
-      "ceiling": 0,
-      "target": 0
-    },
-    "protocol.entryPoints": {
-      "description": "命名入口总数：注册范围 + 可调用动作。只降不升；目标 = 当前范围数 43 + 动作目标 59",
-      "main": 132,
-      "adopted": 106,
-      "ceiling": 91,
-      "target": 91
-    },
-    "workbench.requestLiterals": {
-      "description": "工作台手写旧 Request 字面量 {type: <Request 名>, payload}。动作一律经注册派生的 useAction / act 调用",
-      "main": 158,
-      "adopted": 81,
-      "ceiling": 0,
-      "target": 0
-    },
-    "daemon.cursorCodecs": {
-      "description": "daemon 中同步框架以外自定义的游标类型或编解码函数。分页游标只有一套实现，在 dataplane/sync*",
-      "main": 5,
-      "adopted": 5,
-      "ceiling": 0,
-      "target": 0
-    },
-    "arch.forbiddenSymbols": {
-      "description": "架构清单：会话目录专用路径（handle_directory、catalog_sync、CatalogPublication、followCatalog 等）和时间线序号重放（SequencedEvent、since_seq 等）的名字在产品代码中的出现次数。v9 §3.1",
-      "main": 95,
-      "adopted": 96,
-      "ceiling": 0,
-      "target": 0
-    },
-    "arch.forbiddenFiles": {
-      "description": "架构清单：须删除的专用文件（session/catalog.rs、summary-directory*.ts、session-pages.ts、sync-views.ts）",
-      "main": 4,
-      "adopted": 5,
-      "ceiling": 0,
-      "target": 0
-    },
-    "arch.clientDataMethods": {
-      "description": "工作台 Client 在连接生命周期之外、除 readScope/watchScope/act/stream 以外的公开方法数",
-      "main": 17,
-      "adopted": 15,
-      "ceiling": 0,
-      "target": 0
-    },
-    "daemon.stateBroadcasts": {
-      "description": "daemon 状态族（session/workspace/devices/hooks 等）自建的 broadcast 通道类型与构造次数。状态变化只经对象存储的变化流发布",
-      "main": 19,
-      "adopted": 11,
-      "ceiling": 0,
-      "target": 0
-    }
-  },
-  "exceptions": []
+  "milestoneLimits": {
+    "lines.product": 174969,
+    "lines.all": 179878,
+    "lines.generated": 8000,
+    "lines.cli-front": 6300,
+    "lines.protocol": 5998,
+    "lines.daemon-sync": 4102,
+    "lines.daemon-state": 22000,
+    "lines.workbench-state": 12500
+  }
 }

@@ -93,12 +93,13 @@ export function checkSyncContract(input) {
     }
   }
 
-  const start = input.router.indexOf("features: Some(");
-  const end = input.router.indexOf(".collect()", start);
-  if (start < 0 || end < 0) throw Error("mechanism inventory cannot find the connection feature advertisement");
-  const advertised = [];
-  for (const [, feature] of input.router.slice(start, end).matchAll(/"([^"]+)"/g)) {
-    advertised.push(feature);
+  const featureTables = [...input.router.matchAll(
+    /^\s*const\s+PEER_FEATURES_[A-Z_]+\s*:\s*&\s*\[&str\]\s*=\s*&\s*\[([\s\S]*?)\]\s*;/gm,
+  )];
+  if (!featureTables.length) findings.push("connection feature tables are missing");
+  const advertised = featureTables.flatMap(([, entries]) =>
+    [...entries.replace(/\/\/[^\n]*/g, "").matchAll(/"([^"]+)"/g)].map(([, feature]) => feature));
+  for (const feature of advertised) {
     if (retiredFeatures.has(feature.replace(/\.v\d+$/, ""))) {
       findings.push(`retired capability ${feature} was restored`);
     }

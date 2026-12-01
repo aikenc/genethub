@@ -460,7 +460,23 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
       await frame.locator("#saved").getByText("独立预览进度", { exact: true }).waitFor().catch(async () => {
         throw new Error("the independent preview did not restore the updated save on reload");
       });
+      await review.getByRole("button", { name: "预览信息", exact: true }).click();
+      await review.getByText(/作品主页面 · 同源资源/).waitFor();
       await review.close();
+      const noTools = await creator.context().newPage();
+      const reviewUrl = new URL(plain.href);
+      reviewUrl.searchParams.set("review", "1");
+      await noTools.route("**/.well-known/genehub/preview-review.js", route => route.abort());
+      await noTools.goto(reviewUrl.href);
+      const content = noTools.frameLocator('iframe[title="独立 HTML 预览"]');
+      await content.getByText("Shared resource loaded").waitFor();
+      await noTools.getByRole("alert").filter({ hasText: "预览工具尚未连接" }).waitFor({ timeout: 20_000 });
+      await content.getByRole("button", { name: "保存测试进度" }).click();
+      await content.locator("#saved").getByText("独立预览进度", { exact: true }).waitFor();
+      await noTools.getByRole("link", { name: "使用兼容预览打开" }).click();
+      await noTools.getByRole("button", { name: "预览信息", exact: true }).click();
+      await noTools.getByText(/尝试 2 · 入口文件已读取/).waitFor();
+      await noTools.close();
     }
     const anonymous = await visitor.newPage();
     const launch = await anonymous.goto(plain.href);

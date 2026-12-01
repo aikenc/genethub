@@ -35,6 +35,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::diagnostics::work::{observe_write, FileWork};
 use crate::{fs_observe::FileObservation, state::Shared};
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -419,7 +420,7 @@ impl Hooks {
                 // wrote the legacy start-only format). The lock proves it no
                 // longer owns execution. Observe that fact once, then honor a
                 // complete cooldown instead of immediately replaying its work.
-                write_timestamps(&mut guard.file, 8, &[now])?;
+                write_timestamps(&mut guard.file, &path, 8, &[now])?;
                 recovered_completion = true;
                 return Ok(None);
             }
@@ -429,7 +430,7 @@ impl Hooks {
             if !ready(&spec, Some(elapsed(previous)), finished) {
                 return Ok(None);
             }
-            write_timestamps(&mut guard.file, 0, &[now, 0])?;
+            write_timestamps(&mut guard.file, &path, 0, &[now, 0])?;
             Ok(Some(guard))
         });
         let started = matches!(ownership, Ok(Some(_))).then(|| (Instant::now(), now_ms()));
@@ -752,8 +753,13 @@ fn write_status_file(workspace_id: &str, project_root: &Path, runs: &HashMap<Key
             })
             .collect();
         let bytes = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
-        crate::config::save_private_confirmed(&directory.join(".status.json"), &bytes)
-            .map_err(std::io::Error::other)
+        observe_write(
+            FileWork::HookStatusCommit,
+            workspace_id,
+            bytes.len(),
+            || crate::config::save_private_confirmed(&directory.join(".status.json"), &bytes),
+        )
+        .map_err(std::io::Error::other)
     })();
     if let Err(error) = result {
         tracing::warn!(%error, "could not persist hook status");
@@ -774,13 +780,23 @@ fn read_timestamps(file: impl Read) -> std::io::Result<(i64, i64)> {
     Ok((parse(&bytes[..8]), parse(&bytes[8..])))
 }
 
-fn write_timestamps(file: &mut std::fs::File, offset: u64, stamps: &[i64]) -> std::io::Result<()> {
+fn write_timestamps(
+    file: &mut std::fs::File,
+    path: &Path,
+    offset: u64,
+    stamps: &[i64],
+) -> std::io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     for stamp in stamps {
         file.write_all(&stamp.to_le_bytes())?;
     }
     file.set_len(16)?;
-    file.sync_all()
+    observe_write(
+        FileWork::HookLeaseSync,
+        path,
+        std::mem::size_of_val(stamps),
+        || file.sync_all(),
+    )
 }
 
 struct FileGuard {
@@ -791,7 +807,7 @@ struct FileGuard {
 impl Drop for FileGuard {
     fn drop(&mut self) {
         if self.local.is_some() {
-            if let Err(error) = write_timestamps(&mut self.file, 8, &[now_ms()]) {
+            if let Err(error) = write_timestamps(&mut self.file, &self.path, 8, &[now_ms()]) {
                 tracing::warn!(%error, "could not persist hook finish time");
             }
         }

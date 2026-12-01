@@ -43,6 +43,7 @@ use super::rounds::{self, RoundRecord};
 use crate::adapter::PersistHandle;
 use crate::dataplane::object_versions::{ChangePage, ObjectRows, ObjectView, ObjectWindow};
 use crate::dataplane::sync::{Projection, SessionPageAnchor, SessionPageScope, SourceRead};
+use crate::diagnostics::work::{observe_write, FileWork};
 use crate::locked_file::LockedFile;
 
 #[cfg(test)]
@@ -2486,7 +2487,12 @@ impl Store {
                 if candidate.history_only {
                     self.preserve_legacy_meta(&path)?;
                 }
-                crate::config::save_private_confirmed(&path, &body)?;
+                observe_write(
+                    FileWork::SessionMetaCommit,
+                    &candidate.id,
+                    body.len(),
+                    || crate::config::save_private_confirmed(&path, &body),
+                )?;
                 Ok((Arc::new(candidate), owner))
             },
             |confirmed| {
@@ -3717,7 +3723,12 @@ impl Store {
             file.flush()?;
             #[cfg(test)]
             Self::check_chat_append_fault(&path, ChatAppendPoint::BeforeSync)?;
-            file.sync_all()?;
+            observe_write(
+                FileWork::SessionChatSync,
+                session_id,
+                intent.len() - 8,
+                || file.sync_all(),
+            )?;
             #[cfg(test)]
             Self::check_chat_append_fault(&path, ChatAppendPoint::BeforeCommit)?;
             Projection::confirm_write(
@@ -3725,7 +3736,9 @@ impl Store {
                     crate::config::replace_private(&marker, &receipt)?;
                     #[cfg(test)]
                     Self::check_chat_append_fault(&path, ChatAppendPoint::MarkerMoved)?;
-                    crate::config::sync_parent(&receipt)?;
+                    observe_write(FileWork::SessionChatDirectorySync, session_id, 0, || {
+                        crate::config::sync_parent(&receipt)
+                    })?;
                     Ok(())
                 },
                 |_| {
@@ -4097,7 +4110,9 @@ impl Store {
         // The trunk row that points at this offset is fsynced; without this
         // the reference can survive a power loss while the bytes it names do
         // not. Measured at ~0.6ms per blob on the data volume.
-        file.sync_all()?;
+        observe_write(FileWork::ToolBlobSync, session_id, line.len() + 1, || {
+            file.sync_all()
+        })?;
         Ok(BlobRef {
             id,
             bytes: encoded.len() as u64,

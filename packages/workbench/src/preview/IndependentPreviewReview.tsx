@@ -1,6 +1,8 @@
-import { assetPreviewUrl, previewBasePath } from "./url";
+import type { PreviewRuntimeEvent } from "./PreviewRuntimeLog";
+import { assetPreviewUrl } from "./url";
 import { clearPreviewStore, loadPreviewStore, mergePreviewStoreSnapshot, previewStorageNamespace, readPreviewStoreSnapshot } from "./storage";
-import { CornerUpLeft } from "lucide-react";
+import { preservePreviewReturn, PreviewReturn } from "./independentPreviewTab";
+import { PreviewTimeline, previewStageLabel, type PreviewResourceSummary, type PreviewStage, type PreviewTimelineEvent } from "./PreviewTimeline";
 import { PreviewReceivedFeedback } from "./PreviewReceivedFeedback";
 import modernScreenshotSource from "modern-screenshot/dist/index.js?raw";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -14,10 +16,9 @@ import {
   PreviewRuntimeControls,
   createPreviewRuntimeLog,
   type PreviewDomSnapshot,
-  type PreviewRuntimeEvent,
   type RuntimeArtifactSubmit,
 } from "./PreviewRuntimeControls";
-import { PreviewFileFeedbackOpenContext, PreviewShareOpenContext, PreviewShareAction, PreviewShell, previewIconButton, PreviewToolbarContext, PreviewToolbarPortal, PreviewNavigation } from "./PreviewToolbar";
+import { PreviewFileFeedbackOpenContext, PreviewShareOpenContext, PreviewShareAction, PreviewShell, PreviewToolbarContext, PreviewToolbarPortal, PreviewNavigation } from "./PreviewToolbar";
 import { ServiceMediaPanel } from "./ServiceMediaPanel";
 import { formatPreviewMediaPath } from "./ServiceStatusMenu";
 import type { ServicePreviewClient } from "./serviceClient";
@@ -91,10 +92,15 @@ function expectPixels(value: unknown): PixelSnapshot {
   };
 }
 
-export function IndependentPreviewReview({ client, source, grant, feedbackScope, serviceName, stopPlayerUrl, media }: {
+export function IndependentPreviewReview({ client, source, grant, previewId, timeline, markStage, onRetry, onCompatibility, feedbackScope, serviceName, stopPlayerUrl, media }: {
   client: Client;
   source: AssetPreviewLocation;
   grant: StaticPreviewGrant;
+  previewId: string;
+  timeline: PreviewTimelineEvent[];
+  markStage(stage: PreviewStage): void;
+  onRetry(): void;
+  onCompatibility(): void;
   feedbackScope: string;
   serviceName?: string;
   stopPlayerUrl?: string;
@@ -123,8 +129,12 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
   const [toolbar, setToolbar] = useState<HTMLDivElement | null>(null);
   const [filePath, setFilePath] = useState(source.path);
   const [info, setInfo] = useState<PreviewSourceInfo>();
+  const [resources, setResources] = useState<PreviewResourceSummary>();
   const [ready, setReady] = useState(false);
+  const [bootstrapLoaded, setBootstrapLoaded] = useState(false);
+  const [documentLoaded, setDocumentLoaded] = useState(false);
   const [problem, setProblem] = useState("");
+  const [feedbackProblem, setFeedbackProblem] = useState("");
   const [openShare, setOpenShare] = useState<(() => void) | null>(null);
   const bindShare = useCallback((open: (() => void) | null) => setOpenShare(() => open), []);
   const [documentTitle, setDocumentTitle] = useState("");
@@ -142,9 +152,11 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
   const feedback = useFileFeedback(client, workspaceId, filePath, version, feedbackScope);
 
   useEffect(() => {
+    if (!bootstrapLoaded) return;
     const submit = () => {
       if (submitted.current === grant.code || !form.current) return;
       submitted.current = grant.code;
+      markStage("loading-document");
       form.current.submit();
     };
     const receive = (event: MessageEvent) => {
@@ -186,13 +198,26 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
         if (fresh) {
           const path = viewedPath(origin, source.path, sanitized.url);
           if (!path) return;
+          setResources(undefined);
           setFilePath(path);
+          markStage("tools-ready");
           setReady(true);
+          setProblem("");
+          setDocumentLoaded(true);
         }
         runtimeLog.record({ at: Date.now(), kind, detail: sanitized }, { fresh });
         return;
       }
       if (protocol !== PREVIEW_RUNTIME_SOURCE) return;
+      if (kind === "resource-summary") {
+        const { requests, transferredBytes, repeatedBytes, unmeasured, lastCompletedMs } = detail ?? {};
+        const values = [requests, transferredBytes, repeatedBytes, unmeasured, lastCompletedMs];
+        if (values.every(value => Number.isSafeInteger(value) && value >= 0)
+          && repeatedBytes <= transferredBytes && unmeasured <= requests) {
+          setResources({ requests, transferredBytes, repeatedBytes, unmeasured, lastCompletedMs });
+        }
+        return;
+      }
       if (kind === "review-new-window") {
         const urlText = detail?.url;
         if (typeof urlText !== "string" || urlText.length > 4096) return;
@@ -257,32 +282,43 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
       setStorageProblem("独立域存档连接超时，本次打开保留之前的存档。");
       submit();
     }, 2500) : undefined;
-    if (storageNamespace) sendStorage();
-    else submit();
+    if (storageNamespace) {
+      markStage("restoring-storage");
+      sendStorage();
+    } else submit();
     return () => {
       window.clearTimeout(storageTimeout);
       window.removeEventListener("message", receive);
       frameCaptures.cancel("独立预览已关闭");
     };
-  }, [feedbackScope, grant.code, origin, sendStorage, source, stopPlayerUrl, storageNamespace, frameCaptures, runtimeLog]);
+  }, [bootstrapLoaded, feedbackScope, grant.code, markStage, origin, sendStorage, source, stopPlayerUrl, storageNamespace, frameCaptures, runtimeLog]);
 
   useEffect(() => {
-    if (ready) return;
-    const timer = window.setTimeout(() => setProblem("独立预览未返回工具就绪信号。请重新打开。"), 15_000);
+    if (!documentLoaded || ready) return;
+    const timer = window.setTimeout(() => {
+      markStage("tools-delayed");
+      setProblem("作品页面已载入。预览工具尚未连接，仍可继续操作作品。");
+    }, 15_000);
     return () => clearTimeout(timer);
-  }, [ready]);
+  }, [documentLoaded, markStage, ready]);
+
+  useEffect(() => {
+    if (documentLoaded) return;
+    const timer = window.setTimeout(() => setProblem("作品页面载入超时。可以继续等待或重试。"), 30_000);
+    return () => clearTimeout(timer);
+  }, [documentLoaded]);
 
   useEffect(() => {
     if (!ready) return;
     let current = true;
-    setProblem("");
+    setFeedbackProblem("");
     void previewFeedback(client, workspaceId, { kind: "source", path: filePath })
       .then(reply => {
         if (!current) return;
         if (reply.kind !== "source") throw new Error("无法读取独立预览的文件版本");
         setInfo(reply.data);
       })
-      .catch(error => { if (current) setProblem(String(error)); });
+      .catch(error => { if (current) setFeedbackProblem(String(error)); });
     return () => { current = false; };
   }, [client, filePath, ready, workspaceId]);
 
@@ -317,19 +353,17 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
     return { relativePath: bundle.relativePath, addedToDraft: false, feedbackSaved: true };
   }, [feedback.upload]);
 
-  const returnUrl = new URLSearchParams(window.location.search).get("workbenchReturn");
-  const base = previewBasePath().replace(/\/$/, "");
-  const mayReturn = feedbackScope === "owner" && returnUrl?.startsWith(base + "/")
-    && !returnUrl.startsWith("//") && !returnUrl.includes("\\");
   const legacyUrl = new URL(assetPreviewUrl(source.deviceHandle, source.workspaceHandle, source.path, undefined, undefined, source));
+  legacyUrl.searchParams.set("previewCompatibility", "1");
   if (feedbackScope !== "owner") legacyUrl.hash = window.location.hash;
+  else preservePreviewReturn(legacyUrl);
   return (
     <PreviewToolbarContext.Provider value={toolbar}>
       <PreviewFileFeedbackOpenContext.Provider value={openFeedback}>
-        <main className="flex h-dvh flex-col overflow-hidden bg-bg text-fg">
+        <main className="flex h-full min-h-0 flex-col overflow-hidden bg-bg text-fg">
           <PreviewShareOpenContext.Provider value={openShare}>
           <PreviewShell bindTools={setToolbar}
-            navigation={mayReturn ? <a className={previewIconButton} href={returnUrl ?? undefined} aria-label="返回对话" title="返回对话"><CornerUpLeft size={16} /></a> : null} readOnly={info?.feedbackWritable === false} information={<dl className="space-y-2">
+            navigation={<PreviewReturn owner={feedbackScope === "owner"} />} readOnly={info?.feedbackWritable === false} information={<><dl className="space-y-2">
             <div><dt className="text-muted">页面</dt><dd className="break-words">{documentTitle}</dd></div>
             <div><dt className="text-muted">页面地址</dt><dd className="break-all font-mono">{route}</dd></div>
             {feedbackScope === "owner" && info ? <div><dt className="text-muted">源文件</dt><dd className="break-all">{info.displayPath}</dd></div> : null}
@@ -343,10 +377,11 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
                 setStorageCount(0);
               }}>清除</button> : null}</dd></div> : null}
             {storageProblem ? <p role="status">{storageProblem}</p> : null}
+            {feedbackProblem ? <p role="status">反馈暂不可用：{feedbackProblem}</p> : null}
             {serviceName ? <div><dt className="text-muted">登记服务</dt><dd>{serviceName} · 已接入</dd></div> : null}
             {stopPlayerUrl ? <div><dt className="text-muted">媒体连接</dt><dd>{mediaPath || "等待媒体连接"}</dd></div> : null}
             <div><dt className="text-muted">访问权限</dt><dd>{feedbackScope === "owner" ? "已有权限" : info?.feedbackWritable === false ? "仅观看" : "限时分享"}</dd></div>
-          </dl>}>
+          </dl><PreviewTimeline previewId={previewId} events={timeline} resources={resources} /></>}>
           <PreviewNavigation back={navigation.at > 0 ? () => go(navigation.at - 1) : undefined}
             forward={navigation.at >= 0 && navigation.at + 1 < navigation.length ? () => go(navigation.at + 1) : undefined} />
           <PreviewShareAction />
@@ -357,8 +392,12 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
             <a href={newWindowLink.url} target="_blank" rel="noopener noreferrer" className="text-accent underline">{newWindowLink.label}</a>
             <button type="button" className="rounded px-2 py-1 hover:bg-raised" onClick={() => setNewWindowLink(undefined)}>取消</button>
           </div> : null}
+          {!ready && !problem ? <p role="status" className="px-3 py-1 text-xs text-muted">
+            {documentLoaded ? "作品页面已载入，正在连接预览工具…" : previewStageLabel(timeline.at(-1))}
+          </p> : null}
           {problem ? <p role="alert" className="px-3 py-1 text-xs text-danger">{problem}
-            <a className="ml-2 underline" href={legacyUrl.href}>使用兼容预览打开</a></p> : null}
+            {!documentLoaded ? <button type="button" className="ml-2 underline" onClick={onRetry}>重试</button> : null}
+            <a className="ml-2 underline" href={legacyUrl.href} onClick={onCompatibility}>使用兼容预览打开</a></p> : null}
           <form ref={form} hidden method="post" target={frameName} action={grant.action}>
             <input type="hidden" name="code" value={grant.code} />
           </form>
@@ -375,10 +414,18 @@ export function IndependentPreviewReview({ client, source, grant, feedbackScope,
             {media ? <ServiceMediaPanel service={media} /> : null}
             <div className="relative min-h-0 flex-1 overflow-hidden">
               <iframe ref={frame} title="独立 HTML 预览" name={frameName} src={origin + "/.well-known/genehub/preview-frame"}
-                onLoad={sendStorage}
+                onLoad={() => {
+                  if (submitted.current !== grant.code) {
+                    setBootstrapLoaded(true);
+                    return;
+                  }
+                  setDocumentLoaded(true);
+                  setProblem("");
+                  markStage("document-loaded");
+                }}
                 sandbox={`allow-scripts allow-same-origin${stopPlayerUrl ? " allow-pointer-lock" : ""}`}
                 allow={`cross-origin-isolated; camera 'none'; microphone 'none'; geolocation 'none'; display-capture 'none'; clipboard-read 'none'; clipboard-write 'none'${stopPlayerUrl ? "; autoplay 'src'" : ""}`}
-                referrerPolicy="no-referrer" className="absolute inset-0 h-full w-full border-0 bg-white"
+                referrerPolicy="no-referrer" className={`absolute inset-0 h-full w-full border-0 bg-white ${documentLoaded ? "" : "invisible"}`}
               />
               <HtmlAnnotationOverlay frameRef={frame} frameReady={ready} origin={origin} />
             </div>

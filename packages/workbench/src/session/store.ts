@@ -1,3 +1,4 @@
+import { AssetPreviewError_, fetchPreview } from "../protocol/asset-preview";
 import { timelineExecution } from "../protocol/history-cache";
 import type { RegisteredActionResults } from "@genehub/proto/sync-types";
 import { savedInputReceipts, saveInputReceipt, rememberDraftIdentity, draftIdentities, forgetDraftIdentity, saveLocalValue, localValue } from "./localConversation";
@@ -45,6 +46,7 @@ import { uploadSessionArtifact } from "../preview/sessionArtifactUpload";
 import { ClientRequestTimeoutError, ConnectionOutcomeUnknownError, ProtocolError_ } from "../protocol/client";
 import { accessDenied } from "../protocol/target";
 import { resolveFileMime, stagedFileName, videoExtension } from "./attachments";
+import { canOpenIndependentPreview, cancelIndependentPreviewTab, reserveIndependentPreviewTab, supportsIndependentPreview } from "../preview/independentPreviewTab";
 import { canStartAgent } from "../presentation/catalog/resolve";
 import {
   configuredMediaInputSupport,
@@ -108,11 +110,15 @@ export type PreviewFloatTarget = {
   sessionId: string | null;
   /** Whole-page expanded (default) or the free-position float. */
   initialMode?: "expanded" | "float";
+  independentTab?: Window;
 };
 
-export type PreviewFloatRequest = Omit<PreviewFloatTarget, "sessionId"> & {
+export type PreviewFloatRequest = Omit<PreviewFloatTarget, "sessionId" | "independentTab"> & {
   sessionId?: string | null;
+  fallbackPath?: string;
 };
+
+let pendingPreviewPath: AbortController | undefined;
 
 /**
  * A conversation that has been opened but not started.
@@ -994,8 +1000,10 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     set({ rightPanel: panel });
   },
 
-  openPreviewFloat(target) {
+  openPreviewFloat({fallbackPath, ...target}) {
+    pendingPreviewPath?.abort();
     const state = get();
+    cancelIndependentPreviewTab(state.previewFloat?.independentTab);
     const folders = readWorkspaces(state.client).find(workspace => workspace.id === target.workspaceHandle)?.folders ?? [];
     const machineFiles = state.client?.identity?.machineId === target.deviceHandle
       && state.client.identity.features?.includes("asset.preview.machine-file.v1");
@@ -1003,18 +1011,39 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     const resolve = (path: string) => machineFiles
       && (isAbsoluteFilePath(path) || folders.some(folder => path.startsWith(`${folder.rootHandle}/`)))
       ? resolveWorkspacePath(path, {...target, folders, machineFiles: true}) ?? path : path;
-    set({
-      previewFloat: {
-        ...target,
-        path: resolve(target.path),
-        ...(target.siteEntryPath ? {siteEntryPath: resolve(target.siteEntryPath)} : {}),
-        sessionId:
-          target.sessionId === undefined ? get().activeSessionId : target.sessionId,
-      },
+    const preview = {
+      ...target,
+      path: resolve(target.path),
+      ...(target.siteEntryPath ? {siteEntryPath: resolve(target.siteEntryPath)} : {}),
+      sessionId: target.sessionId === undefined ? state.activeSessionId : target.sessionId,
+    };
+    const client = state.client;
+    const tab = client?.identity?.machineId === target.deviceHandle
+      && supportsIndependentPreview(client.identity.features) && canOpenIndependentPreview(preview)
+      ? reserveIndependentPreviewTab() : null;
+    const opening = tab ? {...preview, independentTab: tab} : preview;
+    if (!fallbackPath || !client || !machineFiles) {
+      set({previewFloat: opening});
+      return;
+    }
+    const pending = new AbortController();
+    pendingPreviewPath = pending;
+    pending.signal.addEventListener("abort", () => cancelIndependentPreviewTab(tab), {once: true});
+    void fetchPreview(client, target.workspaceHandle, preview.path, "original", pending.signal).then(
+      () => preview.path,
+      error => error instanceof AssetPreviewError_ && error.detail === "notFound"
+        ? fallbackPath : preview.path,
+    ).then(path => {
+      if (!pending.signal.aborted && get().client === client) set({previewFloat: {...opening, path}});
+      else cancelIndependentPreviewTab(tab);
+    }).finally(() => {
+      if (pendingPreviewPath === pending) pendingPreviewPath = undefined;
     });
   },
 
   closePreviewFloat() {
+    pendingPreviewPath?.abort();
+    cancelIndependentPreviewTab(get().previewFloat?.independentTab);
     set({ previewFloat: null });
   },
 

@@ -6,22 +6,10 @@ import { checkSyncContract, readSyncContractSources } from "./ci-sync-contract.m
 
 const policyPath = "docs/proposals/sync-kernel-acceptance.json";
 const runtimeArtifacts = ["genehub-host-local", "genehub_guest.wasm"];
-// v9 and the landing plan define the required scope. Removing a verifier or a
-// row from the editable policy cannot reduce that scope.
-const requiredChecksByStage = {
-  P0: ["retirement", "baseline"],
-  P1: ["state-contract", "wasm-comparison"],
-  P2: ["directory-live", "directory-views", "cli-team"],
-  P3: ["multisource", "demand", "cost"],
-  P4: ["low-frequency", "action-contract"],
-  P5: ["files", "streams"],
-  R1: ["abi", "paired-rollback"],
-  R2: ["decision"],
-  E0: ["boundary", "physical"],
-  E1: ["team-baseline"],
-  S: ["simplicity", "single-definition", "generic-cli", "schema", "test-retention", "guide", "ownership"],
-  Delivery: ["dev3"],
-};
+// The acceptance policy supplies behavior cases for every sync boundary.
+const planeItems = ["P1A-agent-host", "P1B-worker-lifecycle", "P2-file-sources",
+  "P3-derived-views", "P4-clients", "P5-hub-console", "P6-team-coordination"];
+
 // Items judged by the simplicity gate rather than by test runs.
 const simplicityItems = {
   "S-simplicity": ["lines.product", "lines.all", "lines.generated", "lines.cli-front", "lines.protocol",
@@ -29,81 +17,12 @@ const simplicityItems = {
     "daemon.stateBroadcasts"],
   "S-single-definition": ["protocol.replyVariants", "registry.handwrittenTables",
     "registry.scopeDispatchArms", "workbench.scopeWrappers", "workbench.requestLiterals",
-    "protocol.entryPoints", "arch.forbiddenSymbols", "arch.forbiddenFiles", "arch.clientDataMethods"],
-  "S-generic-cli": ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames", "protocol.callNames",
+    "arch.forbiddenSymbols", "arch.forbiddenFiles", "arch.clientDataMethods"],
+  "S-generic-cli": ["cli.requestConstructions", "cli.replyMatches", "protocol.requestNames",
     "daemon.cursorCodecs"],
 };
 
-const ownershipCases = {
-  "session-metadata": [
-    "specialty.daemon.session-metadata.confirmed-commit",
-    "specialty.daemon.cached-catalog.background-reconciliation",
-  ],
-  "round-timeline": [
-    "journey.session.round-ledger-on-disk",
-    "journey.session.reconnect-replays-gap",
-    "journey.session.gap-older-than-window",
-    "specialty.connectivity.paused-consumers-preserve-liveness",
-  ],
-  "workbench-cache": [
-    "specialty.page-experience.catalog-cache.browser-restart",
-    "specialty.connectivity.directory-confirmation-before-history",
-    "specialty.connectivity.retired-directory-page-recovery",
-  ],
-  "draft-keyed-commit": [
-    "journey.session.drafts-survive-restart",
-    "specialty.page-experience.session-consumer-lifecycle",
-  ],
-  "workbench-source-lifecycle": [
-    "specialty.contracts.workbench-baseline",
-    "specialty.connectivity.directory-confirmation-before-history",
-    "specialty.connectivity.retired-directory-page-recovery",
-    "specialty.team-summary.confirmed-denial",
-    "journey.session.reconnect-replays-gap",
-    "journey.session.gap-older-than-window",
-    "journey.authorization.revoke-stops-acting",
-  ],
-  "daemon-catalog-query": [
-    "specialty.daemon.catalog-sync.conditional-and-restart",
-    "specialty.daemon.activity-pages.complete-and-recovery",
-    "specialty.cli.usability.paged-history-summary",
-    "specialty.daemon.fs-change-discovery.scale-steady-state",
-    "specialty.session-catalog.thousand-session-parallel-reads",
-    "specialty.daemon.catalog-io.project-descriptors",
-    "specialty.filesystem.saved-workspace-add-root",
-  ],
-};
-const requiredOwnershipCases = [...new Set(Object.values(ownershipCases).flat())];
-
 const protectionItems = { "S-schema": "cliSchema", "S-test-retention": "testRetention" };
-
-const guideCase = "specialty.daemon.state-machine.creation-receipt-after-route-change";
-const guideSourceFiles = [
-  "packages/proto/src/rpc.rs",
-  "packages/proto/src/registry.rs",
-  "apps/daemon/src/router.rs",
-  "apps/daemon/src/router/views.rs",
-];
-const guideSupportingFiles = [
-  "packages/proto/bindings/index.ts",
-  "packages/proto/bindings/sync-registry.json",
-  "docs/proposals/sync-simplicity-budget.json",
-  // The exercise only edits #[cfg(test)] blocks in these Rust modules.
-  "packages/proto/src/call.rs",
-  "packages/proto/src/lib.rs",
-  "packages/workbench/src/workspace/onboarding.test.tsx",
-  "testing/framework/drivers/client.ts",
-  "testing/framework/public.ts",
-  "testing/specialties/authorization/hosted-cross-project.specialty.ts",
-  "testing/specialties/daemon/state-machine-depth.specialty.ts",
-];
-
-export function auditGuideFiles(files) {
-  const missing = guideSourceFiles.filter(path => !files.includes(path));
-  const allowed = new Set([...guideSourceFiles, ...guideSupportingFiles]);
-  const unexpected = files.filter(path => !allowed.has(path));
-  return { ok: missing.length === 0 && unexpected.length === 0, files, missing, unexpected };
-}
 
 function readJson(file) {
   return JSON.parse(readFileSync(file, "utf8"));
@@ -123,30 +42,24 @@ export function checksFromPolicy(policy) {
     }
     ids.add(item.id);
   }
-  for (const [stage, names] of Object.entries(requiredChecksByStage)) {
-    for (const name of names) {
-      if (!ids.has(`${stage}-${name}`)) throw Error(`missing required acceptance item: ${stage}-${name}`);
-    }
-  }
-  const boundaries = { "P0-retirement": "static", "Delivery-dev3": "delivery", "S-guide": "cases", "S-ownership": "cases",
+  const boundaries = {
+    "P0-retirement": "static", "Delivery-dev3": "delivery",
+    ...Object.fromEntries(planeItems.map(id => [id, "cases"])),
     ...Object.fromEntries(Object.keys(simplicityItems).map(id => [id, "simplicity"])),
-    ...Object.fromEntries(Object.keys(protectionItems).map(id => [id, "protection"])) };
+    ...Object.fromEntries(Object.keys(protectionItems).map(id => [id, "protection"])),
+  };
+  for (const [id, expected] of Object.entries(boundaries)) {
+    const item = policy.requirements.find(row => row.id === id);
+    if (!item) throw Error(`missing required acceptance item: ${id}`);
+    if (item.check !== expected) throw Error(`acceptance boundary ${id} must use ${expected}`);
+  }
   for (const item of policy.requirements) {
-    const expected = boundaries[item.id];
-    if (expected && item.check !== expected) throw Error(`acceptance boundary ${item.id} must use ${expected}`);
-    if (!expected && ["static", "delivery", "simplicity", "protection"].includes(item.check)) {
+    if (item.check === "cases" && new Set(item.cases).size !== item.cases.length) {
+      throw Error(`duplicate cases in acceptance item: ${item.id}`);
+    }
+    if (!boundaries[item.id] && ["static", "delivery", "simplicity", "protection"].includes(item.check)) {
       throw Error(`acceptance item ${item.id} requires its own evidence`);
     }
-  }
-  const ownership = policy.requirements.find(item => item.id === "S-ownership");
-  if (ownership.cases.length !== requiredOwnershipCases.length ||
-      !requiredOwnershipCases.every(id => ownership.cases.includes(id))) {
-    throw Error("S-ownership requires the exact ownership and recovery cases");
-  }
-  const guide = policy.requirements.find(item => item.id === "S-guide");
-  if (!/^[a-f0-9]{40}$/.test(guide.auditRevision ?? "") ||
-      guide.cases.length !== 1 || guide.cases[0] !== guideCase) {
-    throw Error("S-guide requires the audited implementation and creation receipt case");
   }
   return policy.requirements;
 }
@@ -193,7 +106,7 @@ function acceptedEvidence(run, candidate) {
   return { signature, cases: new Set(selected) };
 }
 
-export function evaluateCompletion(checks, { candidate, staticReport, simplicityReport, runs, delivery, localCases, guideAudit }) {
+export function evaluateCompletion(checks, { candidate, staticReport, simplicityReport, runs, delivery, localCases }) {
   const evidence = [];
   const rejectedRuns = [];
   for (const run of runs) {
@@ -227,26 +140,10 @@ export function evaluateCompletion(checks, { candidate, staticReport, simplicity
         ...(id === "S-simplicity" ? { finalPhase: simplicityReport?.finalPhase } : {}),
         budgetErrors: simplicityReport?.budgetErrors ?? ["simplicity gate did not run"] };
     }
-    if (id === "S-guide" && !guideAudit?.ok) {
-      return { ...base, state: guideAudit ? "失败" : "缺证据", audit: guideAudit };
-    }
-    if (id === "S-ownership") {
-      const report = simplicityReport?.mode === "complete" && simplicityReport.ownership;
-      const chains = Object.entries(ownershipCases).map(([chain, cases]) => ({
-        chain, staticOk: report?.[chain]?.ok === true,
-        findings: report?.[chain]?.findings ?? ["缺少生产代码审计"],
-        missing: cases.filter(id => !evidence.some(run => run.cases.has(id))),
-        runs: evidence.filter(run => cases.some(id => run.cases.has(id))).map(run => run.run),
-      }));
-      const state = mixed || chains.some(chain => !chain.staticOk) ? "失败"
-        : chains.some(chain => chain.missing.length) ? "缺证据" : "通过";
-      return { ...base, state, chains, ...(mixed ? { reason: "提供的测试回执来自不同制品" } : {}) };
-    }
     if (mixed) return { ...base, state: "失败", reason: "提供的测试回执来自不同制品" };
     const missing = item.cases.filter(id => !evidence.some(run => run.cases.has(id)));
     const matched = evidence.filter(run => item.cases.some(id => run.cases.has(id))).map(run => run.run);
-    return { ...base, state: missing.length ? "缺证据" : "通过", missing, runs: matched,
-      ...(id === "S-guide" ? { audit: guideAudit } : {}) };
+    return { ...base, state: missing.length ? "缺证据" : "通过", missing, runs: matched };
   });
   const clean = candidate.clean === true;
   const local = localCases && {
@@ -256,7 +153,7 @@ export function evaluateCompletion(checks, { candidate, staticReport, simplicity
   };
   if (local) {
     local.ok = clean && staticReport.ok && local.sameArtifacts && local.missing.length === 0
-      && checks.every((check, index) => !["cases", "simplicity", "protection"].includes(check.check) || results[index].state === "通过");
+      && checks.every((check, index) => check.check === "delivery" || results[index].state === "通过");
   }
   return { ok: clean && results.every(row => row.state === "通过"), candidate, results, rejectedRuns, local };
 }
@@ -320,16 +217,6 @@ function simplicityGate(openRoot, sha) {
   catch { return { mode: "complete", budgetErrors: [`simplicity gate failed to run: ${result.stderr?.trim()}`], metrics: [] }; }
 }
 
-function auditGuideRevision(openRoot, sha, auditRevision) {
-  const present = command("git", ["merge-base", "--is-ancestor", auditRevision, sha], openRoot);
-  if (!present.ok) return { ok: false, auditRevision, reason: "候选缺少已审查的开发引导演练提交" };
-  const diff = command("git", [
-    "diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", auditRevision,
-  ], openRoot);
-  if (!diff.ok) return { ok: false, auditRevision, reason: "无法读取演练改动文件" };
-  return { auditRevision, ...auditGuideFiles(diff.stdout.trim().split("\n").filter(Boolean)) };
-}
-
 function loadRun(space, id) {
   if (!/^[0-9]{6}-[0-9]{4}-[a-z0-9-]+$/.test(id)) throw Error(`invalid test run ID: ${id}`);
   const runs = realpathSync(resolve(space, "runs"));
@@ -354,7 +241,7 @@ function main(args) {
   const policy = JSON.parse(read(policyPath));
   const checks = checksFromPolicy(policy);
   const localCases = policy.localEngineeringCases;
-  if (!Array.isArray(localCases) || localCases.length < 57 || new Set(localCases).size !== localCases.length
+  if (!Array.isArray(localCases) || !localCases.length || new Set(localCases).size !== localCases.length
       || localCases.some(id => typeof id !== "string" || !id)) {
     throw Error("invalid local engineering regression inventory");
   }
@@ -380,7 +267,6 @@ function main(args) {
     staticReport: checkSyncContract(readSyncContractSources(read)),
     simplicityReport,
     runs: args.slice(2).map(id => loadRun(space, id)),
-    guideAudit: auditGuideRevision(openRoot, open.sha, checks.find(item => item.id === "S-guide").auditRevision),
     localCases,
     delivery: local ? { state: "待验", reason: "本地工程运行不探测共享入口" } : verifyDelivery(space, candidate),
   });

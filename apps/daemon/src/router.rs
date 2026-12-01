@@ -181,6 +181,12 @@ async fn fork_session(
                 let ForkSource::Local(local) = source else {
                     anyhow::bail!("directed fork requires workspaceId");
                 };
+                let (workspace_id, cwd) = state
+                    .sessions
+                    .fork_source_location(&local.session_id)
+                    .await?;
+                let workspace = state.workspaces.get(&workspace_id).await?;
+                state.workspaces.execution_cwd(&workspace, Some(&cwd))?;
                 let providers = state.providers().await;
                 return state
                     .sessions
@@ -202,6 +208,18 @@ async fn fork_session(
         ),
         ForkSource::Transfer(transfer) => (*transfer, None),
     };
+    let inherited = if let Some(local) = local {
+        let (source_workspace, cwd) = state
+            .sessions
+            .fork_source_location(&local.session_id)
+            .await?;
+        (source_workspace == workspace_id).then_some(cwd)
+    } else {
+        None
+    };
+    let cwd = state
+        .workspaces
+        .execution_cwd(&workspace, inherited.as_deref())?;
     let (target, providers, routing) = if let Some(tags) = tags {
         use crate::agent_routing::*;
         let routing_tags = validate_selected_tags(tags)?;
@@ -213,26 +231,18 @@ async fn fork_session(
             runtime: route,
         };
         let routing = Some((routing_tags, media_tags));
-        if let Some(local) = local {
-            if state
+        if let Some(local) = local.filter(|_| inherited.is_some()) {
+            target.workspace_id = None;
+            return state
                 .sessions
-                .metadata_summary(&local.session_id, None)
-                .await?
-                .workspace_id
-                == workspace_id
-            {
-                target.workspace_id = None;
-                return state
-                    .sessions
-                    .fork_with_routing(
-                        &local.session_id,
-                        &local.turn_id,
-                        Some(target),
-                        &providers,
-                        routing,
-                    )
-                    .await;
-            }
+                .fork_with_routing(
+                    &local.session_id,
+                    &local.turn_id,
+                    Some(target),
+                    &providers,
+                    routing,
+                )
+                .await;
         }
         (target, providers, routing)
     } else {
@@ -246,7 +256,7 @@ async fn fork_session(
         .sessions
         .fork_import_with_routing(
             &workspace_id,
-            workspace.root,
+            cwd,
             transfer,
             target,
             &providers,
@@ -358,21 +368,13 @@ async fn create_session(
             return Ok(repair_session_origin_label(state, caller, summary).await);
         }
     }
-    let start_in = match cwd {
-        Some(cwd) => {
-            let candidate = std::path::Path::new(&cwd);
-            workspace
-                .folders
-                .iter()
-                .map(|folder| &folder.root)
-                .chain(std::iter::once(&workspace.root))
-                .find_map(|root| crate::session::store::ensure_within(root, candidate).ok())
-                .ok_or_else(|| {
-                    protocol_failure(anyhow::anyhow!("cwd {cwd} escapes the workspace"))
-                })?
-        }
-        None => state.workspaces.default_cwd(&workspace),
-    };
+    let start_in = state
+        .workspaces
+        .create_cwd(&workspace, cwd.as_deref())
+        .map_err(|error| ProtocolError {
+            code: ErrorCode::BadRequest,
+            message: error.to_string(),
+        })?;
     let (target, tags) = match route {
         SessionCreationRoute::Concrete {
             agent_id,
@@ -635,11 +637,48 @@ pub(crate) async fn agent_infos(state: &Shared) -> Vec<genehub_proto::AgentInfo>
     agents
 }
 
+const PEER_FEATURES_BASE: &[&str] = &[
+    "fabric.channels.v1",
+    "asset.preview.image.v1",
+    "service.preview.v1",
+    "session.input.v1",
+    "session.create-id.v1",
+    "session.prepare.v1",
+    "session.file-upload.v1",
+    "agent-tag-routing.v1",
+    genehub_proto::SPEECH_FEATURE_TRANSCRIBE,
+    genehub_proto::SPEECH_FEATURE_PARTIAL,
+    genehub_proto::SPEECH_FEATURE_CONTEXT_PREVIEW,
+    genehub_proto::SPEECH_FEATURE_FEEDBACK,
+];
+const PEER_FEATURES_MACHINE_FILES: &[&str] = &["asset.preview.machine-file.v1"];
+const PEER_FEATURES_INDEPENDENT: &[&str] = &[
+    "asset.preview.independent.v1",
+    "asset.preview.independent.service.v1",
+    "asset.preview.independent.review.v1",
+    "asset.preview.independent.storage.v1",
+];
+
+fn peer_features() -> Vec<String> {
+    [
+        (true, PEER_FEATURES_BASE),
+        (
+            crate::file_access::machine_files_supported(),
+            PEER_FEATURES_MACHINE_FILES,
+        ),
+        (crate::static_preview::enabled(), PEER_FEATURES_INDEPENDENT),
+    ]
+    .into_iter()
+    .filter(|(enabled, _)| *enabled)
+    .flat_map(|(_, names)| names.iter().copied())
+    .map(str::to_owned)
+    .collect()
+}
+
 pub(crate) async fn peer_identity(
     state: &Shared,
     transport: TransportKind,
 ) -> genehub_proto::HelloResult {
-    let independent_preview = crate::static_preview::enabled();
     genehub_proto::HelloResult {
         data_channel_url: match state.remote.get() {
             Some(remote) => remote
@@ -658,40 +697,7 @@ pub(crate) async fn peer_identity(
         transport,
         machine_name: crate::link::default_display_name(),
         rtc_supported: crate::dataplane::rtc::SUPPORTED,
-        features: Some(
-            vec![
-                "fabric.channels.v1".to_string(),
-                "asset.preview.image.v1".to_string(),
-                "service.preview.v1".to_string(),
-                "session.input.v1".to_string(),
-                "session.create-id.v1".to_string(),
-                "session.prepare.v1".to_string(),
-                "session.file-upload.v1".to_string(),
-                "agent-tag-routing.v1".to_string(),
-                genehub_proto::SPEECH_FEATURE_TRANSCRIBE.to_string(),
-                genehub_proto::SPEECH_FEATURE_PARTIAL.to_string(),
-                genehub_proto::SPEECH_FEATURE_CONTEXT_PREVIEW.to_string(),
-                genehub_proto::SPEECH_FEATURE_FEEDBACK.to_string(),
-            ]
-            .into_iter()
-            .chain(
-                crate::file_access::machine_files_supported()
-                    .then(|| "asset.preview.machine-file.v1".to_string()),
-            )
-            .chain(
-                independent_preview
-                    .then_some([
-                        "asset.preview.independent.v1",
-                        "asset.preview.independent.service.v1",
-                        "asset.preview.independent.review.v1",
-                        "asset.preview.independent.storage.v1",
-                    ])
-                    .into_iter()
-                    .flatten()
-                    .map(str::to_owned),
-            )
-            .collect(),
-        ),
+        features: Some(peer_features()),
         isolation: Some(crate::isolation::report()),
     }
 }
