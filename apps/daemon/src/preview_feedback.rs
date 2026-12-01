@@ -274,10 +274,10 @@ async fn grant(state: &Shared, workspace: &str, id: &str) -> Result<Share> {
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
         {
             let record = directory_grant(state, id).await?;
-            if !record
+            if record
                 .directories
                 .as_ref()
-                .is_some_and(|share| share.workspace == workspace)
+                .is_none_or(|share| share.workspace != workspace)
             {
                 bail!("preview share belongs to another workspace");
             }
