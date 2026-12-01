@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, createPublicKey, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { access, copyFile, readFile, readdir, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, open, readFile, readdir, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createServer, request as httpsRequest } from "node:https";
 import path from "node:path";
@@ -52,6 +52,17 @@ defineSpecialty({
 
 defineSpecialty({
   ...staticSpec,
+  id: "specialty.page-experience.independent-preview-managed-certificate",
+  title: "A paired device gets its first independent preview certificate using the cluster",
+  expectedDurationMs: 65_000, timeoutMs: 180_000,
+  oracle: "The existing enrollment obtains the first certificate through the issuer and broker. An independent HTTPS preview on that cluster runs a real module Worker.",
+  catches: ["source requires manual TLS settings", "broker cannot issue the first certificate",
+    "Control rejects the cluster suffix", "certificate cannot be loaded by the source",
+    "Workbench cannot submit a grant to a cluster origin"],
+}, t => exercise(t, "managed"));
+
+defineSpecialty({
+  ...staticSpec,
   id: "specialty.page-experience.independent-preview-media",
   title: "Trusted independent review renders registered audio and video",
   expectedDurationMs: 70_000, timeoutMs: 180_000,
@@ -72,14 +83,15 @@ defineSpecialty({
   requirements: [{ kind: "python", env: "GENEHUB_PREVIEW_MEDIA_PYTHON", minVersion: [3, 11], modules: ["aiohttp"] }],
 }, t => exercise(t, "player"));
 
-async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | "player") {
+async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | "player" | "managed") {
   const withService = mode === "service";
   const withReview = mode === "review";
   const withMedia = mode === "media";
   const withPlayer = mode === "player";
+  const withManaged = mode === "managed";
 
   const [edgePort, publicPort, relayPort] = await Promise.all([allocatePort(), allocatePort(), allocatePort()]);
-  const workbenchHost = withReview || withMedia ? "workbench.workbench.test" : `workbench.${suffix}`;
+  const workbenchHost = withReview || withMedia || withManaged ? "workbench.workbench.test" : `workbench.${suffix}`;
   const origin = `https://${workbenchHost}:${publicPort}`;
   const token = randomBytes(32).toString("base64url");
   const relayToken = randomBytes(32).toString("base64url");
@@ -100,17 +112,53 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
   process.env.HUB_PUBLIC_ORIGIN = origin;
   process.env.HUB_PREVIEW_EDGE_TOKEN = token;
   process.env.HUB_PREVIEW_PUBLIC_PORT = String(edgePort);
+  const brokerPort = withManaged ? await allocatePort() : undefined;
+  const certHome = path.join(t.env.root, "cluster-certificates");
+  const issuer = path.join(t.env.root, "issue-fixture-certificate");
+  if (brokerPort !== undefined) {
+    await mkdir(certHome);
+    await writeFile(issuer, `#!/bin/sh
+set -eu
+dest="$PREVIEW_FIXTURE_CERT_HOME/$1"
+mkdir -p "$dest"
+cp "$PREVIEW_FIXTURE_KEY" "$dest/privkey.pem"
+openssl req -x509 -key "$PREVIEW_FIXTURE_KEY" -days 30 -subj /CN=preview-fixture \\
+  -addext "subjectAltName=DNS:*.$1" -out "$dest/next.pem"
+mv "$dest/next.pem" "$dest/fullchain.pem"
+`, { mode: 0o700 });
+    process.env.HUB_PREVIEW_CLUSTER_DOMAIN = suffix;
+    process.env.HUB_PREVIEW_CERTIFICATE_BROKER = `http://127.0.0.1:${brokerPort}/`;
+    process.env.HUB_PREVIEW_CERTIFICATE_BROKER_TOKEN = randomBytes(32).toString("base64url");
+    delete process.env.HUB_PREVIEW_PILOT_MACHINES;
+  }
   const hub = await startHub({ databasePath,
     relayOrigin: `http://127.0.0.1:${relayPort}`, relayToken, consoleDir });
   let relay: Awaited<ReturnType<typeof startRelay>> | undefined;
   let opened: Awaited<ReturnType<typeof t.flows.main.openWorkspace>> | undefined;
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   let edge: ChildProcess | undefined;
+  let broker: ChildProcess | undefined;
   let front: ReturnType<typeof createServer> | undefined;
   let service: ChildProcess | undefined;
   let mediaHealth: string | undefined;
   let streamerPort: number | undefined;
   try {
+    if (brokerPort !== undefined) {
+      broker = spawn(process.execPath, ["--import", "tsx", "src/preview-certificates.ts"], {
+        cwd: path.join(cloudRoot, "server"),
+        stdio: ["ignore", "ignore", "inherit"],
+        env: {
+          ...process.env, HUB_PREVIEW_CERTIFICATE_BROKER_PORT: String(brokerPort),
+          HUB_PREVIEW_CERTIFICATE_DIRECTORY: certHome, HUB_PREVIEW_CERTIFICATE_ISSUER: issuer,
+          PREVIEW_FIXTURE_CERT_HOME: certHome, PREVIEW_FIXTURE_KEY: key,
+        },
+      });
+      await t.tools.waitUntil(async () => {
+        if (broker?.exitCode !== null) throw new Error("the preview certificate broker exited");
+        return fetch(`http://127.0.0.1:${brokerPort}/certificate`, { method: "POST" })
+          .then(reply => reply.status === 403, () => false);
+      }, 10_000);
+    }
     relay = await startRelay({ openRoot: t.openRoot, port: relayPort, control: { origin: hub.origin, token: relayToken } });
     edge = spawn(process.execPath, ["--import", "tsx", "src/preview-edge.ts"], {
       cwd: path.join(cloudRoot, "server"),
@@ -137,7 +185,18 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
       </script><script>console.log('preview started before load'); fetch('./data.json').then(r=>r.json()).then(x=>document.querySelector('#data').textContent=x.message)</script>`);
     await writeFile(path.join(t.env.workspace, "data.json"), '{"message":"Shared resource loaded"}');
     await writeFile(path.join(t.env.workspace, "private.txt"), "outside share");
-    opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env, launchEnv: {
+    if (withManaged) {
+      await writeFile(path.join(t.env.workspace, "managed.html"), `<!doctype html><p id="result">waiting for module Worker</p>
+        <script type="module">
+          const worker = new Worker("./managed-worker.js", {type: "module"});
+          worker.onmessage = event => { document.querySelector("#result").textContent = event.data; worker.terminate(); };
+        </script>`);
+      await writeFile(path.join(t.env.workspace, "managed-worker.js"),
+        'export {}; self.postMessage("module Worker answered over cluster HTTPS");');
+    }
+    opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env, launchEnv: withManaged ? {
+      GENEHUB_PREVIEW_ENABLED: undefined, GENEHUB_PREVIEW_TLS_CERT: undefined, GENEHUB_PREVIEW_TLS_KEY: undefined,
+    } : {
       GENEHUB_PREVIEW_ENABLED: "1", GENEHUB_PREVIEW_TLS_CERT: cert, GENEHUB_PREVIEW_TLS_KEY: key,
     } });
     if (withService || withMedia || withPlayer) {
@@ -188,10 +247,12 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
     }
     const device = opened.client.identity?.machineId;
     t.assertions.assert(!!device, "source identity missing");
-    t.assertions.assert(opened.client.identity?.features?.includes("asset.preview.independent.v1"),
-      "the opted-in daemon did not advertise independent preview");
     if (!device) throw new Error("source identity missing");
-    process.env.HUB_PREVIEW_PILOT_MACHINES = `${device}=${suffix}`;
+    if (!withManaged) {
+      t.assertions.assert(opened.client.identity?.features?.includes("asset.preview.independent.v1"),
+        "the opted-in daemon did not advertise independent preview");
+      process.env.HUB_PREVIEW_PILOT_MACHINES = `${device}=${suffix}`;
+    }
     const account = hub.browser();
     const secureAccount = {
       cookie: account.cookie,
@@ -217,7 +278,7 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
     }, 45_000);
     // The Hub's relay presence is an independent readiness witness. Do not open
     // a preview to find out whether the supervisor has already connected.
-    const initialPresence = await waitForPreviewPresence(t, databasePath, device);
+    const initialPresence = withManaged ? undefined : await waitForPreviewPresence(t, databasePath, device);
     const daemonPid = daemonEndpoint(opened.daemon).localServerProof.pid;
     const resident = mode === undefined ? await previewThreads(daemonPid) : [];
     if (mode === undefined) {
@@ -239,6 +300,24 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
       return { name: part.slice(0, at), value: part.slice(at + 1), url: origin, secure: true };
     }));
     const creator = await owner.newPage();
+    if (withManaged) {
+      const item = [device, opened.workspaceId, opened.rootHandle, "managed.html"].map(encodeURIComponent).join("/");
+      await creator.goto(`${origin}/assets/independent-preview/v2/${item}?review=1`);
+      const frame = creator.frameLocator('iframe[title="独立 HTML 预览"]');
+      const result = frame.getByText("module Worker answered over cluster HTTPS");
+      await result.waitFor({ timeout: 45_000 }).catch(async () => {
+        const alert = await creator.getByRole("alert").first().textContent({ timeout: 500 }).catch(() => "");
+        throw new Error(`managed preview did not run the module Worker. ${alert}`);
+      });
+      const hostname = await result.evaluate(() => location.hostname);
+      t.assertions.assert(new RegExp(`^[a-f0-9]{32}\\.c-[a-f0-9]{32}\\.${suffix.replaceAll(".", "\\.")}$`).test(hostname),
+        "the independent document loaded outside its account cluster");
+      const issued = await readdir(certHome);
+      t.assertions.assert(issued.length === 1 && hostname.endsWith("." + issued[0]),
+        "the issuer did not create the certificate for the account cluster");
+      t.note("first certificate issued and loaded without TLS variables or pilot devices; module Worker replied");
+      return;
+    }
     const locator = [device, opened.workspaceId, opened.rootHandle, "index.html"].map(encodeURIComponent).join("/");
     const legacy = `${origin}/assets/preview/v2/${locator}`;
     const plain = new URL(`${origin}/assets/independent-preview/v2/${locator}`);
@@ -461,6 +540,43 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
       });
       await review.getByRole("button", { name: "预览信息", exact: true }).click();
       await review.getByText(/作品主页面 · 同源资源/).waitFor();
+      await review.getByText("共享内存", {exact: true})
+        .locator("xpath=following-sibling::dd[1]").getByText("探测通过").waitFor();
+      const reviewBody = frame.locator("body");
+      const previewHost = await reviewBody.evaluate((body) => {
+        body.dataset.resumeWitness = "existing-game-state";
+        return location.hostname;
+      });
+      const leases = new DatabaseSync(databasePath, { readOnly: true });
+      try {
+        const findLease = leases.prepare("SELECT expires_at FROM preview_view_routes WHERE hostname = ?");
+        const duration = () => Date.parse(String(findLease.get(previewHost)?.expires_at));
+        const previousExpiry = duration();
+        t.assertions.assert(Number.isFinite(previousExpiry), "displayed preview has no registered route");
+        // Advance only the browser's wall clock to enter the renewal window.
+        // The browser, Hub, source and HTTPS requests all use production paths.
+        await review.clock.setSystemTime(previousExpiry - 30_000);
+        await review.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        await t.tools.waitUntil(() => duration() > previousExpiry, 10_000);
+        await review.clock.setSystemTime(Date.now());
+        const resumed = await reviewBody.evaluate(async (body) => ({
+          witness: body.dataset.resumeWitness,
+          hostname: location.hostname,
+          resource: (await fetch("./data.json")).status,
+        }));
+        t.assertions.assert(
+          resumed.witness === "existing-game-state" && resumed.hostname === previewHost && resumed.resource === 200,
+          "renewal reloaded the game, replaced its origin, or interrupted source reads",
+        );
+      } finally {
+        leases.close();
+      }
+      t.note("browser renewed the current origin without reloading the game or interrupting reads");
+      const missing = review.waitForResponse(response => new URL(response.url()).pathname.endsWith("/missing-document.html"));
+      await reviewBody.evaluate(() => { location.href = "./missing-document.html"; });
+      t.assertions.assert((await missing).status() === 404, "the source did not report an HTTP 404");
+      await review.getByRole("alert").filter({ hasText: "作品文件已不存在。" }).waitFor({ timeout: 10_000 });
+      t.note("the trusted review displayed the HTTP 404 separately from tool status");
       await review.close();
       const noTools = await creator.context().newPage();
       const reviewUrl = new URL(plain.href);
@@ -476,6 +592,65 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
       await noTools.getByRole("button", { name: "预览信息", exact: true }).click();
       await noTools.getByText(/尝试 2 · 入口文件已读取/).waitFor();
       await noTools.close();
+      const directoryPage = await owner.newPage();
+      const directory = path.join(t.env.workspace, "game");
+      await mkdir(path.join(directory, "scenes"), { recursive: true });
+      await mkdir(path.join(directory, "assets"));
+      await mkdir(path.join(t.env.workspace, "assets"));
+      await mkdir(path.join(t.env.workspace, "extras"), { recursive: true });
+      await writeFile(path.join(t.env.workspace, "extras", "asset.json"), "{}");
+      await writeFile(path.join(directory, "index.html"), '<!doctype html><a href="scenes/room.html">进入房间</a><script>void fetch("../extras/asset.json")</script>');
+      await writeFile(path.join(directory, "scenes", "room.html"), "<!doctype html><p>目录内分包</p>");
+      await writeFile(path.join(directory, "assets", "settings.txt"), "原站点根资源");
+      await writeFile(path.join(t.env.workspace, "assets", "settings.txt"), "同名未授权资源");
+      const runtime = path.join(directory, "scenes", "tiles");
+      await mkdir(runtime);
+      for (let first = 0; first < 12_270; first += 64) {
+        await Promise.all(Array.from({ length: Math.min(64, 12_270 - first) },
+          (_, index) => writeFile(path.join(runtime, `tile-${first + index}.txt`), "运行时分包")));
+      }
+      const large = await open(path.join(directory, "scenes", "level.bin"), "w");
+      try { await large.truncate(70 * 1024 * 1024); } finally { await large.close(); }
+      const directoryUrl = new URL(plain.href.replace(/index\.html$/, "game/index.html"));
+      directoryUrl.searchParams.set("review", "1");
+      await directoryPage.goto(directoryUrl.href);
+      const directoryFrame = directoryPage.frameLocator('iframe[title="独立 HTML 预览"]');
+      await directoryFrame.getByText("进入房间").waitFor();
+      await directoryPage.getByRole("button", { name: "分享", exact: true }).click();
+      await directoryPage.getByRole("radio", { name: "按目录" }).check();
+      const roots = directoryPage.getByRole("textbox", { name: "分享目录，每行一个" });
+      await t.tools.waitUntil(async () => await roots.inputValue() === "extras\ngame", 10_000);
+      await directoryPage.getByRole("button", { name: "生成链接" }).click();
+      const directoryShare = await directoryPage.getByRole("textbox", { name: "预览分享链接" }).inputValue();
+      const shareUrl = new URL(directoryShare);
+      t.assertions.assert(shareUrl.pathname.endsWith("/independent-preview/share") && !shareUrl.searchParams.has("path"),
+        "the directory link exposed the entry path");
+      const directoryVisitor = await visitor.newPage();
+      await directoryVisitor.goto(directoryShare);
+      const publicFrame = directoryVisitor.frameLocator('iframe[title="独立 HTML 预览"]');
+      await publicFrame.getByRole("link", { name: "进入房间" }).click();
+      await publicFrame.getByText("目录内分包").waitFor();
+      const scopeStatus = await publicFrame.locator("body").evaluate(async () => {
+        const range = await fetch("./level.bin", { headers: { Range: "bytes=0-63" } });
+        const denied = await fetch("../../private.txt");
+        const runtimeTile = await fetch("./tiles/tile-12269.txt");
+        const rootedAsset = await fetch("/assets/settings.txt?mode=story");
+        const assetUrl = new URL(rootedAsset.url);
+        return [range.status, (await range.arrayBuffer()).byteLength, denied.status, await runtimeTile.text(),
+          rootedAsset.status, decodeURIComponent(assetUrl.pathname), assetUrl.search, await rootedAsset.text()];
+      });
+      t.assertions.assert(scopeStatus.join(",") === "206,64,403,运行时分包,200,/game/assets/settings.txt,?mode=story,原站点根资源",
+        "directory share failed its large-file range, runtime file lookup or authorization");
+      await directoryPage.getByRole("button", { name: "撤销分享" }).click();
+      await directoryPage.getByText("分享已撤销").waitFor();
+      await t.tools.waitUntil(async () => {
+        const response = await publicFrame.locator("body").evaluate(async () =>
+          fetch("./level.bin", { headers: { Range: "bytes=0-63" } })
+            .then(r => r.status, () => 0));
+        return response === 403 || response === 0;
+      }, 15_000);
+      await directoryVisitor.close();
+      await directoryPage.close();
     }
     const anonymous = await visitor.newPage();
     const launch = await anonymous.goto(plain.href);
@@ -621,6 +796,11 @@ async function exercise(t: CaseContext, mode?: "service" | "review" | "media" | 
     if (edge && edge.exitCode === null && edge.signalCode === null) {
       const done = once(edge, "exit");
       edge.kill();
+      await done;
+    }
+    if (broker && broker.exitCode === null && broker.signalCode === null) {
+      const done = once(broker, "exit");
+      broker.kill();
       await done;
     }
     if (front) await new Promise<void>(resolve => front!.close(() => resolve()));

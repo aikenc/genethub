@@ -279,7 +279,7 @@ export function PreviewFloat({
     </p> : null}
     {connectionError ? <p role="alert" className="px-2 py-1 text-xs text-danger">{connectionError}</p> : null}
     {showCompatibilityNotice ? <p role="status" className="px-2 py-1 text-xs text-muted">
-      此设备未启用独立预览，已使用兼容预览；Worker / 共享内存 / WASM 多线程不可用。
+      当前使用兼容预览。共享内存与 WASM 多线程不可用，Worker 支持取决于脚本类型。
     </p> : null}
     {offerIndependent ? <button type="button" className="px-2 py-1 text-xs text-accent underline" onClick={() => {
       const tab = reserveIndependentPreviewTab();

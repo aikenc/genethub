@@ -6,6 +6,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+pub const MAX_PREVIEW_SHARE_DIRECTORIES: usize = 5;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
@@ -61,6 +63,24 @@ pub enum PreviewFeedbackOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         view_only: Option<bool>,
+    },
+    SuggestShareDirectories {
+        path: String,
+        #[serde(default)]
+        resources: Vec<String>,
+    },
+    ShareDirectories {
+        path: String,
+        directories: Vec<String>,
+        ttl_seconds: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        view_only: Option<bool>,
+    },
+    DirectoryShareTarget,
+    RenewStatic {
+        hostname: String,
+        code: String,
     },
     OpenStatic {
         path: String,
@@ -149,12 +169,40 @@ pub struct PreviewShareLink {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
+pub struct PreviewDirectorySuggestion {
+    pub directories: Vec<String>,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct PreviewDirectoryTarget {
+    pub workspace_id: String,
+    pub path: String,
+    pub site_prefix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
 pub struct StaticPreviewGrant {
     pub action: String,
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub storage_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct PreviewStaticRenewal {
+    #[ts(type = "number")]
+    pub expires_at_ms: i64,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -197,6 +245,9 @@ pub enum PreviewFeedbackResponse {
     Source(PreviewSourceInfo),
     Share(PreviewShareLink),
     StaticPreview(StaticPreviewGrant),
+    DirectorySuggestion(PreviewDirectorySuggestion),
+    DirectoryTarget(PreviewDirectoryTarget),
+    StaticRenewed(PreviewStaticRenewal),
     Draft(Box<PreviewFeedbackDraft>),
     Upload(SessionArtifactUpload),
     Artifact(SessionArtifactBundle),

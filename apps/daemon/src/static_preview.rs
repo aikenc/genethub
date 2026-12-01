@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_family = "wasm"))]
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -18,11 +18,13 @@ use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::authz::Principal;
 use crate::config::Enrollment;
 use crate::dataplane::endpoint::PeerAccess;
 use crate::hub;
 #[cfg(not(target_family = "wasm"))]
 use crate::os_process::{Child, ChildStdin, ChildStdout, Command};
+use crate::preview_certificate::{self, Material};
 use crate::state::Shared;
 use crate::workspace::ResolvedWorkspacePath;
 #[cfg(target_family = "wasm")]
@@ -40,6 +42,8 @@ struct LocalConfig {
     cli: PathBuf,
     cert: PathBuf,
     key: PathBuf,
+    managed_suffix: Option<String>,
+    certificate_expiry: Option<i64>,
     #[cfg(target_family = "wasm")]
     static_threads: usize,
     #[cfg(target_family = "wasm")]
@@ -55,6 +59,19 @@ impl LocalConfig {
             let path = PathBuf::from(std::env::var_os(name)?);
             path.is_absolute().then_some(path)
         };
+        Self::with_files(
+            file("GENEHUB_PREVIEW_TLS_CERT")?,
+            file("GENEHUB_PREVIEW_TLS_KEY")?,
+        )
+    }
+
+    fn with_files(cert: PathBuf, key: PathBuf) -> Option<Self> {
+        #[cfg(not(target_family = "wasm"))]
+        let cli = PathBuf::from(std::env::var_os("GENEHUB_CLI")?);
+        #[cfg(not(target_family = "wasm"))]
+        if !cli.is_absolute() {
+            return None;
+        }
         #[cfg(target_family = "wasm")]
         let static_threads = std::env::var("GENEHUB_PREVIEW_THREADS")
             .ok()
@@ -65,9 +82,11 @@ impl LocalConfig {
             // The native host injects the verified front door into the guest
             // as GENEHUB_CLI. Its own startup override is host-only.
             #[cfg(not(target_family = "wasm"))]
-            cli: file("GENEHUB_CLI")?,
-            cert: file("GENEHUB_PREVIEW_TLS_CERT")?,
-            key: file("GENEHUB_PREVIEW_TLS_KEY")?,
+            cli,
+            cert,
+            key,
+            managed_suffix: None,
+            certificate_expiry: None,
             #[cfg(target_family = "wasm")]
             static_threads,
             #[cfg(target_family = "wasm")]
@@ -78,10 +97,24 @@ impl LocalConfig {
             },
         })
     }
+
+    fn managed(material: Material) -> Option<Self> {
+        let mut config = Self::with_files(material.cert, material.key)?;
+        config.managed_suffix = Some(material.suffix);
+        config.certificate_expiry = Some(material.expires_at_ms);
+        Some(config)
+    }
 }
 
-pub(crate) fn enabled() -> bool {
-    LocalConfig::read().is_some()
+pub(crate) fn enabled(state: &Shared) -> bool {
+    LocalConfig::read().is_some() || automatic(state)
+}
+
+pub(crate) fn automatic(state: &Shared) -> bool {
+    state
+        .static_preview
+        .managed_available
+        .load(Ordering::Acquire)
 }
 
 #[derive(Deserialize)]
@@ -102,14 +135,20 @@ pub(crate) struct Site {
 }
 
 pub(crate) struct OpenOptions<'a> {
-    pub(crate) share: Option<(&'a str, i64, Vec<String>)>,
+    pub(crate) share: Option<(&'a str, i64, ShareScope)>,
     pub(crate) peer: Option<PeerAccess>,
+    pub(crate) principal: Principal,
     pub(crate) service: Option<serde_json::Value>,
     pub(crate) document_suffix: Option<&'a str>,
     pub(crate) review: bool,
 }
 
-fn wire_path(path: &Path) -> Result<String> {
+pub(crate) enum ShareScope {
+    Files(Vec<String>),
+    Directories(Vec<String>),
+}
+
+pub(crate) fn wire_path(path: &Path) -> Result<String> {
     let mut components = Vec::new();
     for piece in path.components() {
         let std::path::Component::Normal(name) = piece else {
@@ -129,12 +168,17 @@ impl Site {
         let parent = file
             .relative
             .parent()
-            .context("preview entry is missing its parent")?;
+            .context("preview entry is missing its parent")?
+            .to_owned();
+        Self::with_root(file, &parent)
+    }
+
+    pub(crate) fn with_root(file: ResolvedWorkspacePath, root: &Path) -> Result<Self> {
         let entry = file
             .relative
-            .file_name()
-            .context("preview entry is missing a name")?;
-        if !Path::new(entry)
+            .strip_prefix(root)
+            .context("entry outside preview site")?;
+        if !entry
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| {
@@ -146,14 +190,10 @@ impl Site {
             bail!("独立预览需要 HTML 入口");
         }
         Ok(Self {
-            absolute_root: file
-                .absolute
-                .parent()
-                .context("preview site root unavailable")?
-                .to_owned(),
+            absolute_root: file.root.join(root),
             workspace: file.root,
-            root: wire_path(parent)?,
-            entry: wire_path(Path::new(entry))?,
+            root: wire_path(root)?,
+            entry: wire_path(entry)?,
         })
     }
 
@@ -183,6 +223,8 @@ struct Worker {
     workbench_origin: String,
     port: u16,
     enrollment: Enrollment,
+    cert: PathBuf,
+    certificate_expiry: Option<i64>,
     views: HashMap<String, Lease>,
     usable: bool,
 }
@@ -286,6 +328,32 @@ struct Lease {
     share: Option<String>,
     expires: Instant,
     peer: Option<PeerAccess>,
+    principal: Principal,
+    code_digest: [u8; 32],
+}
+
+fn view_lifetime(
+    state: &Shared,
+    share_expires_at: Option<i64>,
+    peer: Option<&PeerAccess>,
+) -> Result<Duration> {
+    let mut ttl = Duration::from_secs(VIEW_SECONDS);
+    if let Some(deadline) = share_expires_at {
+        let remaining = deadline.saturating_sub(chrono::Utc::now().timestamp_millis());
+        if remaining <= 0 {
+            bail!("分享链接已到期");
+        }
+        ttl = ttl.min(Duration::from_millis(remaining as u64));
+    }
+    if let Some(peer) = peer {
+        if revoked(peer, state) {
+            bail!("预览授权已失效");
+        }
+        if let Some(deadline) = peer.authorization_expires_at {
+            ttl = ttl.min(deadline.saturating_duration_since(std::time::Instant::now()));
+        }
+    }
+    Ok(ttl)
 }
 
 fn revoked(peer: &PeerAccess, state: &Shared) -> bool {
@@ -344,6 +412,8 @@ impl Worker {
             workbench_origin: uplink.workbench_origin.clone(),
             port: uplink.port,
             enrollment,
+            cert: config.cert.clone(),
+            certificate_expiry: config.certificate_expiry,
             views: HashMap::new(),
             usable: true,
         };
@@ -582,16 +652,79 @@ async fn current_enrollment(state: &Shared) -> Option<Enrollment> {
 pub(crate) struct Manager {
     worker: Mutex<Option<Worker>>,
     enrollment_changed: Notify,
+    managed_available: AtomicBool,
 }
 
 impl Manager {
     pub(crate) fn supervise(state: &Shared) -> Option<tokio::task::JoinHandle<()>> {
-        let config = LocalConfig::read()?;
+        if std::env::var("GENEHUB_PREVIEW_ENABLED").as_deref() == Ok("0") {
+            return None;
+        }
         let state = state.clone();
         Some(tokio::spawn(async move {
             let mut retry_delay = MAINTENANCE_INTERVAL;
+            let mut cached = None;
+            let mut identity = None;
+            let mut check_at = Instant::now();
             loop {
-                let delay = match state.static_preview.maintain(&state, &config).await {
+                let manager = &state.static_preview;
+                let enrollment = current_enrollment(&state).await;
+                let current_identity = enrollment.as_ref().map(preview_certificate::binding);
+                if current_identity != identity {
+                    cached = enrollment
+                        .as_ref()
+                        .and_then(|enrollment| preview_certificate::cached(&state, enrollment));
+                    identity = current_identity;
+                    check_at = Instant::now();
+                    manager
+                        .managed_available
+                        .store(cached.is_some(), Ordering::Release);
+                }
+                let legacy = LocalConfig::read();
+                if legacy.is_none() && Instant::now() >= check_at {
+                    if let Some(enrollment) = &enrollment {
+                        match hub::Client::new(&enrollment.hub_url)
+                            .preview_certificate(enrollment)
+                            .await
+                        {
+                            Ok(Some(Some(envelope))) => {
+                                manager.managed_available.store(true, Ordering::Release);
+                                if let Ok(material) =
+                                    preview_certificate::install(&state, enrollment, envelope, true)
+                                {
+                                    let remaining = material.expires_at_ms
+                                        - chrono::Utc::now().timestamp_millis();
+                                    let near_expiry = remaining < 7 * 86_400_000;
+                                    cached = Some(material);
+                                    check_at = Instant::now()
+                                        + Duration::from_secs(if near_expiry { 60 } else { 1800 });
+                                }
+                            }
+                            Ok(Some(None)) => {
+                                manager.managed_available.store(true, Ordering::Release);
+                                check_at = Instant::now() + MAINTENANCE_INTERVAL;
+                            }
+                            Ok(None) => {
+                                manager
+                                    .managed_available
+                                    .store(cached.is_some(), Ordering::Release);
+                                check_at = Instant::now() + Duration::from_secs(60);
+                            }
+                            Err(error) => {
+                                tracing::debug!(%error, "managed preview certificate refresh deferred");
+                                check_at = Instant::now() + MAX_RETRY_DELAY;
+                            }
+                        }
+                    }
+                }
+                let now = chrono::Utc::now().timestamp_millis();
+                let config = legacy.or_else(|| {
+                    cached
+                        .clone()
+                        .filter(|cert| cert.expires_at_ms > now)
+                        .and_then(LocalConfig::managed)
+                });
+                let delay = match manager.maintain(&state, config.as_ref()).await {
                     Ok(()) => {
                         retry_delay = MAINTENANCE_INTERVAL;
                         MAINTENANCE_INTERVAL
@@ -607,6 +740,7 @@ impl Manager {
                     _ = tokio::time::sleep(delay) => {}
                     _ = state.static_preview.enrollment_changed.notified() => {
                         retry_delay = MAINTENANCE_INTERVAL;
+                        check_at = Instant::now();
                     }
                 }
             }
@@ -617,7 +751,7 @@ impl Manager {
         self.enrollment_changed.notify_one();
     }
 
-    async fn maintain(&self, state: &Shared, config: &LocalConfig) -> Result<()> {
+    async fn maintain(&self, state: &Shared, config: Option<&LocalConfig>) -> Result<()> {
         let enrollment = current_enrollment(state).await;
         let mut slot = self.worker.lock().await;
         if slot.as_mut().is_some_and(|worker| {
@@ -626,6 +760,11 @@ impl Manager {
                     .as_ref()
                     .is_none_or(|enrollment| !worker.belongs_to(enrollment))
                 || worker.exited()
+                || worker
+                    .certificate_expiry
+                    .is_some_and(|until| until <= chrono::Utc::now().timestamp_millis())
+                || (worker.views.is_empty()
+                    && config.is_some_and(|config| worker.cert != config.cert))
         }) {
             let retired = slot.take();
             drop(slot);
@@ -635,6 +774,9 @@ impl Manager {
             slot = self.worker.lock().await;
         }
         let Some(enrollment) = enrollment else {
+            return Ok(());
+        };
+        let Some(config) = config else {
             return Ok(());
         };
         if let Some(worker) = slot.as_mut() {
@@ -685,7 +827,7 @@ impl Manager {
         }
 
         let uplink = hub::Client::new(&enrollment.hub_url)
-            .preview_uplink(&enrollment)
+            .preview_uplink(&enrollment, config.managed_suffix.as_deref())
             .await?;
         let mut slot = self.worker.lock().await;
         if let Some(worker) = slot.as_mut() {
@@ -724,6 +866,7 @@ impl Manager {
         let OpenOptions {
             share,
             peer,
+            principal,
             service,
             document_suffix,
             review,
@@ -737,7 +880,20 @@ impl Manager {
             None => (None, None),
         };
         let hub = hub::Client::new(&enrollment.hub_url);
-        let mut slot = self.worker.lock().await;
+        let wait_until = Instant::now() + Duration::from_secs(105);
+        let mut slot = loop {
+            let slot = self.worker.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|worker| worker.usable && worker.belongs_to(&enrollment))
+                || !automatic(state)
+                || Instant::now() >= wait_until
+            {
+                break slot;
+            }
+            drop(slot);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
         let worker = slot
             .as_mut()
             .filter(|worker| worker.usable && worker.belongs_to(&enrollment))
@@ -746,27 +902,8 @@ impl Manager {
             bail!("独立预览中转暂未接通，请稍后重试");
         }
         let now = chrono::Utc::now().timestamp_millis();
-        let mut ttl = if let Some((_, deadline)) = &share {
-            let remaining = deadline.saturating_sub(now) / 1000;
-            if remaining <= 0 {
-                bail!("分享链接已到期");
-            }
-            VIEW_SECONDS.min(remaining as u64)
-        } else {
-            VIEW_SECONDS
-        };
-        if let Some(peer) = &peer {
-            if revoked(peer, state) {
-                bail!("预览授权已失效");
-            }
-            if let Some(deadline) = peer.authorization_expires_at {
-                ttl = ttl.min(
-                    deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .as_secs(),
-                );
-            }
-        }
+        let ttl =
+            view_lifetime(state, share.map(|(_, deadline)| deadline), peer.as_ref())?.as_secs();
         if ttl == 0 {
             bail!("预览授权已到期");
         }
@@ -775,10 +912,11 @@ impl Manager {
         }
         let host = format!("{}.{}", Uuid::new_v4().simple(), worker.suffix);
         let code = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let digest = format!("{:x}", Sha256::digest(code.as_bytes()));
+        let digest = Sha256::digest(code.as_bytes());
         let expires_at = now + ttl as i64 * 1000;
         let scope = match allowed {
-            Some(paths) => json!({"kind":"files","paths":paths}),
+            Some(ShareScope::Files(paths)) => json!({"kind":"files","paths":paths}),
+            Some(ShareScope::Directories(paths)) => json!({"kind":"directories","paths":paths}),
             None => json!({"kind":"site"}),
         };
         let expires = Instant::now() + Duration::from_secs(ttl);
@@ -791,7 +929,7 @@ impl Manager {
         let command = json!({
             "op":"open","host":host,"workspace":workspace,
             "root":site.root,"entry":site.entry,"workbench_origin":worker.workbench_origin,
-            "ttl_seconds":ttl,"expires_at_ms":expires_at,"scope":scope,"bootstrap_digest":digest,
+            "ttl_seconds":ttl,"expires_at_ms":expires_at,"scope":scope,"bootstrap_digest":format!("{digest:x}"),
             "https_port":worker.port,"service":service,"review":review,"document_suffix":document_suffix,
         });
         #[cfg(target_family = "wasm")]
@@ -816,25 +954,120 @@ impl Manager {
                 share: share.map(|(id, _)| id.to_owned()),
                 expires,
                 peer,
+                principal,
+                code_digest: digest.into(),
             },
         );
-        if let Err(error) = hub
-            .register_preview_view(&enrollment, &host, expires_at)
-            .await
-        {
-            let _ = worker.close_view(&host).await;
+        let port = worker.port;
+        drop(slot);
+        let registration_started = std::time::Instant::now();
+        let registered = hub
+            .register_preview_view(&enrollment, &host, expires_at, false)
+            .await;
+        tracing::debug!(
+            elapsed_ms = registration_started.elapsed().as_millis() as u64,
+            success = registered.is_ok(),
+            "registered independent preview route"
+        );
+        let mut slot = self.worker.lock().await;
+        let worker = slot
+            .as_mut()
+            .filter(|worker| worker.belongs_to(&enrollment) && worker.views.contains_key(&host));
+        if let Err(error) = registered {
+            if let Some(worker) = worker {
+                let _ = worker.close_view(&host).await;
+            }
             return Err(error);
         }
-        let authority = if worker.port == 443 {
+        if worker.is_none() {
+            drop(slot);
+            hub.remove_preview_view(&enrollment, &host).await?;
+            bail!("预览授权已失效，请重试");
+        }
+        let authority = if port == 443 {
             host
         } else {
-            format!("{host}:{}", worker.port)
+            format!("{host}:{port}")
         };
         Ok(StaticPreviewGrant {
             action: format!("https://{authority}/.well-known/genehub/preview-bootstrap"),
             code,
             storage_scope,
+            expires_at_ms: Some(expires_at),
         })
+    }
+
+    pub(crate) async fn renew(
+        &self,
+        state: &Shared,
+        principal: &Principal,
+        peer: Option<&PeerAccess>,
+        host: &str,
+        code: &str,
+        share_expires_at: Option<i64>,
+    ) -> Result<i64> {
+        use subtle::ConstantTimeEq;
+        let digest = Sha256::digest(code.as_bytes());
+        let check = |worker: &Worker| -> Result<()> {
+            let lease = worker.views.get(host).context("预览视图已关闭")?;
+            if lease.expires <= Instant::now()
+                || lease.principal != *principal
+                || !bool::from(lease.code_digest.as_slice().ct_eq(digest.as_slice()))
+            {
+                bail!("预览授权已失效");
+            }
+            Ok(())
+        };
+        let enrollment = {
+            let slot = self.worker.lock().await;
+            let worker = slot.as_ref().context("独立预览正在恢复")?;
+            check(worker)?;
+            worker.enrollment.clone()
+        };
+        let ttl = view_lifetime(state, share_expires_at, peer)?;
+        if ttl.is_zero() {
+            bail!("预览授权已到期");
+        }
+        let expires_at_ms = chrono::Utc::now().timestamp_millis() + ttl.as_millis() as i64;
+        let expires = Instant::now() + ttl;
+        hub::Client::new(&enrollment.hub_url)
+            .register_preview_view(&enrollment, host, expires_at_ms, true)
+            .await?;
+        let mut slot = self.worker.lock().await;
+        let worker = slot
+            .as_mut()
+            .filter(|worker| worker.belongs_to(&enrollment))
+            .context("独立预览正在恢复")?;
+        check(worker)?;
+        let command = json!({"op":"extend","host":host,"expires_at_ms":expires_at_ms});
+        #[cfg(target_family = "wasm")]
+        let executor = worker
+            .views
+            .get(host)
+            .and_then(|lease| lease.executor.clone());
+        #[cfg(not(target_family = "wasm"))]
+        let executor: Option<()> = None;
+        let extended = match executor {
+            #[cfg(target_family = "wasm")]
+            Some((executor, id)) => {
+                let target = worker
+                    .extra_workers
+                    .get_mut(&executor)
+                    .filter(|target| target.id() == Some(id))
+                    .context("预览视图已结束")?;
+                target.command(&command).await?
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Some(()) => unreachable!(),
+            None => worker.command(command).await?,
+        };
+        if !extended {
+            bail!("源机无法续期预览视图");
+        }
+        let lease = worker.views.get_mut(host).expect("validated preview view");
+        lease.expires = lease.expires.max(expires);
+        lease.peer = peer.cloned();
+        Ok(expires_at_ms)
     }
 
     pub(crate) async fn revoke_share(&self, share: &str) {

@@ -1253,7 +1253,7 @@ export function HtmlDocument({
         const infoLines = [
           "模式：多文件站点（内联 CSS/JS/module，媒体按需加载）",
           "运行时 fetch / import 已转发到工作区",
-          "WASM / Worker：已开启",
+          "支持普通 WASM 和经典 Blob Worker",
           "网络：已开启（https / wss）",
           ...(storageSnapshot ? ["本地存储：沙箱 shim（持久化到本浏览器，同目录页面共享）"] : []),
           `源文件大小：${metadata.sourceBytes} bytes`,

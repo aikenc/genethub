@@ -2,7 +2,7 @@
 
 use super::{Body, View};
 use http_body_util::{BodyExt, Full};
-use hyper::{body::Bytes, header, HeaderMap, Response};
+use hyper::{body::Bytes, header, HeaderMap, Response, StatusCode};
 use tokio::io::{self, AsyncReadExt};
 
 pub(super) const FRAME_PATH: &str = "/.well-known/genehub/preview-frame";
@@ -90,6 +90,27 @@ pub(super) fn script(view: &View) -> Response<Body> {
     document(view, "text/javascript; charset=utf-8", SCRIPT)
 }
 
+fn navigation_signal(status: StatusCode, parent: &str) -> String {
+    format!(
+        r#"<script data-origin="{parent}">parent.postMessage({{source:"genehub-preview-navigation",status:{}}},document.currentScript.dataset.origin)</script>"#,
+        status.as_u16()
+    )
+}
+
+pub(super) fn navigation_error(view: &View, status: StatusCode) -> Response<Body> {
+    let parent = view
+        .workbench_origin
+        .to_str()
+        .expect("validated HTTPS origin");
+    let html = format!(
+        "<!doctype html><meta charset=\"utf-8\">{}",
+        navigation_signal(status, parent)
+    );
+    let mut response = document(view, "text/html; charset=utf-8", html);
+    *response.status_mut() = status;
+    response
+}
+
 fn document(view: &View, media_type: &'static str, source: impl Into<Bytes>) -> Response<Body> {
     let body = Full::new(source.into())
         .map_err(|impossible| match impossible {})
@@ -116,7 +137,9 @@ pub(super) async fn read_prefix(
     let consumed = prefix.len() as u64;
     let insertion = script_insertion(&prefix);
     let parent = parent_origin.to_str().expect("validated HTTPS origin");
-    let tag = format!(r#"<script src="{SCRIPT_PATH}" data-parent-origin="{parent}"></script>"#);
+    let signal = navigation_signal(StatusCode::OK, parent);
+    let tag =
+        format!(r#"{signal}<script src="{SCRIPT_PATH}" data-parent-origin="{parent}"></script>"#);
     prefix.splice(insertion..insertion, tag.bytes());
     Ok((Bytes::from(prefix), consumed))
 }
