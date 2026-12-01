@@ -428,7 +428,18 @@ export async function readWorkspaceHistory(client: Client, workspaceId: string, 
 }
 
 type CachedRows = { updatedAt: string | null; objects: Array<[string, CatalogSessionRow | CatalogWorkspaceRow]> };
-export type DirectoryViewFields = Pick<MachineSummary, "sessions" | "workspaces" | "catalogErrors" | "activeSessionKeys">;
+type DirectoryViewFields = Pick<MachineSummary, "sessions" | "workspaces" | "catalogErrors" | "activeSessionKeys">;
+export type DirectoryStatus = Omit<MachineSummary, keyof DirectoryViewFields | "activityComplete" | "catalogRevision" | "nextCursor" | "pointChecks">;
+export function directorySummary(status: DirectoryStatus, cache?: ScopeCache, confirmed = false): MachineSummary {
+  const objects = directoryObjects(cache);
+  return { ...status, ...objects, catalogRevision: cache?.version === undefined ? undefined : Number(cache.version),
+    nextCursor: cache ? directoryCursor(cache) : null, pointChecks: cache?.observed,
+    activityComplete: machineReady(status) && confirmed && !objects.catalogErrors?.length };
+}
+export function directoryState(cache: ScopeCache) {
+  const { catalogErrors, workspaces } = directoryObjects(cache);
+  return directoryCursor(cache) || catalogErrors?.length || workspaces.length > 500 ? "partial" : "ready";
+}
 const selection = memoScopeProjection<DirectoryViewFields>();
 const empty: DirectoryViewFields = { sessions: [], workspaces: [] };
 export function catalogRowMatches(key: string, value: unknown): boolean {
@@ -483,10 +494,16 @@ export async function restoreDirectory(key: string | null, cache: ScopeCache, cu
   return data;
 }
 
-export function recordSessionSummary(cache: ScopeCache, client: Client, item: SessionSummary, revision: number, version: string) {
-  const key = sessionObject(item.workspaceId, item.id), old = cache.objects.get(key) as CatalogSessionRow | undefined;
-  return confirmScopeObject(cache, key, revision, old?.version === version ? old :
-    { summary: item, version, active: version.endsWith(":1") }, client.identity?.daemonInstanceId);
+export function observeSessionSummary(client: Client, source: Pick<PageSource, "active">, publish: () => void): NonNullable<CatalogSource["confirm"]> {
+  const cache = sourceScopeCache(client);
+  return (item, revision, version) => batchScopePublication(cache, () => {
+    if (!source.active()) return false;
+    const key = sessionObject(item.workspaceId, item.id), old = cache.objects.get(key) as CatalogSessionRow | undefined;
+    const accepted = confirmScopeObject(cache, key, revision, old?.version === version ? old :
+      { summary: item, version, active: version.endsWith(":1") }, client.identity?.daemonInstanceId);
+    if (accepted) publish();
+    return accepted;
+  });
 }
 
 export const catalogDiagnostic: NonNullable<NonNullable<Parameters<Client["watchScope"]>[1]>["onPublication"]> = ({ batch, bytes }, initial, requestId) => {

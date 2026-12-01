@@ -26,9 +26,8 @@ export function sourceScopeCache(source: object | null, seed?: ScopeCache): Scop
   if (!source) return empty;
   const cache = sources.get(source);
   if (!cache) {
-    const initial = seed ?? { objects: new Map() };
-    sources.set(source, initial);
-    return initial;
+    sources.set(source, seed ??= { objects: new Map() });
+    return seed;
   }
   if (seed && seed !== cache && compatible(cache, seed.instance) && Number(seed.version ?? 0) >= Number(cache.version ?? 0)) {
     seedScopeObjects(cache, seed.objects);
@@ -40,11 +39,10 @@ export const compatible = (cache: ScopeCache, instance?: string) =>
   !cache.instance || !instance || cache.instance === instance;
 
 export function identifySourceScopeCache(source: object, instance?: string): void {
-  const cache = sourceScopeCache(source);
-  if (!instance || instance === cache.instance) return;
-  const replaced = cache.instance !== undefined;
+  const cache = sourceScopeCache(source), previous = cache.instance;
+  if (!instance || instance === previous) return;
   cache.instance = instance;
-  if (replaced) clearSourceScopeCache(source);
+  if (previous !== undefined) clearSourceScopeCache(source);
 }
 
 export function clearSourceScopeCache(source: object): void {
@@ -91,25 +89,20 @@ const currentCursor = (cache: ScopeCache, { key, expectedCursor }: Cursor) =>
   expectedCursor === undefined || expectedCursor === (scopeQueryCursor(cache, key) ?? null);
 
 function installCursor(cache: ScopeCache, { key, nextCursor }: Continuation) {
-  const pages = cache.pages ??= new Map(), prior = pages.get(key);
-  const stamp = cache.clock = (cache.clock ?? 0) + 1;
+  const pages = cache.pages ??= new Map(), prior = pages.get(key), stamp = cache.clock = (cache.clock ?? 0) + 1;
   pages.set(key, { ...prior, cursor: nextCursor ?? undefined, stamp });
   return nextCursor !== (prior?.cursor ?? null);
 }
 
 export function retireScopeReads(cache: ScopeCache, prefix = "") {
-  const epochs = cache.epochs ??= new Map();
-  epochs.set(prefix, (epochs.get(prefix) ?? 0) + 1);
-  if (!prefix) for (const key of epochs.keys()) if (key) epochs.delete(key);
+  if (!prefix) cache.epochs?.clear();
+  (cache.epochs ??= new Map()).set(prefix, cache.clock = (cache.clock ?? 0) + 1);
 }
 
 export function scopeReadFence(cache: ScopeCache, prefix: string, instance?: string, owner?: Owner) {
-  const generation = () => [...(cache.epochs ?? [])].reduce((sum, [key, epoch]) =>
-    prefix.startsWith(key) ? sum + (key ? epoch : 0) : sum, 0);
-  const root = cache.epochs?.get(""), stamp = generation(), bound = owner?.();
-  const valid = compatible(cache, instance);
-  return () => valid && compatible(cache, instance) && bound !== false &&
-    owner?.() === bound && cache.epochs?.get("") === root && generation() === stamp;
+  const stamp = cache.clock ?? 0, bound = owner?.(), valid = compatible(cache, instance);
+  return () => valid && compatible(cache, instance) && bound !== false && owner?.() === bound &&
+    ![...(cache.epochs ?? [])].some(([key, epoch]) => epoch > stamp && prefix.startsWith(key));
 }
 
 export function beginScopeRead(cache: ScopeCache, key: string, instance?: string, owner?: Owner) {
@@ -195,8 +188,8 @@ export function confirmScopeOps(cache: ScopeCache, rows: Iterable<readonly [stri
   revision: number, source: "watch" | "page" | number, removals: Iterable<string> = [], query?: Continuation,
   metadataChanged = false,
 ) {
-  const accepted = new Map<string, unknown>(), removed: string[] = [];
-  for (const key of removals) if (!newer(cache, key, revision, source === "watch")) removed.push(key);
+  const accepted = new Map<string, unknown>();
+  const removed = [...removals].filter(key => !newer(cache, key, revision, source === "watch"));
   for (const [key, value] of rows) {
     if (cache.objects.has(key) && newer(cache, key, revision, source === "watch")) continue;
     if (typeof source === "number" || revision > Number(cache.version ?? 0)) {
@@ -222,18 +215,15 @@ export function confirmScopeReadBatch<T>(cache: ScopeCache,
   const accepted = entries.map(({ key, page }) => {
     if (!page.notModified) return page.rows?.map(([key]) => key) ?? [];
     const known = reusableScopeRead(cache, key);
-    if (!known || known.version !== page.requestedEtag || known.version !== page.etag) {
-      throw new Error("会话页缺少已确认的缓存。");
-    }
-    return known.keys;
+    if (known && known.version === page.requestedEtag && known.version === page.etag) return known.keys;
+    throw new Error("会话页缺少已确认的缓存。");
   });
   return batchScopePublication(cache, () => {
     for (const [index, { key, page }] of entries.entries()) {
       if (!page.notModified) confirmScopeOps(cache, page.rows ?? [], page.revision, "page");
-      if (page.etag) {
-        const pages = cache.pages ??= new Map();
-        pages.set(key, { ...pages.get(key), receipt: { version: page.etag, keys: accepted[index]!, revision: page.revision } });
-      }
+      if (!page.etag) continue;
+      const pages = cache.pages ??= new Map();
+      pages.set(key, { ...pages.get(key), receipt: { version: page.etag, keys: accepted[index]!, revision: page.revision } });
     }
     if (continuation) updateScopeObjects(cache, [], [], continuation);
     return accepted.map(keys => keys.map(key => cache.objects.get(key) as T));
@@ -246,8 +236,7 @@ export function confirmScopeObject(cache: ScopeCache, key: string, revision: num
 }
 
 export const readScopeValue = <T>(cache: ScopeCache, key: string) => cache.objects.get(key) as T | undefined;
-export const writeScopeValue = <T>(cache: ScopeCache, key: string, value: T) =>
-  updateScopeObjects(cache, [[key, value]], [], undefined, true);
+export const writeScopeValue = <T>(cache: ScopeCache, key: string, value: T) => updateScopeObjects(cache, [[key, value]], [], undefined, true);
 
 const DB = "genehub-directory-v1", STORE = "sources", CLEAR_KEY = "genehub.directory.cleared";
 const MAX_BYTES = 8 * 1024 * 1024, MAX_SOURCES = 16;
