@@ -232,18 +232,20 @@ export function retainScopeObservation(current: () => boolean, subscribe: () => 
 }
 
 /** Back off a recoverable source until its next confirmed result. */
-export function retryScopeSource(resume: () => void) {
-  let delay = 250;
+export function retryScopeSource(resume: () => void, initialDelay = 250, maximumDelay = 5_000) {
+  let delay = initialDelay;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const cancel = () => { clearTimeout(timer); timer = undefined; };
+  const resetBackoff = () => { delay = initialDelay; };
   return {
     cancel,
+    resetBackoff,
     pending: () => timer !== undefined,
-    confirmed() { delay = 250; cancel(); },
+    confirmed() { resetBackoff(); cancel(); },
     schedule(after = delay) {
       if (timer !== undefined) return;
       timer = setTimeout(() => { timer = undefined; resume(); }, after);
-      delay = Math.min(5_000, delay * 2);
+      delay = Math.min(maximumDelay, delay * 2);
     },
   };
 }

@@ -348,7 +348,7 @@ export class Client {
   private readonly reconnect = retryScopeSource(() => this.connect());
   private readyAt: number | null = null;
   private revivedAt: number | null = null;
-  private authorizationTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly authorizationRenewal = retryScopeSource(() => void this.renewAuthorization());
   private routeAdmission: AbortController | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatInFlight = false;
@@ -358,8 +358,7 @@ export class Client {
   private rtcState_: RtcState;
   private rtcFailure_: RtcFailure | null = null;
   private rtcLink: RtcDataLink | null = null;
-  private rtcRetryTimer: ReturnType<typeof setTimeout> | null = null;
-  private rtcRetryDelay = 1000;
+  private readonly rtcRetry = retryScopeSource(() => this.retryRtc(), 1_000, 30_000);
   private rtcFailures = 0;
   private rtcPaused = false;
   private reconnectCause: "page-resume" | null = null;
@@ -442,7 +441,7 @@ export class Client {
     }
     this.rtcPaused = false;
     this.rtcFailures = 0;
-    this.rtcRetryDelay = 1000;
+    this.rtcRetry.resetBackoff();
     this.setRtcState("standby");
     if (this.endpoint && this.epoch && this.identity && this.state === "ready") {
       void this.startRtc(this.endpoint, this.epoch);
@@ -1724,7 +1723,7 @@ export class Client {
     if (this.rtcPaused) {
       this.rtcPaused = false;
       this.rtcFailures = 0;
-      this.rtcRetryDelay = 1000;
+      this.rtcRetry.resetBackoff();
       if (this.state === "ready" && this.endpoint && this.epoch && !this.rtcNegotiating) {
         this.scheduleRtcRetry();
       }
@@ -1802,7 +1801,7 @@ export class Client {
         return;
       }
       this.rtcLink?.close(); this.rtcLink = link;
-      this.rtcFailure_ = null; this.rtcFailures = 0; this.rtcPaused = false; this.rtcRetryDelay = 1000;
+      this.rtcFailure_ = null; this.rtcFailures = 0; this.rtcPaused = false; this.rtcRetry.resetBackoff();
       this.setRtcState("connected"); outcome = "ok";
     } catch (error) {
       if (generation !== this.rtcGeneration || this.stopped) return;
@@ -1821,23 +1820,20 @@ export class Client {
   }
 
   private scheduleRtcRetry(): void {
-    if (this.rtcPaused || this.rtcRetryTimer !== null || !this.rtcEnabled || this.stopped) return;
-    const delay = this.rtcRetryDelay;
-    this.rtcRetryDelay = Math.min(30_000, delay * 2);
-    this.rtcRetryTimer = setTimeout(() => {
-      this.rtcRetryTimer = null;
-      if (!this.rtcEnabled || this.stopped || this.state !== "ready" || !this.endpoint || !this.epoch) return;
-      if (this.routeAdmission || this.rtcNegotiating) {
-        this.scheduleRtcRetry(); return;
-      }
-      if (this.endpoint.activePath === "rtc" && this.rtcLink?.endpoint.state === "open") return;
-      void this.startRtc(this.endpoint, this.epoch);
-    }, delay);
+    if (!this.rtcPaused && this.rtcEnabled && !this.stopped) this.rtcRetry.schedule();
+  }
+
+  private retryRtc(): void {
+    if (!this.rtcEnabled || this.stopped || this.state !== "ready" || !this.endpoint || !this.epoch) return;
+    if (this.routeAdmission || this.rtcNegotiating) {
+      this.scheduleRtcRetry(); return;
+    }
+    if (this.endpoint.activePath === "rtc" && this.rtcLink?.endpoint.state === "open") return;
+    void this.startRtc(this.endpoint, this.epoch);
   }
 
   private closeRtc(): void {
-    if (this.rtcRetryTimer !== null) clearTimeout(this.rtcRetryTimer);
-    this.rtcRetryTimer = null;
+    this.rtcRetry.cancel();
     this.rtcGeneration += 1;
     this.rtcNegotiating = false;
     const link = this.rtcLink;
@@ -1871,14 +1867,10 @@ export class Client {
   }
 
   private scheduleAuthorizationRenewal(retryMs?: number): void {
-    if (this.authorizationTimer !== null) clearTimeout(this.authorizationTimer);
-    this.authorizationTimer = null;
+    this.authorizationRenewal.cancel();
     if (this.stopped || this.state !== "ready" || !this.admission.channelCredential || !this.options.redial) return;
     const delay = retryMs ?? authorizationRenewalDelay(this.admission.fabricAuthorizationExpiresAt);
-    this.authorizationTimer = setTimeout(() => {
-      this.authorizationTimer = null;
-      void this.renewAuthorization();
-    }, delay);
+    this.authorizationRenewal.schedule(delay);
   }
 
   /** Prepare authenticated replacement admission while the current path keeps serving.
@@ -1928,9 +1920,8 @@ export class Client {
   private setState(state: ConnectionState): void {
     if (this.state === state) return;
     this.state = state;
-    if (this.authorizationTimer !== null) clearTimeout(this.authorizationTimer);
-    this.authorizationTimer = null;
     if (state === "ready") this.scheduleAuthorizationRenewal();
+    else this.authorizationRenewal.cancel();
     this.diagnostic("connection", {
       state,
       closeCode: this.lastClose?.code ?? null,

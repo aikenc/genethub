@@ -845,8 +845,14 @@ def ownership_report(read_source):
              and "this.reconnect.cancel()" in close
              and "this.reconnect.pending()" in ts_entry(WORKBENCH_CLIENT, "scheduleReconnect")
              and "this.reconnect.schedule(delay)" in ts_entry(WORKBENCH_CLIENT, "scheduleReconnect")
-             and not re.search(r"\bretryTimer\b", production(WORKBENCH_CLIENT)),
-             "transport reconnects and scope recovery must share the retry timer lifecycle"),
+             and "rtcRetry = retryScopeSource(" in production(WORKBENCH_CLIENT)
+             and "this.rtcRetry.schedule()" in ts_entry(WORKBENCH_CLIENT, "scheduleRtcRetry")
+             and "this.rtcRetry.cancel()" in ts_entry(WORKBENCH_CLIENT, "closeRtc")
+             and "authorizationRenewal = retryScopeSource(" in production(WORKBENCH_CLIENT)
+             and "this.authorizationRenewal.schedule(delay)" in ts_entry(WORKBENCH_CLIENT, "scheduleAuthorizationRenewal")
+             and "else this.authorizationRenewal.cancel()" in ts_entry(WORKBENCH_CLIENT, "setState")
+             and not re.search(r"\b(?:retryTimer|rtcRetryTimer|authorizationTimer)\b", production(WORKBENCH_CLIENT)),
+             "transport reconnects, RTC retries, authorization renewal and scope recovery must share the retry timer lifecycle"),
             ("switchEndpoint(link, base, epoch," in rtc and "switchEndpoint(link, endpoint, epoch," in renewal
              and "link.close()" not in rtc + renewal
              and "if (next === base || next === this.endpoint)" in carrier
