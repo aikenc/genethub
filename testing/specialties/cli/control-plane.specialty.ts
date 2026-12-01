@@ -142,6 +142,7 @@ controlCase(
     await withCli(t, async (cli) => {
       const status = cli.json(["daemon", "status"]);
       t.assertions.assert(status.running === false, `cold status running=${status.running}`);
+      t.assertions.assert(status.instanceLockHeld === false && status.readiness === "stopped", "cold status did not distinguish a stopped instance");
       t.assertions.assert(status.pid == null && status.port == null, `cold process facts ${JSON.stringify(status)}`);
       t.assertions.assert(path.resolve(String(status.dataDir)) === path.resolve(t.env.data), `dataDir ${status.dataDir}`);
       t.assertions.assert(typeof status.version === "string" && status.version.length > 0, "version missing");

@@ -254,18 +254,39 @@ fn live_pid(paths: &Paths) -> Option<u32> {
 
 /// The facts every "where is the daemon" answer is built from.
 fn facts(paths: &Paths) -> serde_json::Value {
-    let pid = live_pid(paths);
     let endpoint = read_endpoint(paths);
-    let instance_locked = lifecycle::instance_locked(paths).unwrap_or(false);
-    // Both halves, the way the shell adopts: a live pid with a dead listener
-    // is no use to anyone, and a fresh endpoint with a dead pid is a leftover.
-    let running = match (pid, &endpoint) {
-        (Some(lock), Some(endpoint)) => instance_locked && lock == endpoint.pid && health(endpoint),
-        (Some(_), None) => instance_locked, // up but not listening yet
-        _ => false,
+    let instance_locked = lifecycle::instance_locked(paths).ok();
+    let (pid, readiness) = match (instance_locked, &endpoint) {
+        (Some(false), _) => (None, "stopped"),
+        (None, _) => (None, "unknown"),
+        (Some(true), endpoint) => {
+            let recorded =
+                lifecycle::lock_pid(paths).filter(|pid| *pid != 0 && lifecycle::pid_alive(*pid));
+            match endpoint {
+                None => (recorded, "starting"),
+                Some(endpoint)
+                    if endpoint.pid == 0
+                        || recorded.is_some_and(|pid| pid != endpoint.pid)
+                        || !lifecycle::pid_alive(endpoint.pid) =>
+                {
+                    (recorded, "identity-mismatch")
+                }
+                Some(endpoint) => match identify(endpoint) {
+                    Identity::Proven => (Some(endpoint.pid), "ready"),
+                    Identity::ForeignListener => (recorded, "identity-mismatch"),
+                    Identity::Unresponsive => (recorded, "unresponsive"),
+                    Identity::NoListener => (recorded, "no-listener"),
+                },
+            }
+        }
     };
+    // Preserve the existing consumer contract, including a locked instance
+    // with a recorded live PID still starting before it has an endpoint.
+    let running = readiness == "ready" || (readiness == "starting" && pid.is_some());
     serde_json::json!({
         "running": running,
+        "instanceLockHeld": instance_locked,
+        "readiness": readiness,
         "pid": pid,
         "port": endpoint.as_ref().map(|endpoint| endpoint.port),
         "endpointFile": paths.endpoint_file(),
