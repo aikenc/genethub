@@ -82,24 +82,14 @@ pub struct Transfer {
 
 struct Live {
     receipt: Arc<Mutex<TransferReceipt>>,
+    received: AtomicU64,
     changes: Projection,
     cancel: tokio::sync::watch::Sender<bool>,
 }
 
 struct TransferReceipt {
     record: Transfer,
-    received: Arc<AtomicU64>,
     write_error: Option<String>,
-}
-
-impl From<Transfer> for TransferReceipt {
-    fn from(record: Transfer) -> Self {
-        Self {
-            received: Arc::new(AtomicU64::new(record.received_bytes)),
-            record,
-            write_error: None,
-        }
-    }
 }
 
 pub(crate) struct Registry {
@@ -124,10 +114,17 @@ impl Registry {
         changes.commit_confirmed(
             || persist(self, record),
             |record| {
-                let receipt = changes.source_entry("file.transfer", || Mutex::new(record.into()));
+                let received = AtomicU64::new(record.received_bytes);
+                let receipt = changes.source_entry("file.transfer", || {
+                    Mutex::new(TransferReceipt {
+                        record,
+                        write_error: None,
+                    })
+                });
                 Arc::new(Live {
                     changes: changes.clone(),
                     receipt,
+                    received,
                     cancel: tokio::sync::watch::channel(false).0,
                 })
             },
@@ -144,7 +141,11 @@ impl Registry {
             || persist(self, next()),
             |record| {
                 if let Some(live) = live {
-                    *live.receipt.lock().expect("confirmed transfer receipt") = record.into();
+                    let mut receipt = live.receipt.lock().expect("confirmed transfer receipt");
+                    live.received
+                        .store(record.received_bytes, Ordering::Relaxed);
+                    receipt.record = record;
+                    receipt.write_error = None;
                 }
             },
         )
@@ -381,7 +382,7 @@ impl Live {
         let receipt = self.receipt.lock().expect("confirmed transfer receipt");
         let mut record = receipt.record.clone();
         if record.state.active() {
-            record.received_bytes = receipt.received.load(Ordering::Relaxed);
+            record.received_bytes = self.received.load(Ordering::Relaxed);
             if let Some(error) = &receipt.write_error {
                 record.stop(Stop::Retry(error.clone()));
             }
@@ -488,12 +489,6 @@ async fn receive(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
     })
     .map_err(unwritable_stop)?;
     file.seek(SeekFrom::Start(offset)).map_err(local)?;
-    let progress = live
-        .receipt
-        .lock()
-        .expect("confirmed transfer receipt")
-        .received
-        .clone();
     let mut received = offset;
     while received < total {
         live.check_canceled()?;
@@ -516,7 +511,7 @@ async fn receive(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
             return Err(Stop::SourceChanged);
         }
         file.write_all(&bytes).map_err(local)?;
-        progress.store(received, Ordering::Relaxed);
+        live.received.store(received, Ordering::Relaxed);
     }
     file.sync_all().map_err(local)?;
     // Verification is another stream on this authenticated peer, rather than
@@ -991,13 +986,13 @@ mod tests {
                 .starts_with("cannot record the transfer"));
             assert_eq!(std::fs::read(&path).unwrap(), durable);
             assert_eq!(std::fs::read(&partial).unwrap(), b"resume");
-            let old_progress = {
+            {
                 let confirmed = live.receipt.lock().unwrap();
                 assert_eq!(confirmed.record.state, TransferState::Verifying);
                 assert!(confirmed.record.error.is_none());
                 assert_eq!(confirmed.write_error, failed.error);
-                confirmed.received.clone()
-            };
+                assert_eq!(live.received.load(Ordering::Relaxed), 6);
+            }
             assert!(registry.live.lock().unwrap().contains_key(id));
 
             let retry = if expected == TransferState::Completed {
@@ -1031,10 +1026,8 @@ mod tests {
             assert_eq!(prior, TransferState::Interrupted);
             assert_eq!(live.changes.revision(), before + 1);
             assert_eq!(live.snapshot().state, expected);
-            let terminal_progress = live.receipt.lock().unwrap().received.clone();
-            assert!(!Arc::ptr_eq(&old_progress, &terminal_progress));
-            assert_eq!(old_progress.load(Ordering::Relaxed), 6);
-            assert_eq!(terminal_progress.load(Ordering::Relaxed), 6);
+            assert_eq!(live.received.load(Ordering::Relaxed), 6);
+            assert_eq!(live.snapshot().received_bytes, 6);
             assert_eq!(
                 transfer_receipt(&registry, None, id).unwrap().state,
                 expected
@@ -1055,6 +1048,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(id.into(), next.clone());
+            live.received.store(99, Ordering::Relaxed);
+            assert_eq!(live.snapshot().received_bytes, 6);
+            assert_eq!(next.snapshot().received_bytes, 6);
             std::fs::write(&partial, b"new attempt").unwrap();
             confirm_terminal(&registry, &live, Err(Stop::Canceled));
             assert_eq!(std::fs::read(&partial).unwrap(), b"new attempt");
