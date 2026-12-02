@@ -553,10 +553,9 @@ mod tests {
     fn watch_child(child: crate::os_process::Child) -> Arc<stdio::Peer> {
         stdio::Peer::attach(
             child,
-            stdio::Wire::Builtin,
             "test-agent".into(),
             Arc::new(stdio::LogRing::default()),
-            |_, _| {},
+            |_, _, _| {},
         )
     }
 

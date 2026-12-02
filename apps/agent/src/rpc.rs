@@ -5,7 +5,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 enum Frame {
-    Json(Value),
+    Event(Value),
+    Reply(Value),
     /// Answered once everything queued before it has reached stdout.
     Flush(oneshot::Sender<()>),
 }
@@ -20,7 +21,23 @@ pub struct Emitter {
 impl Emitter {
     pub fn send(&self, frame: Value) {
         // A closed channel means stdout is gone; nothing useful left to do.
-        let _ = self.tx.send(Frame::Json(frame));
+        let _ = self.tx.send(Frame::Event(frame));
+    }
+
+    pub fn reply(&self, id: Option<u64>, result: Option<Value>) {
+        if let Some(id) = id {
+            let _ = self.tx.send(Frame::Reply(serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "result": result
+            })));
+        }
+    }
+
+    pub fn reject(&self, id: Option<u64>, error: impl Into<String>) {
+        if let Some(id) = id {
+            let _ = self.tx.send(Frame::Reply(serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": error.into() }
+            })));
+        }
     }
 
     /// Waits for the write queue to drain. Call before exiting, otherwise
@@ -39,7 +56,7 @@ impl Emitter {
         tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
                 match frame {
-                    Frame::Json(value) => {
+                    Frame::Event(value) | Frame::Reply(value) => {
                         if sink.send(value).is_err() {
                             break;
                         }
@@ -65,19 +82,25 @@ pub fn start_writer() -> Emitter {
     tokio::spawn(async move {
         let mut stdout = crate::os_io::stdout();
         while let Some(frame) = rx.recv().await {
-            match frame {
-                Frame::Json(value) => {
-                    let line = format!("{value}\n");
-                    if stdout.write_all(line.as_bytes()).await.is_err() {
-                        break;
-                    }
-                    let _ = stdout.flush().await;
-                }
+            let value = match frame {
+                Frame::Event(value) => serde_json::json!({
+                    "jsonrpc": "2.0", "method": "agent.event", "params": value
+                }),
+                Frame::Reply(value) => value,
                 Frame::Flush(done) => {
                     let _ = stdout.flush().await;
                     let _ = done.send(());
+                    continue;
                 }
+            };
+            if stdout
+                .write_all(format!("{value}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                break;
             }
+            let _ = stdout.flush().await;
         }
     });
     Emitter { tx }

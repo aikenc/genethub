@@ -32,12 +32,11 @@ use tokio::sync::Mutex;
 use super::layout::{self, Layout, Manifest, Resolved};
 use super::runtime::Runtime;
 use super::{ScriptSession, SessionBinding};
-use crate::adapter::stdio::{CallError, LogRing, Peer, Wire};
+use crate::adapter::stdio::{CallError, LogRing, Peer, INITIALIZE_BUDGET};
 use crate::adapter::SessionConfig;
 use crate::dataplane::file_table::FileTableAdapter;
 use crate::os_process::Command;
 
-const INITIALIZE: Duration = Duration::from_secs(30);
 const SHORT: Duration = Duration::from_secs(10);
 // The session caller waits eight seconds; the host must own expiry and restart
 // before that caller can abandon its wait. Reuse this bound for every close.
@@ -557,34 +556,16 @@ impl AgentHost {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.state.lock().expect("never poisoned").report_version = None;
         let observer = Arc::downgrade(host);
-        let peer = Peer::attach(
-            child,
-            Wire::Script,
-            format!("agent:{}", self.id),
-            self.logs.clone(),
-            {
-                let observer = observer.clone();
-                move |frame, origin| {
-                    let Some(host) = observer.upgrade() else {
-                        return;
-                    };
-                    if host.generation.load(Ordering::SeqCst) == generation
-                        && frame.get("id").and_then(Value::as_u64).is_none()
-                    {
-                        if let Value::Object(mut frame) = frame {
-                            let method = frame.remove("method");
-                            if let Some(method) = method.as_ref().and_then(Value::as_str) {
-                                host.on_notification(
-                                    method,
-                                    frame.remove("params").unwrap_or_default(),
-                                    origin,
-                                );
-                            }
-                        }
+        let peer = Peer::attach(child, format!("agent:{}", self.id), self.logs.clone(), {
+            let observer = observer.clone();
+            move |method, params, origin| {
+                if let Some(host) = observer.upgrade() {
+                    if host.generation.load(Ordering::SeqCst) == generation {
+                        host.on_notification(method, params, origin);
                     }
                 }
-            },
-        );
+            }
+        });
         let exited = peer.exited();
         tokio::spawn(async move {
             exited.await;
@@ -607,7 +588,7 @@ impl AgentHost {
             "stateDir": crate::guest_paths::host_path(&state_dir),
             "frontDoorCli": self.env.front_door_cli,
         });
-        match peer.call("initialize", initialize, INITIALIZE).await {
+        match peer.call("initialize", initialize, INITIALIZE_BUDGET).await {
             Ok(reply) => {
                 let protocol = reply.get("protocol").and_then(Value::as_u64);
                 if protocol != Some(layout::PROTOCOL as u64) {

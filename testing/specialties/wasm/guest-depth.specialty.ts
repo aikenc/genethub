@@ -775,7 +775,7 @@ defineSpecialty(
   wasmMeta(
     "specialty.wasm.cli.agent-serve-runs-the-agent-entry",
     "genet agent-serve --mode rpc answers a JSONL command through the component's agent entry",
-    "a get_commands line gets a success response with the same id, stdin close exits 0, and no --mode exits 2",
+    "initialize and get_commands receive JSON-RPC results with their request IDs; stdin close exits 0, and no --mode exits 2",
     [
       "agent-serve hits the client verb instead of the guest",
       "agent entry never wired into the component",
@@ -788,20 +788,26 @@ defineSpecialty(
     const genet = locateGenet(t.openRoot);
     const env = genetEnv(t.openRoot, t.env.env);
     const { spawnSync } = await import("node:child_process");
-    const answered = spawnSync(genet, ["agent-serve", "--mode", "rpc"], {
+    const answered = spawnSync(genet, ["agent-serve", "--mode", "rpc", "--configure-from-stdin", "--no-session"], {
       env,
       encoding: "utf8",
-      input: '{"id":"1","type":"get_commands"}\n',
+      input: [
+        JSON.stringify({ jsonrpc: "2.0", id: 11, method: "initialize", params: { genehubSessionId: "s_rpc" } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 12, method: "get_commands" }),
+        "",
+      ].join("\n"),
       timeout: 60_000,
     });
     t.assertions.assert(answered.status === 0, `agent-serve exited ${answered.status}: ${answered.stderr}`);
     const frames = answered.stdout
       .split("\n")
       .filter((line) => line.trim().length > 0)
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
-    const response = frames.find((frame) => frame.id === "1");
+      .map((line) => JSON.parse(line) as { id?: number; jsonrpc?: string; result?: Record<string, unknown> });
+    const ready = frames.find((frame) => frame.id === 11);
+    const response = frames.find((frame) => frame.id === 12);
+    t.assertions.assert(ready?.jsonrpc === "2.0" && ready.result?.ready === true, "Agent did not acknowledge initialization");
     t.assertions.assert(
-      response?.type === "response" && response.command === "get_commands" && response.success === true,
+      response?.jsonrpc === "2.0" && Array.isArray(response.result?.commands),
       `no success response for get_commands: ${answered.stdout.slice(0, 400)}`,
     );
     const refused = runGenet(genet, ["agent-serve"], env);

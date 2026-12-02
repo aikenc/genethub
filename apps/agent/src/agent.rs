@@ -38,14 +38,12 @@ pub async fn run_prompt_with_attachments(
         (guard.emitter.clone(), message, prompt_index)
     };
 
-    let mut produced: Vec<Value> = Vec::new();
     let prompt_value = to_value(&prompt_message);
 
     emitter.send(json!({ "type": "agent_start" }));
     emitter.send(json!({ "type": "turn_start" }));
     emitter.send(json!({ "type": "message_start", "message": prompt_value }));
     emitter.send(json!({ "type": "message_end", "message": prompt_value }));
-    produced.push(prompt_value);
     let mut retry_without_answer = false;
     // Recovery state for this run (pi `_retryAttempt`,
     // `_overflowRecoveryAttempted`).
@@ -61,7 +59,7 @@ pub async fn run_prompt_with_attachments(
             let guard = state.lock().await;
             let Some(model) = guard.current_model.clone() else {
                 drop(guard);
-                finish_without_model(&state, &emitter, &mut produced).await;
+                finish_without_model(&state, &emitter).await;
                 return;
             };
             let mut system_prompt =
@@ -111,8 +109,6 @@ pub async fn run_prompt_with_attachments(
         }
 
         let assistant = stream_assistant(&state, &emitter, &snapshot, retry_without_answer).await;
-        let assistant_value = to_value(&assistant.message);
-        produced.push(assistant_value.clone());
 
         let (before_assistant, retry) = {
             let mut guard = state.lock().await;
@@ -129,8 +125,7 @@ pub async fn run_prompt_with_attachments(
             && assistant.stop_reason != StopReason::Stop
             && recovery::is_context_overflow(&assistant.message, snapshot.model.context_window)
         {
-            emitter
-                .send(json!({ "type": "turn_end", "message": assistant_value, "toolResults": [] }));
+            emitter.send(json!({ "type": "turn_end" }));
             if overflow_recovered {
                 emitter.send(json!({
                     "type": "compaction_end",
@@ -185,8 +180,7 @@ pub async fn run_prompt_with_attachments(
                 retry_attempt,
                 assistant.retry_after_ms,
             );
-            emitter
-                .send(json!({ "type": "turn_end", "message": assistant_value, "toolResults": [] }));
+            emitter.send(json!({ "type": "turn_end" }));
             emitter.send(json!({
                 "type": "auto_retry_start",
                 "attempt": retry_attempt,
@@ -245,11 +239,7 @@ pub async fn run_prompt_with_attachments(
             // history by the converters. One bounded continuation can turn a
             // reasoning-only completion into an actual answer without replaying
             // any tool call or the user's prompt as a new request.
-            emitter.send(json!({
-                "type": "turn_end",
-                "message": assistant_value,
-                "toolResults": [],
-            }));
+            emitter.send(json!({ "type": "turn_end" }));
             emitter.send(json!({ "type": "turn_start" }));
             retry_without_answer = true;
             continue;
@@ -260,21 +250,13 @@ pub async fn run_prompt_with_attachments(
             assistant.stop_reason,
             StopReason::Error | StopReason::Aborted
         ) {
-            emitter.send(json!({
-                "type": "turn_end",
-                "message": assistant_value,
-                "toolResults": [],
-            }));
+            emitter.send(json!({ "type": "turn_end" }));
             break;
         }
 
         let calls = assistant.message.tool_calls();
         if calls.is_empty() {
-            emitter.send(json!({
-                "type": "turn_end",
-                "message": assistant_value,
-                "toolResults": [],
-            }));
+            emitter.send(json!({ "type": "turn_end" }));
             // pi `runLoop`: input queued while this answer streamed keeps the
             // run going instead of ending it.
             let Some(message) = take_queued(&state, true).await else {
@@ -285,7 +267,7 @@ pub async fn run_prompt_with_attachments(
             // not roll the conversation back past it.
             side_effects = true;
             emitter.send(json!({ "type": "turn_start" }));
-            inject_queued(&state, &emitter, &mut produced, message).await;
+            inject_queued(&state, &emitter, message).await;
             continue;
         }
 
@@ -297,13 +279,10 @@ pub async fn run_prompt_with_attachments(
         };
 
         side_effects |= !results.is_empty();
-        let mut result_values = Vec::new();
         for message in &results {
             let value = to_value(message);
             emitter.send(json!({ "type": "message_start", "message": value }));
             emitter.send(json!({ "type": "message_end", "message": value }));
-            result_values.push(value.clone());
-            produced.push(value);
         }
 
         let injected = {
@@ -336,14 +315,9 @@ pub async fn run_prompt_with_attachments(
             let value = to_value(&message);
             emitter.send(json!({ "type": "message_start", "message": value }));
             emitter.send(json!({ "type": "message_end", "message": value }));
-            produced.push(value);
         }
 
-        emitter.send(json!({
-            "type": "turn_end",
-            "message": assistant_value,
-            "toolResults": result_values,
-        }));
+        emitter.send(json!({ "type": "turn_end" }));
 
         if requested_input {
             break;
@@ -357,14 +331,14 @@ pub async fn run_prompt_with_attachments(
         emitter.send(json!({ "type": "turn_start" }));
         // Steering lands after the tool results, before the next request.
         if let Some(message) = take_queued(&state, false).await {
-            inject_queued(&state, &emitter, &mut produced, message).await;
+            inject_queued(&state, &emitter, message).await;
         }
     }
 
     if !settled {
-        settle(&state, &emitter, &mut produced, !rolled_back).await;
+        settle(&state, &emitter, !rolled_back).await;
     }
-    emitter.send(json!({ "type": "agent_end", "messages": produced }));
+    emitter.send(json!({ "type": "agent_end" }));
 }
 
 /// The next queued message. When a stopping run finds none, it ends under the
@@ -380,29 +354,18 @@ async fn take_queued(state: &Arc<Mutex<State>>, stopping: bool) -> Option<Messag
 }
 
 /// One queued message enters the conversation as the next user turn.
-async fn inject_queued(
-    state: &Arc<Mutex<State>>,
-    emitter: &Emitter,
-    produced: &mut Vec<Value>,
-    message: Message,
-) {
+async fn inject_queued(state: &Arc<Mutex<State>>, emitter: &Emitter, message: Message) {
     let value = to_value(&message);
     state.lock().await.session.append_message(message);
     emitter.send(json!({ "type": "message_start", "message": value }));
     emitter.send(json!({ "type": "message_end", "message": value }));
-    produced.push(value);
 }
 
 /// Ends a run that stopped early (abort, error, a question for the person).
 /// Input already accepted is kept in the conversation rather than dropped: the
 /// client was told it was taken, and the next turn sees it. A run rolled back
 /// to before its prompt drops them with it; the client resends both.
-async fn settle(
-    state: &Arc<Mutex<State>>,
-    emitter: &Emitter,
-    produced: &mut Vec<Value>,
-    keep: bool,
-) {
+async fn settle(state: &Arc<Mutex<State>>, emitter: &Emitter, keep: bool) {
     let leftovers = {
         let mut guard = state.lock().await;
         guard.streaming = false;
@@ -420,7 +383,6 @@ async fn settle(
         let value = to_value(&message);
         emitter.send(json!({ "type": "message_start", "message": value }));
         emitter.send(json!({ "type": "message_end", "message": value }));
-        produced.push(value);
     }
 }
 
@@ -553,42 +515,30 @@ async fn stream_assistant(
         match event {
             ProviderEvent::TextStart => {
                 draft.content.push(Content::text(""));
-                emit_update(emitter, &draft, json!({ "type": "text_start" }));
+                emitter.send(json!({ "type": "text_start" }));
             }
             ProviderEvent::TextDelta(delta) => {
                 if let Some(Content::Text { text }) = draft.content.last_mut() {
                     text.push_str(&delta);
                 }
-                emit_update(
-                    emitter,
-                    &draft,
-                    json!({ "type": "text_delta", "delta": delta }),
-                );
+                emitter.send(json!({ "type": "text_delta", "delta": delta }));
             }
             ProviderEvent::TextEnd => {
                 let content = match draft.content.last() {
                     Some(Content::Text { text }) => text.clone(),
                     _ => String::new(),
                 };
-                emit_update(
-                    emitter,
-                    &draft,
-                    json!({ "type": "text_end", "content": content }),
-                );
+                emitter.send(json!({ "type": "text_end", "content": content }));
             }
             ProviderEvent::ThinkingStart => {
                 draft.content.push(Content::thinking(""));
-                emit_update(emitter, &draft, json!({ "type": "thinking_start" }));
+                emitter.send(json!({ "type": "thinking_start" }));
             }
             ProviderEvent::ThinkingDelta(delta) => {
                 if let Some(Content::Thinking { thinking, .. }) = draft.content.last_mut() {
                     thinking.push_str(&delta);
                 }
-                emit_update(
-                    emitter,
-                    &draft,
-                    json!({ "type": "thinking_delta", "delta": delta }),
-                );
+                emitter.send(json!({ "type": "thinking_delta", "delta": delta }));
             }
             ProviderEvent::ThinkingSignature(part) => {
                 // No frame of its own: the signature is replay material, not
@@ -603,10 +553,10 @@ async fn stream_assistant(
                     signature: Some(data),
                     redacted: true,
                 });
-                emit_update(emitter, &draft, json!({ "type": "thinking_start" }));
+                emitter.send(json!({ "type": "thinking_start" }));
             }
             ProviderEvent::ThinkingEnd => {
-                emit_update(emitter, &draft, json!({ "type": "thinking_end" }));
+                emitter.send(json!({ "type": "thinking_end" }));
             }
             ProviderEvent::ToolCallStart { id, name } => {
                 tool_argument_buffer.clear();
@@ -615,15 +565,11 @@ async fn stream_assistant(
                     name,
                     arguments: json!({}),
                 });
-                emit_update(emitter, &draft, json!({ "type": "toolcall_start" }));
+                emitter.send(json!({ "type": "toolcall_start" }));
             }
             ProviderEvent::ToolCallDelta(delta) => {
                 tool_argument_buffer.push_str(&delta);
-                emit_update(
-                    emitter,
-                    &draft,
-                    json!({ "type": "toolcall_delta", "delta": delta }),
-                );
+                emitter.send(json!({ "type": "toolcall_delta", "delta": delta }));
             }
             ProviderEvent::ToolCallEnd {
                 id,
@@ -645,11 +591,7 @@ async fn stream_assistant(
                 }
                 let tool_call =
                     json!({ "type": "toolCall", "id": id, "name": name, "arguments": arguments });
-                emit_update(
-                    emitter,
-                    &draft,
-                    json!({ "type": "toolcall_end", "toolCall": tool_call }),
-                );
+                emitter.send(json!({ "type": "toolcall_end", "toolCall": tool_call }));
             }
             ProviderEvent::Usage(usage) => draft.usage = usage,
             ProviderEvent::Done(reason) => stop_reason = reason,
@@ -919,11 +861,7 @@ fn fresh_attachments(
         .collect()
 }
 
-async fn finish_without_model(
-    state: &Arc<Mutex<State>>,
-    emitter: &Emitter,
-    produced: &mut Vec<Value>,
-) {
+async fn finish_without_model(state: &Arc<Mutex<State>>, emitter: &Emitter) {
     // The provider's own words when there are any: "add an API key" is the
     // wrong sentence for someone whose key was just refused.
     let text = crate::config::no_model_reason().unwrap_or_else(|| {
@@ -943,23 +881,11 @@ async fn finish_without_model(
 
     emitter.send(json!({ "type": "message_start", "message": value }));
     emitter.send(json!({ "type": "message_end", "message": value }));
-    emitter.send(json!({ "type": "turn_end", "message": value, "toolResults": [] }));
-    produced.push(value);
+    emitter.send(json!({ "type": "turn_end" }));
 
     state.lock().await.session.append_message(message);
-    settle(state, emitter, produced, true).await;
-    emitter.send(json!({ "type": "agent_end", "messages": produced }));
-}
-
-fn emit_update(emitter: &Emitter, draft: &AssistantDraft, mut event: Value) {
-    let message = draft.to_value();
-    event["partial"] = message.clone();
-    event["contentIndex"] = json!(draft.content.len().saturating_sub(1));
-    emitter.send(json!({
-        "type": "message_update",
-        "message": message,
-        "assistantMessageEvent": event,
-    }));
+    settle(state, emitter, true).await;
+    emitter.send(json!({ "type": "agent_end" }));
 }
 
 fn to_value(message: &Message) -> Value {
@@ -1063,7 +989,7 @@ mod tests {
         assert_eq!(order.last().unwrap(), "agent_end");
         assert!(order.contains(&"tool_execution_start".to_string()));
         assert!(order.contains(&"tool_execution_end".to_string()));
-        assert!(order.contains(&"message_update".to_string()));
+        assert!(order.contains(&"text_delta".to_string()));
         // Two turns: the tool call turn and the closing turn.
         assert_eq!(order.iter().filter(|k| *k == "turn_start").count(), 2);
         assert_eq!(order.iter().filter(|k| *k == "turn_end").count(), 2);
@@ -1814,7 +1740,10 @@ mod tests {
         assert_eq!(start[0]["reason"], "threshold");
         let order = kinds(&frames);
         let archived_at = order.iter().position(|k| k == "compaction_end").unwrap();
-        let first_request = order.iter().position(|k| k == "message_update").unwrap();
+        let first_request = order
+            .iter()
+            .position(|k| k == "text_start" || k == "thinking_start" || k == "toolcall_start")
+            .unwrap();
         assert!(
             archived_at < first_request,
             "the archive precedes the request"

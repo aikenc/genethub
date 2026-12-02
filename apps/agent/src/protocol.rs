@@ -267,13 +267,21 @@ impl ModelRef {
 
 /// An incoming command. Unknown `type` values still parse, so we can answer
 /// with a structured failure instead of hanging the caller's request.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct Command {
-    pub id: Option<String>,
-    #[serde(rename = "type")]
+    #[serde(rename = "jsonrpc")]
+    _version: RpcVersion,
+    pub id: Option<u64>,
+    #[serde(rename = "method")]
     pub kind: String,
-    #[serde(flatten)]
+    #[serde(default, rename = "params")]
     pub rest: Value,
+}
+
+#[derive(Debug, Deserialize)]
+enum RpcVersion {
+    #[serde(rename = "2.0")]
+    V2,
 }
 
 impl Command {
@@ -284,30 +292,6 @@ impl Command {
     pub fn bool_field(&self, key: &str) -> Option<bool> {
         self.rest.get(key)?.as_bool()
     }
-}
-
-pub fn response(id: Option<&str>, command: &str, data: Option<Value>) -> Value {
-    let mut frame = json!({ "type": "response", "command": command, "success": true });
-    if let Some(id) = id {
-        frame["id"] = json!(id);
-    }
-    if let Some(data) = data {
-        frame["data"] = data;
-    }
-    frame
-}
-
-pub fn error_response(id: Option<&str>, command: &str, error: impl Into<String>) -> Value {
-    let mut frame = json!({
-        "type": "response",
-        "command": command,
-        "success": false,
-        "error": error.into(),
-    });
-    if let Some(id) = id {
-        frame["id"] = json!(id);
-    }
-    frame
 }
 
 /// `AgentToolResult`: what rides on `tool_execution_end.result`. `details` is
@@ -403,13 +387,17 @@ mod tests {
 
     #[test]
     fn responses_echo_the_request_id() {
-        let frame = response(Some("req-9"), "get_state", Some(json!({"a": 1})));
-        assert_eq!(frame["id"], "req-9");
-        assert_eq!(frame["success"], true);
-        let failure = error_response(None, "nope", "boom");
-        assert_eq!(failure["success"], false);
-        assert_eq!(failure["error"], "boom");
-        assert!(failure.get("id").is_none());
+        let command = serde_json::from_value::<Command>(json!({
+            "jsonrpc": "2.0", "id": 9, "method": "get_state", "params": { "name": "value" }
+        }))
+        .unwrap();
+        assert_eq!(command.id, Some(9));
+        assert_eq!(command.kind, "get_state");
+        assert_eq!(command.str_field("name").as_deref(), Some("value"));
+        assert!(serde_json::from_value::<Command>(json!({
+            "jsonrpc": "1.0", "method": "get_state"
+        }))
+        .is_err());
     }
 
     #[test]
@@ -438,8 +426,10 @@ mod tests {
 
     #[test]
     fn command_keeps_unknown_fields_addressable() {
-        let cmd: Command =
-            serde_json::from_str(r#"{"id":"1","type":"prompt","message":"hello"}"#).unwrap();
+        let cmd: Command = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"prompt","params":{"message":"hello"}}"#,
+        )
+        .unwrap();
         assert_eq!(cmd.kind, "prompt");
         assert_eq!(cmd.str_field("message").as_deref(), Some("hello"));
     }

@@ -22,7 +22,7 @@ use genehub_proto::{
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
-use super::stdio::{CallError, LogRing, Peer, Wire};
+use super::stdio::{CallError, LogRing, Peer, INITIALIZE_BUDGET};
 use super::usage;
 use super::{find_executable, AgentAdapter, AgentSession, PromptInput, ProviderMap, SessionConfig};
 use crate::config::ProviderConfig;
@@ -311,22 +311,29 @@ impl AgentAdapter for GenetAdapter {
             .with_context(|| format!("spawning {describe}"))?;
         let events = LiveFeed::adapter(EVENT_CAPACITY);
         let turn = Arc::new(std::sync::Mutex::new(TurnState::default()));
-        let peer = Peer::attach(
-            child,
-            Wire::Builtin,
-            "genet-agent".into(),
-            Arc::new(LogRing::default()),
-            {
-                let events = events.clone();
-                let turn = turn.clone();
-                move |frame, _| {
-                    translate_frame(&frame, &mut turn.lock().expect("built-in turn"), &events)
+        let peer = Peer::attach(child, "genet-agent".into(), Arc::new(LogRing::default()), {
+            let events = events.clone();
+            let turn = turn.clone();
+            move |method, event, _| {
+                if method == "agent.event" {
+                    translate_frame(&event, &mut turn.lock().expect("built-in turn"), &events);
                 }
-            },
-        );
-        peer.send(&configure)
-            .await
-            .with_context(|| format!("configuring {describe}"))?;
+            }
+        });
+        match peer.call("initialize", configure, INITIALIZE_BUDGET).await {
+            Ok(reply) if reply["ready"] == true => {}
+            reply => {
+                peer.kill().await;
+                let why = peer
+                    .diagnose(crate::channel::AGENT_LABEL, peer.ending().await)
+                    .await;
+                let error = reply.err().map_or_else(
+                    || "invalid readiness reply".into(),
+                    |error| error.to_string(),
+                );
+                anyhow::bail!("configuring {describe}: {error}; {why}");
+            }
+        }
         let closing = Arc::new(AtomicBool::new(false));
         let session = GenetSession {
             tasks: super::SessionTasks::default(),
@@ -380,7 +387,6 @@ fn configure_command(session: &Path, config: &SessionConfig) -> Value {
         .into_iter()
         .collect();
     json!({
-        "type": "configure",
         "session": session.to_string_lossy(),
         "genehubSessionId": config.session_id,
         "systemPrompts": prompts,
@@ -435,11 +441,8 @@ impl AgentSession for GenetSession {
         }
         // A pipe that is already closed fails with "Broken pipe", which says
         // nothing about why the agent is gone. What it said on the way out does.
-        let command = if input.text.trim() == "/compact" && input.attachments.is_empty() {
-            json!({
-                "id": turn_id,
-                "type": "compact",
-            })
+        let (method, params) = if input.text.trim() == "/compact" && input.attachments.is_empty() {
+            ("compact", Value::Null)
         } else {
             // A slash command has to stay first to be one; the note waits for
             // a message it can sit in front of.
@@ -448,14 +451,15 @@ impl AgentSession for GenetSession {
             } else {
                 self.exit_note.lock().await.take()
             };
-            json!({
-                "id": turn_id,
-                "type": "prompt",
-                "message": format!("{}{}", note.unwrap_or_default(), input.text),
-                "attachments": input.attachments,
-            })
+            (
+                "prompt",
+                json!({
+                    "message": format!("{}{}", note.unwrap_or_default(), input.text),
+                    "attachments": input.attachments,
+                }),
+            )
         };
-        if let Err(broken) = self.peer.send(&command).await {
+        if let Err(broken) = self.peer.notify(method, params).await {
             let why = self
                 .peer
                 .diagnose(crate::channel::AGENT_LABEL, self.peer.ending().await)
@@ -472,7 +476,7 @@ impl AgentSession for GenetSession {
             let mut turn = self.turn.lock().expect("built-in turn");
             turn.canceled = true;
         }
-        self.peer.send(&json!({ "type": "abort" })).await
+        self.peer.notify("abort", Value::Null).await
     }
 
     async fn steer(&self, text: &str, attachments: &[Attachment]) -> Result<bool> {
@@ -482,16 +486,11 @@ impl AgentSession for GenetSession {
                 return Ok(false);
             }
         }
-        let id = format!("steer_{}", uuid::Uuid::new_v4().simple());
-        let frame = json!({
-            "id": id,
-            "type": "steer",
-            "message": text,
-            "attachments": attachments,
-        });
-        match self.peer.builtin_call(id, &frame, STEER_REPLY_BUDGET).await {
+        let params = json!({ "message": text, "attachments": attachments });
+        match self.peer.call("steer", params, STEER_REPLY_BUDGET).await {
+            Ok(_) => Ok(true),
             // A refusal is the ordinary race with the turn's own end.
-            Ok(frame) => Ok(frame["success"].as_bool() == Some(true)),
+            Err(CallError::Remote(_)) => Ok(false),
             Err(CallError::Timeout) => Err(anyhow!(
                 "{} did not answer the steer within {}s",
                 crate::channel::AGENT_LABEL,
@@ -535,11 +534,7 @@ impl AgentSession for GenetSession {
             .split_once('/')
             .ok_or_else(|| anyhow!("model id must be 'provider/id', got '{model_id}'"))?;
         self.peer
-            .send(&json!({
-                "type": "set_model",
-                "provider": provider,
-                "modelId": id,
-            }))
+            .notify("set_model", json!({ "provider": provider, "modelId": id }))
             .await?;
         Ok(())
     }
@@ -555,7 +550,7 @@ impl AgentSession for GenetSession {
             return Err(anyhow!("unknown thinking level '{effort_id}'"));
         }
         self.peer
-            .send(&json!({ "type": "set_thinking_level", "level": effort_id }))
+            .notify("set_thinking_level", json!({ "level": effort_id }))
             .await?;
         Ok(())
     }
@@ -669,16 +664,6 @@ fn translate_frame(frame: &Value, state: &mut TurnState, events: &LiveFeed) {
     let Some(kind) = frame.get("type").and_then(Value::as_str) else {
         return;
     };
-
-    // Streaming events ride inside a `message_update` envelope that also
-    // carries a snapshot of the whole draft message. We want the event; the
-    // snapshot would just re-send everything on every token.
-    if kind == "message_update" {
-        if let Some(inner) = frame.get("assistantMessageEvent") {
-            translate_frame(inner, state, events);
-        }
-        return;
-    }
 
     let Some(turn_id) = state.id.clone() else {
         // Frames outside a turn (responses to control commands) carry no
@@ -1389,8 +1374,8 @@ mod tests {
         }
     }
 
-    /// `steer` is the one command whose answer the daemon waits for: the
-    /// reply frame is matched back by id, and a refusal reads as "not taken".
+    /// The shared peer matches a steer reply by id. A refusal means the
+    /// turn did not accept the message.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_steer_waits_for_the_agents_answer() {
@@ -1400,7 +1385,23 @@ mod tests {
         let agent = dir.path().join("fake-agent");
         std::fs::write(
             &agent,
-            "#!/bin/sh\nIFS= read -r configure\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"type\":\"steer\"'*)\n      id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\(steer_[0-9a-f]*\\)\".*/\\1/p')\n      case \"$line\" in\n        *refuse*) ok=false ;;\n        *) ok=true ;;\n      esac\n      printf '{\"type\":\"response\",\"command\":\"steer\",\"id\":\"%s\",\"success\":%s}\\n' \"$id\" \"$ok\" ;;\n    *'\"type\":\"abort\"'*)\n      printf '{\"type\":\"agent_end\",\"messages\":[]}\\n' ;;\n  esac\ndone\n",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ready":true}}\n' "$id" ;;
+    *'"method":"steer"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      case "$line" in
+        *refuse*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"not running"}}\n' "$id" ;;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{"queued":1}}\n' "$id" ;;
+      esac ;;
+    *'"method":"abort"'*)
+      printf '{"jsonrpc":"2.0","method":"agent.event","params":{"type":"agent_end"}}\n' ;;
+  esac
+done
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1459,7 +1460,7 @@ mod tests {
         std::fs::write(
             &agent,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.args'\nIFS= read -r line\nprintf '%s' \"$line\" > '{0}.tmp'\nmv '{0}.tmp' '{0}.stdin'\ncat >/dev/null\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.args'\nIFS= read -r line\nprintf '%s' \"$line\" > '{0}.tmp'\nmv '{0}.tmp' '{0}.stdin'\nid=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"ready\":true}}}}\\n' \"$id\"\ncat >/dev/null\n",
                 seen.display()
             ),
         )
@@ -1515,7 +1516,9 @@ mod tests {
         );
         let configure: Value =
             serde_json::from_str(&std::fs::read_to_string(&stdin_file).unwrap()).unwrap();
-        assert_eq!(configure["type"], "configure");
+        assert_eq!(configure["jsonrpc"], "2.0");
+        assert_eq!(configure["method"], "initialize");
+        let configure = &configure["params"];
         assert_eq!(configure["genehubSessionId"], "s_cfg");
         assert_eq!(
             configure["systemPrompts"],
@@ -1579,15 +1582,6 @@ mod tests {
         out
     }
 
-    /// Wraps an event the way the agent actually sends it.
-    fn update(event: Value) -> Value {
-        json!({
-            "type": "message_update",
-            "message": {"role": "assistant"},
-            "assistantMessageEvent": event,
-        })
-    }
-
     #[test]
     fn a_streamed_reply_becomes_an_item_then_deltas_then_a_final_item() {
         let tx = LiveFeed::new(64);
@@ -1596,10 +1590,10 @@ mod tests {
 
         for frame in [
             json!({"type": "agent_start"}),
-            update(json!({"type": "text_start"})),
-            update(json!({"type": "text_delta", "delta": "he"})),
-            update(json!({"type": "text_delta", "delta": "llo"})),
-            update(json!({"type": "text_end", "content": "hello"})),
+            json!({"type": "text_start"}),
+            json!({"type": "text_delta", "delta": "he"}),
+            json!({"type": "text_delta", "delta": "llo"}),
+            json!({"type": "text_end", "content": "hello"}),
             json!({"type": "agent_end"}),
         ] {
             translate_frame(&frame, &mut state, &tx);
@@ -1650,9 +1644,9 @@ mod tests {
         let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
-            &update(json!({"type": "toolcall_end", "toolCall": {
+            &json!({"type": "toolcall_end", "toolCall": {
                 "id": "call_1", "name": "bash", "arguments": {"command": "ls -a"}
-            }})),
+            }}),
             &mut state,
             &tx,
         );
@@ -1681,9 +1675,9 @@ mod tests {
         let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
-            &update(json!({"type": "toolcall_end", "toolCall": {
+            &json!({"type": "toolcall_end", "toolCall": {
                 "id": "c", "name": "bash", "arguments": {"command": "false"}
-            }})),
+            }}),
             &mut state,
             &tx,
         );
@@ -1717,9 +1711,9 @@ mod tests {
         let (_, mut rx) = tx.subscribe();
         let mut state = state_with_turn();
         translate_frame(
-            &update(json!({"type": "toolcall_end", "toolCall": {
+            &json!({"type": "toolcall_end", "toolCall": {
                 "id": "c", "name": "teleport", "arguments": {"destination": "mars"}
-            }})),
+            }}),
             &mut state,
             &tx,
         );
@@ -1992,7 +1986,7 @@ mod tests {
             &mut state,
             &tx,
         );
-        translate_frame(&update(json!({"type": "thinking_start"})), &mut state, &tx);
+        translate_frame(&json!({"type": "thinking_start"}), &mut state, &tx);
         // `drain` drops progress, and the order of progress is what is tested.
         let events: Vec<_> =
             std::iter::from_fn(|| rx.try_recv().map(Arc::unwrap_or_clone)).collect();
@@ -2028,7 +2022,7 @@ mod tests {
         let tx = LiveFeed::new(64);
         let (_, mut rx) = tx.subscribe();
         let mut state = TurnState::default();
-        translate_frame(&update(json!({"type": "text_start"})), &mut state, &tx);
+        translate_frame(&json!({"type": "text_start"}), &mut state, &tx);
         assert!(drain(&mut rx).is_empty());
     }
 

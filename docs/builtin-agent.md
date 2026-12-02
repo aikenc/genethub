@@ -57,7 +57,7 @@ TUI、subagents、extensions、MCP、fork / branch / tree / rewind、prompt temp
 
 steering / follow-up 队列与 auto-retry 已按 [builtin-agent-next-proposal.md](builtin-agent-next-proposal.md) §5 落地，见 §3.3、§3.4。
 
-对应的 RPC 命令一律返回结构合法的空值或 `success: false`，**不允许静默不回**——挂起的请求会让 daemon 侧 30s 超时。
+对应的 RPC 命令一律返回结构合法的 JSON-RPC 结果或错误，**不允许静默不回**——挂起的请求会让 daemon 侧 30s 超时。
 
 ---
 
@@ -80,15 +80,15 @@ genet agent-serve --mode rpc --configure-from-stdin
             [--model <provider/id>] [--thinking <level>]
 ```
 
-daemon 只在 argv 里放模式、模型和思考档位。会话文件、公开会话 id 和附加系统提示词走 stdin 第一行的 `configure` 命令：
+daemon 只在 argv 里放模式、模型和思考档位。会话文件、公开会话 id 和附加系统提示词走 stdin 第一行的 `initialize` 请求：
 
 ```json
-{"type":"configure","session":"<file>","genehubSessionId":"<public-session-id>","systemPrompts":["..."]}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"session":"<file>","genehubSessionId":"<public-session-id>","systemPrompts":["..."]}}
 ```
 
-原因是 argv 对同机所有进程可见：长提示词放在 argv 里，Agent 自己用 `ps`/`grep` 查进程时几乎会匹配到任何关键词（提案 §6.1）。`configure` 只在 `--configure-from-stdin` 下读取一次，必须是第一行，否则以非 0 退出；没给的字段保留 argv 的值。
+原因是 argv 对同机所有进程可见：长提示词放在 argv 里，Agent 自己用 `ps`/`grep` 查进程时几乎会匹配到任何关键词（提案 §6.1）。`initialize` 只在 `--configure-from-stdin` 下读取一次，必须是第一行，否则以非 0 退出；没给的字段保留 argv 的值。初始化完成后返回 `{"ready":true}`。
 
-独立调用时下面这些 argv 参数仍然可用，效果与 `configure` 字段相同：
+独立调用时下面这些 argv 参数仍然可用，效果与 `initialize` 字段相同：
 
 ```
             [--no-session | --session <file>]
@@ -107,17 +107,15 @@ daemon 只在 argv 里放模式、模型和思考档位。会话文件、公开�
 
 严格 JSONL，**只以 `\n` 分帧**；输入端容忍并剥掉行尾 `\r`。不要用会把 `U+2028`/`U+2029` 也当换行的通用行读取器（多数语言的标准行迭代器都有这个坑），否则含这些字符的模型输出会把一帧劈成两半。
 
-- stdin：命令，`{"id"?: string, "type": "...", ...}`
-- stdout：响应 `{"id"?, "type": "response", "command", "success", "data"?, "error"?}`；其余均为事件
-- stderr：日志。**stdout 绝不能混入非 JSON 输出**
-
-`id` 原样回填。响应缺 `id` 会被 daemon 直接丢弃，请求永久挂起。
+- stdin 使用 JSON-RPC 2.0，命令通过 `method` 和 `params` 传递。带数字 `id` 的请求接收应答，无 `id` 的通知只投递。
+- stdout 应答原样回填 `id`，带 `result` 或 `error`。运行事件通过 `agent.event` 通知的 `params` 传递。
+- stderr 保存日志。stdout 只传输 JSON 帧。
 
 ### 3.3 MVP 必须实现的命令
 
-| 命令 | 行为 | 响应 `data` |
+| 命令 | 行为 | 响应 `result` |
 |------|------|-------------|
-| `configure` | 仅在 `--configure-from-stdin` 下作为第一行读取一次（§3.1），不回响应 | — |
+| `initialize` | 仅在 `--configure-from-stdin` 下作为第一行读取一次（§3.1），确认会话已就绪 | `{ready: true}` |
 | `prompt` | 接受即回，执行异步走事件流。运行中再发 `prompt` 会被拒绝，除非带 `streamingBehavior: "steer" \| "followUp"`，此时等同下面两条命令 | `{agentInvoked: bool}` 或 `{queued: n}` |
 | `steer` | 运行中排入 steering 队列：当前工具批次结束后、下一次模型请求前注入为 user message | `{queued: n}` |
 | `follow_up` | 运行中排入 follow-up 队列：模型本该停下时才注入，并让这次运行继续 | `{queued: n}` |
@@ -136,11 +134,11 @@ daemon 只在 argv 里放模式、模型和思考档位。会话文件、公开�
 
 思考档位在协议里走的是 effort 轴（`ModelInfo.efforts` + `session.setEffort`），不是 `mode`——`mode` 留给「动手前问不问」那类策略，而这个 agent 没有审批流程，也就没有模式可选。旧会话把档位记在 `mode` 上，启动时仍然认这个名字，重开一个旧会话不会悄悄掉回默认档。
 
-`steer` / `follow_up` 的接纳与运行的停止判断在同一把锁下完成，被接纳的消息不会滞留：运行提前结束时，队列里剩下的消息仍写入会话（运行被回滚到 prompt 之前时除外）。不在运行中时两条命令返回 `success: false`（"agent is not streaming"）；归档进行中返回 "agent is compacting"。daemon 在运行中收到用户输入时先尝试 `steer`，Agent 拒绝、超时或输入带附件时回退到原来的中断再投递。
+`steer` / `follow_up` 的接纳与运行的停止判断在同一把锁下完成，被接纳的消息不会滞留：运行提前结束时，队列里剩下的消息仍写入会话（运行被回滚到 prompt 之前时除外）。不在运行中时两条命令返回 JSON-RPC 错误（"agent is not streaming"）；归档进行中返回 "agent is compacting"。daemon 在运行中收到用户输入时先尝试 `steer`，Agent 拒绝、超时或输入带附件时回退到原来的中断再投递。
 
 `prompt` 可带 `attachments` 数组，元素含 `name`、`mime`，以及 `dataBase64`（小图片）或工作区相对 `path`（会话上传的视频）。User message 持久化附件引用；模型继续支持该媒体时，后续轮次继续传递原生内容。切换到不支持该媒体的模型后，历史附件会变成文字说明，本轮新附件仍会被拒绝。所选模型的 `inputModalities` 声明 `image` / `video` 后才允许发送；OpenAI 兼容接口使用 `image_url` / `video_url` 内容块，Anthropic Messages 接口使用原生图片块。视频先经 `session.artifact.*` 分块上传，再由 Agent 从工作区读取并内联到模型请求；应用单视频上限 64 MiB，服务商可能有更低的请求上限。
 
-未识别的 `type`：回 `success: false` + `error`，不要崩。
+未识别的请求方法返回 JSON-RPC `error`。
 
 ### 3.4 MVP 必须发出的事件
 
@@ -148,15 +146,17 @@ daemon 只在 argv 里放模式、模型和思考档位。会话文件、公开�
 agent_start
   turn_start
     message_start        {message}
-    message_update       {message, assistantMessageEvent:{type, contentIndex?, delta?, partial?}}
+    text_start / text_delta / text_end
+    thinking_start / thinking_delta / thinking_end
+    toolcall_start / toolcall_delta / toolcall_end
     message_end          {message}
     tool_execution_start {toolCallId, toolName, args}
     tool_execution_end   {toolCallId, toolName, result, isError?}
   （多轮 turn）
-agent_end                {messages}
+agent_end
 ```
 
-`assistantMessageEvent.type` 至少覆盖 `start` / `text_start` / `text_delta` / `text_end` / `done`；有推理内容时补 `thinking_*`。工具调用可先只在 `tool_execution_*` 体现，暂不发 `toolcall_delta`。
+流式通知只发送该事件的字段。完整的助手消息在 `message_end` 发送一次，Agent 的持久会话继续沿用原 JSONL 格式。
 
 ### 3.5 工具结果格式
 

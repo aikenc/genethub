@@ -13,6 +13,8 @@ use tokio::task::JoinHandle;
 use crate::dataplane::stdio_sync::{write_frame, StdioSyncBridge};
 use crate::os_process::{Child, ChildStdin};
 
+pub(super) const INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
+
 #[derive(Default)]
 pub(super) struct LogRing(std::sync::Mutex<VecDeque<String>>);
 
@@ -35,17 +37,6 @@ impl LogRing {
     }
 }
 
-pub(super) enum Wire {
-    Builtin,
-    Script,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum ReplyId {
-    Builtin(String),
-    Script(u64),
-}
-
 #[derive(Debug)]
 pub(super) enum CallError {
     Timeout,
@@ -66,11 +57,11 @@ impl std::fmt::Display for CallError {
 impl std::error::Error for CallError {}
 
 type Reply = oneshot::Sender<Result<Value, CallError>>;
-type Pending = std::sync::Mutex<Option<HashMap<ReplyId, Reply>>>;
+type Pending = std::sync::Mutex<Option<HashMap<u64, Reply>>>;
 
 struct Waiting<'a> {
     pending: &'a Pending,
-    id: ReplyId,
+    id: u64,
 }
 
 impl Drop for Waiting<'_> {
@@ -95,10 +86,9 @@ pub(super) struct Peer {
 impl Peer {
     pub fn attach(
         mut child: Child,
-        wire: Wire,
         target: String,
         logs: Arc<LogRing>,
-        mut on_frame: impl FnMut(Value, &std::sync::Weak<Self>) + Send + 'static,
+        mut on_notification: impl FnMut(&str, Value, &std::sync::Weak<Self>) + Send + 'static,
     ) -> Arc<Self> {
         let output = child.stdout.take().expect("stdout was piped");
         let errors = child.stderr.take().expect("stderr was piped");
@@ -136,21 +126,40 @@ impl Peer {
                 if line.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
-                let Ok(frame) = serde_json::from_slice::<Value>(line) else {
+                let Ok(mut frame) = serde_json::from_slice::<serde_json::Map<String, Value>>(line)
+                else {
                     logs.push("[daemon] 无法解析 Agent 协议行".into());
                     continue;
                 };
-                if let Some(id) = wire.reply_id(&frame) {
+                if let Some(id) = frame.get("id").and_then(Value::as_u64) {
+                    if frame.contains_key("method") {
+                        continue;
+                    }
                     let waiting = pending
                         .lock()
                         .expect("Agent replies")
                         .as_mut()
                         .and_then(|waiting| waiting.remove(&id));
                     if let Some(reply) = waiting {
-                        let _ = reply.send(wire.reply(frame));
+                        let result = match frame.remove("error") {
+                            Some(error) => Err(CallError::Remote(
+                                error["message"]
+                                    .as_str()
+                                    .unwrap_or("Agent 返回了错误")
+                                    .into(),
+                            )),
+                            None => Ok(frame.remove("result").unwrap_or_default()),
+                        };
+                        let _ = reply.send(result);
                     }
-                } else {
-                    on_frame(frame, &origin);
+                } else if let Some(method) = frame.remove("method").and_then(|method| {
+                    if let Value::String(value) = method {
+                        Some(value)
+                    } else {
+                        None
+                    }
+                }) {
+                    on_notification(&method, frame.remove("params").unwrap_or_default(), &origin);
                 }
             }
             // Removing the table also refuses calls registered after EOF.
@@ -172,8 +181,13 @@ impl Peer {
         self.child.lock().await.as_ref().and_then(Child::id)
     }
 
-    pub async fn send(&self, frame: &Value) -> anyhow::Result<()> {
+    async fn send(&self, frame: &Value) -> anyhow::Result<()> {
         write_frame(&mut *self.stdin.lock().await, frame).await
+    }
+
+    pub async fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
+        self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+            .await
     }
 
     pub async fn call(
@@ -184,37 +198,19 @@ impl Peer {
     ) -> Result<Value, CallError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        self.request(ReplyId::Script(id), &frame, deadline).await
-    }
-
-    pub async fn builtin_call(
-        &self,
-        id: String,
-        frame: &Value,
-        deadline: Duration,
-    ) -> Result<Value, CallError> {
-        self.request(ReplyId::Builtin(id), frame, deadline).await
-    }
-
-    async fn request(
-        &self,
-        id: ReplyId,
-        frame: &Value,
-        deadline: Duration,
-    ) -> Result<Value, CallError> {
         let (sender, receiver) = oneshot::channel();
         self.pending
             .lock()
             .expect("Agent replies")
             .as_mut()
             .ok_or_else(exited)?
-            .insert(id.clone(), sender);
+            .insert(id, sender);
         let _waiting = Waiting {
             pending: &self.pending,
             id,
         };
         tokio::time::timeout(deadline, async {
-            self.send(frame)
+            self.send(&frame)
                 .await
                 .map_err(|error| CallError::Gone(error.to_string()))?;
             receiver.await.map_err(|_| exited())?
@@ -262,33 +258,6 @@ impl Drop for Peer {
             .flatten()
         {
             task.abort();
-        }
-    }
-}
-
-impl Wire {
-    fn reply_id(&self, frame: &Value) -> Option<ReplyId> {
-        match self {
-            Self::Builtin if frame["type"] == "response" => {
-                frame["id"].as_str().map(|id| ReplyId::Builtin(id.into()))
-            }
-            Self::Script if frame["method"].as_str().is_none() => {
-                frame["id"].as_u64().map(ReplyId::Script)
-            }
-            _ => None,
-        }
-    }
-
-    fn reply(&self, mut frame: Value) -> Result<Value, CallError> {
-        match self {
-            Self::Builtin => Ok(frame),
-            Self::Script if frame.get("error").is_some() => Err(CallError::Remote(
-                frame["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Agent 脚本返回了错误")
-                    .into(),
-            )),
-            Self::Script => Ok(frame.get_mut("result").map(Value::take).unwrap_or_default()),
         }
     }
 }

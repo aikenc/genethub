@@ -32,9 +32,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use protocol::{
-    error_response, response, Command, Content, Message, StopReason, Usage, THINKING_LEVELS,
-};
+use protocol::{Command, Content, Message, StopReason, Usage, THINKING_LEVELS};
 use session::Session;
 use state::State;
 
@@ -54,16 +52,21 @@ pub async fn run() -> i32 {
     // Started before the session is opened: under `--configure-from-stdin`
     // the first line says which session that is.
     let mut commands = rpc::start_reader();
-    if args.configure_from_stdin {
+    let initialize = if args.configure_from_stdin {
         let Some(line) = commands.recv().await else {
             eprintln!("genet-agent: stdin closed before the configure command");
             return 2;
         };
-        if let Err(err) = apply_configure(&mut args, &line) {
-            eprintln!("genet-agent: {err}");
-            return 2;
+        match apply_configure(&mut args, &line) {
+            Ok(id) => Some(id),
+            Err(err) => {
+                eprintln!("genet-agent: {err}");
+                return 2;
+            }
         }
-    }
+    } else {
+        None
+    };
 
     match args.mode.as_deref() {
         Some("rpc") => {}
@@ -105,8 +108,9 @@ pub async fn run() -> i32 {
         .filter(|level| THINKING_LEVELS.contains(&level.as_str()))
         .unwrap_or_else(|| "medium".to_string());
 
+    let emitter = rpc::start_writer();
     let state = Arc::new(Mutex::new(State {
-        emitter: rpc::start_writer(),
+        emitter: emitter.clone(),
         session,
         models,
         current_model,
@@ -126,15 +130,11 @@ pub async fn run() -> i32 {
         queued: state::Queued::default(),
     }));
 
+    emitter.reply(initialize, Some(json!({ "ready": true })));
     while let Some(line) = commands.recv().await {
-        let emitter = { state.lock().await.emitter.clone() };
         match serde_json::from_str::<Command>(&line) {
             Ok(command) => handle(&state, command).await,
-            Err(err) => emitter.send(error_response(
-                None,
-                "unknown",
-                format!("invalid JSON: {err}"),
-            )),
+            Err(err) => eprintln!("genet-agent: invalid RPC command: {err}"),
         }
     }
 
@@ -149,44 +149,36 @@ pub async fn run() -> i32 {
     0
 }
 
-/// §6.1: `{"type":"configure","session":…,"genehubSessionId":…,
-/// "systemPrompts":[…]}`, the launch settings kept out of argv. Fields it
-/// leaves out keep what argv said.
-fn apply_configure(args: &mut cli::Args, line: &str) -> Result<(), String> {
-    let value: Value =
+/// The initialize request keeps session paths and prompts out of argv.
+fn apply_configure(args: &mut cli::Args, line: &str) -> Result<u64, String> {
+    let command: Command =
         serde_json::from_str(line).map_err(|err| format!("invalid configure command: {err}"))?;
-    if value.get("type").and_then(Value::as_str) != Some("configure") {
-        return Err("--configure-from-stdin expects a configure command first".into());
-    }
-    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
-    if let Some(session) = text("session") {
+    let Some(id) = command.id.filter(|_| command.kind == "initialize") else {
+        return Err("--configure-from-stdin expects an initialize request first".into());
+    };
+    if let Some(session) = command.str_field("session") {
         args.session = Some(session);
     }
-    if let Some(id) = text("genehubSessionId") {
+    if let Some(id) = command.str_field("genehubSessionId") {
         args.genehub_session_id = Some(id);
     }
-    if let Some(prompts) = value.get("systemPrompts") {
+    if let Some(prompts) = command.rest.get("systemPrompts") {
         let prompts: Vec<String> = serde_json::from_value(prompts.clone())
             .map_err(|err| format!("configure.systemPrompts: {err}"))?;
         args.add_system_prompt.extend(prompts);
     }
-    Ok(())
+    Ok(id)
 }
 
 async fn handle(state: &Arc<Mutex<State>>, command: Command) {
-    let id = command.id.clone();
-    let id = id.as_deref();
+    let id = command.id;
     let kind = command.kind.as_str();
     let emitter = { state.lock().await.emitter.clone() };
 
     match kind {
         "prompt" | "steer" | "follow_up" => {
             let Some(message) = command.str_field("message") else {
-                emitter.send(error_response(
-                    id,
-                    kind,
-                    format!("{kind} requires 'message'"),
-                ));
+                emitter.reject(id, format!("{kind} requires 'message'"));
                 return;
             };
             // pi `prompt.streamingBehavior` is the same request as the
@@ -199,11 +191,7 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
                     Some("steer") => Some(Queue::Steer),
                     Some("followUp") => Some(Queue::FollowUp),
                     Some(other) => {
-                        emitter.send(error_response(
-                            id,
-                            kind,
-                            format!("unknown streamingBehavior '{other}'"),
-                        ));
+                        emitter.reject(id, format!("unknown streamingBehavior '{other}'"));
                         return;
                     }
                 },
@@ -217,11 +205,7 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
             ) {
                 Ok(attachments) => attachments,
                 Err(error) => {
-                    emitter.send(error_response(
-                        id,
-                        kind,
-                        format!("invalid attachments: {error}"),
-                    ));
+                    emitter.reject(id, format!("invalid attachments: {error}"));
                     return;
                 }
             };
@@ -233,17 +217,13 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
             if guard.compacting {
                 // Compaction has no turn boundary to take a message at.
                 drop(guard);
-                emitter.send(error_response(id, kind, "agent is compacting"));
+                emitter.reject(id, "agent is compacting");
                 return;
             }
             if guard.streaming {
                 let Some(queue) = queue else {
                     drop(guard);
-                    emitter.send(error_response(
-                        id,
-                        kind,
-                        "agent is streaming; send steer or follow_up to queue",
-                    ));
+                    emitter.reject(id, "agent is streaming; send steer or follow_up to queue");
                     return;
                 };
                 let message = protocol::Message::user_with_attachments(message, attachments);
@@ -253,7 +233,7 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
                 }
                 let pending = guard.queued.len();
                 drop(guard);
-                emitter.send(response(id, kind, Some(json!({ "queued": pending }))));
+                emitter.reply(id, Some(json!({ "queued": pending })));
                 return;
             }
             if kind != "prompt" {
@@ -261,14 +241,14 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
                 // comes": the client learns nothing is running and sends the
                 // message as a prompt of its own.
                 drop(guard);
-                emitter.send(error_response(id, kind, "agent is not streaming"));
+                emitter.reject(id, "agent is not streaming");
                 return;
             }
             // Claimed here, not in the spawned task, so a second prompt or a
             // steer arriving before the run starts already sees it.
             guard.streaming = true;
             drop(guard);
-            emitter.send(response(id, kind, Some(json!({ "agentInvoked": true }))));
+            emitter.reply(id, Some(json!({ "agentInvoked": true })));
 
             let spawned = state.clone();
             let handle = tokio::spawn(async move {
@@ -282,37 +262,33 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
                 guard.abort.request()
             };
             eprintln!("event=interrupt_requested already_requested={already_requested}");
-            emitter.send(response(id, kind, None));
+            emitter.reply(id, None);
         }
         "get_state" => {
             let value = state.lock().await.state_value();
-            emitter.send(response(id, kind, Some(value)));
+            emitter.reply(id, Some(value));
         }
         "get_messages" => {
             let value = state.lock().await.messages_value();
-            emitter.send(response(id, kind, Some(value)));
+            emitter.reply(id, Some(value));
         }
         "get_available_models" => {
             let value = state.lock().await.models_value();
-            emitter.send(response(id, kind, Some(value)));
+            emitter.reply(id, Some(value));
         }
         "get_session_stats" => {
             let value = state.lock().await.stats_value();
-            emitter.send(response(id, kind, Some(value)));
+            emitter.reply(id, Some(value));
         }
         "get_commands" => {
             let value = state.lock().await.commands_value();
-            emitter.send(response(id, kind, Some(value)));
+            emitter.reply(id, Some(value));
         }
         "set_model" => {
             let (Some(provider), Some(model_id)) =
                 (command.str_field("provider"), command.str_field("modelId"))
             else {
-                emitter.send(error_response(
-                    id,
-                    kind,
-                    "set_model requires provider and modelId",
-                ));
+                emitter.reject(id, "set_model requires provider and modelId");
                 return;
             };
             let mut guard = state.lock().await;
@@ -326,48 +302,36 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
                     guard.session.append_model_change(&provider, &model_id);
                     let value = serde_json::to_value(model.to_ref()).unwrap_or(Value::Null);
                     guard.current_model = Some(model);
-                    emitter.send(response(id, kind, Some(value)));
+                    emitter.reply(id, Some(value));
                 }
-                None => emitter.send(error_response(
-                    id,
-                    kind,
-                    format!("unknown model: {provider}/{model_id}"),
-                )),
+                None => emitter.reject(id, format!("unknown model: {provider}/{model_id}")),
             }
         }
         "set_thinking_level" => {
             let Some(level) = command.str_field("level") else {
-                emitter.send(error_response(
-                    id,
-                    kind,
-                    "set_thinking_level requires 'level'",
-                ));
+                emitter.reject(id, "set_thinking_level requires 'level'");
                 return;
             };
             if !THINKING_LEVELS.contains(&level.as_str()) {
-                emitter.send(error_response(
-                    id,
-                    kind,
-                    format!("unknown thinking level: {level}"),
-                ));
+                emitter.reject(id, format!("unknown thinking level: {level}"));
                 return;
             }
             let mut guard = state.lock().await;
             guard.session.append_thinking_level_change(&level);
             guard.thinking_level = level;
-            emitter.send(response(id, kind, None));
+            emitter.reply(id, None);
         }
         // GeneHub archives rather than compacts; the pi name stays for
         // compatibility and both toggle the same switch.
         "set_auto_compaction" | "set_auto_archive" => {
             let enabled = command.bool_field("enabled").unwrap_or(true);
             state.lock().await.auto_compaction = enabled;
-            emitter.send(response(id, kind, None));
+            emitter.reply(id, None);
         }
         "set_auto_retry" => {
             let enabled = command.bool_field("enabled").unwrap_or(true);
             state.lock().await.retry.enabled = enabled;
-            emitter.send(response(id, kind, None));
+            emitter.reply(id, None);
         }
         "abort_retry" => {
             // pi aborts the backoff only; ours shares the run's abort.
@@ -375,12 +339,12 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
             if streaming {
                 state.lock().await.abort.request();
             }
-            emitter.send(response(id, kind, None));
+            emitter.reply(id, None);
         }
         "compact" => {
             let busy = { state.lock().await.streaming };
             if busy {
-                emitter.send(error_response(id, kind, "agent is already running"));
+                emitter.reject(id, "agent is already running");
                 return;
             }
             {
@@ -388,7 +352,7 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
                 guard.streaming = true;
                 guard.compacting = true;
             }
-            emitter.send(response(id, kind, Some(json!({ "agentInvoked": true }))));
+            emitter.reply(id, Some(json!({ "agentInvoked": true })));
             let spawned = state.clone();
             let handle = tokio::spawn(async move {
                 run_compaction(spawned).await;
@@ -397,17 +361,13 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
         }
         "set_session_name" => {
             let Some(name) = command.str_field("name") else {
-                emitter.send(error_response(id, kind, "set_session_name requires 'name'"));
+                emitter.reject(id, "set_session_name requires 'name'");
                 return;
             };
             state.lock().await.session.set_name(name);
-            emitter.send(response(id, kind, None));
+            emitter.reply(id, None);
         }
-        other => emitter.send(error_response(
-            id,
-            other,
-            format!("command not supported: {other}"),
-        )),
+        other => emitter.reject(id, format!("command not supported: {other}")),
     }
 }
 
@@ -530,7 +490,7 @@ async fn run_compaction(state: Arc<Mutex<State>>) {
         }));
     }
     emitter.send(json!({ "type": "compaction_end", "reason": "manual:cited" }));
-    emitter.send(json!({ "type": "agent_end", "messages": [] }));
+    emitter.send(json!({ "type": "agent_end" }));
 }
 
 fn last_successful_text(messages: &[Message]) -> Option<String> {
@@ -664,19 +624,28 @@ mod tests {
             add_system_prompt: vec!["from argv".into()],
             ..Default::default()
         };
-        apply_configure(
+        let id = apply_configure(
             &mut args,
-            r#"{"type":"configure","session":"/s/session.jsonl","genehubSessionId":"s_1","systemPrompts":["host rules"]}"#,
+            r#"{"jsonrpc":"2.0","id":12,"method":"initialize","params":{"session":"/s/session.jsonl","genehubSessionId":"s_1","systemPrompts":["host rules"]}}"#,
         )
         .unwrap();
+        assert_eq!(id, 12);
         assert_eq!(args.session.as_deref(), Some("/s/session.jsonl"));
         assert_eq!(args.genehub_session_id.as_deref(), Some("s_1"));
         assert_eq!(args.add_system_prompt, vec!["from argv", "host rules"]);
 
         let mut args = cli::Args::default();
-        assert!(apply_configure(&mut args, r#"{"type":"prompt","message":"hi"}"#).is_err());
+        assert!(apply_configure(
+            &mut args,
+            r#"{"jsonrpc":"2.0","method":"prompt","params":{"message":"hi"}}"#
+        )
+        .is_err());
         assert!(apply_configure(&mut args, "not json").is_err());
-        assert!(apply_configure(&mut args, r#"{"type":"configure","systemPrompts":"x"}"#).is_err());
+        assert!(apply_configure(
+            &mut args,
+            r#"{"jsonrpc":"2.0","id":12,"method":"initialize","params":{"systemPrompts":"x"}}"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -781,7 +750,7 @@ mod tests {
         async fn reply(frames: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> Value {
             loop {
                 let frame = frames.recv().await.expect("a reply");
-                if frame["type"] == "response" {
+                if frame["jsonrpc"] == "2.0" {
                     return frame;
                 }
             }
@@ -789,40 +758,46 @@ mod tests {
 
         handle(
             &state,
-            command(json!({"id": "1", "type": "steer", "message": "x"})),
+            command(
+                json!({"jsonrpc": "2.0", "id": 1, "method": "steer", "params": {"message": "x"}}),
+            ),
         )
         .await;
         let idle = reply(&mut frames).await;
-        assert_eq!(idle["success"], false);
-        assert_eq!(idle["error"], "agent is not streaming");
+        assert_eq!(idle["id"], 1);
+        assert_eq!(idle["error"]["message"], "agent is not streaming");
 
         state.lock().await.streaming = true;
         handle(
             &state,
-            command(json!({"id": "2", "type": "steer", "message": "a"})),
+            command(
+                json!({"jsonrpc": "2.0", "id": 2, "method": "steer", "params": {"message": "a"}}),
+            ),
         )
         .await;
         handle(
             &state,
-            command(json!({"id": "3", "type": "follow_up", "message": "b"})),
+            command(json!({"jsonrpc": "2.0", "id": 3, "method": "follow_up", "params": {"message": "b"}})),
         )
         .await;
         handle(
             &state,
-            command(json!({"id": "4", "type": "prompt", "message": "c", "streamingBehavior": "followUp"})),
+            command(json!({"jsonrpc": "2.0", "id": 4, "method": "prompt", "params": {"message": "c", "streamingBehavior": "followUp"}})),
         )
         .await;
         for expected in [1, 2, 3] {
             let frame = reply(&mut frames).await;
-            assert_eq!(frame["success"], true, "{frame}");
-            assert_eq!(frame["data"]["queued"], expected);
+            assert_eq!(frame["id"], expected + 1);
+            assert_eq!(frame["result"]["queued"], expected);
         }
         handle(
             &state,
-            command(json!({"id": "5", "type": "prompt", "message": "d"})),
+            command(
+                json!({"jsonrpc": "2.0", "id": 5, "method": "prompt", "params": {"message": "d"}}),
+            ),
         )
         .await;
-        assert_eq!(reply(&mut frames).await["success"], false);
+        assert_eq!(reply(&mut frames).await["error"]["code"], -32000);
 
         let guard = state.lock().await;
         assert_eq!(guard.queued.steering.len(), 1);
