@@ -1341,6 +1341,7 @@ dependencies = [
  "base64",
  "chrono",
  "futures-util",
+ "genehub-proto",
  "genet-http",
  "genet-wasi",
  "globset",

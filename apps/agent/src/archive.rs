@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::protocol::{Content, Message};
@@ -189,13 +189,10 @@ pub enum Outcome {
 }
 
 /// Archives everything around the message at `pinned` that the plan lets go.
-/// Emits `compaction_start`; the caller emits `compaction_end`, which carries
-/// whether the failed request will be replayed.
 pub async fn archive(state: &Arc<Mutex<State>>, pinned: usize, reason: &str) -> Outcome {
-    let (emitter, messages, window, session_id, abort) = {
+    let (messages, window, session_id, abort) = {
         let guard = state.lock().await;
         (
-            guard.emitter.clone(),
             guard.session.messages.clone(),
             guard
                 .current_model
@@ -209,7 +206,6 @@ pub async fn archive(state: &Arc<Mutex<State>>, pinned: usize, reason: &str) -> 
     let Some(plan) = plan_archive(&messages, pinned, budget.tail_tokens) else {
         return Outcome::NothingToArchive;
     };
-    emitter.send(json!({ "type": "compaction_start", "reason": reason }));
     state.lock().await.compacting = true;
 
     let archived: Vec<Message> = messages

@@ -274,7 +274,7 @@ pub async fn execute(name: &str, args: &Value, cwd: &Path) -> ToolResult {
 /// Validates the built-in Agent's stopped-interaction payload before it is
 /// emitted onto the daemon protocol. The daemon will independently decide
 /// whether this is an ordinary question or matches one of its own challenges.
-pub fn user_input(args: &Value) -> Result<Value, String> {
+pub fn user_input(args: &Value) -> Result<Vec<genehub_proto::InteractionQuestion>, String> {
     let questions = args
         .get("questions")
         .and_then(Value::as_array)
@@ -282,36 +282,153 @@ pub fn user_input(args: &Value) -> Result<Value, String> {
     if !(1..=3).contains(&questions.len()) {
         return Err("request_user_input: provide one to three questions".into());
     }
-    for question in questions {
-        for field in ["id", "header", "question"] {
-            if question
-                .get(field)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_none_or(str::is_empty)
-            {
-                return Err(format!("request_user_input: question.{field} is required"));
-            }
-        }
-        let options = question
-            .get("options")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "request_user_input: question.options is required".to_string())?;
-        if !(1..=5).contains(&options.len())
-            || options.iter().any(|option| {
-                option
-                    .get("label")
+    questions
+        .iter()
+        .map(|question| {
+            let field = |name| {
+                question
+                    .get(name)
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .is_none_or(str::is_empty)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| format!("request_user_input: question.{name} is required"))
+            };
+            let id = field("id")?.into();
+            field("header")?;
+            let prompt = field("question")?.into();
+            let options = question
+                .get("options")
+                .and_then(Value::as_array)
+                .filter(|options| (1..=5).contains(&options.len()))
+                .ok_or("request_user_input: each question needs one to five labeled options")?;
+            let options =
+                options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, option)| {
+                        let label = option.get("label").and_then(Value::as_str).map(str::trim)
+                .filter(|label| !label.is_empty())
+                .ok_or("request_user_input: each question needs one to five labeled options")?;
+                        Ok::<_, &str>(genehub_proto::InteractionOption {
+                            id: index.to_string(),
+                            label: label.into(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            Ok(genehub_proto::InteractionQuestion {
+                id,
+                prompt,
+                allow_multiple: false,
+                allow_freeform: true,
+                options,
             })
-        {
-            return Err(
-                "request_user_input: each question needs one to five labeled options".into(),
-            );
+        })
+        .collect()
+}
+
+pub(crate) fn call_item(
+    id: &str,
+    name: &str,
+    arguments: &Value,
+    result: Option<&ToolResult>,
+) -> genehub_proto::TimelineItem {
+    use genehub_proto::{TimelineItem, ToolCallDetail as Detail, ToolStatus};
+
+    let text = result
+        .map(|result| result.text.as_str())
+        .unwrap_or_default();
+    let metadata = result
+        .and_then(|result| result.details.as_ref())
+        .unwrap_or(&Value::Null);
+    let arg = |key| arg_str(arguments, key).unwrap_or_default();
+    let detail = match name {
+        "bash" => Detail::Shell {
+            command: arg("command"),
+            output: text.into(),
+            exit_code: result.and_then(|result| {
+                if result.is_error {
+                    text.rsplit("Command exited with code ")
+                        .next()?
+                        .trim()
+                        .parse()
+                        .ok()
+                } else {
+                    Some(0)
+                }
+            }),
+        },
+        "read" => Detail::Read {
+            path: arg("path"),
+            content: text.into(),
+            truncated: metadata["truncation"]["truncated"] == true,
+        },
+        "write" => Detail::Write {
+            path: arg("path"),
+            content: arg("content"),
+        },
+        "edit" => Detail::Edit {
+            path: arg("path"),
+            diff: metadata["diff"].as_str().unwrap_or(text).into(),
+        },
+        "grep" | "find" | "ls" => {
+            let query = match name {
+                "grep" => arg("pattern"),
+                "find" => arg("pattern"),
+                _ => arg_str(arguments, "path")
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or_else(|| ".".into()),
+            };
+            let matches = text
+                .lines()
+                .filter(|line| !line.is_empty() && *line != "(empty directory)")
+                .take(500)
+                .map(|line| {
+                    let mut parts = line.splitn(3, ':');
+                    if let (Some(path), Some(number), Some(preview)) =
+                        (parts.next(), parts.next(), parts.next())
+                    {
+                        if let Ok(number) = number.parse() {
+                            return genehub_proto::SearchMatch {
+                                path: path.into(),
+                                line: Some(number),
+                                preview: preview.into(),
+                            };
+                        }
+                    }
+                    genehub_proto::SearchMatch {
+                        path: line.into(),
+                        line: None,
+                        preview: String::new(),
+                    }
+                })
+                .collect();
+            Detail::Search { query, matches }
         }
+        _ => {
+            let mut raw = json!({ "arguments": arguments });
+            if result.is_some() {
+                raw["output"] = json!(text);
+                if !metadata.is_null() {
+                    raw["details"] = metadata.clone();
+                }
+            }
+            Detail::Unknown { raw }
+        }
+    };
+    let status = match result {
+        None => ToolStatus::Pending,
+        Some(result) if result.is_error => ToolStatus::Error,
+        Some(_) => ToolStatus::Ok,
+    };
+    TimelineItem::ToolCall {
+        id: id.into(),
+        name: name.into(),
+        status,
+        detail,
+        images: Vec::new(),
+        started_at_ms: None,
+        finished_at_ms: None,
     }
-    Ok(json!({ "questions": questions }))
 }
 
 pub fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
@@ -412,6 +529,44 @@ pub fn truncate_tail(source: &str, max_lines: usize, max_bytes: usize) -> Trunca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_tool_items_keep_commands_and_located_search_results() {
+        use genehub_proto::{TimelineItem::ToolCall, ToolCallDetail, ToolStatus};
+        let command = json!({ "command": "false" });
+        let pending = call_item("x", "bash", &command, None);
+        let failed = call_item(
+            "x",
+            "bash",
+            &command,
+            Some(&ToolResult::error("Command exited with code 7")),
+        );
+        assert!(
+            matches!(pending, ToolCall { status: ToolStatus::Pending, detail: ToolCallDetail::Shell { command, exit_code: None, .. }, .. } if command == "false")
+        );
+        assert!(matches!(
+            failed,
+            ToolCall {
+                status: ToolStatus::Error,
+                detail: ToolCallDetail::Shell {
+                    exit_code: Some(7),
+                    ..
+                },
+                ..
+            }
+        ));
+        let search = call_item(
+            "y",
+            "grep",
+            &json!({"pattern": "answer"}),
+            Some(&ToolResult::ok("a.rs:12:answer\nb.txt")),
+        );
+        assert!(
+            matches!(search, ToolCall { detail: ToolCallDetail::Search { query, matches }, .. }
+            if query == "answer" && matches[0].line == Some(12) && matches[0].preview == "answer"
+                && matches[1].path == "b.txt" && matches[1].line.is_none())
+        );
+    }
 
     #[test]
     fn every_definition_has_a_dispatch_arm() {

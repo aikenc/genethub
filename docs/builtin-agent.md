@@ -108,7 +108,7 @@ daemon 只在 argv 里放模式、模型和思考档位。会话文件、公开�
 严格 JSONL，**只以 `\n` 分帧**；输入端容忍并剥掉行尾 `\r`。不要用会把 `U+2028`/`U+2029` 也当换行的通用行读取器（多数语言的标准行迭代器都有这个坑），否则含这些字符的模型输出会把一帧劈成两半。
 
 - stdin 使用 JSON-RPC 2.0，命令通过 `method` 和 `params` 传递。带数字 `id` 的请求接收应答，无 `id` 的通知只投递。
-- stdout 应答原样回填 `id`，带 `result` 或 `error`。运行事件通过 `agent.event` 通知的 `params` 传递。
+- stdout 应答原样回填 `id`，带 `result` 或 `error`。运行事件使用与脚本 Agent 相同的 `live` 通知，参数为 `{sessionId, event}`。
 - stderr 保存日志。stdout 只传输 JSON 帧。
 
 ### 3.3 MVP 必须实现的命令
@@ -140,27 +140,17 @@ daemon 只在 argv 里放模式、模型和思考档位。会话文件、公开�
 
 未识别的请求方法返回 JSON-RPC `error`。
 
-### 3.4 MVP 必须发出的事件
+### 3.4 会话流
 
-```
-agent_start
-  turn_start
-    message_start        {message}
-    text_start / text_delta / text_end
-    thinking_start / thinking_delta / thinking_end
-    toolcall_start / toolcall_delta / toolcall_end
-    message_end          {message}
-    tool_execution_start {toolCallId, toolName, args}
-    tool_execution_end   {toolCallId, toolName, result, isError?}
-  （多轮 turn）
-agent_end
-```
+Daemon 分配 `turnId` 并通过 `prompt` 或 `compact` 传给 Agent。Agent 直接发布 `SessionEvent`。一轮以
+`turnStarted` 打开，发布 `item`、`itemDelta`、`turnProgress` 或 `permissionRequested`，以
+`turnCompleted`、`turnCanceled` 或 `turnFailed` 收束。Daemon 核对会话和活跃轮次后接纳事件。
 
-流式通知只发送该事件的字段。完整的助手消息在 `message_end` 发送一次，Agent 的持久会话继续沿用原 JSONL 格式。
+流上只传输可见的条目、增量和轮次用量。完整提供方消息仍写入 Agent 的 JSONL，供续聊、重试和归档。
 
 ### 3.5 工具结果格式
 
-两部分各有用途：`content` 是给模型读的文本，`details` 是给 adapter 归一化成 `ToolCallDetail` 的结构化元数据（diff、截断信息、退出码）。**两者都是契约的一部分**，只给文本会让前端退化成纯文本渲染。
+两部分各有用途：`content` 是给模型读的文本，`details` 是给原生 Agent 生成 `ToolCallDetail` 的结构化元数据（diff、截断信息、退出码）。**两者都是契约的一部分**，只给文本会让前端退化成纯文本渲染。
 
 ```json
 {"content": [{"type": "text", "text": "..."}], "details": {"truncated": false}}

@@ -6,7 +6,6 @@
 
 use std::collections::HashSet;
 
-use crate::dataplane::live::LiveFeed;
 use genehub_proto::{
     ItemDelta, SessionEvent, TimelineItem, TokenUsageStatus, ToolCallDetail, ToolStatus, Usage,
 };
@@ -18,134 +17,6 @@ pub fn estimate_tokens(text: &str) -> u64 {
     text.chars().count().div_ceil(4) as u64
 }
 
-pub(super) fn emit_progress(events: &LiveFeed, turn_id: &str, usage: &Usage) {
-    if turn_id.is_empty() {
-        return;
-    }
-    let _ = events.send(SessionEvent::TurnProgress {
-        turn_id: turn_id.to_string(),
-        usage: usage.clone(),
-    });
-}
-
-pub fn add_usage(total: &mut Usage, value: &Value) {
-    if value.is_null() {
-        return;
-    }
-    let tokens = value.get("tokens").unwrap_or(&Value::Null);
-    let details = value
-        .get("prompt_tokens_details")
-        .or_else(|| value.get("promptTokensDetails"))
-        .or_else(|| value.get("input_tokens_details"))
-        .unwrap_or(&Value::Null);
-    let cache = tokens
-        .get("cache")
-        .or_else(|| value.get("cache"))
-        .cloned()
-        .unwrap_or(Value::Null);
-
-    let previous = total.token_usage_status;
-    let input = first_u64(
-        value,
-        &[
-            "input",
-            "input_tokens",
-            "inputTokens",
-            "prompt_tokens",
-            "promptTokens",
-        ],
-    )
-    .or_else(|| first_u64(tokens, &["input", "input_tokens", "inputTokens"]));
-    if let Some(input) = input {
-        total.input_tokens += input;
-    }
-    let output = first_u64(
-        value,
-        &[
-            "output",
-            "output_tokens",
-            "outputTokens",
-            "completion_tokens",
-            "completionTokens",
-        ],
-    )
-    .or_else(|| first_u64(tokens, &["output", "output_tokens", "outputTokens"]));
-    if let Some(output) = output {
-        total.output_tokens += output;
-    }
-    let incoming = match value.get("tokenUsageReported").and_then(Value::as_bool) {
-        Some(false) => TokenUsageStatus::Unavailable,
-        _ => match (input, output) {
-            (Some(_), Some(_)) => TokenUsageStatus::Reported,
-            (None, None) => TokenUsageStatus::Unavailable,
-            _ => TokenUsageStatus::Partial,
-        },
-    };
-    total.token_usage_status = Some(match (previous, incoming) {
-        (None, status) => status,
-        (Some(TokenUsageStatus::Reported), TokenUsageStatus::Reported) => {
-            TokenUsageStatus::Reported
-        }
-        (Some(TokenUsageStatus::Unavailable), TokenUsageStatus::Unavailable) => {
-            TokenUsageStatus::Unavailable
-        }
-        _ => TokenUsageStatus::Partial,
-    });
-    if let Some(cached) = first_u64(
-        value,
-        &[
-            "cacheRead",
-            "cache_read",
-            "cache_read_tokens",
-            "cacheReadTokens",
-            "cache_read_input_tokens",
-            "cachedInputTokens",
-            "cached_tokens",
-            "cachedReadTokens",
-            "prompt_cache_hit_tokens",
-        ],
-    )
-    .or_else(|| first_u64(details, &["cached_tokens", "cachedTokens"]))
-    .or_else(|| first_u64(&cache, &["read", "cached", "hit"]))
-    {
-        total.cache_read_tokens += cached;
-    }
-    if let Some(written) = first_u64(
-        value,
-        &[
-            "cacheWrite",
-            "cache_write",
-            "cache_write_tokens",
-            "cacheWriteTokens",
-            "cache_creation_input_tokens",
-            "cacheCreationInputTokens",
-            "cachedWriteTokens",
-        ],
-    )
-    .or_else(|| first_u64(&cache, &["write", "creation"]))
-    {
-        total.cache_write_tokens += written;
-    }
-    if let Some(rounds) = first_u64(value, &["llm_rounds", "llmRounds", "rounds"]) {
-        total.llm_rounds += rounds;
-    }
-    if let Some(tool_out) = first_u64(
-        value,
-        &["tool_output_tokens", "toolOutputTokens", "tool_output"],
-    ) {
-        total.tool_output_tokens += tool_out;
-    }
-    if let Some(cost) = first_f64(value, &["total_cost_usd", "costUsd", "cost_usd"]).or_else(|| {
-        value
-            .get("cost")
-            .and_then(|cost| first_f64(cost, &["total", "usd"]).or_else(|| cost.as_f64()))
-    }) {
-        total.cost_usd = Some(total.cost_usd.unwrap_or(0.0) + cost);
-    }
-}
-
-/// Prefer the incoming running totals; keep a field the incoming side left at
-/// zero so a later daemon estimate is not wiped.
 pub fn merge_progress(tracked: &mut Usage, incoming: &Usage) {
     let status = incoming.token_status();
     tracked.token_usage_status = Some(
@@ -309,48 +180,10 @@ pub fn count_tool_output(
         .then(|| (turn_id.clone(), estimate_tokens(&text)))
 }
 
-fn first_u64(value: &Value, keys: &[&str]) -> Option<u64> {
-    keys.iter().find_map(|key| as_u64(value.get(*key)?))
-}
-
-fn as_u64(value: &Value) -> Option<u64> {
-    value
-        .as_u64()
-        .or_else(|| value.as_i64().filter(|n| *n >= 0).map(|n| n as u64))
-        .or_else(|| value.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64))
-        .or_else(|| value.as_str()?.parse().ok())
-}
-
-fn first_f64(value: &Value, keys: &[&str]) -> Option<f64> {
-    keys.iter()
-        .find_map(|key| value.get(*key).and_then(Value::as_f64))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn openai_and_anthropic_and_agent_field_names_all_count() {
-        let mut usage = Usage::default();
-        add_usage(
-            &mut usage,
-            &json!({"prompt_tokens": 10, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 6}}),
-        );
-        add_usage(
-            &mut usage,
-            &json!({"input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 1}),
-        );
-        add_usage(
-            &mut usage,
-            &json!({"input": 5, "output": 1, "cacheRead": 2, "cost": {"total": 0.25}}),
-        );
-        assert_eq!(usage.input_tokens, 18);
-        assert_eq!(usage.output_tokens, 7);
-        assert_eq!(usage.cache_read_tokens, 9);
-        assert_eq!(usage.cost_usd, Some(0.25));
-    }
 
     #[test]
     fn estimate_is_chars_over_four() {

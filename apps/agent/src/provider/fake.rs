@@ -77,7 +77,6 @@ pub async fn stream(
             id: id.clone(),
             name: "ls".into(),
         });
-        let _ = events.send(ProviderEvent::ToolCallDelta("{}".into()));
         let _ = events.send(ProviderEvent::ToolCallEnd {
             id,
             name: "ls".into(),

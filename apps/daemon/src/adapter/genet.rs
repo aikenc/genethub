@@ -1,10 +1,5 @@
-//! Adapter for the built-in agent: child process, JSONL frames over stdio.
-//!
-//! All knowledge of that agent's wire format is confined to this file. The
-//! translation to `SessionEvent` happens here so nothing above the adapter
-//! layer ever sees an agent-shaped frame.
+//! Built-in Agent launch, session ownership and crash diagnostics.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,15 +10,13 @@ use crate::os_process::Command;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use genehub_proto::{
-    Attachment, Capabilities, Catalog, CommandInfo, InteractionOption, InteractionQuestion,
-    ItemDelta, ModelInfo, PermissionOutcome, PermissionRequest, PermissionRequestKind, ProbeState,
-    SessionEvent, TimelineItem, ToolCallDetail, ToolStatus, TurnError, TurnErrorCode, Usage,
+    AgentLiveEvent, Attachment, Capabilities, Catalog, CommandInfo, ModelInfo, PermissionOutcome,
+    ProbeState, SessionEvent, TurnError, TurnErrorCode, LIVE_METHOD,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use super::stdio::{CallError, LogRing, Peer, INITIALIZE_BUDGET};
-use super::usage;
 use super::{find_executable, AgentAdapter, AgentSession, PromptInput, ProviderMap, SessionConfig};
 use crate::config::ProviderConfig;
 
@@ -310,13 +303,21 @@ impl AgentAdapter for GenetAdapter {
             .spawn()
             .with_context(|| format!("spawning {describe}"))?;
         let events = LiveFeed::adapter(EVENT_CAPACITY);
-        let turn = Arc::new(std::sync::Mutex::new(TurnState::default()));
+        let turn = Arc::new(std::sync::Mutex::new(ActiveTurn::default()));
         let peer = Peer::attach(child, "genet-agent".into(), Arc::new(LogRing::default()), {
             let events = events.clone();
             let turn = turn.clone();
-            move |method, event, _| {
-                if method == "agent.event" {
-                    translate_frame(&event, &mut turn.lock().expect("built-in turn"), &events);
+            let session_id = config.session_id.clone();
+            move |method, params, _| {
+                if method != LIVE_METHOD {
+                    return;
+                }
+                match serde_json::from_value::<AgentLiveEvent>(params) {
+                    Ok(live) if live.session_id == session_id => {
+                        turn.lock().expect("built-in turn").publish(live, &events);
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, "invalid built-in Agent event"),
                 }
             }
         });
@@ -353,27 +354,39 @@ impl AgentAdapter for GenetAdapter {
     }
 }
 
-/// What the translator needs to know about the turn currently in flight.
 #[derive(Default)]
-struct TurnState {
+struct ActiveTurn {
     id: Option<String>,
-    counter: u64,
-    text_item: Option<String>,
-    reasoning_item: Option<String>,
-    usage: Usage,
-    assistant_in_flight: bool,
-    /// Tool call id -> (normalized name, raw arguments), captured when the call
-    /// is announced so the result can be rendered with its inputs.
-    calls: HashMap<String, (String, Value)>,
-    failure: Option<TurnError>,
     canceled: bool,
 }
 
-impl TurnState {
-    fn next_item_id(&mut self) -> String {
-        self.counter += 1;
-        let turn = self.id.as_deref().unwrap_or("t0");
-        format!("{turn}-{}", self.counter)
+impl ActiveTurn {
+    fn publish(&mut self, mut live: AgentLiveEvent, events: &LiveFeed) {
+        let Some(active) = self.id.as_deref() else {
+            return;
+        };
+        if let Some(turn_id) = live.terminal_turn() {
+            if active != turn_id {
+                return;
+            }
+            if self.canceled && matches!(live.event, SessionEvent::TurnCompleted { .. }) {
+                live.event = SessionEvent::TurnCanceled {
+                    turn_id: turn_id.into(),
+                };
+            }
+            self.id = None;
+        } else {
+            match &live.event {
+                SessionEvent::TurnStarted { turn_id, .. }
+                | SessionEvent::TurnProgress { turn_id, .. }
+                | SessionEvent::Item { turn_id, .. }
+                | SessionEvent::ItemDelta { turn_id, .. }
+                    if active == turn_id => {}
+                SessionEvent::PermissionRequested { .. } => {}
+                _ => return,
+            }
+        }
+        let _ = events.send(live.event);
     }
 }
 
@@ -397,7 +410,7 @@ struct GenetSession {
     tasks: super::SessionTasks,
     peer: Arc<Peer>,
     events: LiveFeed,
-    turn: Arc<std::sync::Mutex<TurnState>>,
+    turn: Arc<std::sync::Mutex<ActiveTurn>>,
     session_file: PathBuf,
     /// Set before the platform itself stops the process, so the exit that
     /// follows is read as the stop it is and not as a crash.
@@ -434,15 +447,15 @@ impl AgentSession for GenetSession {
         let turn_id = format!("turn_{}", uuid::Uuid::new_v4().simple());
         {
             let mut turn = self.turn.lock().expect("built-in turn");
-            *turn = TurnState {
+            *turn = ActiveTurn {
                 id: Some(turn_id.clone()),
-                ..TurnState::default()
+                ..ActiveTurn::default()
             };
         }
         // A pipe that is already closed fails with "Broken pipe", which says
         // nothing about why the agent is gone. What it said on the way out does.
         let (method, params) = if input.text.trim() == "/compact" && input.attachments.is_empty() {
-            ("compact", Value::Null)
+            ("compact", json!({ "turnId": turn_id }))
         } else {
             // A slash command has to stay first to be one; the note waits for
             // a message it can sit in front of.
@@ -454,6 +467,7 @@ impl AgentSession for GenetSession {
             (
                 "prompt",
                 json!({
+                    "turnId": turn_id,
                     "message": format!("{}{}", note.unwrap_or_default(), input.text),
                     "attachments": input.attachments,
                 }),
@@ -503,7 +517,7 @@ impl AgentSession for GenetSession {
     async fn close(&self) -> Result<()> {
         // Tools own separate process groups. Killing only the Agent's group
         // first can orphan them; its abort protocol drops those tool futures
-        // before agent_end. Keep ownership if that acknowledgement is missing.
+        // before the terminal Live event. Keep ownership if that acknowledgement is missing.
         let (_, mut events) = self.events.subscribe();
         if self.turn.lock().expect("built-in turn").id.is_some() {
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -571,7 +585,7 @@ impl AgentSession for GenetSession {
 
 async fn finish_process(
     events: LiveFeed,
-    turn: Arc<std::sync::Mutex<TurnState>>,
+    turn: Arc<std::sync::Mutex<ActiveTurn>>,
     peer: Arc<Peer>,
     closing: Arc<AtomicBool>,
     note_file: PathBuf,
@@ -619,558 +633,6 @@ async fn finish_process(
         });
     }
     events.close();
-}
-
-fn builtin_questions(frame: &Value) -> Option<Vec<InteractionQuestion>> {
-    let raw = frame.get("questions")?.as_array()?;
-    if !(1..=3).contains(&raw.len()) {
-        return None;
-    }
-    raw.iter()
-        .map(|question| {
-            let id = question.get("id")?.as_str()?.trim();
-            let prompt = question.get("question")?.as_str()?.trim();
-            if id.is_empty() || prompt.is_empty() {
-                return None;
-            }
-            let options = question
-                .get("options")?
-                .as_array()?
-                .iter()
-                .enumerate()
-                .map(|(index, option)| {
-                    let label = option.get("label")?.as_str()?.trim();
-                    (!label.is_empty()).then(|| InteractionOption {
-                        id: index.to_string(),
-                        label: label.to_string(),
-                    })
-                })
-                .collect::<Option<Vec<_>>>()?;
-            if !(1..=5).contains(&options.len()) {
-                return None;
-            }
-            Some(InteractionQuestion {
-                id: id.to_string(),
-                prompt: prompt.to_string(),
-                allow_multiple: false,
-                allow_freeform: true,
-                options,
-            })
-        })
-        .collect()
-}
-
-fn translate_frame(frame: &Value, state: &mut TurnState, events: &LiveFeed) {
-    let Some(kind) = frame.get("type").and_then(Value::as_str) else {
-        return;
-    };
-
-    let Some(turn_id) = state.id.clone() else {
-        // Frames outside a turn (responses to control commands) carry no
-        // timeline meaning.
-        return;
-    };
-    let emit = |event: SessionEvent| {
-        let _ = events.send(event);
-    };
-
-    match kind {
-        "agent_start" => emit(SessionEvent::TurnStarted {
-            turn_id: turn_id.clone(),
-            started_at_ms: 0,
-        }),
-
-        "message_start"
-            if frame
-                .get("message")
-                .and_then(|message| message.get("role"))
-                .and_then(Value::as_str)
-                == Some("assistant")
-                && !state.assistant_in_flight =>
-        {
-            // The built-in Agent emits this before any reasoning/text/tool
-            // item. Attribute the LLM call to that item and show the round
-            // while it is still running, not only after message_end.
-            state.assistant_in_flight = true;
-            state.usage.llm_rounds += 1;
-            usage::emit_progress(events, &turn_id, &state.usage);
-        }
-
-        "user_input_requested" => {
-            let Some(questions) = builtin_questions(frame) else {
-                return;
-            };
-            let request_id = frame
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .unwrap_or("user-input")
-                .to_string();
-            emit(SessionEvent::PermissionRequested {
-                request: PermissionRequest {
-                    id: request_id.clone(),
-                    kind: PermissionRequestKind::Question,
-                    title: questions[0].prompt.clone(),
-                    detail: None,
-                    tool_call_id: Some(request_id),
-                    options: Vec::new(),
-                    questions: Some(questions),
-                },
-            });
-        }
-
-        "text_start" | "thinking_start" => {
-            let id = state.next_item_id();
-            let item = if kind == "text_start" {
-                state.text_item = Some(id.clone());
-                TimelineItem::AssistantMessage {
-                    id,
-                    text: String::new(),
-                    received_at_ms: None,
-                }
-            } else {
-                state.reasoning_item = Some(id.clone());
-                TimelineItem::Reasoning {
-                    id,
-                    text: String::new(),
-                    received_at_ms: None,
-                }
-            };
-            emit(SessionEvent::Item { turn_id, item });
-        }
-        "text_delta" | "thinking_delta" => {
-            let item_id = if kind == "text_delta" {
-                &state.text_item
-            } else {
-                &state.reasoning_item
-            };
-            if let (Some(id), Some(delta)) = (item_id, frame.get("delta").and_then(Value::as_str)) {
-                emit(SessionEvent::ItemDelta {
-                    turn_id,
-                    item_id: id.clone(),
-                    delta: ItemDelta::Text {
-                        delta: delta.to_string(),
-                    },
-                });
-            }
-        }
-        "text_end" => {
-            if let Some(id) = state.text_item.take() {
-                let text = frame
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                emit(SessionEvent::Item {
-                    turn_id,
-                    item: TimelineItem::AssistantMessage {
-                        id,
-                        text,
-                        received_at_ms: None,
-                    },
-                });
-            }
-        }
-
-        "thinking_end" => {
-            state.reasoning_item = None;
-        }
-
-        "toolcall_end" => {
-            let call = frame.get("toolCall").unwrap_or(&Value::Null);
-            let (Some(id), Some(name)) = (
-                call.get("id").and_then(Value::as_str),
-                call.get("name").and_then(Value::as_str),
-            ) else {
-                return;
-            };
-            let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
-            state
-                .calls
-                .insert(id.to_string(), (name.to_string(), arguments.clone()));
-            emit(SessionEvent::Item {
-                turn_id,
-                item: TimelineItem::ToolCall {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    status: ToolStatus::Pending,
-                    detail: detail_from_call(name, &arguments),
-                    images: vec![],
-                    started_at_ms: None,
-                    finished_at_ms: None,
-                },
-            });
-        }
-
-        "tool_execution_start" => {
-            if let Some(id) = frame.get("toolCallId").and_then(Value::as_str) {
-                emit(SessionEvent::ItemDelta {
-                    turn_id,
-                    item_id: id.to_string(),
-                    delta: ItemDelta::ToolStatus {
-                        status: ToolStatus::Running,
-                        detail: None,
-                        images: vec![],
-                    },
-                });
-            }
-        }
-
-        "tool_execution_end" => {
-            let Some(id) = frame.get("toolCallId").and_then(Value::as_str) else {
-                return;
-            };
-            let (name, arguments) = state
-                .calls
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| ("unknown".to_string(), Value::Null));
-            let result = frame.get("result").unwrap_or(&Value::Null);
-            let is_error = frame
-                .get("isError")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let status = if is_error {
-                ToolStatus::Error
-            } else {
-                ToolStatus::Ok
-            };
-            emit(SessionEvent::Item {
-                turn_id,
-                item: TimelineItem::ToolCall {
-                    id: id.to_string(),
-                    name: name.clone(),
-                    status,
-                    detail: detail_from_result(&name, &arguments, result, is_error),
-                    images: vec![],
-                    started_at_ms: None,
-                    finished_at_ms: None,
-                },
-            });
-        }
-
-        "message_end" => {
-            let message = frame.get("message").unwrap_or(&Value::Null);
-            if message.get("role").and_then(Value::as_str) != Some("assistant") {
-                // The agent echoes the prompt back as a user message; the
-                // daemon already recorded that from the client request.
-                return;
-            }
-            if let Some(usage) = message.get("usage") {
-                usage::add_usage(&mut state.usage, usage);
-            }
-            // Older/partial streams may lack message_start; still count each
-            // completed assistant response exactly once.
-            if !std::mem::take(&mut state.assistant_in_flight) {
-                state.usage.llm_rounds += 1;
-            }
-            usage::emit_progress(events, &turn_id, &state.usage);
-            match message.get("stopReason").and_then(Value::as_str) {
-                Some("error") => {
-                    let message = message
-                        .get("errorMessage")
-                        .and_then(Value::as_str)
-                        .unwrap_or("The agent could not complete this turn.");
-                    state.failure = Some(classify_failure(message));
-                }
-                Some("aborted") => state.canceled = true,
-                _ => {}
-            }
-        }
-
-        "compaction_end" => {
-            // pi semantics: an aborted archive replaced nothing and the run
-            // settles as cancelled; a failed one surfaces its error; one that
-            // will replay the request supersedes the overflow that caused it.
-            if frame.get("aborted").and_then(Value::as_bool) == Some(true) {
-                state.canceled = true;
-                return;
-            }
-            if let Some(error) = frame.get("errorMessage").and_then(Value::as_str) {
-                let id = state.next_item_id();
-                emit(SessionEvent::Item {
-                    turn_id,
-                    item: TimelineItem::Error {
-                        id,
-                        message: error.to_string(),
-                    },
-                });
-                state.failure.get_or_insert_with(|| classify_failure(error));
-                return;
-            }
-            if frame.get("willRetry").and_then(Value::as_bool) == Some(true) {
-                state.failure = None;
-            }
-            let id = state.next_item_id();
-            let reason = frame
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("auto")
-                .to_string();
-            emit(SessionEvent::Item {
-                turn_id,
-                item: TimelineItem::Compaction {
-                    id,
-                    reason,
-                    received_at_ms: None,
-                },
-            });
-        }
-
-        // The agent backs off and replays the request: the failure that
-        // triggered it is not the turn's outcome unless the retries run out.
-        "auto_retry_start" => {
-            state.failure = None;
-            let attempt = frame.get("attempt").and_then(Value::as_u64).unwrap_or(1);
-            let max = frame
-                .get("maxAttempts")
-                .and_then(Value::as_u64)
-                .unwrap_or(attempt);
-            let delay_ms = frame.get("delayMs").and_then(Value::as_u64).unwrap_or(0);
-            let cause = frame
-                .get("errorMessage")
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown error");
-            let id = state.next_item_id();
-            emit(SessionEvent::Item {
-                turn_id,
-                item: TimelineItem::Error {
-                    id,
-                    message: format!(
-                        "模型服务暂时不可用，{:.1} 秒后自动重试（第 {attempt}/{max} 次）：{cause}",
-                        delay_ms as f64 / 1000.0
-                    ),
-                },
-            });
-        }
-
-        "auto_retry_end" => {
-            if frame.get("success").and_then(Value::as_bool) == Some(true) {
-                return;
-            }
-            match frame.get("finalError").and_then(Value::as_str) {
-                Some("Retry cancelled") => {
-                    state.failure = None;
-                    state.canceled = true;
-                }
-                Some(error) => {
-                    state.failure = Some(classify_failure(error));
-                }
-                None => {}
-            }
-        }
-
-        "agent_end" => {
-            let usage = std::mem::take(&mut state.usage);
-            let failure = state.failure.take();
-            let canceled = state.canceled;
-            state.id = None;
-            state.calls.clear();
-            state.text_item = None;
-            state.reasoning_item = None;
-            state.assistant_in_flight = false;
-            state.canceled = false;
-
-            if let Some(error) = failure {
-                emit(SessionEvent::TurnFailed { turn_id, error });
-            } else if canceled {
-                emit(SessionEvent::TurnCanceled { turn_id });
-            } else {
-                emit(SessionEvent::TurnCompleted {
-                    turn_id,
-                    usage,
-                    fork_checkpoint: None,
-                });
-            }
-        }
-
-        _ => {}
-    }
-}
-
-/// Turns an agent-side failure message into a code the frontend can act on.
-///
-/// The message is matched rather than a status code because the agent reports
-/// provider failures as prose; misclassifying only costs a less specific icon,
-/// whereas dropping the distinction entirely would leave "no API key" looking
-/// like a server outage.
-fn classify_failure(message: &str) -> TurnError {
-    let lower = message.to_lowercase();
-    let code = if lower.contains("no model configured")
-        || lower.contains("api key")
-        || lower.contains("unauthorized")
-        || lower.contains("401")
-    {
-        TurnErrorCode::MissingCredentials
-    } else if lower.contains("429") || lower.contains("rate limit") {
-        TurnErrorCode::RateLimited
-    } else if lower.contains("timed out") || lower.contains("timeout") {
-        TurnErrorCode::Timeout
-    } else {
-        TurnErrorCode::Upstream
-    };
-    TurnError {
-        code,
-        message: message.to_string(),
-    }
-}
-
-fn arg_str(arguments: &Value, key: &str) -> String {
-    arguments
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// Detail for a call that has been announced but not yet run.
-fn detail_from_call(name: &str, arguments: &Value) -> ToolCallDetail {
-    match name {
-        "bash" => ToolCallDetail::Shell {
-            command: arg_str(arguments, "command"),
-            output: String::new(),
-            exit_code: None,
-        },
-        "read" => ToolCallDetail::Read {
-            path: arg_str(arguments, "path"),
-            content: String::new(),
-            truncated: false,
-        },
-        "write" => ToolCallDetail::Write {
-            path: arg_str(arguments, "path"),
-            content: arg_str(arguments, "content"),
-        },
-        "edit" => ToolCallDetail::Edit {
-            path: arg_str(arguments, "path"),
-            diff: String::new(),
-        },
-        "grep" | "find" | "ls" => ToolCallDetail::Search {
-            query: search_query(name, arguments),
-            matches: Vec::new(),
-        },
-        // Same shape as the settled call below, so the fallback renderer does
-        // not have to handle two layouts for the same tool.
-        _ => ToolCallDetail::Unknown {
-            raw: json!({ "arguments": arguments.clone() }),
-        },
-    }
-}
-
-fn search_query(name: &str, arguments: &Value) -> String {
-    match name {
-        "grep" => arg_str(arguments, "pattern"),
-        "find" => arg_str(arguments, "pattern"),
-        _ => {
-            let path = arg_str(arguments, "path");
-            if path.is_empty() {
-                ".".to_string()
-            } else {
-                path
-            }
-        }
-    }
-}
-
-/// Detail once the tool has run. `result` is the agent's tool result object:
-/// `{ content: [{type, text}], details?: {...} }`.
-fn detail_from_result(
-    name: &str,
-    arguments: &Value,
-    result: &Value,
-    is_error: bool,
-) -> ToolCallDetail {
-    let text = result
-        .get("content")
-        .and_then(Value::as_array)
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default();
-    let details = result.get("details").cloned().unwrap_or(Value::Null);
-    let truncated = details
-        .get("truncation")
-        .and_then(|t| t.get("truncated"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    match name {
-        "bash" => ToolCallDetail::Shell {
-            command: arg_str(arguments, "command"),
-            output: text.clone(),
-            exit_code: exit_code_from(&text, is_error),
-        },
-        "read" => ToolCallDetail::Read {
-            path: arg_str(arguments, "path"),
-            content: text,
-            truncated,
-        },
-        "write" => ToolCallDetail::Write {
-            path: arg_str(arguments, "path"),
-            content: arg_str(arguments, "content"),
-        },
-        "edit" => ToolCallDetail::Edit {
-            path: arg_str(arguments, "path"),
-            diff: details
-                .get("diff")
-                .and_then(Value::as_str)
-                .unwrap_or(&text)
-                .to_string(),
-        },
-        "grep" | "find" | "ls" => ToolCallDetail::Search {
-            query: search_query(name, arguments),
-            matches: parse_matches(&text),
-        },
-        _ => {
-            let mut raw = Map::new();
-            raw.insert("arguments".into(), arguments.clone());
-            raw.insert("output".into(), Value::String(text));
-            if !details.is_null() {
-                raw.insert("details".into(), details);
-            }
-            ToolCallDetail::Unknown {
-                raw: Value::Object(raw),
-            }
-        }
-    }
-}
-
-/// The agent appends `Command exited with code N` after the output on failure.
-fn exit_code_from(text: &str, is_error: bool) -> Option<i32> {
-    if !is_error {
-        return Some(0);
-    }
-    text.rsplit("Command exited with code ")
-        .next()
-        .and_then(|tail| tail.trim().parse::<i32>().ok())
-}
-
-/// Search tools return `path:line:text` or bare paths, one per line.
-fn parse_matches(text: &str) -> Vec<genehub_proto::SearchMatch> {
-    text.lines()
-        .filter(|line| !line.is_empty() && *line != "(empty directory)")
-        .take(500)
-        .map(|line| {
-            let mut parts = line.splitn(3, ':');
-            let path = parts.next().unwrap_or(line).to_string();
-            match (parts.next(), parts.next()) {
-                (Some(number), Some(preview)) if number.parse::<u32>().is_ok() => {
-                    genehub_proto::SearchMatch {
-                        path,
-                        line: number.parse().ok(),
-                        preview: preview.to_string(),
-                    }
-                }
-                _ => genehub_proto::SearchMatch {
-                    path: line.to_string(),
-                    line: None,
-                    preview: String::new(),
-                },
-            }
-        })
-        .collect()
 }
 
 struct ConfiguredModel {
@@ -1397,8 +859,10 @@ while IFS= read -r line; do
         *refuse*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"not running"}}\n' "$id" ;;
         *) printf '{"jsonrpc":"2.0","id":%s,"result":{"queued":1}}\n' "$id" ;;
       esac ;;
+    *'"method":"prompt"'*)
+      turn=$(printf '%s' "$line" | sed -n 's/.*"turnId":"\(turn_[0-9a-f]*\)".*/\1/p') ;;
     *'"method":"abort"'*)
-      printf '{"jsonrpc":"2.0","method":"agent.event","params":{"type":"agent_end"}}\n' ;;
+      printf '{"jsonrpc":"2.0","method":"live","params":{"sessionId":"s_steer","event":{"type":"turnCanceled","turnId":"%s"}}}\n' "$turn" ;;
   esac
 done
 "#,
@@ -1529,523 +993,34 @@ done
         session.close().await.unwrap();
     }
 
-    fn state_with_turn() -> TurnState {
-        TurnState {
-            id: Some("t1".into()),
-            ..TurnState::default()
-        }
-    }
-
     #[test]
-    fn built_in_user_input_becomes_a_structured_stopped_interaction() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(
-            &json!({
-                "type": "user_input_requested",
-                "toolCallId": "ask_takeover",
-                "questions": [{
-                    "id": "pm-bootstrap-challenge",
-                    "header": "项目接管",
-                    "question": "是否转换为 PM 项目？",
-                    "options": [
-                        {"label": "确认", "description": "apply once"},
-                        {"label": "暂不", "description": "leave unchanged"}
-                    ]
-                }]
-            }),
-            &mut state,
-            &tx,
-        );
-
-        match drain(&mut rx).as_slice() {
-            [SessionEvent::PermissionRequested { request }] => {
-                assert_eq!(request.id, "ask_takeover");
-                assert_eq!(request.kind, PermissionRequestKind::Question);
-                let questions = request.questions.as_ref().expect("structured questions");
-                assert_eq!(questions[0].id, "pm-bootstrap-challenge");
-                assert_eq!(questions[0].options[0].label, "确认");
-            }
-            other => panic!("unexpected events: {other:?}"),
-        }
-    }
-
-    fn drain(rx: &mut LiveReader) -> Vec<SessionEvent> {
-        let mut out = Vec::new();
-        while let Some(event) = rx.try_recv() {
-            if matches!(event.as_ref(), SessionEvent::TurnProgress { .. }) {
-                continue;
-            }
-            out.push(Arc::unwrap_or_clone(event));
-        }
-        out
-    }
-
-    #[test]
-    fn a_streamed_reply_becomes_an_item_then_deltas_then_a_final_item() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-
-        for frame in [
-            json!({"type": "agent_start"}),
-            json!({"type": "text_start"}),
-            json!({"type": "text_delta", "delta": "he"}),
-            json!({"type": "text_delta", "delta": "llo"}),
-            json!({"type": "text_end", "content": "hello"}),
-            json!({"type": "agent_end"}),
-        ] {
-            translate_frame(&frame, &mut state, &tx);
-        }
-
-        let events = drain(&mut rx);
-        assert!(matches!(events[0], SessionEvent::TurnStarted { .. }));
-        let item_id = match &events[1] {
-            SessionEvent::Item {
-                item:
-                    TimelineItem::AssistantMessage {
-                        id,
-                        text,
-                        received_at_ms: None,
-                    },
-                ..
-            } => {
-                assert!(text.is_empty(), "the opening item starts empty");
-                id.clone()
-            }
-            other => panic!("expected an opening item, got {other:?}"),
+    fn live_terminal_events_are_bound_to_the_active_turn() {
+        let events = LiveFeed::new(4);
+        let (_, mut listener) = events.subscribe();
+        let mut turn = ActiveTurn {
+            id: Some("active".into()),
+            canceled: true,
         };
-        assert!(matches!(
-            &events[2],
-            SessionEvent::ItemDelta { item_id: id, .. } if *id == item_id
-        ));
-        match &events[4] {
-            SessionEvent::Item {
-                item:
-                    TimelineItem::AssistantMessage {
-                        id,
-                        text,
-                        received_at_ms: None,
-                    },
-                ..
-            } => {
-                assert_eq!(id, &item_id, "the final item reuses the streaming id");
-                assert_eq!(text, "hello");
-            }
-            other => panic!("expected the final item, got {other:?}"),
-        }
-        assert!(matches!(events[5], SessionEvent::TurnCompleted { .. }));
-    }
-
-    #[test]
-    fn a_bash_call_carries_its_command_before_the_output_exists() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(
-            &json!({"type": "toolcall_end", "toolCall": {
-                "id": "call_1", "name": "bash", "arguments": {"command": "ls -a"}
-            }}),
-            &mut state,
-            &tx,
-        );
-        match &drain(&mut rx)[0] {
-            SessionEvent::Item {
-                item: TimelineItem::ToolCall { status, detail, .. },
-                ..
-            } => {
-                assert_eq!(*status, ToolStatus::Pending);
-                assert_eq!(
-                    detail,
-                    &ToolCallDetail::Shell {
-                        command: "ls -a".into(),
-                        output: String::new(),
-                        exit_code: None
-                    }
-                );
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_failed_command_reports_its_exit_code() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(
-            &json!({"type": "toolcall_end", "toolCall": {
-                "id": "c", "name": "bash", "arguments": {"command": "false"}
-            }}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(
-            &json!({"type": "tool_execution_end", "toolCallId": "c", "isError": true,
-                    "result": {"content": [{"type": "text", "text": "out\n\nCommand exited with code 3"}]}}),
-            &mut state,
-            &tx,
-        );
-        let events = drain(&mut rx);
-        match events.last().unwrap() {
-            SessionEvent::Item {
-                item: TimelineItem::ToolCall { status, detail, .. },
-                ..
-            } => {
-                assert_eq!(*status, ToolStatus::Error);
-                match detail {
-                    ToolCallDetail::Shell { exit_code, .. } => assert_eq!(*exit_code, Some(3)),
-                    other => panic!("unexpected detail {other:?}"),
-                }
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    /// Rule 1 of the normalized model: an agent we have never seen must still
-    /// render, so an unmapped tool becomes `Unknown` rather than nothing.
-    #[test]
-    fn an_unmapped_tool_falls_back_to_unknown_without_losing_data() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(
-            &json!({"type": "toolcall_end", "toolCall": {
-                "id": "c", "name": "teleport", "arguments": {"destination": "mars"}
-            }}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(
-            &json!({"type": "tool_execution_end", "toolCallId": "c",
-                    "result": {"content": [{"type": "text", "text": "arrived"}]}}),
-            &mut state,
-            &tx,
-        );
-        let events = drain(&mut rx);
-        match events.last().unwrap() {
-            SessionEvent::Item {
-                item: TimelineItem::ToolCall { name, detail, .. },
-                ..
-            } => {
-                assert_eq!(name, "teleport");
-                match detail {
-                    ToolCallDetail::Unknown { raw } => {
-                        assert_eq!(raw["arguments"]["destination"], "mars");
-                        assert_eq!(raw["output"], "arrived");
-                    }
-                    other => panic!("unexpected detail {other:?}"),
-                }
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
-    fn the_echoed_user_prompt_is_not_duplicated_onto_the_timeline() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(
-            &json!({"type": "message_end", "message": {"role": "user", "content": "hi"}}),
-            &mut state,
-            &tx,
-        );
+        let completion = |id: &str| AgentLiveEvent {
+            session_id: "session".into(),
+            event: SessionEvent::TurnCompleted {
+                turn_id: id.into(),
+                usage: Default::default(),
+                fork_checkpoint: None,
+            },
+        };
+        turn.publish(completion("prior"), &events);
+        assert!(listener.try_recv().is_none());
+        assert_eq!(turn.id.as_deref(), Some("active"));
+        turn.publish(completion("active"), &events);
         assert!(
-            drain(&mut rx).is_empty(),
-            "the daemon already recorded the prompt it sent"
+            matches!(listener.try_recv().as_deref(), Some(SessionEvent::TurnCanceled { turn_id }) if turn_id == "active")
         );
+        assert!(turn.id.is_none());
+        turn.publish(completion("active"), &events);
+        assert!(listener.try_recv().is_none());
     }
 
-    #[test]
-    fn a_turn_that_errors_out_fails_with_a_classified_code() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(
-            &json!({"type": "message_end", "message": {
-                "role": "assistant", "stopReason": "error",
-                "errorMessage": "no model configured; set an API key"
-            }}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(&json!({"type": "agent_end"}), &mut state, &tx);
-        match drain(&mut rx).last().unwrap() {
-            SessionEvent::TurnFailed { error, .. } => {
-                assert_eq!(error.code, TurnErrorCode::MissingCredentials);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    fn error_end(message: &str) -> Value {
-        json!({"type": "message_end", "message": {
-            "role": "assistant", "stopReason": "error", "errorMessage": message
-        }})
-    }
-
-    #[test]
-    fn a_retried_failure_does_not_fail_the_turn() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(&error_end("openai 429: rate limit"), &mut state, &tx);
-        translate_frame(
-            &json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3,
-                    "delayMs": 2000, "errorMessage": "openai 429: rate limit"}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(
-            &json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop"}}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(
-            &json!({"type": "auto_retry_end", "success": true, "attempt": 1}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(&json!({"type": "agent_end"}), &mut state, &tx);
-        let events = drain(&mut rx);
-        assert!(events.iter().any(|event| matches!(
-            event,
-            SessionEvent::Item { item: TimelineItem::Error { message, .. }, .. }
-                if message.contains("第 1/3 次")
-        )));
-        assert!(matches!(
-            events.last().unwrap(),
-            SessionEvent::TurnCompleted { .. }
-        ));
-    }
-
-    #[test]
-    fn exhausted_retries_fail_with_the_final_error() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(
-            &json!({"type": "auto_retry_start", "attempt": 3}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(&error_end("openai 429: rate limit"), &mut state, &tx);
-        translate_frame(
-            &json!({"type": "auto_retry_end", "success": false, "attempt": 3,
-                    "finalError": "openai 429: rate limit"}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(&json!({"type": "agent_end"}), &mut state, &tx);
-        match drain(&mut rx).last().unwrap() {
-            SessionEvent::TurnFailed { error, .. } => {
-                assert_eq!(error.code, TurnErrorCode::RateLimited)
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_cancelled_backoff_is_a_cancelled_turn() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(&error_end("openai 503"), &mut state, &tx);
-        translate_frame(
-            &json!({"type": "auto_retry_start", "attempt": 1}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(
-            &json!({"type": "auto_retry_end", "success": false, "attempt": 1,
-                    "finalError": "Retry cancelled"}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(&json!({"type": "agent_end"}), &mut state, &tx);
-        assert!(matches!(
-            drain(&mut rx).last().unwrap(),
-            SessionEvent::TurnCanceled { .. }
-        ));
-    }
-
-    #[test]
-    fn an_overflow_archive_that_replays_clears_the_overflow() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(&error_end("prompt is too long"), &mut state, &tx);
-        translate_frame(
-            &json!({"type": "compaction_end", "reason": "overflow", "willRetry": true}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(&json!({"type": "agent_end"}), &mut state, &tx);
-        let events = drain(&mut rx);
-        assert!(events.iter().any(|event| matches!(
-            event,
-            SessionEvent::Item { item: TimelineItem::Compaction { reason, .. }, .. } if reason == "overflow"
-        )));
-        assert!(matches!(
-            events.last().unwrap(),
-            SessionEvent::TurnCompleted { .. }
-        ));
-    }
-
-    #[test]
-    fn a_failed_overflow_recovery_is_shown_and_fails_the_turn() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(
-            &json!({"type": "compaction_end", "reason": "overflow", "willRetry": false,
-                    "errorMessage": "Context overflow recovery failed"}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(&json!({"type": "agent_end"}), &mut state, &tx);
-        let events = drain(&mut rx);
-        assert!(events.iter().any(|event| matches!(
-            event,
-            SessionEvent::Item {
-                item: TimelineItem::Error { .. },
-                ..
-            }
-        )));
-        assert!(matches!(
-            events.last().unwrap(),
-            SessionEvent::TurnFailed { .. }
-        ));
-    }
-
-    #[test]
-    fn an_aborted_turn_is_reported_as_canceled_not_completed() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(
-            &json!({"type": "message_end", "message": {"role": "assistant", "stopReason": "aborted"}}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(&json!({"type": "agent_end"}), &mut state, &tx);
-        assert!(matches!(
-            drain(&mut rx).last().unwrap(),
-            SessionEvent::TurnCanceled { .. }
-        ));
-    }
-
-    #[test]
-    fn usage_accumulates_across_the_turns_inside_one_run() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        for _ in 0..2 {
-            translate_frame(
-                &json!({"type": "message_start", "message": {"role": "assistant"}}),
-                &mut state,
-                &tx,
-            );
-            translate_frame(
-                &json!({"type": "message_end", "message": {
-                    "role": "assistant", "stopReason": "stop",
-                    "usage": {"input": 10, "output": 5, "cost": {"total": 0.25}}
-                }}),
-                &mut state,
-                &tx,
-            );
-        }
-        translate_frame(&json!({"type": "agent_end"}), &mut state, &tx);
-        match drain(&mut rx).last().unwrap() {
-            SessionEvent::TurnCompleted { usage, .. } => {
-                assert_eq!(usage.input_tokens, 20);
-                assert_eq!(usage.output_tokens, 10);
-                assert_eq!(usage.llm_rounds, 2);
-                assert_eq!(usage.cost_usd, Some(0.5));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
-    fn builtin_reports_each_llm_round_before_its_first_process_item() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = state_with_turn();
-        translate_frame(
-            &json!({"type": "message_start", "message": {"role": "user"}}),
-            &mut state,
-            &tx,
-        );
-        assert!(drain(&mut rx).is_empty());
-
-        translate_frame(
-            &json!({"type": "message_start", "message": {"role": "assistant"}}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(&json!({"type": "thinking_start"}), &mut state, &tx);
-        // `drain` drops progress, and the order of progress is what is tested.
-        let events: Vec<_> =
-            std::iter::from_fn(|| rx.try_recv().map(Arc::unwrap_or_clone)).collect();
-        assert!(matches!(
-            &events[0],
-            SessionEvent::TurnProgress { usage, .. } if usage.llm_rounds == 1
-        ));
-        assert!(matches!(
-            &events[1],
-            SessionEvent::Item {
-                item: TimelineItem::Reasoning { .. },
-                ..
-            }
-        ));
-
-        translate_frame(
-            &json!({"type": "message_end", "message": {
-                "role": "assistant", "stopReason": "stop", "usage": {"output": 5}
-            }}),
-            &mut state,
-            &tx,
-        );
-        translate_frame(&json!({"type": "agent_end"}), &mut state, &tx);
-        assert!(matches!(
-            drain(&mut rx).last(),
-            Some(SessionEvent::TurnCompleted { usage, .. })
-                if usage.llm_rounds == 1 && usage.output_tokens == 5
-        ));
-    }
-
-    #[test]
-    fn frames_arriving_outside_a_turn_are_ignored() {
-        let tx = LiveFeed::new(64);
-        let (_, mut rx) = tx.subscribe();
-        let mut state = TurnState::default();
-        translate_frame(&json!({"type": "text_start"}), &mut state, &tx);
-        assert!(drain(&mut rx).is_empty());
-    }
-
-    #[test]
-    fn grep_output_is_parsed_into_located_matches() {
-        let matches = parse_matches("src/a.rs:12:let x = 1\nsrc/b.rs:3:fn main()");
-        assert_eq!(matches.len(), 2);
-        assert_eq!(matches[0].path, "src/a.rs");
-        assert_eq!(matches[0].line, Some(12));
-        assert_eq!(matches[0].preview, "let x = 1");
-    }
-
-    #[test]
-    fn bare_paths_from_ls_parse_without_a_line_number() {
-        let matches = parse_matches("a.txt\nsub/");
-        assert_eq!(matches.len(), 2);
-        assert!(matches.iter().all(|m| m.line.is_none()));
-        assert_eq!(matches[1].path, "sub/");
-    }
-
-    /// The provider list reaching an adapter is already resolved, so these are
-    /// the two ways a provider can contribute nothing: no key, or nowhere to
-    /// send it.
     #[test]
     fn a_provider_needs_both_a_key_and_an_address_to_offer_anything() {
         let providers = provider_map(vec![

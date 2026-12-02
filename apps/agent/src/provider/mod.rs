@@ -34,7 +34,6 @@ pub enum ProviderEvent {
         id: String,
         name: String,
     },
-    ToolCallDelta(String),
     ToolCallEnd {
         id: String,
         name: String,

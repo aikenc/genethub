@@ -5,7 +5,9 @@
 //! normative description.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 
 pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -232,10 +234,6 @@ impl AssistantDraft {
             timestamp: self.timestamp,
         }
     }
-
-    pub fn to_value(&self) -> Value {
-        serde_json::to_value(self.to_message()).unwrap_or(Value::Null)
-    }
 }
 
 /// A model as exposed over the wire (`PiModel`).
@@ -292,16 +290,6 @@ impl Command {
     pub fn bool_field(&self, key: &str) -> Option<bool> {
         self.rest.get(key)?.as_bool()
     }
-}
-
-/// `AgentToolResult`: what rides on `tool_execution_end.result`. `details` is
-/// omitted rather than nulled when a tool has nothing to report.
-pub fn tool_result_value(text: &str, details: Option<&Value>) -> Value {
-    let mut value = json!({ "content": [{ "type": "text", "text": text }] });
-    if let Some(details) = details {
-        value["details"] = details.clone();
-    }
-    value
 }
 
 #[cfg(test)]

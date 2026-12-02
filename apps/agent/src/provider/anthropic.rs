@@ -104,7 +104,6 @@ pub async fn stream(
                 Some("input_json_delta") => {
                     if let Some(part) = event["delta"]["partial_json"].as_str() {
                         tool_args.push_str(part);
-                        let _ = events.send(ProviderEvent::ToolCallDelta(part.into()));
                     }
                 }
                 Some("signature_delta") => {

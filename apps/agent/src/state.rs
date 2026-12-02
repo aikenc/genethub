@@ -254,7 +254,7 @@ mod tests {
     fn state() -> State {
         let cwd = PathBuf::from("/tmp");
         State {
-            emitter: start_writer(),
+            emitter: start_writer(None),
             session: Session::in_memory(cwd.clone()),
             models: Vec::new(),
             current_model: Some(ModelConfig {

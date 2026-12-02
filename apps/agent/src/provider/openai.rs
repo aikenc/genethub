@@ -100,7 +100,6 @@ pub async fn stream(
                 }
                 if let Some(part) = call["function"]["arguments"].as_str() {
                     entry.arguments.push_str(part);
-                    let _ = events.send(ProviderEvent::ToolCallDelta(part.into()));
                 }
             }
         }

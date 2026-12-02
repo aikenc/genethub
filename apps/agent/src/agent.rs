@@ -4,6 +4,10 @@
 
 use std::sync::Arc;
 
+use genehub_proto::{
+    ItemDelta, PermissionRequest, PermissionRequestKind, SessionEvent, TimelineItem,
+    TokenUsageStatus, ToolStatus, TurnError, TurnErrorCode, Usage as LiveUsage,
+};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::Mutex;
@@ -19,31 +23,159 @@ use crate::{archive, recovery, tools};
 const TRUNCATED_TOOL_CALL_MESSAGE: &str =
     "was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.";
 
+pub(crate) enum TurnEnd {
+    Complete,
+    Failed(TurnError),
+    Canceled,
+}
+
+pub(crate) struct RunOutput {
+    emitter: Emitter,
+    turn_id: String,
+    items: u64,
+    usage: LiveUsage,
+}
+
+impl RunOutput {
+    pub(crate) fn start(emitter: Emitter, turn_id: String) -> Self {
+        emitter.live(SessionEvent::TurnStarted {
+            turn_id: turn_id.clone(),
+            started_at_ms: 0,
+        });
+        Self {
+            emitter,
+            turn_id,
+            items: 0,
+            usage: LiveUsage::default(),
+        }
+    }
+
+    fn item_id(&mut self) -> String {
+        self.items += 1;
+        format!("{}-{}", self.turn_id, self.items)
+    }
+
+    fn item(&self, item: TimelineItem) {
+        self.emitter.live(SessionEvent::Item {
+            turn_id: self.turn_id.clone(),
+            item,
+        });
+    }
+
+    fn delta(&self, item_id: &str, delta: ItemDelta) {
+        self.emitter.live(SessionEvent::ItemDelta {
+            turn_id: self.turn_id.clone(),
+            item_id: item_id.into(),
+            delta,
+        });
+    }
+
+    fn progress(&self) {
+        self.emitter.live(SessionEvent::TurnProgress {
+            turn_id: self.turn_id.clone(),
+            usage: self.usage.clone(),
+        });
+    }
+
+    fn begin_round(&mut self) {
+        self.usage.llm_rounds += 1;
+        self.progress();
+    }
+
+    pub(crate) fn add_usage(&mut self, usage: &Usage) {
+        let status = if usage.token_usage_reported {
+            TokenUsageStatus::Reported
+        } else {
+            TokenUsageStatus::Unavailable
+        };
+        let total = &mut self.usage;
+        total.token_usage_status = Some(match total.token_usage_status {
+            Some(prior) if prior != status => TokenUsageStatus::Partial,
+            _ => status,
+        });
+        total.input_tokens += usage.input;
+        total.output_tokens += usage.output;
+        total.cache_read_tokens += usage.cache_read;
+        total.cache_write_tokens += usage.cache_write;
+        total.cost_usd = Some(total.cost_usd.unwrap_or_default() + usage.cost.total);
+        self.progress();
+    }
+
+    pub(crate) fn account_compaction_usage(&mut self, usage: &Usage) {
+        self.usage.llm_rounds += 1;
+        self.add_usage(usage);
+    }
+
+    pub(crate) fn compaction(&mut self, reason: &str) {
+        let id = self.item_id();
+        self.item(TimelineItem::Compaction {
+            id,
+            reason: reason.into(),
+            received_at_ms: None,
+        });
+    }
+
+    fn notice(&mut self, message: String) {
+        let id = self.item_id();
+        self.item(TimelineItem::Error { id, message });
+    }
+
+    pub(crate) fn finish(self, end: TurnEnd) {
+        let turn_id = self.turn_id;
+        self.emitter.live(match end {
+            TurnEnd::Complete => SessionEvent::TurnCompleted {
+                turn_id,
+                usage: self.usage,
+                fork_checkpoint: None,
+            },
+            TurnEnd::Failed(error) => SessionEvent::TurnFailed { turn_id, error },
+            TurnEnd::Canceled => SessionEvent::TurnCanceled { turn_id },
+        });
+    }
+}
+
+fn turn_error(message: String) -> TurnError {
+    let lower = message.to_lowercase();
+    let code = if ["no model configured", "api key", "unauthorized", "401"]
+        .iter()
+        .any(|part| lower.contains(part))
+    {
+        TurnErrorCode::MissingCredentials
+    } else if lower.contains("429") || lower.contains("rate limit") {
+        TurnErrorCode::RateLimited
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        TurnErrorCode::Timeout
+    } else {
+        TurnErrorCode::Upstream
+    };
+    TurnError { code, message }
+}
+
+pub(crate) fn new_turn_id() -> String {
+    format!("turn_{}", uuid::Uuid::new_v4().simple())
+}
+
 pub async fn run_prompt(state: Arc<Mutex<State>>, text: String) {
-    run_prompt_with_attachments(state, text, Vec::new()).await;
+    run_prompt_with_attachments(state, new_turn_id(), text, Vec::new()).await;
 }
 
 pub async fn run_prompt_with_attachments(
     state: Arc<Mutex<State>>,
+    turn_id: String,
     text: String,
     attachments: Vec<MediaAttachment>,
 ) {
-    let (emitter, prompt_message, mut prompt_index) = {
+    let (emitter, mut prompt_index) = {
         let mut guard = state.lock().await;
         guard.streaming = true;
         guard.abort.reset();
         let prompt_index = guard.session.messages.len();
-        let message = Message::user_with_attachments(text, attachments);
-        guard.session.append_message(message.clone());
-        (guard.emitter.clone(), message, prompt_index)
+        guard
+            .session
+            .append_message(Message::user_with_attachments(text, attachments));
+        (guard.emitter.clone(), prompt_index)
     };
-
-    let prompt_value = to_value(&prompt_message);
-
-    emitter.send(json!({ "type": "agent_start" }));
-    emitter.send(json!({ "type": "turn_start" }));
-    emitter.send(json!({ "type": "message_start", "message": prompt_value }));
-    emitter.send(json!({ "type": "message_end", "message": prompt_value }));
+    let mut output = RunOutput::start(emitter, turn_id);
     let mut retry_without_answer = false;
     // Recovery state for this run (pi `_retryAttempt`,
     // `_overflowRecoveryAttempted`).
@@ -54,13 +186,12 @@ pub async fn run_prompt_with_attachments(
     let mut settled = false;
     let mut rolled_back = false;
 
-    loop {
+    let outcome = loop {
         let snapshot = {
             let guard = state.lock().await;
             let Some(model) = guard.current_model.clone() else {
                 drop(guard);
-                finish_without_model(&state, &emitter).await;
-                return;
+                break TurnEnd::Failed(finish_without_model(&state, &mut output).await);
             };
             let mut system_prompt =
                 crate::prompt::build(&guard.cwd, &guard.skills, &guard.additional_system_prompts);
@@ -95,20 +226,20 @@ pub async fn run_prompt_with_attachments(
                         // Whatever the archive left is what this request
                         // carries; re-archiving the same context cannot help.
                         threshold_checked_at = Some(state.lock().await.session.messages.len());
-                        emitter.send(json!({ "type": "compaction_end", "reason": "threshold", "willRetry": false }));
+                        output.compaction("threshold");
                         continue;
                     }
                     archive::Outcome::NothingToArchive => {}
                     archive::Outcome::Cancelled => {
-                        emit_archive_cancelled(&emitter, "threshold");
-                        break;
+                        break TurnEnd::Canceled;
                     }
                 }
             }
             threshold_checked_at = Some(snapshot.messages.len());
         }
 
-        let assistant = stream_assistant(&state, &emitter, &snapshot, retry_without_answer).await;
+        let assistant =
+            stream_assistant(&state, &mut output, &snapshot, retry_without_answer).await;
 
         let (before_assistant, retry) = {
             let mut guard = state.lock().await;
@@ -125,16 +256,10 @@ pub async fn run_prompt_with_attachments(
             && assistant.stop_reason != StopReason::Stop
             && recovery::is_context_overflow(&assistant.message, snapshot.model.context_window)
         {
-            emitter.send(json!({ "type": "turn_end" }));
             if overflow_recovered {
-                emitter.send(json!({
-                    "type": "compaction_end",
-                    "reason": "overflow",
-                    "willRetry": false,
-                    "errorMessage": recovery::OVERFLOW_RECOVERY_FAILED,
-                }));
+                output.notice(recovery::OVERFLOW_RECOVERY_FAILED.into());
                 rolled_back |= rollback_if_clean(&state, side_effects, prompt_index).await;
-                break;
+                break TurnEnd::Failed(turn_error(error_message(&assistant.message)));
             }
             state
                 .lock()
@@ -145,23 +270,14 @@ pub async fn run_prompt_with_attachments(
                 archive::Outcome::Archived { pinned } => {
                     prompt_index = pinned;
                     overflow_recovered = true;
-                    emitter.send(json!({ "type": "compaction_end", "reason": "overflow", "willRetry": true }));
-                    emitter.send(json!({ "type": "turn_start" }));
+                    output.compaction("overflow");
                     continue;
                 }
                 archive::Outcome::NothingToArchive => {
-                    emitter.send(json!({
-                        "type": "compaction_end",
-                        "reason": "overflow",
-                        "willRetry": false,
-                        "errorMessage": "The context overflowed and only the current request is left; nothing older can be archived. Shorten the request or switch to a larger-context model.",
-                    }));
-                    break;
+                    output.notice("The context overflowed and only the current request is left; nothing older can be archived. Shorten the request or switch to a larger-context model.".into());
+                    break TurnEnd::Failed(turn_error(error_message(&assistant.message)));
                 }
-                archive::Outcome::Cancelled => {
-                    emit_archive_cancelled(&emitter, "overflow");
-                    break;
-                }
+                archive::Outcome::Cancelled => break TurnEnd::Canceled,
             }
         }
 
@@ -180,49 +296,25 @@ pub async fn run_prompt_with_attachments(
                 retry_attempt,
                 assistant.retry_after_ms,
             );
-            emitter.send(json!({ "type": "turn_end" }));
-            emitter.send(json!({
-                "type": "auto_retry_start",
-                "attempt": retry_attempt,
-                "maxAttempts": retry.max_retries,
-                "delayMs": delay_ms,
-                "errorMessage": error_message(&assistant.message),
-            }));
+            let cause = error_message(&assistant.message);
+            let max = retry.max_retries;
+            output.notice(format!(
+                "模型服务暂时不可用，{:.1} 秒后自动重试（第 {retry_attempt}/{max} 次）：{cause}",
+                delay_ms as f64 / 1000.0
+            ));
             // The failed response leaves the context but stays on disk.
             let abort = {
                 let mut guard = state.lock().await;
                 guard.session.rollback_failed_turn(before_assistant);
                 guard.abort.clone()
             };
-            let cancelled = tokio::select! {
-                () = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => false,
-                () = abort.cancelled() => true,
-            };
-            if cancelled {
-                emitter.send(json!({
-                    "type": "auto_retry_end",
-                    "success": false,
-                    "attempt": retry_attempt,
-                    "finalError": "Retry cancelled",
-                }));
-                break;
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {},
+                () = abort.cancelled() => break TurnEnd::Canceled,
             }
-            emitter.send(json!({ "type": "turn_start" }));
             continue;
         }
-        if retry_attempt > 0 {
-            let success = !matches!(
-                assistant.stop_reason,
-                StopReason::Error | StopReason::Aborted
-            );
-            let mut end =
-                json!({ "type": "auto_retry_end", "success": success, "attempt": retry_attempt });
-            if !success {
-                end["finalError"] = json!(error_message(&assistant.message));
-            }
-            emitter.send(end);
-            retry_attempt = 0;
-        }
+        retry_attempt = 0;
 
         // A provider rejection with no tool side effects in this run: keep
         // its emitted transcript and append-only audit, but do not make the
@@ -239,106 +331,73 @@ pub async fn run_prompt_with_attachments(
             // history by the converters. One bounded continuation can turn a
             // reasoning-only completion into an actual answer without replaying
             // any tool call or the user's prompt as a new request.
-            emitter.send(json!({ "type": "turn_end" }));
-            emitter.send(json!({ "type": "turn_start" }));
             retry_without_answer = true;
             continue;
         }
         retry_without_answer = false;
 
-        if matches!(
-            assistant.stop_reason,
-            StopReason::Error | StopReason::Aborted
-        ) {
-            emitter.send(json!({ "type": "turn_end" }));
-            break;
+        match assistant.stop_reason {
+            StopReason::Error => {
+                break TurnEnd::Failed(turn_error(error_message(&assistant.message)))
+            }
+            StopReason::Aborted => break TurnEnd::Canceled,
+            _ => {}
         }
 
         let calls = assistant.message.tool_calls();
         if calls.is_empty() {
-            emitter.send(json!({ "type": "turn_end" }));
-            // pi `runLoop`: input queued while this answer streamed keeps the
-            // run going instead of ending it.
             let Some(message) = take_queued(&state, true).await else {
                 settled = true;
-                break;
+                break TurnEnd::Complete;
             };
-            // The answer just delivered is a fact now; a later failure must
-            // not roll the conversation back past it.
             side_effects = true;
-            emitter.send(json!({ "type": "turn_start" }));
-            inject_queued(&state, &emitter, message).await;
+            state.lock().await.session.append_message(message);
             continue;
         }
 
         let (results, requested_input, attachments) = if assistant.stop_reason == StopReason::Length
         {
-            (fail_truncated_calls(&emitter, &calls), false, Vec::new())
+            (fail_truncated_calls(&output, &calls), false, Vec::new())
         } else {
-            execute_calls(&state, &emitter, &snapshot, &calls).await
+            execute_calls(&state, &output, &snapshot, &calls).await
         };
-
         side_effects |= !results.is_empty();
-        for message in &results {
-            let value = to_value(message);
-            emitter.send(json!({ "type": "message_start", "message": value }));
-            emitter.send(json!({ "type": "message_end", "message": value }));
-        }
-
-        let injected = {
+        {
             let mut guard = state.lock().await;
             for message in results {
                 guard.session.append_message(message);
             }
-            // Media registered by read_media enters the conversation as a
-            // marked user-message attachment — the only shape providers map
-            // to image_url/video_url — so history replay and compaction treat
-            // it exactly like a chat upload.
+            // Registered media enters the provider history as a user-message
+            // attachment so replay and compaction treat it like a chat upload.
             let fresh = fresh_attachments(&guard.session, attachments);
-            if fresh.is_empty() {
-                None
-            } else {
+            if !fresh.is_empty() {
                 let names = fresh
                     .iter()
-                    .map(|attachment| attachment.name.clone())
+                    .map(|attachment| attachment.name.as_str())
                     .collect::<Vec<_>>()
                     .join("、");
-                let message = Message::user_with_attachments(
-                    format!("你通过 read_media 附加了 {names}。媒体内容随本条消息提供，请结合当前任务继续分析。"),
-                    fresh,
-                );
-                guard.session.append_message(message.clone());
-                Some(message)
+                guard.session.append_message(Message::user_with_attachments(
+                    format!("你通过 read_media 附加了 {names}。媒体内容随本条消息提供，请结合当前任务继续分析。"), fresh,
+                ));
             }
-        };
-        if let Some(message) = injected {
-            let value = to_value(&message);
-            emitter.send(json!({ "type": "message_start", "message": value }));
-            emitter.send(json!({ "type": "message_end", "message": value }));
         }
-
-        emitter.send(json!({ "type": "turn_end" }));
 
         if requested_input {
-            break;
+            break TurnEnd::Complete;
         }
-
         if state.lock().await.abort.requested() {
             eprintln!("event=turn_cancelled_after_tools");
-            break;
+            break TurnEnd::Canceled;
         }
-
-        emitter.send(json!({ "type": "turn_start" }));
-        // Steering lands after the tool results, before the next request.
         if let Some(message) = take_queued(&state, false).await {
-            inject_queued(&state, &emitter, message).await;
+            state.lock().await.session.append_message(message);
         }
-    }
+    };
 
     if !settled {
-        settle(&state, &emitter, !rolled_back).await;
+        settle(&state, !rolled_back).await;
     }
-    emitter.send(json!({ "type": "agent_end" }));
+    output.finish(outcome);
 }
 
 /// The next queued message. When a stopping run finds none, it ends under the
@@ -353,36 +412,16 @@ async fn take_queued(state: &Arc<Mutex<State>>, stopping: bool) -> Option<Messag
     next
 }
 
-/// One queued message enters the conversation as the next user turn.
-async fn inject_queued(state: &Arc<Mutex<State>>, emitter: &Emitter, message: Message) {
-    let value = to_value(&message);
-    state.lock().await.session.append_message(message);
-    emitter.send(json!({ "type": "message_start", "message": value }));
-    emitter.send(json!({ "type": "message_end", "message": value }));
-}
-
-/// Ends a run that stopped early (abort, error, a question for the person).
-/// Input already accepted is kept in the conversation rather than dropped: the
-/// client was told it was taken, and the next turn sees it. A run rolled back
-/// to before its prompt drops them with it; the client resends both.
-async fn settle(state: &Arc<Mutex<State>>, emitter: &Emitter, keep: bool) {
-    let leftovers = {
-        let mut guard = state.lock().await;
-        guard.streaming = false;
-        guard.abort.reset();
-        let mut leftovers = guard.queued.drain();
-        if !keep {
-            leftovers.clear();
+/// Persist already accepted inputs when the turn has not been rolled back.
+async fn settle(state: &Arc<Mutex<State>>, keep: bool) {
+    let mut guard = state.lock().await;
+    guard.streaming = false;
+    guard.abort.reset();
+    let leftovers = guard.queued.drain();
+    if keep {
+        for message in leftovers {
+            guard.session.append_message(message);
         }
-        for message in &leftovers {
-            guard.session.append_message(message.clone());
-        }
-        leftovers
-    };
-    for message in leftovers {
-        let value = to_value(&message);
-        emitter.send(json!({ "type": "message_start", "message": value }));
-        emitter.send(json!({ "type": "message_end", "message": value }));
     }
 }
 
@@ -447,15 +486,6 @@ async fn rollback_if_clean(
 
 /// The user stopped the run while an archive was being prepared. Nothing was
 /// replaced; the frame lets the host settle the run as cancelled.
-fn emit_archive_cancelled(emitter: &Emitter, reason: &str) {
-    emitter.send(json!({
-        "type": "compaction_end",
-        "reason": reason,
-        "aborted": true,
-        "willRetry": false,
-    }));
-}
-
 fn has_visible_answer_or_tool(message: &Message) -> bool {
     let Message::Assistant { content, .. } = message else {
         return false;
@@ -469,7 +499,7 @@ fn has_visible_answer_or_tool(message: &Message) -> bool {
 
 async fn stream_assistant(
     state: &Arc<Mutex<State>>,
-    emitter: &Emitter,
+    output: &mut RunOutput,
     snapshot: &Snapshot,
     retry_without_answer: bool,
 ) -> StreamedAssistant {
@@ -478,7 +508,7 @@ async fn stream_assistant(
         &snapshot.model.provider,
         &snapshot.model.id,
     );
-    emitter.send(json!({ "type": "message_start", "message": draft.to_value() }));
+    output.begin_round();
 
     let (tx, mut rx) = unbounded_channel::<ProviderEvent>();
     let request = Request {
@@ -498,7 +528,8 @@ async fn stream_assistant(
     let handle = tokio::spawn(async move { provider::stream(&model, request, tx).await });
 
     let abort = { state.lock().await.abort.clone() };
-    let mut tool_argument_buffer = String::new();
+    let mut text_item = None;
+    let mut reasoning_item = None;
     let mut stop_reason = StopReason::Stop;
     let mut aborted = false;
 
@@ -515,30 +546,52 @@ async fn stream_assistant(
         match event {
             ProviderEvent::TextStart => {
                 draft.content.push(Content::text(""));
-                emitter.send(json!({ "type": "text_start" }));
+                let id = output.item_id();
+                text_item = Some(id.clone());
+                output.item(TimelineItem::AssistantMessage {
+                    id,
+                    text: String::new(),
+                    received_at_ms: None,
+                });
             }
             ProviderEvent::TextDelta(delta) => {
                 if let Some(Content::Text { text }) = draft.content.last_mut() {
                     text.push_str(&delta);
                 }
-                emitter.send(json!({ "type": "text_delta", "delta": delta }));
+                if let Some(id) = &text_item {
+                    output.delta(id, ItemDelta::Text { delta });
+                }
             }
             ProviderEvent::TextEnd => {
-                let content = match draft.content.last() {
-                    Some(Content::Text { text }) => text.clone(),
-                    _ => String::new(),
-                };
-                emitter.send(json!({ "type": "text_end", "content": content }));
+                if let Some(id) = text_item.take() {
+                    let text = match draft.content.last() {
+                        Some(Content::Text { text }) => text.clone(),
+                        _ => String::new(),
+                    };
+                    output.item(TimelineItem::AssistantMessage {
+                        id,
+                        text,
+                        received_at_ms: None,
+                    });
+                }
             }
             ProviderEvent::ThinkingStart => {
                 draft.content.push(Content::thinking(""));
-                emitter.send(json!({ "type": "thinking_start" }));
+                let id = output.item_id();
+                reasoning_item = Some(id.clone());
+                output.item(TimelineItem::Reasoning {
+                    id,
+                    text: String::new(),
+                    received_at_ms: None,
+                });
             }
             ProviderEvent::ThinkingDelta(delta) => {
                 if let Some(Content::Thinking { thinking, .. }) = draft.content.last_mut() {
                     thinking.push_str(&delta);
                 }
-                emitter.send(json!({ "type": "thinking_delta", "delta": delta }));
+                if let Some(id) = &reasoning_item {
+                    output.delta(id, ItemDelta::Text { delta });
+                }
             }
             ProviderEvent::ThinkingSignature(part) => {
                 // No frame of its own: the signature is replay material, not
@@ -553,23 +606,23 @@ async fn stream_assistant(
                     signature: Some(data),
                     redacted: true,
                 });
-                emitter.send(json!({ "type": "thinking_start" }));
+                let id = output.item_id();
+                reasoning_item = Some(id.clone());
+                output.item(TimelineItem::Reasoning {
+                    id,
+                    text: String::new(),
+                    received_at_ms: None,
+                });
             }
             ProviderEvent::ThinkingEnd => {
-                emitter.send(json!({ "type": "thinking_end" }));
+                reasoning_item = None;
             }
             ProviderEvent::ToolCallStart { id, name } => {
-                tool_argument_buffer.clear();
                 draft.content.push(Content::ToolCall {
                     id,
                     name,
                     arguments: json!({}),
                 });
-                emitter.send(json!({ "type": "toolcall_start" }));
-            }
-            ProviderEvent::ToolCallDelta(delta) => {
-                tool_argument_buffer.push_str(&delta);
-                emitter.send(json!({ "type": "toolcall_delta", "delta": delta }));
             }
             ProviderEvent::ToolCallEnd {
                 id,
@@ -589,9 +642,7 @@ async fn stream_assistant(
                     *draft_name = name.clone();
                     *draft_arguments = arguments.clone();
                 }
-                let tool_call =
-                    json!({ "type": "toolCall", "id": id, "name": name, "arguments": arguments });
-                emitter.send(json!({ "type": "toolcall_end", "toolCall": tool_call }));
+                output.item(tools::call_item(&id, &name, &arguments, None));
             }
             ProviderEvent::Usage(usage) => draft.usage = usage,
             ProviderEvent::Done(reason) => stop_reason = reason,
@@ -640,7 +691,7 @@ async fn stream_assistant(
     draft.timestamp = now_ms();
 
     let message = draft.to_message();
-    emitter.send(json!({ "type": "message_end", "message": to_value(&message) }));
+    output.add_usage(&draft.usage);
 
     StreamedAssistant {
         message,
@@ -653,55 +704,58 @@ async fn stream_assistant(
 
 /// A message cut off by the output token limit can still yield tool calls whose
 /// arguments parse but are silently incomplete. None are safe to run.
-fn fail_truncated_calls(emitter: &Emitter, calls: &[(String, String, Value)]) -> Vec<Message> {
-    let mut messages = Vec::new();
-    for (id, name, arguments) in calls {
-        emitter.send(json!({
-            "type": "tool_execution_start",
-            "toolCallId": id,
-            "toolName": name,
-            "args": arguments,
-        }));
-        let text = format!("Tool call \"{name}\" {TRUNCATED_TOOL_CALL_MESSAGE}");
-        let details = json!({});
-        emitter.send(json!({
-            "type": "tool_execution_end",
-            "toolCallId": id,
-            "toolName": name,
-            "result": crate::protocol::tool_result_value(&text, Some(&details)),
-            "isError": true,
-        }));
-        messages.push(Message::ToolResult {
-            tool_call_id: id.clone(),
-            tool_name: name.clone(),
-            content: vec![Content::text(text)],
-            details: Some(details),
-            is_error: true,
-            timestamp: now_ms(),
-        });
+fn fail_truncated_calls(output: &RunOutput, calls: &[(String, String, Value)]) -> Vec<Message> {
+    calls
+        .iter()
+        .map(|(id, name, arguments)| {
+            let result = tools::ToolResult::error(format!(
+                "Tool call \"{name}\" {TRUNCATED_TOOL_CALL_MESSAGE}"
+            ));
+            report_tool_result(output, id, name, arguments, result)
+        })
+        .collect()
+}
+
+fn report_tool_result(
+    output: &RunOutput,
+    id: &str,
+    name: &str,
+    arguments: &Value,
+    result: tools::ToolResult,
+) -> Message {
+    output.item(tools::call_item(id, name, arguments, Some(&result)));
+    Message::ToolResult {
+        tool_call_id: id.into(),
+        tool_name: name.into(),
+        content: vec![Content::text(result.text)],
+        details: result.details,
+        is_error: result.is_error,
+        timestamp: now_ms(),
     }
-    messages
 }
 
 async fn execute_calls(
     state: &Arc<Mutex<State>>,
-    emitter: &Emitter,
+    output: &RunOutput,
     snapshot: &Snapshot,
     calls: &[(String, String, Value)],
 ) -> (Vec<Message>, bool, Vec<MediaAttachment>) {
-    for (id, name, arguments) in calls {
-        emitter.send(json!({
-            "type": "tool_execution_start",
-            "toolCallId": id,
-            "toolName": name,
-            "args": arguments,
-        }));
+    for (id, _, _) in calls {
+        output.delta(
+            id,
+            ItemDelta::ToolStatus {
+                status: ToolStatus::Running,
+                detail: None,
+                images: vec![],
+            },
+        );
     }
 
     let abort = { state.lock().await.abort.clone() };
     let tools_enabled = snapshot.tools_enabled;
     let interaction_is_valid = calls.len() == 1 && calls[0].1 == "request_user_input";
-    let requested_input = interaction_is_valid && tools::user_input(&calls[0].2).is_ok();
+    let question = interaction_is_valid.then(|| tools::user_input(&calls[0].2));
+    let requested_input = question.as_ref().is_some_and(Result::is_ok);
     // §6.4: decided before anything runs, one note per Skill per batch.
     let mut noted: Vec<String> = Vec::new();
     let notes: Vec<Option<String>> = calls
@@ -729,26 +783,25 @@ async fn execute_calls(
         .iter()
         .zip(notes)
         .map(|((id, name, arguments), note)| {
-            let emitter = emitter.clone();
+            let question = question.as_ref();
             let cwd = snapshot.cwd.clone();
             let abort = abort.clone();
             let model = snapshot.model.clone();
             async move {
-                let result = if name == "request_user_input" && !interaction_is_valid {
-                    tools::ToolResult::error(
-                        "request_user_input must be the only tool call in this assistant message",
-                    )
-                } else if name == "request_user_input" {
-                    match tools::user_input(arguments) {
-                        Ok(payload) => {
-                            emitter.send(json!({
-                                "type": "user_input_requested",
-                                "toolCallId": id,
-                                "questions": payload["questions"],
-                            }));
+                let result = if name == "request_user_input" {
+                    match question {
+                        Some(Ok(questions)) => {
+                            output.emitter.live(SessionEvent::PermissionRequested {
+                                request: PermissionRequest { id: id.clone(), kind: PermissionRequestKind::Question,
+                                    title: questions[0].prompt.clone(), detail: None, tool_call_id: Some(id.clone()),
+                                    options: Vec::new(), questions: Some(questions.clone()) },
+                            });
                             tools::ToolResult::ok("Waiting for the user's response.")
                         }
-                        Err(error) => tools::ToolResult::error(error),
+                        Some(Err(error)) => tools::ToolResult::error(error.clone()),
+                        None => tools::ToolResult::error(
+                            "request_user_input must be the only tool call in this assistant message",
+                        ),
                     }
                 } else if !tools_enabled {
                     tools::ToolResult::error("Tools are disabled for this private analysis run")
@@ -767,21 +820,7 @@ async fn execute_calls(
                 if let Some(note) = note.filter(|_| !result.is_error) {
                     result.text.push_str(&note);
                 }
-                emitter.send(json!({
-                "type": "tool_execution_end",
-                "toolCallId": id,
-                "toolName": name,
-                "result": crate::protocol::tool_result_value(&result.text, result.details.as_ref()),
-                "isError": result.is_error,
-            }));
-                Message::ToolResult {
-                    tool_call_id: id.clone(),
-                    tool_name: name.clone(),
-                    content: vec![Content::text(result.text)],
-                    details: result.details,
-                    is_error: result.is_error,
-                    timestamp: now_ms(),
-                }
+                report_tool_result(output, id, name, arguments, result)
             }
         });
 
@@ -861,9 +900,8 @@ fn fresh_attachments(
         .collect()
 }
 
-async fn finish_without_model(state: &Arc<Mutex<State>>, emitter: &Emitter) {
-    // The provider's own words when there are any: "add an API key" is the
-    // wrong sentence for someone whose key was just refused.
+async fn finish_without_model(state: &Arc<Mutex<State>>, output: &mut RunOutput) -> TurnError {
+    // Prefer the provider's rejection over setup guidance when a key was refused.
     let text = crate::config::no_model_reason().unwrap_or_else(|| {
         format!(
             "No model is configured. Add an API key in {} settings (or set \
@@ -871,25 +909,18 @@ async fn finish_without_model(state: &Arc<Mutex<State>>, emitter: &Emitter) {
             crate::channel::PRODUCT
         )
     });
-    let text = text.as_str();
     let mut draft = AssistantDraft::new("none", "none", "none");
-    draft.content.push(Content::text(text));
+    draft.content.push(Content::text(text.clone()));
     draft.stop_reason = StopReason::Error;
-    draft.error_message = Some(text.into());
-    let message = draft.to_message();
-    let value = to_value(&message);
-
-    emitter.send(json!({ "type": "message_start", "message": value }));
-    emitter.send(json!({ "type": "message_end", "message": value }));
-    emitter.send(json!({ "type": "turn_end" }));
-
-    state.lock().await.session.append_message(message);
-    settle(state, emitter, true).await;
-    emitter.send(json!({ "type": "agent_end" }));
-}
-
-fn to_value(message: &Message) -> Value {
-    serde_json::to_value(message).unwrap_or(Value::Null)
+    draft.error_message = Some(text.clone());
+    state
+        .lock()
+        .await
+        .session
+        .append_message(draft.to_message());
+    output.begin_round();
+    output.add_usage(&draft.usage);
+    turn_error(text)
 }
 
 #[cfg(test)]
@@ -972,7 +1003,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_loop_emits_pi_event_order() {
+    async fn full_loop_emits_one_live_turn_with_both_model_rounds() {
         let dir = std::env::temp_dir().join(format!("genet-loop-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("file.txt"), "x").unwrap();
@@ -982,17 +1013,18 @@ mod tests {
         run_prompt(state.clone(), "hello".into()).await;
 
         let frames = drain(rx).await;
-        let order = kinds(&frames);
-
-        assert_eq!(order.first().unwrap(), "agent_start");
-        assert_eq!(order[1], "turn_start");
-        assert_eq!(order.last().unwrap(), "agent_end");
-        assert!(order.contains(&"tool_execution_start".to_string()));
-        assert!(order.contains(&"tool_execution_end".to_string()));
-        assert!(order.contains(&"text_delta".to_string()));
-        // Two turns: the tool call turn and the closing turn.
-        assert_eq!(order.iter().filter(|k| *k == "turn_start").count(), 2);
-        assert_eq!(order.iter().filter(|k| *k == "turn_end").count(), 2);
+        assert_eq!(frames.first().unwrap()["type"], "turnStarted");
+        let completion = frames.last().unwrap();
+        assert_eq!(completion["type"], "turnCompleted");
+        assert_eq!(completion["usage"]["llmRounds"], 2);
+        assert!(frames.iter().any(|f| f["delta"]["status"] == "running"));
+        assert!(frames.iter().any(|f| f["item"]["status"] == "ok"));
+        assert!(frames.iter().any(|f| f["delta"]["kind"] == "text"));
+        assert_eq!(frames[1]["type"], "turnProgress");
+        assert_eq!(frames[1]["usage"]["llmRounds"], 1);
+        assert_eq!(completion["usage"]["tokenUsageStatus"], "reported");
+        assert_eq!(completion["usage"]["inputTokens"], 20);
+        assert_eq!(completion["usage"]["outputTokens"], 10);
     }
 
     fn texts_by_role(state: &State) -> Vec<(String, String)> {
@@ -1049,15 +1081,16 @@ mod tests {
         drop(guard);
 
         let frames = drain(rx).await;
-        let steer_at = frames
+        let tool_at = frames
             .iter()
-            .position(|frame| {
-                frame["type"] == "message_start"
-                    && frame["message"]["content"] == json!("also check the docs")
-            })
-            .expect("the steering message is announced");
-        assert_eq!(frames[steer_at - 1]["type"], "turn_start");
-        assert_eq!(kinds(&frames).last().unwrap(), "agent_end");
+            .position(|frame| frame["item"]["status"] == "ok")
+            .unwrap();
+        let next_round = frames
+            .iter()
+            .position(|frame| frame["usage"]["llmRounds"] == 2)
+            .unwrap();
+        assert!(tool_at < next_round);
+        assert_eq!(frames.last().unwrap()["type"], "turnCompleted");
     }
 
     /// A follow-up does not cut into the work; it starts once the run would
@@ -1099,7 +1132,7 @@ mod tests {
         assert_eq!(
             kinds(&frames)
                 .iter()
-                .filter(|kind| *kind == "agent_end")
+                .filter(|kind| *kind == "turnCompleted")
                 .count(),
             1
         );
@@ -1143,15 +1176,13 @@ mod tests {
         run_prompt(state.clone(), "hello".into()).await;
 
         let frames = drain(rx).await;
-        let tool_end = frames
-            .iter()
-            .find(|f| f["type"] == "tool_execution_end")
-            .unwrap();
-        assert_eq!(tool_end["toolName"], "ls");
-        assert!(tool_end["result"]["content"][0]["text"]
-            .as_str()
+        let tool_end = tool_item(&frames, "ls", "ok");
+        assert_eq!(tool_end["detail"]["kind"], "search");
+        assert!(tool_end["detail"]["matches"]
+            .as_array()
             .unwrap()
-            .contains("marker.txt"));
+            .iter()
+            .any(|entry| entry["path"] == "marker.txt"));
 
         let guard = state.lock().await;
         let roles: Vec<&str> = guard
@@ -1176,13 +1207,10 @@ mod tests {
         run_prompt(state, "hello".into()).await;
 
         let frames = drain(rx).await;
-        let order = kinds(&frames);
-        assert_eq!(order.last().unwrap(), "agent_end");
-        // The first message_end belongs to the echoed user prompt; the
-        // assistant's failure is the last one.
-        let end = frames.iter().rfind(|f| f["type"] == "message_end").unwrap();
-        assert_eq!(end["message"]["stopReason"], "error");
-        assert!(end["message"]["errorMessage"]
+        let end = frames.last().unwrap();
+        assert_eq!(end["type"], "turnFailed");
+        assert_eq!(end["error"]["code"], "missingCredentials");
+        assert!(end["error"]["message"]
             .as_str()
             .unwrap()
             .contains("No model is configured"));
@@ -1197,33 +1225,13 @@ mod tests {
         run_prompt(state, "resolve this".into()).await;
 
         let frames = drain(rx).await;
-        let assistants: Vec<_> = frames
-            .iter()
-            .filter(|frame| {
-                frame["type"] == "message_end" && frame["message"]["role"] == "assistant"
-            })
-            .collect();
-        assert_eq!(assistants.len(), 2, "one bounded continuation was needed");
-        assert_eq!(assistants[1]["message"]["stopReason"], "stop");
-        assert!(assistants[1]["message"]["content"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|part| part["text"] == "Here is the result."));
-        assert_eq!(
-            kinds(&frames)
-                .iter()
-                .filter(|kind| *kind == "turn_start")
-                .count(),
-            2
-        );
-        assert_eq!(
-            kinds(&frames)
-                .iter()
-                .filter(|kind| *kind == "turn_end")
-                .count(),
-            2
-        );
+        let end = frames.last().unwrap();
+        assert_eq!(end["type"], "turnCompleted");
+        assert_eq!(end["usage"]["llmRounds"], 2);
+        assert!(frames.iter().any(|frame| {
+            frame["item"]["type"] == "assistantMessage"
+                && frame["item"]["text"] == "Here is the result."
+        }));
     }
 
     #[tokio::test]
@@ -1235,19 +1243,14 @@ mod tests {
         run_prompt(state, "resolve this".into()).await;
 
         let frames = drain(rx).await;
-        let assistants: Vec<_> = frames
-            .iter()
-            .filter(|frame| {
-                frame["type"] == "message_end" && frame["message"]["role"] == "assistant"
-            })
-            .collect();
         assert_eq!(
-            assistants.len(),
+            model_rounds(&frames),
             2,
             "a third silent model call must not be made"
         );
-        assert_eq!(assistants[1]["message"]["stopReason"], "error");
-        assert!(assistants[1]["message"]["errorMessage"]
+        let end = frames.last().unwrap();
+        assert_eq!(end["type"], "turnFailed");
+        assert!(end["error"]["message"]
             .as_str()
             .unwrap()
             .contains("没有可见答复"));
@@ -1261,16 +1264,12 @@ mod tests {
             "bash".to_string(),
             json!({"command": "rm -rf /"}),
         )];
-        let messages = fail_truncated_calls(&emitter, &calls);
+        let messages = fail_truncated_calls(&RunOutput::start(emitter, new_turn_id()), &calls);
 
         assert_eq!(messages.len(), 1);
         let frames = drain(rx).await;
-        let end = frames
-            .iter()
-            .find(|f| f["type"] == "tool_execution_end")
-            .unwrap();
-        assert_eq!(end["isError"], true);
-        assert!(end["result"]["content"][0]["text"]
+        let end = tool_item(&frames, "bash", "error");
+        assert!(end["detail"]["output"]
             .as_str()
             .unwrap()
             .contains("output token limit"));
@@ -1311,7 +1310,13 @@ mod tests {
                 )
             })
             .collect();
-        let (results, _, _) = execute_calls(&state, &emitter, &snapshot, &calls).await;
+        let (results, _, _) = execute_calls(
+            &state,
+            &RunOutput::start(emitter, new_turn_id()),
+            &snapshot,
+            &calls,
+        )
+        .await;
         let texts: Vec<String> = results
             .iter()
             .map(|message| match message {
@@ -1354,7 +1359,8 @@ mod tests {
             "bash".to_string(),
             json!({"command": "sleep 30"}),
         )];
-        let running = execute_calls(&state, &emitter, &snapshot, &calls);
+        let output = RunOutput::start(emitter, new_turn_id());
+        let running = execute_calls(&state, &output, &snapshot, &calls);
         tokio::pin!(running);
 
         tokio::select! {
@@ -1401,8 +1407,13 @@ mod tests {
             json!({"path": "clip.webm"}),
         )];
 
-        let (results, stopped, attachments) =
-            execute_calls(&state, &emitter, &snapshot, &calls).await;
+        let (results, stopped, attachments) = execute_calls(
+            &state,
+            &RunOutput::start(emitter, new_turn_id()),
+            &snapshot,
+            &calls,
+        )
+        .await;
 
         assert!(!stopped);
         assert_eq!(attachments.len(), 1);
@@ -1414,11 +1425,10 @@ mod tests {
                 if matches!(content.first(), Some(Content::Text { text }) if text.contains("已附加"))
         ));
         let frames = drain(rx).await;
-        let end = frames
-            .iter()
-            .find(|f| f["type"] == "tool_execution_end")
-            .unwrap();
-        assert_eq!(end["isError"], false);
+        assert_eq!(
+            tool_item(&frames, "read_media", "ok")["detail"]["kind"],
+            "unknown"
+        );
     }
 
     #[tokio::test]
@@ -1445,7 +1455,13 @@ mod tests {
             json!({"path": "clip.webm"}),
         )];
 
-        let (results, _, attachments) = execute_calls(&state, &emitter, &snapshot, &calls).await;
+        let (results, _, attachments) = execute_calls(
+            &state,
+            &RunOutput::start(emitter, new_turn_id()),
+            &snapshot,
+            &calls,
+        )
+        .await;
 
         assert!(attachments.is_empty());
         assert!(matches!(
@@ -1455,11 +1471,12 @@ mod tests {
         ));
         // The emitted event agrees with the recorded result: no false success.
         let frames = drain(rx).await;
-        let end = frames
-            .iter()
-            .find(|f| f["type"] == "tool_execution_end")
-            .unwrap();
-        assert_eq!(end["isError"], true);
+        assert!(
+            tool_item(&frames, "read_media", "error")["detail"]["raw"]["output"]
+                .as_str()
+                .unwrap()
+                .contains("未配置 video 输入能力")
+        );
     }
 
     #[test]
@@ -1509,11 +1526,25 @@ mod tests {
         }
     }
 
-    fn of_type<'a>(frames: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    fn live_items<'a>(frames: &'a [Value], kind: &'static str) -> impl Iterator<Item = &'a Value> {
+        frames.iter().filter_map(move |frame| {
+            let item = frame.get("item")?;
+            (item["type"] == kind).then_some(item)
+        })
+    }
+
+    fn tool_item<'a>(frames: &'a [Value], name: &str, status: &str) -> &'a Value {
+        live_items(frames, "toolCall")
+            .find(|item| item["name"] == name && item["status"] == status)
+            .expect("tool result in the Live feed")
+    }
+
+    fn model_rounds(frames: &[Value]) -> u64 {
         frames
             .iter()
-            .filter(|frame| frame["type"] == kind)
-            .collect()
+            .filter_map(|frame| frame["usage"]["llmRounds"].as_u64())
+            .max()
+            .unwrap_or(0)
     }
 
     #[tokio::test]
@@ -1527,19 +1558,20 @@ mod tests {
         run_prompt(state.clone(), "hello".into()).await;
 
         let frames = drain(rx).await;
-        let start = of_type(&frames, "auto_retry_start");
-        assert_eq!(start.len(), 1);
-        assert_eq!(start[0]["attempt"], 1);
-        assert_eq!(start[0]["maxAttempts"], 3);
-        assert!(start[0]["errorMessage"].as_str().unwrap().contains("429"));
-        let end = of_type(&frames, "auto_retry_end");
-        assert_eq!(end.len(), 1);
-        assert_eq!(end[0]["success"], true);
-        // pi order: the failed turn closes before the retry is announced.
-        let order = kinds(&frames);
-        let retry_at = order.iter().position(|k| k == "auto_retry_start").unwrap();
-        assert_eq!(order[retry_at - 1], "turn_end");
-        assert_eq!(order[retry_at + 1], "turn_start");
+        let notices: Vec<_> = live_items(&frames, "error").collect();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("第 1/3 次"));
+        assert!(notices[0]["message"].as_str().unwrap().contains("429"));
+        let retry_at = frames
+            .iter()
+            .position(|frame| frame["item"] == *notices[0])
+            .unwrap();
+        assert_eq!(frames[retry_at - 1]["usage"]["llmRounds"], 1);
+        assert_eq!(frames[retry_at + 1]["usage"]["llmRounds"], 2);
+        assert_eq!(frames.last().unwrap()["type"], "turnCompleted");
 
         let guard = state.lock().await;
         assert!(!guard.session.messages.iter().any(|message| matches!(
@@ -1569,12 +1601,11 @@ mod tests {
         run_prompt(state.clone(), "hello".into()).await;
 
         let frames = drain(rx).await;
-        assert_eq!(of_type(&frames, "auto_retry_start").len(), 3);
-        let end = of_type(&frames, "auto_retry_end");
-        assert_eq!(end.len(), 1);
-        assert_eq!(end[0]["success"], false);
-        assert_eq!(end[0]["attempt"], 3);
-        assert!(end[0]["finalError"].as_str().unwrap().contains("429"));
+        assert_eq!(live_items(&frames, "error").count(), 3);
+        let end = frames.last().unwrap();
+        assert_eq!(end["type"], "turnFailed");
+        assert_eq!(end["error"]["code"], "rateLimited");
+        assert!(end["error"]["message"].as_str().unwrap().contains("429"));
         // Side-effect-free failure: the prompt leaves the context.
         assert!(state.lock().await.session.messages.is_empty());
     }
@@ -1585,9 +1616,12 @@ mod tests {
         let state = state_with(Some(model_id("auth-fail")), emitter, temp_dir("retry"));
         run_prompt(state, "hello".into()).await;
         let frames = drain(rx).await;
-        assert!(of_type(&frames, "auto_retry_start").is_empty());
-        let end = frames.iter().rfind(|f| f["type"] == "message_end").unwrap();
-        assert_eq!(end["message"]["stopReason"], "error");
+        assert!(live_items(&frames, "error").next().is_none());
+        assert_eq!(model_rounds(&frames), 1);
+        assert_eq!(
+            frames.last().unwrap()["error"]["code"],
+            "missingCredentials"
+        );
     }
 
     #[tokio::test]
@@ -1610,9 +1644,8 @@ mod tests {
             .expect("the backoff is abortable")
             .unwrap();
         let frames = drain(rx).await;
-        let end = of_type(&frames, "auto_retry_end");
-        assert_eq!(end[0]["finalError"], "Retry cancelled");
-        assert_eq!(kinds(&frames).last().unwrap(), "agent_end");
+        assert_eq!(live_items(&frames, "error").count(), 1);
+        assert_eq!(frames.last().unwrap()["type"], "turnCanceled");
     }
 
     fn seed_history(session: &mut Session) {
@@ -1641,12 +1674,11 @@ mod tests {
         run_prompt(state.clone(), "current request".into()).await;
 
         let frames = drain(rx).await;
-        let start = of_type(&frames, "compaction_start");
-        assert_eq!(start.len(), 1);
-        assert_eq!(start[0]["reason"], "overflow");
-        let end = of_type(&frames, "compaction_end");
-        assert_eq!(end[0]["willRetry"], true);
-        assert!(of_type(&frames, "auto_retry_start").is_empty());
+        let archives: Vec<_> = live_items(&frames, "compaction").collect();
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0]["reason"], "overflow");
+        assert!(live_items(&frames, "error").next().is_none());
+        assert_eq!(frames.last().unwrap()["type"], "turnCompleted");
 
         let guard = state.lock().await;
         let messages = &guard.session.messages;
@@ -1681,12 +1713,12 @@ mod tests {
         run_prompt(state, "current request".into()).await;
 
         let frames = drain(rx).await;
-        let end = of_type(&frames, "compaction_end");
-        assert_eq!(end.len(), 2);
-        assert_eq!(end[0]["willRetry"], true);
-        assert_eq!(end[1]["willRetry"], false);
-        assert_eq!(end[1]["errorMessage"], recovery::OVERFLOW_RECOVERY_FAILED);
-        assert_eq!(kinds(&frames).last().unwrap(), "agent_end");
+        assert_eq!(live_items(&frames, "compaction").count(), 1);
+        assert_eq!(
+            live_items(&frames, "error").next().unwrap()["message"],
+            recovery::OVERFLOW_RECOVERY_FAILED
+        );
+        assert_eq!(frames.last().unwrap()["type"], "turnFailed");
     }
 
     #[tokio::test]
@@ -1704,10 +1736,9 @@ mod tests {
         }
         run_prompt(state, "current request".into()).await;
         let frames = drain(rx).await;
-        assert!(of_type(&frames, "compaction_start").is_empty());
-        assert!(of_type(&frames, "auto_retry_start").is_empty());
-        let end = frames.iter().rfind(|f| f["type"] == "message_end").unwrap();
-        assert_eq!(end["message"]["stopReason"], "error");
+        assert!(live_items(&frames, "compaction").next().is_none());
+        assert!(live_items(&frames, "error").next().is_none());
+        assert_eq!(frames.last().unwrap()["type"], "turnFailed");
     }
 
     #[tokio::test]
@@ -1735,14 +1766,16 @@ mod tests {
         run_prompt(state.clone(), "next".into()).await;
 
         let frames = drain(rx).await;
-        let start = of_type(&frames, "compaction_start");
-        assert_eq!(start.len(), 1);
-        assert_eq!(start[0]["reason"], "threshold");
-        let order = kinds(&frames);
-        let archived_at = order.iter().position(|k| k == "compaction_end").unwrap();
-        let first_request = order
+        let archives: Vec<_> = live_items(&frames, "compaction").collect();
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0]["reason"], "threshold");
+        let archived_at = frames
             .iter()
-            .position(|k| k == "text_start" || k == "thinking_start" || k == "toolcall_start")
+            .position(|frame| frame["item"] == *archives[0])
+            .unwrap();
+        let first_request = frames
+            .iter()
+            .position(|frame| frame["type"] == "turnProgress")
             .unwrap();
         assert!(
             archived_at < first_request,
@@ -1758,6 +1791,6 @@ mod tests {
             message,
             Message::User { content, .. } if content == "next"
         )));
-        assert_eq!(order.last().unwrap(), "agent_end");
+        assert_eq!(frames.last().unwrap()["type"], "turnCompleted");
     }
 }

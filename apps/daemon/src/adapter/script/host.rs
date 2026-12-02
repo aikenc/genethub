@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 use crate::dataplane::live::LiveFeed;
 use anyhow::{anyhow, Result};
 use genehub_proto::{
-    AgentActionInfo, AgentInfo, AgentJobInfo, AgentRequestOutcome, AgentRequestSummary,
-    AgentSource, AgentUserRequest, Capabilities, Catalog, ProbeState, SessionEvent, SyncBatch,
-    SyncOp, TurnError, TurnErrorCode,
+    AgentActionInfo, AgentInfo, AgentJobInfo, AgentLiveEvent, AgentRequestOutcome,
+    AgentRequestSummary, AgentSource, AgentUserRequest, Capabilities, Catalog, ProbeState,
+    SessionEvent, SyncBatch, SyncOp, TurnError, TurnErrorCode, LIVE_METHOD,
 };
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -1454,7 +1454,7 @@ impl AgentHost {
                     .view
                     .confirm_observation(|| self.remove_live(id).is_some());
             }
-            "live" | "session.event" => self.on_session_event(params),
+            LIVE_METHOD | "session.event" => self.on_session_event(params),
             "session.persist" => {
                 let Some(link) = session_of(self, &params) else {
                     return;
@@ -1679,27 +1679,21 @@ impl AgentHost {
     }
 
     fn on_session_event(&self, params: Value) {
-        let Some(link) = session_of(self, &params) else {
-            return;
-        };
-        let raw = params.get("event").cloned().unwrap_or(Value::Null);
-        let event: SessionEvent = match serde_json::from_value(raw) {
-            Ok(event) => event,
+        let live: AgentLiveEvent = match serde_json::from_value(params) {
+            Ok(live) => live,
             Err(error) => {
-                self.logs.push(format!(
-                    "[daemon] 会话 {} 收到不合规的事件，已丢弃：{error}",
-                    link.id
-                ));
+                self.logs
+                    .push(format!("[daemon] 收到不合规的会话事件，已丢弃：{error}"));
                 return;
             }
         };
-        match &event {
-            SessionEvent::TurnCompleted { turn_id, .. }
-            | SessionEvent::TurnFailed { turn_id, .. }
-            | SessionEvent::TurnCanceled { turn_id } => link.end_turn(turn_id),
-            _ => {}
+        let Some(link) = self.session(&live.session_id) else {
+            return;
+        };
+        if let Some(turn_id) = live.terminal_turn() {
+            link.end_turn(turn_id);
         }
-        let _ = link.events.send(event);
+        let _ = link.events.send(live.event);
     }
 }
 

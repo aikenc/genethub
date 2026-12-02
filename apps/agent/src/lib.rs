@@ -108,7 +108,7 @@ pub async fn run() -> i32 {
         .filter(|level| THINKING_LEVELS.contains(&level.as_str()))
         .unwrap_or_else(|| "medium".to_string());
 
-    let emitter = rpc::start_writer();
+    let emitter = rpc::start_writer(args.genehub_session_id.clone());
     let state = Arc::new(Mutex::new(State {
         emitter: emitter.clone(),
         session,
@@ -251,8 +251,11 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
             emitter.reply(id, Some(json!({ "agentInvoked": true })));
 
             let spawned = state.clone();
+            let turn_id = command
+                .str_field("turnId")
+                .unwrap_or_else(agent::new_turn_id);
             let handle = tokio::spawn(async move {
-                agent::run_prompt_with_attachments(spawned, message, attachments).await;
+                agent::run_prompt_with_attachments(spawned, turn_id, message, attachments).await;
             });
             state.lock().await.running = Some(handle);
         }
@@ -354,8 +357,11 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
             }
             emitter.reply(id, Some(json!({ "agentInvoked": true })));
             let spawned = state.clone();
+            let turn_id = command
+                .str_field("turnId")
+                .unwrap_or_else(agent::new_turn_id);
             let handle = tokio::spawn(async move {
-                run_compaction(spawned).await;
+                run_compaction(spawned, turn_id).await;
             });
             state.lock().await.running = Some(handle);
         }
@@ -371,11 +377,9 @@ async fn handle(state: &Arc<Mutex<State>>, command: Command) {
     }
 }
 
-async fn run_compaction(state: Arc<Mutex<State>>) {
+async fn run_compaction(state: Arc<Mutex<State>>, turn_id: String) {
     let emitter = { state.lock().await.emitter.clone() };
-    emitter.send(json!({ "type": "agent_start" }));
-    emitter.send(json!({ "type": "turn_start" }));
-    emitter.send(json!({ "type": "compaction_start", "reason": "manual" }));
+    let mut output = agent::RunOutput::start(emitter, turn_id);
 
     let (
         session_id,
@@ -432,9 +436,8 @@ async fn run_compaction(state: Arc<Mutex<State>>) {
         material.text
     );
 
-    let (sink, _frames) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let child = Arc::new(Mutex::new(State {
-        emitter: rpc::Emitter::collector(sink),
+        emitter: rpc::Emitter::discard(),
         session: Session::in_memory(cwd.clone()),
         models,
         current_model,
@@ -479,18 +482,10 @@ async fn run_compaction(state: Arc<Mutex<State>>) {
     }
 
     if child_usage.total_tokens > 0 {
-        emitter.send(json!({
-            "type": "message_end",
-            "message": {
-                "role": "assistant",
-                "content": [],
-                "usage": child_usage,
-                "stopReason": "stop"
-            }
-        }));
+        output.account_compaction_usage(&child_usage);
     }
-    emitter.send(json!({ "type": "compaction_end", "reason": "manual:cited" }));
-    emitter.send(json!({ "type": "agent_end" }));
+    output.compaction("manual:cited");
+    output.finish(agent::TurnEnd::Complete);
 }
 
 fn last_successful_text(messages: &[Message]) -> Option<String> {
@@ -683,9 +678,8 @@ mod tests {
         parent.append_message(Message::user("old context"));
         let mut fake = model("fake", "echo");
         fake.api = Some("fake".into());
-        let (sink, _frames) = tokio::sync::mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(State {
-            emitter: rpc::Emitter::collector(sink),
+            emitter: rpc::Emitter::discard(),
             session: parent,
             models: vec![fake.clone()],
             current_model: Some(fake),
@@ -705,7 +699,7 @@ mod tests {
             queued: state::Queued::default(),
         }));
 
-        run_compaction(state.clone()).await;
+        run_compaction(state.clone(), agent::new_turn_id()).await;
 
         let guard = state.lock().await;
         assert!(!guard.streaming);
@@ -727,7 +721,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (sink, mut frames) = tokio::sync::mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(State {
-            emitter: rpc::Emitter::collector(sink),
+            emitter: rpc::Emitter::for_test(sink),
             session: Session::in_memory(dir.clone()),
             models: Vec::new(),
             current_model: None,

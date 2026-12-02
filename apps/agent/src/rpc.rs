@@ -1,11 +1,12 @@
 //! JSONL transport. Strict LF framing, stdout carries protocol frames only.
 
+use genehub_proto::{AgentLiveEvent, SessionEvent, LIVE_METHOD};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 enum Frame {
-    Event(Value),
+    Live(SessionEvent),
     Reply(Value),
     /// Answered once everything queued before it has reached stdout.
     Flush(oneshot::Sender<()>),
@@ -19,9 +20,9 @@ pub struct Emitter {
 }
 
 impl Emitter {
-    pub fn send(&self, frame: Value) {
+    pub fn live(&self, event: SessionEvent) {
         // A closed channel means stdout is gone; nothing useful left to do.
-        let _ = self.tx.send(Frame::Event(frame));
+        let _ = self.tx.send(Frame::Live(event));
     }
 
     pub fn reply(&self, id: Option<u64>, result: Option<Value>) {
@@ -49,14 +50,27 @@ impl Emitter {
         }
     }
 
-    /// Lets a private in-process run collect frames instead of writing them to
-    /// the parent RPC stream. Tests use the same path.
-    pub fn collector(sink: mpsc::UnboundedSender<Value>) -> Self {
+    pub fn discard() -> Self {
+        Self {
+            tx: mpsc::unbounded_channel().0,
+        }
+    }
+
+    #[cfg(test)]
+    fn collector(sink: mpsc::UnboundedSender<Value>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
         tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
                 match frame {
-                    Frame::Event(value) | Frame::Reply(value) => {
+                    Frame::Live(event) => {
+                        if sink
+                            .send(serde_json::to_value(event).expect("live event"))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Frame::Reply(value) => {
                         if sink.send(value).is_err() {
                             break;
                         }
@@ -77,14 +91,16 @@ impl Emitter {
 }
 
 /// Spawns the writer task and returns its handle.
-pub fn start_writer() -> Emitter {
+pub fn start_writer(session_id: Option<String>) -> Emitter {
+    let session_id = session_id.unwrap_or_default();
     let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
     tokio::spawn(async move {
         let mut stdout = crate::os_io::stdout();
         while let Some(frame) = rx.recv().await {
             let value = match frame {
-                Frame::Event(value) => serde_json::json!({
-                    "jsonrpc": "2.0", "method": "agent.event", "params": value
+                Frame::Live(event) => serde_json::json!({
+                    "jsonrpc": "2.0", "method": LIVE_METHOD,
+                    "params": AgentLiveEvent { session_id: session_id.clone(), event }
                 }),
                 Frame::Reply(value) => value,
                 Frame::Flush(done) => {
@@ -131,17 +147,21 @@ pub fn start_reader() -> mpsc::UnboundedReceiver<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[tokio::test]
     async fn frames_reach_the_sink_in_order() {
         let (sink, mut rx) = mpsc::unbounded_channel();
         let emitter = Emitter::for_test(sink);
-        emitter.send(json!({"n": 1}));
-        emitter.send(json!({"n": 2}));
+        emitter.live(SessionEvent::TurnStarted {
+            turn_id: "t".into(),
+            started_at_ms: 0,
+        });
+        emitter.live(SessionEvent::TurnCanceled {
+            turn_id: "t".into(),
+        });
         emitter.flush().await;
 
-        assert_eq!(rx.recv().await.unwrap()["n"], 1);
-        assert_eq!(rx.recv().await.unwrap()["n"], 2);
+        assert_eq!(rx.recv().await.unwrap()["type"], "turnStarted");
+        assert_eq!(rx.recv().await.unwrap()["type"], "turnCanceled");
     }
 }
