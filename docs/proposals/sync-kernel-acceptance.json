@@ -83,6 +83,7 @@
     "journey.workspace.preview-file-feedback",
     "specialty.team-scale.hub-catalog",
     "specialty.contracts.cloud-console-consumer",
+    "specialty.contracts.network-baseline-cloud-server",
     "specialty.daemon.team-urgent-recovery.internal-notes-and-successor",
     "specialty.page-experience.team-board-snapshot",
     "specialty.page-experience.team-board-refresh-pressure"
@@ -170,6 +171,7 @@
         "specialty.team-scale.hub-catalog",
         "specialty.contracts.cloud-capability-settings-bridge",
         "specialty.contracts.cloud-console-consumer",
+        "specialty.contracts.network-baseline-cloud-server",
         "specialty.page-experience.hosted-machine-connections"
       ]
     },

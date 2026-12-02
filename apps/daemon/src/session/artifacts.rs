@@ -21,6 +21,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::store::{now_ms, Store};
+use crate::dataplane::file_table::FileTableAdapter;
 
 pub const MAX_ARTIFACT_CHUNK_BYTES: u32 = 512 * 1024;
 const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
@@ -311,10 +312,7 @@ impl ArtifactStorage {
         } else {
             "feedbackId"
         }] = serde_json::Value::String(self.owner_id.clone());
-        crate::config::save_private_confirmed(
-            &stage.join("manifest.json"),
-            &serde_json::to_vec_pretty(&manifest)?,
-        )?;
+        FileTableAdapter(&stage.join("manifest.json")).replace(&manifest, true)?;
 
         let published = root.join(&state.bundle_name);
         let bundle = SessionArtifactBundle {
@@ -334,10 +332,7 @@ impl ArtifactStorage {
             bundle: bundle.clone(),
         };
         // Keep the exact receipt recoverable before the directory becomes visible.
-        crate::config::save_private_confirmed(
-            &preparation_path(root, upload_id),
-            &serde_json::to_vec_pretty(&receipt)?,
-        )?;
+        FileTableAdapter(&preparation_path(root, upload_id)).replace(&receipt, true)?;
         if published.try_exists()? {
             anyhow::bail!("artifact upload conflict: bundle already exists");
         }
@@ -421,10 +416,10 @@ fn artifact_guard() -> Result<std::sync::MutexGuard<'static, ()>> {
 fn read_upload_state(dir: &Path, session_id: &str, upload_id: &str) -> Result<UploadState> {
     let state_path = dir.join(UPLOAD_STATE);
     reject_non_file_if_present(&state_path)?;
-    let raw =
-        fs::read(&state_path).with_context(|| format!("no such artifact upload: {upload_id}"))?;
-    let state: UploadState = serde_json::from_slice(&raw)
-        .with_context(|| format!("invalid artifact upload state: {upload_id}"))?;
+    let state: UploadState = FileTableAdapter(&state_path)
+        .read()
+        .with_context(|| format!("invalid artifact upload state: {upload_id}"))?
+        .with_context(|| format!("no such artifact upload: {upload_id}"))?;
     if state.upload_id != upload_id || state.session_id != session_id {
         anyhow::bail!("artifact upload does not belong to this session");
     }
@@ -437,15 +432,19 @@ fn load_receipt(
     upload_id: &str,
     workspace_prefix: &str,
 ) -> Result<Option<SessionArtifactBundle>> {
-    let (raw, prepared) = match read_receipt_bytes(&receipt_path(root, upload_id))? {
-        Some(raw) => (raw, false),
-        None => match read_receipt_bytes(&preparation_path(root, upload_id))? {
-            Some(raw) => (raw, true),
+    let read = |path: &Path| -> Result<Option<CompletedReceipt>> {
+        reject_non_file_if_present(path)?;
+        FileTableAdapter(path)
+            .read()
+            .with_context(|| format!("invalid artifact completion receipt: {upload_id}"))
+    };
+    let (receipt, prepared) = match read(&receipt_path(root, upload_id))? {
+        Some(receipt) => (receipt, false),
+        None => match read(&preparation_path(root, upload_id))? {
+            Some(receipt) => (receipt, true),
             None => return Ok(None),
         },
     };
-    let receipt: CompletedReceipt = serde_json::from_slice(&raw)
-        .with_context(|| format!("invalid artifact completion receipt: {upload_id}"))?;
     if receipt.upload_id != upload_id || receipt.session_id != session_id {
         anyhow::bail!("artifact upload does not belong to this session");
     }
@@ -483,11 +482,6 @@ fn load_receipt(
         promote_receipt(root, upload_id, &published)?;
     }
     Ok(Some(receipt.bundle))
-}
-
-fn read_receipt_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    reject_non_file_if_present(path)?;
-    crate::config::read_optional(path)
 }
 
 fn promote_receipt(root: &Path, upload_id: &str, published: &Path) -> Result<()> {

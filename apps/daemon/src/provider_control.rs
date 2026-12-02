@@ -214,12 +214,9 @@ async fn configured_provider(state: &Shared, provider: &str) -> Option<ProviderC
 }
 
 async fn reconcile(state: &Shared, path: &Path, record: &mut Record) -> Result<()> {
-    if record.receipt.validation.status == "verifying" {
-        record.receipt.validation.status = "interrupted".into();
-        record.receipt.validation.detail = "验证被中断；请显式重新验证，配置不会重复保存".into();
-        save(path, record)?;
-    }
-    if record.receipt.state == "applying" {
+    let interrupted = record.receipt.validation.status == "verifying";
+    let applying = record.receipt.state == "applying";
+    if applying {
         let current = configured_provider(state, &record.receipt.draft.provider_id).await;
         record.receipt.state = if record.expected.as_deref() == Some(digest(&current)?.as_str()) {
             "saved"
@@ -228,6 +225,12 @@ async fn reconcile(state: &Shared, path: &Path, record: &mut Record) -> Result<(
         }
         .into();
         record.receipt.updated_at_ms = crate::session::store::now_ms();
+    }
+    if interrupted {
+        record.receipt.validation.status = "interrupted".into();
+        record.receipt.validation.detail = "验证被中断；请显式重新验证，配置不会重复保存".into();
+    }
+    if applying || interrupted {
         save(path, record)?;
     }
     Ok(())

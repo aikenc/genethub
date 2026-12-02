@@ -41,6 +41,7 @@ use sha2::{Digest, Sha256};
 
 use super::rounds::{self, RoundRecord};
 use crate::adapter::PersistHandle;
+use crate::dataplane::file_table::FileTableAdapter;
 use crate::dataplane::object_versions::{ChangePage, ObjectRows, ObjectView, ObjectWindow};
 use crate::dataplane::sync::{Projection, SessionPageAnchor, SessionPageScope, SourceRead};
 use crate::diagnostics::work::{observe_write, FileWork};
@@ -1991,10 +1992,9 @@ impl Store {
     }
 
     fn check_creation_intent(path: &Path, expected: &Value) -> Result<bool> {
-        let Some(bytes) = crate::config::ignore_not_found(fs::read(path))? else {
+        let Some(found): Option<Value> = FileTableAdapter(path).read()? else {
             return Ok(false);
         };
-        let found: Value = serde_json::from_slice(&bytes)?;
         anyhow::ensure!(
             &found == expected,
             "creationId already belongs to different parameters"
@@ -2050,7 +2050,7 @@ impl Store {
         }
         self.prepare_write(workspace_id, &sid, &dir)?;
         if !Self::check_creation_intent(&intent, &expected)? {
-            crate::config::save_private_confirmed(&intent, &serde_json::to_vec(&expected)?)?;
+            FileTableAdapter(&intent).replace(&expected, false)?;
         }
         let meta = self.read_committed_creation(workspace_id, &sid, &dir)?;
         Ok((sid, meta))
