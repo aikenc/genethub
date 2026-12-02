@@ -2,17 +2,82 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use genehub_proto::FileNode;
+use genehub_proto::{registry::ViewRegistration, ErrorCode, FileNode, SyncRead};
 use serde_json::json;
 
-use super::sync::{Objects, Projection};
+use super::endpoint::{send_error_at, PeerServices, ServerStream};
+use super::sync::{publish_view, Objects, Projection, Snapshot};
 use crate::fs_observe::{FileObservation, Observations};
+use crate::router::protocol_failure;
 
 const MAX_OBSERVED_SCOPES: usize = 128;
 /// A single guest-side readiness probe, with no filesystem reads while quiet.
 const SIGNAL_CHECK: Duration = Duration::from_millis(150);
 /// Sparse reconciliation covers notifications lost by a backing filesystem.
 const CONTROL_RECONCILIATION: Duration = Duration::from_secs(120);
+
+pub(crate) async fn serve(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    request: &SyncRead,
+    registration: &ViewRegistration,
+) -> anyhow::Result<()> {
+    let Ok(view) = serde_json::from_value::<View>(json!({
+        "mode": registration.mode, "query": request.query,
+    })) else {
+        return stream.bad_request("invalid workspace view query").await;
+    };
+    if request.known_items.is_some()
+        || (request.watch && matches!(view, View::FileTree { depth, .. } if depth != Some(1)))
+    {
+        return stream.bad_request("invalid workspace observation scope").await;
+    }
+    let state = &services.state;
+    let lease = if request.watch {
+        match state.workspaces.views.observe(state, &view).await {
+            Ok(Some(lease)) => Some(lease),
+            Ok(None) => {
+                return send_error_at(
+                    stream,
+                    429,
+                    ErrorCode::BadRequest,
+                    "workspace observation budget is full",
+                )
+                .await;
+            }
+            Err(error) => return stream.bad_request(error.to_string()).await,
+        }
+    } else {
+        state.workspaces.views.active(&view)
+    };
+    let source = lease
+        .as_ref()
+        .map_or(&state.workspaces.projection, |lease| &lease.source);
+    publish_view(stream, services, Some(source), request, registration, |_, _| async {
+        if request.watch {
+            source
+                .snapshot(registration.scope, || async {
+                    let objects = view.snapshot(state, lease.as_deref()).await.unwrap_or_else(|error| {
+                        Objects::from([("error".into(), json!(protocol_failure(error)))])
+                    });
+                    Snapshot::new(objects).map_err(protocol_failure)
+                })
+                .await
+        } else {
+            // A finite read samples current disk and fences changes from an active observer.
+            source
+                .query(None, |_| async {
+                    view.snapshot(state, None)
+                        .await
+                        .and_then(Snapshot::new)
+                        .map(Arc::new)
+                        .map_err(protocol_failure)
+                })
+                .await
+        }
+    })
+    .await
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize)]
 #[serde(

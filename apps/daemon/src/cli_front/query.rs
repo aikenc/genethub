@@ -174,10 +174,8 @@ pub(super) async fn session_list(
     args: SessionListArguments,
     selection: &Selection,
 ) -> Result<Value, CliFailure> {
-    use crate::dataplane::{
-        client::read_pages,
-        sync::{ACTIVITY_PAGE_CHANGED, FOREIGN_CURSOR},
-    };
+    use crate::dataplane::{client::read_pages, sync::FOREIGN_CURSOR};
+    use crate::session::store::ACTIVITY_PAGE_CHANGED;
 
     let SessionListArguments {
         mut workspace_ids,

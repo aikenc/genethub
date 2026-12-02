@@ -42,8 +42,8 @@ use sha2::{Digest, Sha256};
 use super::rounds::{self, RoundRecord};
 use crate::adapter::PersistHandle;
 use crate::dataplane::file_table::FileTableAdapter;
-use crate::dataplane::object_versions::{ChangePage, ObjectRows, ObjectView, ObjectWindow};
-use crate::dataplane::sync::{Projection, SessionPageAnchor, SessionPageScope, SourceRead};
+use crate::dataplane::object_versions::{object_version, ChangePage, ObjectRows, ObjectView, ObjectWindow};
+use crate::dataplane::sync::{decode_cursor, encode_cursor, take_page, Projection, SourceRead};
 use crate::diagnostics::work::{observe_write, FileWork};
 use crate::locked_file::LockedFile;
 
@@ -1508,6 +1508,130 @@ struct PageCatalog {
     objects: ObjectView<CatalogSessionRef, SummaryOrder, Arc<SessionMeta>>,
 }
 
+pub(crate) const ACTIVITY_PAGE_CHANGED: &str = "activity changed; restart activity pages";
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionPageScope {
+    workspace: Option<String>,
+    archived: bool,
+    #[serde(default)]
+    active_only: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionPageAnchor {
+    version: u8,
+    #[serde(flatten)]
+    scope: SessionPageScope,
+    activity_revision: Option<String>,
+    at: i64,
+    id: String,
+    owner: String,
+}
+
+impl SessionPageAnchor {
+    fn position(&self) -> (i64, &str, &str) {
+        (self.at, &self.id, &self.owner)
+    }
+}
+
+impl SessionPageScope {
+    pub(crate) fn new(workspace: Option<String>, archived: bool, active_only: bool) -> Self {
+        Self {
+            workspace,
+            archived,
+            active_only,
+        }
+    }
+
+    pub(crate) fn workspace(&self) -> Option<&str> {
+        self.workspace.as_deref()
+    }
+
+    pub(crate) fn includes(&self, workspace: &str, archived: bool) -> bool {
+        self.workspace().is_none_or(|scope| scope == workspace) && (self.archived || !archived)
+    }
+
+    pub(crate) fn decode(&self, raw: Option<&str>) -> Result<Option<SessionPageAnchor>> {
+        raw.map(|raw| {
+            anyhow::ensure!(raw.len() <= 2048, "invalid page cursor");
+            let cursor: SessionPageAnchor = decode_cursor(raw)?;
+            anyhow::ensure!(
+                cursor.version == 1 && cursor.scope == *self,
+                "page cursor does not match query"
+            );
+            Ok(cursor)
+        })
+        .transpose()
+    }
+
+    /// Continue only within the same ordered active membership cut.
+    pub(crate) fn activity_page(
+        &self,
+        items: Vec<SessionSummary>,
+        before: Option<&SessionPageAnchor>,
+        limit: usize,
+    ) -> Result<(Vec<SessionSummary>, Option<String>)> {
+        fn order(row: &SessionSummary) -> (i64, &str, &str) {
+            (row.updated_at_ms, &row.id, &row.workspace_id)
+        }
+        let digest = object_version(
+            &items
+                .iter()
+                .map(|row| (&row.id, &row.workspace_id, row.updated_at_ms))
+                .collect::<Vec<_>>(),
+        )?;
+        let expected = before.and_then(|cursor| cursor.activity_revision.as_deref());
+        if before.is_some() && expected != Some(&digest) {
+            if crate::diagnostics::read::failure_allowed("activity_page_changed") {
+                tracing::warn!(
+                    event = "session_activity_page_changed",
+                    scope_key = self.workspace().map(crate::diagnostics::read::key),
+                    expected_revision = expected,
+                    actual_revision = digest.as_str(),
+                    selected_count = items.len(),
+                    "activity changed between pages; restart the complete read"
+                );
+            }
+            anyhow::bail!(ACTIVITY_PAGE_CHANGED);
+        }
+        let continued = items
+            .into_iter()
+            .filter(|item| before.is_none_or(|cursor| order(item) < cursor.position()));
+        let (page, next) = self.page(continued, limit, Some(digest), order);
+        tracing::debug!(
+            event = "session_activity_page_served",
+            continuation = before.is_some(),
+            more = next.is_some(),
+            rows = page.len(),
+            "activity page prepared"
+        );
+        Ok((page, next))
+    }
+
+    pub(crate) fn page<T>(
+        &self,
+        items: impl IntoIterator<Item = T>,
+        limit: usize,
+        activity_revision: Option<String>,
+        order: impl FnOnce(&T) -> (i64, &str, &str),
+    ) -> (Vec<T>, Option<String>) {
+        let (items, more) = take_page(items.into_iter(), limit, |_| false, std::convert::identity);
+        let cursor = items.last().filter(|_| more).map(|last| {
+            let (at, id, owner) = order(last);
+            encode_cursor(SessionPageAnchor {
+                version: 1,
+                scope: self.clone(),
+                activity_revision,
+                at,
+                id: id.to_owned(),
+                owner: owner.to_owned(),
+            })
+        });
+        (items, cursor)
+    }
+}
+
 fn select_metadata_page(
     rows: &CatalogRows,
     scope: &SessionPageScope,
@@ -2612,7 +2736,10 @@ impl Store {
             Ok(match active {
                 Some(keys) => (rows.newest_subset(&keys), None),
                 None => {
-                    select_metadata_page(rows, scope, before.map(SessionPageAnchor::order), limit)
+                    select_metadata_page(rows, scope, before.map(|anchor| {
+                        let (at, id, owner) = anchor.position();
+                        (at, id.to_owned(), owner.to_owned())
+                    }), limit)
                 }
             })
         };
@@ -4311,6 +4438,54 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod project_home_tests {
     use super::*;
+
+    #[test]
+    fn session_page_cursor_is_owned_by_the_sync_query_contract() {
+        let workspace = Some("w1".to_owned());
+        let scope = SessionPageScope::new(workspace.clone(), true, true);
+        let (page, cursor) = scope.page(
+            vec![
+                (12, "s1".to_owned(), "w1".to_owned()),
+                (11, "s2".to_owned(), "w1".to_owned()),
+            ],
+            1,
+            Some("activity-v4".into()),
+            |(at, id, owner)| (*at, id, owner),
+        );
+        assert_eq!(page.len(), 1);
+        let cursor = cursor.unwrap();
+        assert_eq!(
+            cursor,
+            "eyJ2ZXJzaW9uIjoxLCJ3b3Jrc3BhY2UiOiJ3MSIsImFyY2hpdmVkIjp0cnVlLCJhY3RpdmVfb25seSI6dHJ1ZSwiYWN0aXZpdHlfcmV2aXNpb24iOiJhY3Rpdml0eS12NCIsImF0IjoxMiwiaWQiOiJzMSIsIm93bmVyIjoidzEifQ"
+        );
+        let decoded = scope.decode(Some(&cursor)).unwrap().unwrap();
+        assert_eq!(decoded.activity_revision.as_deref(), Some("activity-v4"));
+        assert_eq!(decoded.position(), (12, "s1", "w1"));
+        for position in [(11, "s9", "w9"), (12, "s0", "w9"), (12, "s1", "w0")] {
+            assert!(position < decoded.position());
+        }
+        for position in [(12, "s1", "w1"), (12, "s1", "w2"), (12, "s2", "w0")] {
+            assert!(position >= decoded.position());
+        }
+        assert_eq!(
+            SessionPageScope::new(workspace, false, true)
+                .decode(Some(&cursor))
+                .err()
+                .unwrap()
+                .to_string(),
+            "page cursor does not match query"
+        );
+        let oversized = "x".repeat(2049);
+        assert!(scope.decode(Some(&oversized)).is_err());
+        let legacy = encode_cursor(serde_json::json!({
+            "version": 1, "workspace": null, "archived": false, "activity_revision": null,
+            "at": 12, "id": "s1", "owner": "w1",
+        }));
+        assert!(SessionPageScope::new(None, false, false)
+            .decode(Some(&legacy))
+            .unwrap()
+            .is_some());
+    }
 
     #[test]
     fn the_trunk_index_keeps_the_latest_valid_row_in_index_order() {

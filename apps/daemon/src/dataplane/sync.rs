@@ -4,11 +4,8 @@ use std::future::Future;
 use std::sync::{Arc, Weak};
 
 use anyhow::Result;
-use genehub_proto::{
-    CatalogSessionRow, ErrorCode, SessionPageRequest, SessionPageResult, SessionSummary, SyncBatch,
-    SyncOp, SyncRead,
-};
-use serde_json::{json, Value};
+use genehub_proto::{registry::ViewRegistration, ErrorCode, SyncBatch, SyncOp, SyncRead};
+use serde_json::Value;
 use tokio::sync::{watch, Mutex};
 
 use super::endpoint::{require_request, send_error, send_error_at, PeerServices, ServerStream};
@@ -18,7 +15,6 @@ use crate::authz::StreamMethod;
 
 pub(crate) const FOREIGN_CURSOR: &str =
     "use an unchanged nextCursor returned by session list on this machine";
-pub(crate) const ACTIVITY_PAGE_CHANGED: &str = "activity changed; restart activity pages";
 
 pub(crate) fn encode_cursor(value: impl serde::Serialize) -> String {
     use base64::Engine as _;
@@ -92,168 +88,16 @@ impl SourceRead<'_> {
         }
     }
 
-    pub(crate) fn page(
-        &self,
-        request: &SessionPageRequest,
-        include_archived: bool,
-        mut rows: Vec<CatalogSessionRow>,
-        next_cursor: Option<String>,
-    ) -> Result<SessionPageResult> {
-        let etag = super::object_versions::object_version(&(
-            &request.workspace_id,
-            include_archived,
-            &next_cursor,
-            rows.iter()
-                .map(|row| (&row.summary.id, &row.version))
-                .collect::<Vec<_>>(),
-        ))?;
-        let not_modified = request.if_none_match.as_ref() == Some(&etag);
-        if not_modified {
-            rows.clear();
-        }
-        Ok(SessionPageResult {
-            workspace_id: request.workspace_id.clone(),
-            etag: Some(etag),
-            not_modified: Some(not_modified),
-            catalog_revision: Some(self.revision),
-            rows,
-            next_cursor: next_cursor.map(|raw| self.encode(&raw)),
-            error: None,
-        })
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
-    pub(crate) fn directory(&self, cursor: u64) -> Snapshot {
+    pub(crate) fn indexed(&self, cursor: u64) -> Snapshot {
         Snapshot {
             cursor: Some(cursor),
             version: Some(self.revision.to_string()),
             ..Default::default()
         }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct SessionPageScope {
-    workspace: Option<String>,
-    archived: bool,
-    #[serde(default)]
-    active_only: bool,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct SessionPageAnchor {
-    version: u8,
-    #[serde(flatten)]
-    scope: SessionPageScope,
-    activity_revision: Option<String>,
-    at: i64,
-    id: String,
-    owner: String,
-}
-
-impl SessionPageAnchor {
-    pub(crate) fn order(&self) -> (i64, String, String) {
-        (self.at, self.id.clone(), self.owner.clone())
-    }
-
-    fn includes(&self, position: (i64, &str, &str)) -> bool {
-        position < (self.at, self.id.as_str(), self.owner.as_str())
-    }
-}
-
-impl SessionPageScope {
-    pub(crate) fn new(workspace: Option<String>, archived: bool, active_only: bool) -> Self {
-        Self {
-            workspace,
-            archived,
-            active_only,
-        }
-    }
-
-    pub(crate) fn workspace(&self) -> Option<&str> {
-        self.workspace.as_deref()
-    }
-
-    pub(crate) fn includes(&self, workspace: &str, archived: bool) -> bool {
-        self.workspace().is_none_or(|scope| scope == workspace) && (self.archived || !archived)
-    }
-
-    pub(crate) fn decode(&self, raw: Option<&str>) -> Result<Option<SessionPageAnchor>> {
-        raw.map(|raw| {
-            anyhow::ensure!(raw.len() <= 2048, "invalid page cursor");
-            let cursor: SessionPageAnchor = decode_cursor(raw)?;
-            anyhow::ensure!(
-                cursor.version == 1 && cursor.scope == *self,
-                "page cursor does not match query"
-            );
-            Ok(cursor)
-        })
-        .transpose()
-    }
-
-    /// Continue only within the same ordered active membership cut.
-    pub(crate) fn activity_page(
-        &self,
-        items: Vec<SessionSummary>,
-        before: Option<&SessionPageAnchor>,
-        limit: usize,
-    ) -> Result<(Vec<SessionSummary>, Option<String>)> {
-        fn order(row: &SessionSummary) -> (i64, &str, &str) {
-            (row.updated_at_ms, &row.id, &row.workspace_id)
-        }
-        let digest = super::object_versions::object_version(
-            &items
-                .iter()
-                .map(|row| (&row.id, &row.workspace_id, row.updated_at_ms))
-                .collect::<Vec<_>>(),
-        )?;
-        let expected = before.and_then(|cursor| cursor.activity_revision.as_deref());
-        if before.is_some() && expected != Some(&digest) {
-            if crate::diagnostics::read::failure_allowed("activity_page_changed") {
-                tracing::warn!(
-                    event = "session_activity_page_changed",
-                    scope_key = self.workspace().map(crate::diagnostics::read::key),
-                    expected_revision = expected,
-                    actual_revision = digest.as_str(),
-                    selected_count = items.len(),
-                    "activity changed between pages; restart the complete read"
-                );
-            }
-            anyhow::bail!(ACTIVITY_PAGE_CHANGED);
-        }
-        let continued = items
-            .into_iter()
-            .filter(|item| before.is_none_or(|cursor| cursor.includes(order(item))));
-        let (page, next) = self.page(continued, limit, Some(digest), order);
-        tracing::debug!(
-            event = "session_activity_page_served",
-            continuation = before.is_some(),
-            more = next.is_some(),
-            rows = page.len(),
-            "activity page prepared"
-        );
-        Ok((page, next))
-    }
-
-    pub(crate) fn page<T>(
-        &self,
-        items: impl IntoIterator<Item = T>,
-        limit: usize,
-        activity_revision: Option<String>,
-        order: impl FnOnce(&T) -> (i64, &str, &str),
-    ) -> (Vec<T>, Option<String>) {
-        let (items, more) = take_page(items.into_iter(), limit, |_| false, std::convert::identity);
-        let cursor = items.last().filter(|_| more).map(|last| {
-            let (at, id, owner) = order(last);
-            encode_cursor(SessionPageAnchor {
-                version: 1,
-                scope: self.clone(),
-                activity_revision,
-                at,
-                id: id.to_owned(),
-                owner: owner.to_owned(),
-            })
-        });
-        (items, cursor)
     }
 }
 
@@ -939,13 +783,12 @@ async fn send_revoked(stream: &mut ServerStream) -> Result<()> {
 }
 
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    use genehub_proto::registry::{view_registration, ViewMode};
+    use genehub_proto::registry::view_registration;
 
-    const INVALID_RECOVERY_HINTS: &str = "invalid recovery hints for this scope";
     let body = stream
         .read_body(genehub_proto::MAX_SYNC_MESSAGE_BYTES)
         .await?;
-    let mut request: SyncRead = require_request!(stream, serde_json::from_slice(&body), _ => {
+    let request: SyncRead = require_request!(stream, serde_json::from_slice(&body), _ => {
         "invalid sync request"
     });
     let caller = services.principal();
@@ -961,13 +804,9 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let Some(view) = view else {
         return send_error(stream, ErrorCode::NotFound, "unknown sync scope").await;
     };
-    if request.watch
-        && (!supports_watch(view) || view.mode == ViewMode::Processes && request.query.is_some())
-    {
-        return stream.bad_request(INVALID_RECOVERY_HINTS).await;
+    if request.watch && !supports_watch(view) {
+        return stream.bad_request("invalid recovery hints for this scope").await;
     }
-    let maximum = super::sync_publication::frame_limit(Some(view));
-    let state = &services.state;
     if view.human_only && caller.session_controller_id().is_some() {
         return send_error(
             stream,
@@ -976,179 +815,25 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
         )
         .await;
     }
-    use super::workspace_views::View;
-    let mut bound_session = None;
-    let (workspace, registered_source) = match view.mode {
-        ViewMode::FileTree | ViewMode::Git => {
-            let Ok(scope) = serde_json::from_value::<View>(
-                json!({"mode": view.mode, "query": request.query.take()}),
-            ) else {
-                return stream.bad_request("invalid workspace view query").await;
-            };
-            if request.known_items.is_some()
-                || (request.watch
-                    && matches!(&scope, View::FileTree { depth, .. } if *depth != Some(1)))
-            {
-                return stream
-                    .bad_request("invalid workspace observation scope")
-                    .await;
-            }
-            let lease = if request.watch {
-                match state.workspaces.views.observe(state, &scope).await {
-                    Ok(Some(lease)) => Some(lease),
-                    Ok(None) => {
-                        return send_error_at(
-                            stream,
-                            429,
-                            ErrorCode::BadRequest,
-                            "workspace observation budget is full",
-                        )
-                        .await
-                    }
-                    Err(error) => return stream.bad_request(error.to_string()).await,
-                }
-            } else {
-                state.workspaces.views.active(&scope)
-            };
-            (Some((scope, lease)), None)
-        }
-        _ if !view.indexed && request.known_items.is_some() => {
-            return stream.bad_request(INVALID_RECOVERY_HINTS).await;
-        }
-        ViewMode::SessionWatch if request.watch => {
-            // Observations are bound to the session; query-specific pages are finite reads.
-            let Ok(query) = serde_json::from_value::<genehub_proto::SessionQuery>(
-                request.query.clone().unwrap_or_default(),
-            ) else {
-                return stream.bad_request("invalid view query").await;
-            };
-            match state.sessions.session_source(&query.session_id).await {
-                Ok((key, source)) => {
-                    bound_session = Some(key);
-                    (None, Some(source))
-                }
-                Err(error) => {
-                    return send_error(stream, ErrorCode::NotFound, error.to_string()).await
-                }
-            }
-        }
-        _ => {
-            if view.indexed {
-                if !crate::router::views::valid_query(&request.scope, request.query.as_ref()) {
-                    return stream.bad_request(INVALID_RECOVERY_HINTS).await;
-                }
-                if request.known_items.as_ref().is_some_and(|known| {
-                    known.len() > 16_096
-                        || known
-                            .iter()
-                            .any(|(key, version)| key.len() > 900 || version.len() > 66)
-                }) {
-                    return stream.bad_request("invalid cached read set").await;
-                }
-            }
-            (
-                None,
-                crate::router::views::registered_projection(state, &request.scope).cloned(),
-            )
-        }
-    };
-    let source = workspace
-        .as_ref()
-        .and_then(|(_, lease)| lease.as_deref())
-        .map(|lease| &lease.source)
-        .or(registered_source.as_ref());
-    let _observation = source
-        .filter(|_| view.mode == ViewMode::Processes)
-        .map(|source| {
-            if request.known.is_some() || !request.watch || !source.has_watchers() {
-                source.invalidate();
-            }
-            state
-                .processes
-                .observation
-                .open(&state.processes, &state.paths.root.join("service-previews"))
-        });
-    let scoped_query = matches!(view.mode, ViewMode::NativeWatch | ViewMode::Processes);
-    let query_key = source
-        .filter(|_| scoped_query && !view.indexed)
-        .and(request.query.as_ref())
-        .map(|query| format!("{}:{query}", view.scope));
-    let (workspace, request, caller) = (&workspace, &request, &caller);
-    let (bound_session, query_key) = (bound_session.as_ref(), query_key.as_deref());
-    handle_projection(
-        stream,
-        services,
-        source,
-        request,
-        maximum,
-        view.debounce_ms,
-        |after, refs| async move {
-            // A cold workspace read still belongs to the confirmed registration.
-            let source =
-                source.or_else(|| workspace.as_ref().map(|_| &state.workspaces.projection));
-            let read = || async {
-                match workspace {
-                    Some((scope, lease)) => {
-                        let observation = lease.as_deref().filter(|_| request.watch);
-                        let objects = match scope.snapshot(state, observation).await {
-                            Ok(objects) => objects,
-                            Err(error) if request.watch => {
-                                let error = crate::router::protocol_failure(error);
-                                Objects::from([("error".into(), json!(error))])
-                            }
-                            Err(error) => return Err(crate::router::protocol_failure(error)),
-                        };
-                        Snapshot::new(objects).map_err(crate::router::protocol_failure)
-                    }
-                    None => {
-                        crate::router::views::snapshot(
-                            state,
-                            caller,
-                            &request.scope,
-                            request.query.as_ref(),
-                            after,
-                            &refs,
-                            bound_session,
-                            &services.access,
-                        )
-                        .await
-                    }
-                }
-            };
-            // Indexed sources supply a snapshot from their own confirmed query.
-            match (source.filter(|_| !view.indexed), query_key) {
-                // A finite workspace read samples the current filesystem, even
-                // before the native watcher has reported an external change.
-                // An active view still fences committed registration changes.
-                (Some(source), key) if key.is_some() || (workspace.is_some() && !request.watch) => {
-                    source
-                        .query(key, |_| async { read().await.map(Arc::new) })
-                        .await
-                }
-                (Some(source), _) => source.snapshot(view.scope, read).await,
-                (None, _) => read().await.map(Arc::new),
-            }
-        },
-    )
-    .await
+    crate::router::views::serve(stream, services, &caller, &request, view).await
 }
 
 fn supports_watch(view: &genehub_proto::registry::ViewRegistration) -> bool {
     view.semantics() == genehub_proto::registry::ViewSemantics::PersistentView
 }
 
-async fn handle_projection<F>(
+pub(crate) async fn publish_view<F>(
     stream: &mut ServerStream,
     services: &PeerServices,
     source: Option<&Projection>,
     request: &SyncRead,
-    maximum: usize,
-    debounce_ms: u64,
+    view: &ViewRegistration,
     read: impl Fn(Option<u64>, Arc<ConfirmedObjects>) -> F,
 ) -> Result<()>
 where
     F: Future<Output = Result<Arc<Snapshot>, genehub_proto::ProtocolError>>,
 {
+    let maximum = super::sync_publication::frame_limit(Some(view));
     let mut changes = source.filter(|_| request.watch).map(Projection::subscribe);
     let mut cursor = None;
     let mut known: Arc<ConfirmedObjects> = Arc::new(
@@ -1209,7 +894,7 @@ where
         if changes.changed().await.is_err() {
             break;
         }
-        let debounce = debounce_ms.max(u64::from(cursor.is_some()) * 100);
+        let debounce = view.debounce_ms.max(u64::from(cursor.is_some()) * 100);
         if debounce != 0 {
             tokio::time::sleep(std::time::Duration::from_millis(debounce)).await;
         }
@@ -1276,57 +961,8 @@ async fn publish(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use super::*;
-
-    #[tokio::test]
-    async fn catalog_admission_retries_rows_tokens_and_version_as_one_cut() {
-        let source = Projection::default();
-        let machine = crate::config::MachineState {
-            machine_id: "catalog-fixture".into(),
-            secret: "fixture".into(),
-            enrollment: None,
-            rendezvous: None,
-        };
-        let (page, directory, decoded) = source
-            .query_source(&machine, None, |read| {
-                let source = &source;
-                async move {
-                    if read.revision == 0 {
-                        source.invalidate();
-                    }
-                    let mut request = SessionPageRequest {
-                        workspace_id: Some("w".into()),
-                        limit: 1,
-                        active_only: None,
-                        cursor: None,
-                        if_none_match: None,
-                    };
-                    let cursor = Some(read.revision.to_string());
-                    let page = read.page(&request, false, Vec::new(), cursor.clone())?;
-                    let etag = super::super::object_versions::object_version(&(
-                        &request.workspace_id,
-                        false,
-                        &cursor,
-                        Vec::<(&str, &str)>::new(),
-                    ))?;
-                    assert_eq!(page.etag.as_deref(), Some(etag.as_str()));
-                    assert_eq!(page.not_modified, Some(false));
-                    request.if_none_match = Some(etag);
-                    let reused = read.page(&request, false, Vec::new(), cursor)?;
-                    assert_eq!(reused.not_modified, Some(true));
-                    assert_eq!(reused.next_cursor, page.next_cursor);
-                    assert_eq!(reused.catalog_revision, page.catalog_revision);
-                    let decoded = read.decode(page.next_cursor.as_deref())?;
-                    Ok::<_, anyhow::Error>((page, read.directory(read.revision), decoded))
-                }
-            })
-            .await
-            .unwrap();
-        assert_eq!(page.catalog_revision, Some(1));
-        assert_eq!(directory.version.as_deref(), Some("1"));
-        assert_eq!(directory.cursor, Some(1));
-        assert_eq!(decoded.as_deref(), Some("1"));
-    }
 
     #[test]
     fn only_registered_persistent_views_accept_watch_requests() {
@@ -1595,7 +1231,9 @@ mod tests {
             ("same".into(), ObjectProof::Version("unchanged".into())),
             ("changed".into(), ObjectProof::Version("old".into())),
         ]);
-        let mut selection = SourceRead::test_source("machine").directory(3);
+        let mut selection = SourceRead::test_source("machine").indexed(3);
+        assert_eq!(selection.version.as_deref(), Some("0"));
+        assert_eq!(selection.cursor, Some(3));
         selection.retain("unreadable".into());
         selection
             .put("same".into(), Value::Null, "unchanged".into())
@@ -1639,54 +1277,6 @@ mod tests {
             (vec![4], Some("before:4".into()))
         );
         assert!(before_page(&[0], Some("after:2"), 2).is_err());
-    }
-
-    #[test]
-    fn session_page_cursor_is_owned_by_the_sync_query_contract() {
-        let workspace = Some("w1".to_owned());
-        let scope = SessionPageScope::new(workspace.clone(), true, true);
-        let (page, cursor) = scope.page(
-            vec![
-                (12, "s1".to_owned(), "w1".to_owned()),
-                (11, "s2".to_owned(), "w1".to_owned()),
-            ],
-            1,
-            Some("activity-v4".into()),
-            |(at, id, owner)| (*at, id, owner),
-        );
-        assert_eq!(page.len(), 1);
-        let cursor = cursor.unwrap();
-        assert_eq!(
-            cursor,
-            "eyJ2ZXJzaW9uIjoxLCJ3b3Jrc3BhY2UiOiJ3MSIsImFyY2hpdmVkIjp0cnVlLCJhY3RpdmVfb25seSI6dHJ1ZSwiYWN0aXZpdHlfcmV2aXNpb24iOiJhY3Rpdml0eS12NCIsImF0IjoxMiwiaWQiOiJzMSIsIm93bmVyIjoidzEifQ"
-        );
-        let decoded = scope.decode(Some(&cursor)).unwrap().unwrap();
-        assert_eq!(decoded.activity_revision.as_deref(), Some("activity-v4"));
-        assert_eq!(decoded.order(), (12, "s1".to_owned(), "w1".to_owned()));
-        for position in [(11, "s9", "w9"), (12, "s0", "w9"), (12, "s1", "w0")] {
-            assert!(decoded.includes(position));
-        }
-        for position in [(12, "s1", "w1"), (12, "s1", "w2"), (12, "s2", "w0")] {
-            assert!(!decoded.includes(position));
-        }
-        assert_eq!(
-            SessionPageScope::new(workspace, false, true)
-                .decode(Some(&cursor))
-                .err()
-                .unwrap()
-                .to_string(),
-            "page cursor does not match query"
-        );
-        let oversized = "x".repeat(2049);
-        assert!(scope.decode(Some(&oversized)).is_err());
-        let legacy = encode_cursor(json!({
-            "version": 1, "workspace": null, "archived": false, "activity_revision": null,
-            "at": 12, "id": "s1", "owner": "w1",
-        }));
-        assert!(SessionPageScope::new(None, false, false)
-            .decode(Some(&legacy))
-            .unwrap()
-            .is_some());
     }
 
     #[test]

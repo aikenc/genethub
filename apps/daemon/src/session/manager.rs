@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::dataplane::live::{LiveDelta, LiveFeed, LiveReader, SessionPublication};
 use crate::dataplane::object_versions::{object_version, ObjectRows, ObjectView};
-use crate::dataplane::sync::{Projection, SessionPageScope, Snapshot, SourceRead};
+use crate::dataplane::sync::{Projection, Snapshot, SourceRead};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
 use genehub_proto::{
@@ -43,7 +43,7 @@ use super::store::{
     self, agent_title_fits_current, is_catalog_noise_title, normalize_session_title, now_ms,
     prompt_title, title_from, ChatLog, ContextSeed, ContextSeedState, HumanContinuation,
     HumanInteraction, ImportedSessionMeta, LiveMetadata, OpenTurnMarker, SessionCheckpoint,
-    SessionMeta, Store, SESSION_FORMAT,
+    SessionMeta, SessionPageScope, Store, SESSION_FORMAT,
 };
 use crate::adapter::registry::Registry;
 use crate::adapter::usage::{self as token_usage};
@@ -757,6 +757,37 @@ pub(crate) fn summary_version(summary: &SessionSummary) -> Result<(bool, String)
         format!("{}:{}", object_version(&stable)?, u8::from(active)),
     ))
 }
+
+fn page_result(
+    read: &SourceRead<'_>,
+    request: &genehub_proto::SessionPageRequest,
+    include_archived: bool,
+    mut rows: Vec<genehub_proto::CatalogSessionRow>,
+    next_cursor: Option<String>,
+) -> Result<genehub_proto::SessionPageResult> {
+    let etag = object_version(&(
+        &request.workspace_id,
+        include_archived,
+        &next_cursor,
+        rows.iter()
+            .map(|row| (&row.summary.id, &row.version))
+            .collect::<Vec<_>>(),
+    ))?;
+    let not_modified = request.if_none_match.as_ref() == Some(&etag);
+    if not_modified {
+        rows.clear();
+    }
+    Ok(genehub_proto::SessionPageResult {
+        workspace_id: request.workspace_id.clone(),
+        etag: Some(etag),
+        not_modified: Some(not_modified),
+        catalog_revision: Some(read.revision()),
+        rows,
+        next_cursor: next_cursor.map(|raw| read.encode(&raw)),
+        error: None,
+    })
+}
+
 fn summary_row(summary: SessionSummary) -> Result<genehub_proto::CatalogSessionRow> {
     let (active, version) = summary_version(&summary)?;
     Ok(genehub_proto::CatalogSessionRow {
@@ -1922,7 +1953,7 @@ impl SessionManager {
                 keys,
             )
             .await?;
-        let mut selected = read.directory(rows.revision);
+        let mut selected = read.indexed(rows.revision);
         for key in rows.retained {
             selected.retain(key);
         }
@@ -1995,7 +2026,7 @@ impl SessionManager {
             budget.checkpoint().await;
             rows.push(summary_row(summary)?);
         }
-        read.page(request, include_archived, rows, next_cursor)
+        page_result(read, request, include_archived, rows, next_cursor)
     }
 
     pub(crate) async fn select_workspace_narrative<T: Clone + Send + Sync + 'static>(
@@ -7198,6 +7229,54 @@ mod tests {
             text: text.into(),
             received_at_ms: None,
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_admission_retries_rows_tokens_and_version_as_one_cut() {
+        let source = Projection::default();
+        let machine = crate::config::MachineState {
+            machine_id: "catalog-fixture".into(),
+            secret: "fixture".into(),
+            enrollment: None,
+            rendezvous: None,
+        };
+        let (page, decoded) = source
+            .query_source(&machine, None, |read| {
+                let source = &source;
+                async move {
+                    if read.revision() == 0 {
+                        source.invalidate();
+                    }
+                    let mut request = genehub_proto::SessionPageRequest {
+                        workspace_id: Some("w".into()),
+                        limit: 1,
+                        active_only: None,
+                        cursor: None,
+                        if_none_match: None,
+                    };
+                    let cursor = Some(read.revision().to_string());
+                    let page = page_result(&read, &request, false, Vec::new(), cursor.clone())?;
+                    let etag = object_version(&(
+                        &request.workspace_id,
+                        false,
+                        &cursor,
+                        Vec::<(&str, &str)>::new(),
+                    ))?;
+                    assert_eq!(page.etag.as_deref(), Some(etag.as_str()));
+                    assert_eq!(page.not_modified, Some(false));
+                    request.if_none_match = Some(etag);
+                    let reused = page_result(&read, &request, false, Vec::new(), cursor)?;
+                    assert_eq!(reused.not_modified, Some(true));
+                    assert_eq!(reused.next_cursor, page.next_cursor);
+                    assert_eq!(reused.catalog_revision, page.catalog_revision);
+                    let decoded = read.decode(page.next_cursor.as_deref())?;
+                    Ok::<_, anyhow::Error>((page, decoded))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.catalog_revision, Some(1));
+        assert_eq!(decoded.as_deref(), Some("1"));
     }
 
     #[test]

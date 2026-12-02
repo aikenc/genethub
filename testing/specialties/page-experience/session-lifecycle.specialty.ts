@@ -100,9 +100,17 @@ defineSpecialty({
 
     // The driver leaves focus emulation off. Switch actual tabs and require
     // Chromium's own visibility fact before checking the product's behavior.
+    const hiding = await page.evaluate(() => Date.now());
     const other = await browser.context.newPage();
     await other.bringToFront();
-    try { await page.waitForFunction(() => document.visibilityState === "hidden", undefined, { timeout: 5000 }); }
+    const visibilityAt = async (state: DocumentVisibilityState, since: number) => {
+      await page.waitForFunction(({ state, since }) => document.visibilityState === state &&
+        window.sessionLifecycleEvidence.some(e => e.visibility === state && e.at >= since),
+        { state, since }, { timeout: 5000 });
+      return page.evaluate(state => window.sessionLifecycleEvidence.filter(e => e.visibility === state).at(-1)!.at, state);
+    };
+    let hiddenAt: number;
+    try { hiddenAt = await visibilityAt("hidden", hiding); }
     catch { throw new BlockedError("Chromium did not expose real hidden-tab visibility after focus emulation was disabled"); }
     t.note(JSON.stringify({ phase: "real-hidden", visibility: await page.evaluate(() => document.visibilityState), consumers: await consumers() }));
     try { await t.tools.waitUntil(async () => await consumers() === 0, 10000); }
@@ -110,19 +118,27 @@ defineSpecialty({
       t.note(JSON.stringify({ phase: "hidden-consumer-timeout", consumers: await consumers(), events: await page.evaluate(() => window.sessionLifecycleEvidence.filter(e => e.visibility || ["live"].includes(e.operation ?? "")).slice(-24)) }));
       throw error;
     }
-    const hiddenAt = Date.now();
     await t.tools.waitUntil(() => readControlledAgentJournal(agent).filter(e => e.event === "answered").length === 1, 25000);
     await new Promise(resolve => setTimeout(resolve, Math.max(0, 6500 - (Date.now() - hiddenAt))));
     const hiddenPolls = await page.evaluate(at => window.sessionLifecycleEvidence.filter(e => e.at >= at && e.operation === "session.page" && e.phase === "start").length, hiddenAt);
     t.assertions.assert(hiddenPolls === 0, "hidden page started new full catalog polls");
-    await t.tools.waitUntil(() => page.evaluate(at => window.sessionLifecycleEvidence.some(e =>
-      e.at >= at && e.operation === "catalog.sync" && e.phase === "stop"), hiddenAt), 15000);
+    const waitForCatalog = async (phase: "stop" | "finish", since: number) => {
+      try {
+        await t.tools.waitUntil(() => page.evaluate(({ phase, since }) => window.sessionLifecycleEvidence.some(e =>
+          e.at >= since && e.operation === "catalog.sync" && e.phase === phase &&
+          (phase === "stop" || e.outcome === "ok")), { phase, since }), 15000);
+      } catch (error) {
+        const events = await page.evaluate(() => window.sessionLifecycleEvidence.filter(e =>
+          e.operation === "catalog.sync" || e.operation === "live" || e.visibility).slice(-24));
+        t.note(JSON.stringify({ phase: "directory-lifecycle-timeout", expected: phase, since, events }));
+        throw error;
+      }
+    };
+    await waitForCatalog("stop", hiddenAt);
     const hiddenMs = Date.now() - hiddenAt;
-    const wokeAt = Date.now();
     await page.bringToFront();
-    await t.tools.waitUntil(() => page.evaluate(at => window.sessionLifecycleEvidence.some(e =>
-      e.at >= at && e.operation === "catalog.sync" && e.phase === "finish" && e.outcome === "ok"), wokeAt), 15000);
-    await page.waitForFunction(() => document.visibilityState === "visible");
+    const wokeAt = await visibilityAt("visible", hiddenAt);
+    await waitForCatalog("finish", wokeAt);
     await t.tools.waitUntil(async () => await consumers() === 1, 15000);
     await page.getByText(/f119\b/).first().waitFor();
     await t.flows.main.sendPrompt(opened.client, ids[0]!, "foreground-second-task");

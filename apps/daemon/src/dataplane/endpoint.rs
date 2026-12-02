@@ -253,7 +253,7 @@ macro_rules! require_request {
 pub(super) use require_request;
 
 impl ServerStream {
-    pub(super) async fn bad_request(&mut self, message: impl Into<String>) -> Result<()> {
+    pub(crate) async fn bad_request(&mut self, message: impl Into<String>) -> Result<()> {
         send_error(self, ErrorCode::BadRequest, message).await
     }
 

@@ -1,5 +1,7 @@
 use std::path::Path;
+use std::sync::Arc;
 
+use genehub_proto::registry::{ViewMode, ViewRegistration};
 use genehub_proto::{
     AgentSpaceChangePlan, AgentSpacePlanQuery, AgentSpaceReceiptQuery, BackgroundProcess,
     CatalogSessionRef, DeviceInventory, DirectoryListing, ErrorCode, FileAccessInfo, HubMachine,
@@ -7,7 +9,7 @@ use genehub_proto::{
     PreviewFeedbackSummary, PreviewReceiptQuery, PreviewReviewDraft, PreviewSourceInfo,
     PreviewSourceQuery, ProtocolError, ProviderReceiptQuery, SessionChangesQuery,
     SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery, SessionQuery, SessionSummary,
-    SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
+    SupportDiagnostics, SyncRead, WorkspaceInfo, WorkspaceQuery,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -16,8 +18,9 @@ use super::{agent_error, hub_status, protocol_failure, record_operation, rejecte
 use crate::{
     authz::Principal,
     dataplane::{
-        endpoint::PeerAccess,
-        sync::{ConfirmedObjects, Snapshot},
+        endpoint::{send_error, PeerAccess, PeerServices, ServerStream},
+        sync::{publish_view, ConfirmedObjects, Snapshot},
+        workspace_views,
     },
     session::manager::{HistoryQuery, HistoryRead},
     state::Shared,
@@ -51,17 +54,6 @@ const PROCESS_ROWS: &[(&str, &[&str])] = &[(
     ],
 )];
 
-macro_rules! owner_call {
-    ($owner:expr, $method:ident, $input:expr, $($field:ident $(.$convert:ident)?),+) => {{
-        let input = $input;
-        ($owner).$method($(input.$field$(.$convert())?),+).await
-    }};
-    ($owner:expr, $method:ident, $input:expr) => {{
-        let () = $input;
-        ($owner).$method().await
-    }};
-}
-
 macro_rules! view_snapshot {
     ((workspace_view) $(: $output:ty)?, $state:ident, $caller:ident, $query:ident, $key:literal, $rows:expr, $after:ident, $known:ident, $bound:ident, $peer:ident) => {{
         let () = $query;
@@ -83,7 +75,7 @@ macro_rules! view_snapshot {
 
 macro_rules! handlers {
     ($($scope:literal => ($query:ty, $handler:tt $(=> $output:ty)?, $key:literal, $bulk:literal $(# $preview_share:literal)? $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)? $(, debounce: $debounce:literal)?);)+) => {
-        pub(crate) fn registered_projection<'a>(
+        fn registered_projection<'a>(
             state: &'a Shared, scope: &str,
         ) -> Option<&'a crate::dataplane::sync::Projection> {
             match scope {
@@ -91,7 +83,7 @@ macro_rules! handlers {
                 _ => None,
             }
         }
-        pub(crate) fn valid_query(scope: &str, query: Option<&Value>) -> bool {
+        fn valid_query(scope: &str, query: Option<&Value>) -> bool {
             let query = query.unwrap_or(&Value::Null);
             match scope {
                 $($scope => <$query>::deserialize(query).is_ok(),)+
@@ -99,7 +91,7 @@ macro_rules! handlers {
             }
         }
 
-        pub(crate) async fn snapshot(
+        async fn snapshot(
             state: &Shared, caller: &Principal, scope: &str, query: Option<&Value>,
             after: Option<u64>, known: &ConfirmedObjects,
             bound: Option<&CatalogSessionRef>, peer: &PeerAccess,
@@ -119,6 +111,77 @@ macro_rules! handlers {
     };
 }
 genehub_proto::native_sync_views!(handlers);
+
+pub(crate) async fn serve(
+    stream: &mut ServerStream,
+    services: &PeerServices,
+    caller: &Principal,
+    request: &SyncRead,
+    view: &ViewRegistration,
+) -> anyhow::Result<()> {
+    if matches!(view.mode, ViewMode::FileTree | ViewMode::Git) {
+        return workspace_views::serve(stream, services, request, view).await;
+    }
+
+    const INVALID_HINTS: &str = "invalid recovery hints for this scope";
+    let query = request.query.as_ref();
+    if (view.mode == ViewMode::Processes && request.watch && query.is_some())
+        || (view.indexed && !valid_query(view.scope, query))
+        || (!view.indexed && request.known_items.is_some())
+    {
+        return stream.bad_request(INVALID_HINTS).await;
+    }
+    if request.known_items.as_ref().is_some_and(|known| {
+        known.len() > 16_096
+            || known.iter().any(|(key, version)| key.len() > 900 || version.len() > 66)
+    }) {
+        return stream.bad_request("invalid cached read set").await;
+    }
+
+    let state = &services.state;
+    let (bound, session_source) = if view.mode == ViewMode::SessionWatch && request.watch {
+        let Ok(query) = SessionQuery::deserialize(query.unwrap_or(&Value::Null)) else {
+            return stream.bad_request("invalid view query").await;
+        };
+        match state.sessions.session_source(&query.session_id).await {
+            Ok((key, source)) => (Some(key), Some(source)),
+            Err(error) => return send_error(stream, ErrorCode::NotFound, error.to_string()).await,
+        }
+    } else {
+        (None, None)
+    };
+    let source = session_source
+        .as_ref()
+        .or_else(|| registered_projection(state, view.scope));
+    let _processes = source
+        .filter(|_| view.mode == ViewMode::Processes)
+        .map(|source| {
+            if request.known.is_some() || !request.watch || !source.has_watchers() {
+                source.invalidate();
+            }
+            state
+                .processes
+                .observation
+                .open(&state.processes, &state.paths.root.join("service-previews"))
+        });
+    let key = query
+        .filter(|_| source.is_some() && bound.is_none() && !view.indexed)
+        .map(|query| format!("{}:{query}", view.scope));
+    let (bound, key) = (bound.as_ref(), key.as_deref());
+    publish_view(stream, services, source, request, view, |after, known| {
+        async move {
+            let read = || {
+                snapshot(state, caller, view.scope, query, after, &known, bound, &services.access)
+            };
+            match source.filter(|_| !view.indexed) {
+                Some(source) if key.is_none() => source.snapshot(view.scope, read).await,
+                Some(source) => source.query(key, |_| async { read().await.map(Arc::new) }).await,
+                None => read().await.map(Arc::new),
+            }
+        }
+    })
+    .await
+}
 
 async fn read_directory(
     state: &Shared,
@@ -170,49 +233,8 @@ macro_rules! scoped_peer {
     };
 }
 
-macro_rules! peer_arg {
-    (preview, $peer:expr) => {
-        $peer
-    };
-}
-
-// The registry can call an owner directly when an action needs no other
-// product decisions. These handlers still pass the common admission checks.
-macro_rules! action_value {
-    ((artifact $method:ident, $($field:ident $(.$convert:ident)?),+), $state:ident, $caller:ident, $args:ident) => {
-        $state.sessions.artifact_storage(&$args.session_id).await
-            .and_then(|storage| storage.$method($($args.$field$(.$convert())?),+))
-            .map_err(protocol_failure)
-    };
-    ((write $method:ident), $state:ident, $caller:ident, $args:ident) => {
-        $state.$method($args).await.map_err(protocol_failure)
-    };
-    ((delegate $method:path => $map:path, $($field:ident $(.$convert:ident)?),+), $state:ident, $caller:ident, $args:ident) => {
-        $method($state, $($args.$field$(.$convert())?),+).await.map_err($map)
-    };
-    ((ready $receiver:path => $method:ident, $map:path $(, $field:ident $(.$convert:ident)?)*), $state:ident, $caller:ident, $args:ident) => {
-        match $receiver($state) {
-            Ok(owner) => owner_call!(owner, $method, $args $(, $field$(.$convert)?)*).map_err($map),
-            Err(error) => Err(error),
-        }
-    };
-    ((agent $method:ident, $($fields:tt)+), $state:ident, $caller:ident, $args:ident) => {
-        owner_call!($state.registry, $method, &$args, agent_id.as_str, $($fields)+)
-            .map_err(|error| agent_error($state, &$args.agent_id, error))
-    };
-    (($owner:ident $method:ident @ $map:ident, $($fields:tt)+), $state:ident, $caller:ident, $args:ident) => {
-        owner_call!($state.$owner, $method, $args, $($fields)+).map_err(super::$map)
-    };
-    (($owner:ident $method:ident, $($fields:tt)+), $state:ident, $caller:ident, $args:ident) => {
-        owner_call!($state.$owner, $method, $args, $($fields)+).map_err(protocol_failure)
-    };
-    ($handler:ident, $state:ident, $caller:ident, $args:ident $(, $peer:expr)?) => {
-        super::$handler($state, $caller, $args $(, $peer)?).await
-    };
-}
-
 macro_rules! action_handlers {
-    ($($name:literal => ($variant:ident, $args:ty, $handler:tt, $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? => $output:ty);)+) => {
+    ($($name:literal => ($variant:ident, $args:ty, (($($parameter:pat),+) $body:block), $receipt:literal, $guard:literal $(, $transport:ident $denial:literal)? $([$scope:ident])? => $output:ty);)+) => {
         pub(crate) async fn execute_action(
             state: &Shared, caller: &Principal, transport: genehub_proto::TransportKind,
             action: genehub_proto::registry::NativeAction,
@@ -228,7 +250,10 @@ macro_rules! action_handlers {
                         super::rejected(ErrorCode::Forbidden, $denial)
                     } else)?
                     {
-                        let reply: Result<$output, ProtocolError> = action_value!($handler, state, caller, args $(, peer_arg!($scope, peer))?);
+                        let reply: Result<$output, ProtocolError> = async {
+                            let ($($parameter),+) = (state, caller, args, peer);
+                            $body
+                        }.await;
                         reply.and_then(action_body)
                     }
                 },)+
