@@ -82,7 +82,9 @@ export function IndependentPreviewLaunch({ source, client, host, staticOnly = fa
   documentUrl.hash = docFragment ?? "";
   const documentSuffix = documentUrl.search + documentUrl.hash;
   const serviceWorkspace = isAbsoluteFilePath(path) ? "" : workspaceHandle;
-  const compatibility = assetPreviewUrl(deviceHandle, workspaceHandle, path, undefined, undefined, source);
+  const compatibilityUrl = new URL(assetPreviewUrl(deviceHandle, workspaceHandle, path, undefined, undefined, source));
+  compatibilityUrl.searchParams.set("previewCompatibility", "1");
+  const compatibility = compatibilityUrl.href;
   const retry = () => {
     setGrant(undefined);
     setReviewClient(undefined);
@@ -219,7 +221,6 @@ export function IndependentPreviewLaunch({ source, client, host, staticOnly = fa
       media={reviewService?.descriptor.media && !player ? reviewService : undefined} />;
   }
   const fallbackUrl = new URL(compatibility);
-  fallbackUrl.searchParams.set("previewCompatibility", "1");
   if (feedbackScope !== "owner") fallbackUrl.hash = location.hash;
   else preservePreviewReturn(fallbackUrl);
   return (

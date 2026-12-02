@@ -224,6 +224,8 @@ export function PreviewPopoutPage({
         runtimeSessionId={effectiveContext?.sessionId ?? null}
         annotationWrite={sharedClient != null || !!shareCredential}
         shareAccess={!!shareCredential}
+        preferIndependent={!context && !portableTicket && !shareCredential && !window.location.hash
+          && !new URLSearchParams(window.location.search).has("previewCompatibility")}
         feedbackAccessScope={shareCredential ? shareStorageScope(shareCredential.token) : "owner"}
         navigation={<PreviewReturn owner={!shareCredential} />}
         onRuntimeArtifactSaved={effectiveContext?.sessionId ? reportSaved : undefined}
