@@ -22,6 +22,7 @@ pub struct ViewRegistration {
     pub object: Option<(&'static str, bool)>,
     pub indexed: bool,
     pub human_only: bool,
+    pub preview_share: bool,
     pub debounce_ms: u64,
 }
 
@@ -46,6 +47,10 @@ macro_rules! native_sync_views {
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), (await configured_providers), "providers", false);
             "provider.receipt" => (ProviderReceiptQuery, provider_receipt => ProviderOperationReceipt, "receipt", false);
+            "preview.feedback.source" => (PreviewSourceQuery, (with_peer crate::preview_feedback::read_source) => PreviewSourceInfo, "source", false # true);
+            "preview.feedback.draft" => (PreviewDraftQuery, (with_peer crate::preview_feedback::read_draft) => PreviewFeedbackDraft, "draft", false # true);
+            "preview.feedback.list" => (PreviewSourceQuery, (with_peer crate::preview_feedback::read_list) => Vec<PreviewFeedbackSummary>, "feedback", false);
+            "preview.feedback.receipt" => (PreviewReceiptQuery, (with_peer crate::preview_feedback::read_receipt) => PreviewFeedbackRecord, "feedback", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
             "workspace-list" => ((), (read workspaces.confirmed_list), "workspaces", false; &[("", &["/id"])]);
             "session.summary" => (SessionQuery, (observed (session metadata_summary)) => SessionSummary, "summary", false, SessionWatch: session);
@@ -93,10 +98,10 @@ macro_rules! indexed_view {
 }
 
 macro_rules! registrations {
-    ($($scope:literal => ($query:ty, $handler:tt $(=> $output:ty)?, $key:literal, $bulk:literal $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)? $(, debounce: $debounce:literal)?);)+) => {
+    ($($scope:literal => ($query:ty, $handler:tt $(=> $output:ty)?, $key:literal, $bulk:literal $(# $preview_share:literal)? $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)? $(, debounce: $debounce:literal)?);)+) => {
         const VIEWS: &[ViewRegistration] = &[$(ViewRegistration {
             scope: $scope, mode: native_mode!($($mode: $($source).+)?), object: if $key.is_empty() { None } else { Some(($key, $bulk)) }, human_only: false $(|| $human)?,
-            indexed: indexed_view!($handler), debounce_ms: 0 $(+ $debounce)?,
+            indexed: indexed_view!($handler), debounce_ms: 0 $(+ $debounce)?, preview_share: false $(|| $preview_share)?,
         },)+];
     };
 }
@@ -151,7 +156,7 @@ macro_rules! native_sync_actions {
             "session.close" => (SessionClose, SessionQuery, (sessions close, session_id.as_str), "", false => ());
             "session.delete" => (SessionDelete, SessionQuery, (sessions delete, session_id.as_str), "", false => ());
             "session.drafts.edit" => (SessionDraftsEdit, SessionDraftsArgs, (sessions edit_drafts, session_id.as_str, change), "", false => ());
-            "preview.feedback" => (PreviewFeedback, Box<PreviewFeedbackRequest>, preview_feedback, "", false [preview] => PreviewFeedbackResponse);
+            "preview.feedback.write" => (PreviewFeedback, Box<PreviewFeedbackRequest>, preview_feedback, "", false [preview] => PreviewFeedbackResponse);
             "session.previewAnnotations.edit" => (SessionPreviewAnnotationsEdit, SessionPreviewEditArgs, edit_preview_annotations, "", true => ());
             "session.artifact.begin" => (SessionArtifactBegin, SessionArtifactBegin, (artifact begin_artifact, files, metadata), "", false => SessionArtifactUpload);
             "session.artifact.finish" => (SessionArtifactFinish, SessionArtifactKey, (artifact finish_artifact, upload_id.as_str), "", false => SessionArtifactBundle);

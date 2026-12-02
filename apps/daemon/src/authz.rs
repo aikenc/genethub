@@ -57,7 +57,7 @@ impl Principal {
         match self {
             Self::PreviewShare { .. } => matches!(
                 method,
-                StreamMethod::ProtocolIdentity | StreamMethod::AssetPreview
+                StreamMethod::ProtocolIdentity | StreamMethod::AssetPreview | StreamMethod::Sync
             ),
             Self::Pairing => method == StreamMethod::ProtocolIdentity,
             Self::RevokedDevice { .. } | Self::Unauthenticated => false,

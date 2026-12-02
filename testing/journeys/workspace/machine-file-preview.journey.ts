@@ -15,7 +15,7 @@ defineJourney({
   tags: ["core", "workspace", "filesystem", "authorization", "machine-preview"],
   llm: {default: "none"}, expectedDurationMs: 45_000, timeoutMs: 150_000, requiredRepos: ["cloud"],
   surfaces: ["daemon", "workbench-client", "genet-cli"],
-  productInterfaces: ["@genehub/workbench/client", "genet file-access", "preview.feedback"],
+  productInterfaces: ["@genehub/workbench/client", "genet file-access", "preview.feedback.write"],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
 }, async t => {
   const opened = await t.flows.main.openWorkspace({openRoot: t.openRoot, lease: t.env});
@@ -107,15 +107,15 @@ defineJourney({
       "removing the last source left its directory registered");
     t.assertions.assert(await readText(external) === "manual bytes", "removal restricted full OS access");
 
-    const info = await act(client, "preview.feedback", {workspaceId: "", operation: {kind: "source", path: entry}});
-    if (info.kind !== "source") throw new Error("absolute feedback source absent");
-    const draft = await act(client, "preview.feedback", {workspaceId: "", operation: {kind: "open", path: entry, version: loaded.metadata.version, draftId: null}});
+    const info = await client.readScope("preview.feedback.source", {workspaceId: "", path: entry});
+    t.assertions.assert(info.absolutePath === entry, "absolute feedback source absent");
+    const draft = await act(client, "preview.feedback.write", {workspaceId: "", operation: {kind: "open", path: entry, version: loaded.metadata.version}});
     if (draft.kind !== "draft") throw new Error("machine feedback draft absent");
     const records = await readdir(path.join(t.env.data, "preview-feedback", "machine-files", "drafts"));
     t.assertions.assert(records.includes(draft.data.id), "draft was not saved in machine-owned storage");
     const persisted = JSON.parse(await readFile(path.join(t.env.data, "preview-feedback", "machine-files", "drafts", draft.data.id, "draft.json"), "utf8"));
     t.assertions.assert(persisted.data.source.path === entry, "machine feedback lost the absolute identity");
-    const submitted = await act(client, "preview.feedback", {workspaceId: "", operation: {kind: "submit", id: draft.data.id, description: "Machine feedback proof", annotationIds: [], bundlePaths: []}});
+    const submitted = await act(client, "preview.feedback.write", {workspaceId: "", operation: {kind: "submit", id: draft.data.id, description: "Machine feedback proof", annotationIds: [], bundlePaths: []}});
     if (submitted.kind !== "receipt") throw new Error("machine feedback receipt absent");
     const receiptFile = await read(submitted.data.workspacePath);
     t.assertions.assert(JSON.parse(new TextDecoder().decode(receiptFile.bytes)).id === draft.data.id, "ordinary preview cannot open the returned feedback link");
@@ -129,17 +129,16 @@ defineJourney({
     t.assertions.assert(feedbackCli.code === 0 && feedbackCli.stdout.includes("Machine feedback proof"), "machine feedback CLI still requires a workspace locator");
     // Golden v1 on-disk Draft shape from the pre-migration product. Keep the
     // source directory intact while repeated public reads import it once.
-    const legacySource = await act(client, "preview.feedback", {workspaceId: opened.workspaceId, operation: {kind: "source", path: `${opened.rootHandle}/entry.txt`}});
-    if (legacySource.kind !== "source") throw new Error("legacy source absent");
+    const legacySource = await client.readScope("preview.feedback.source", {workspaceId: opened.workspaceId, path: `${opened.rootHandle}/entry.txt`});
     const oldId = `pf_${"1".repeat(32)}`;
     const oldDirectory = path.join(opened.workspaceRoot, ".genethub", "preview-feedback", "drafts", oldId);
     await mkdir(oldDirectory, {recursive: true});
-    const oldRecord = JSON.stringify({data: {id: oldId, source: legacySource.data, review: {revision: 0, annotations: []}, bundles: [], receipt: null}, shareId: null, kind: "text", snapshot: "source.txt"});
+    const oldRecord = JSON.stringify({data: {id: oldId, source: legacySource, review: {revision: 0, annotations: []}, bundles: [], receipt: null}, shareId: null, kind: "text", snapshot: "source.txt"});
     await writeFile(path.join(oldDirectory, "draft.json"), oldRecord);
     await writeFile(path.join(oldDirectory, "source.txt"), "exact machine bytes");
     for (let index = 0; index < 2; index++) {
-      const restored = await act(client, "preview.feedback", {workspaceId: opened.workspaceId, operation: {kind: "draft", id: oldId}});
-      t.assertions.assert(restored.kind === "draft" && restored.data.id === oldId && restored.data.source.version === loaded.metadata.version, "legacy feedback failed idempotent import");
+      const restored = await client.readScope("preview.feedback.draft", {workspaceId: opened.workspaceId, id: oldId});
+      t.assertions.assert(restored.id === oldId && restored.source.version === loaded.metadata.version, "legacy feedback failed idempotent import");
     }
     t.assertions.assert(await readFile(path.join(oldDirectory, "draft.json"), "utf8") === oldRecord, "migration modified the original feedback record");
     const refresh = await runGenetAsync(opened.daemon.genet, ["workspace", "open", definition], opened.daemon.env);
@@ -152,13 +151,13 @@ defineJourney({
     // It must retain directory confinement without inventing a project ACL.
     await act(client, "workspace.open", {root: extra});
     const foreign = await read(external);
-    const foreignDraft = await act(client, "preview.feedback", {workspaceId: "", operation: {kind: "open", path: external, version: foreign.metadata.version, draftId: null}});
+    const foreignDraft = await act(client, "preview.feedback.write", {workspaceId: "", operation: {kind: "open", path: external, version: foreign.metadata.version}});
     if (foreignDraft.kind !== "draft") throw new Error("foreign draft absent");
     const foreignId = foreignDraft.data.id;
     peer = await openWorkspacePeer({openRoot: t.openRoot, lease: t.env, client, workspaceId: opened.workspaceId});
     const scoped = peer.client;
     const call = async (operation: PreviewFeedbackOperation) => {
-      const reply = await act(scoped, "preview.feedback", {workspaceId: "", operation});
+      const reply = await act(scoped, "preview.feedback.write", {workspaceId: "", operation});
       return reply;
     };
     const refuse = async (action: () => Promise<unknown>) => {
@@ -166,8 +165,8 @@ defineJourney({
       t.assertions.assert(rejected, "file resolver accepted an invalid path after directory revocation or a symlink escape");
     };
     t.assertions.assert(new TextDecoder().decode((await fetchPreview(scoped, "", entry)).bytes) === "exact machine bytes", "scoped absolute preview failed");
-    await call({kind: "source", path: entry});
-    const scopedDraft = await call({kind: "open", path: entry, version: loaded.metadata.version, draftId: null});
+    await scoped.readScope("preview.feedback.source", {workspaceId: "", path: entry});
+    const scopedDraft = await call({kind: "open", path: entry, version: loaded.metadata.version});
     if (scopedDraft.kind !== "draft") throw new Error("scoped draft absent");
     const scopeId = scopedDraft.data.id;
     const upload = await call({kind: "beginArtifact", id: scopeId, files: [{name: "note.txt", mime: "text/plain", bytes: 4}], metadata: {}});
@@ -177,7 +176,7 @@ defineJourney({
     if (bundle.kind !== "artifact") throw new Error("scoped bundle absent");
     const scopeReceipt = await call({kind: "submit", id: scopeId, description: "Scoped preview feedback", annotationIds: [], bundlePaths: [bundle.data.workspacePath]});
     if (scopeReceipt.kind !== "receipt") throw new Error("scoped receipt absent");
-    await call({kind: "read", id: scopeId});
+    await scoped.readScope("preview.feedback.receipt", {workspaceId: "", id: scopeId});
     t.assertions.assert(new TextDecoder().decode((await fetchPreview(scoped, "", `${bundle.data.workspacePath}/note.txt`)).bytes) === "note", "scoped evidence link failed");
     await fetchPreview(scoped, "", scopeReceipt.data.workspacePath);
     await unlink(`${bundle.data.workspacePath}/note.txt`);
@@ -187,14 +186,14 @@ defineJourney({
     if (share.kind !== "share") throw new Error("scoped share absent");
     await call({kind: "revoke", shareId: share.data.shareId});
     t.assertions.assert(new TextDecoder().decode((await fetchPreview(scoped, "", external)).bytes) === "manual bytes", "workspace locator narrowed a full connection's registered file access");
-    t.assertions.assert((await call({kind: "source", path: external})).kind === "source", "full connection could not inspect another project's source");
-    const across = await call({kind: "draft", id: foreignId});
-    t.assertions.assert(across.kind === "draft" && across.data.id === foreignId, "full connection could not retrieve another project's draft");
+    t.assertions.assert((await scoped.readScope("preview.feedback.source", {workspaceId: "", path: external})).absolutePath === external, "full connection could not inspect another project's source");
+    const across = await scoped.readScope("preview.feedback.draft", {workspaceId: "", id: foreignId});
+    t.assertions.assert(across.id === foreignId, "full connection could not retrieve another project's draft");
     t.assertions.assert((await call({kind: "submit", id: foreignId, description: "cross-project feedback", annotationIds: [], bundlePaths: []})).kind === "receipt", "full connection could not submit another project's feedback");
     const crossShare = await call({kind: "share", path: entry, ttlSeconds: 3600, resources: [external]});
     if (crossShare.kind !== "share") throw new Error("full connection could not select registered resources across projects");
     await call({kind: "revoke", shareId: crossShare.data.shareId});
-    const otherShare = await act(client, "preview.feedback", {workspaceId: "", operation: {kind: "share", path: external, ttlSeconds: 3600, resources: []}});
+    const otherShare = await act(client, "preview.feedback.write", {workspaceId: "", operation: {kind: "share", path: external, ttlSeconds: 3600, resources: []}});
     if (otherShare.kind !== "share") throw new Error("foreign share absent");
     const otherShareId = otherShare.data.shareId;
     t.assertions.assert((await call({kind: "revoke", shareId: otherShareId})).kind === "ack", "full connection could not revoke another project’s share");

@@ -212,8 +212,8 @@ defineSpecialty({
     const receipt = page.getByRole("textbox", { name: "可复制的预览反馈", exact: true });
     await receipt.waitFor();
     const id = (await receipt.inputValue()).match(/pf_[a-f0-9]{32}/)![0];
-    const saved = await act(opened.client, "preview.feedback", { workspaceId: "", operation: {kind: "read", id} });
-    t.assertions.assert(saved.kind === "receipt" && saved.data.annotations.some(note => note.comment === "Keep this section readable" && note.target.kind === "htmlElement" && note.target.selector === "p#paragraph-0"), "selected HTML note was not persisted in file feedback");
+    const saved = await opened.client.readScope("preview.feedback.receipt", {workspaceId: "", id});
+    t.assertions.assert(saved.annotations.some(note => note.comment === "Keep this section readable" && note.target.kind === "htmlElement" && note.target.selector === "p#paragraph-0"), "selected HTML note was not persisted in file feedback");
     await page.getByRole("button", { name: "关闭反馈", exact: true }).click();
     t.assertions.assert(await page.getByRole("button", { name: "查看批注", exact: true }).count() === 0, "offscreen note stuck to viewport top");
     await frame.locator("#action").click();
@@ -232,9 +232,9 @@ defineSpecialty({
     t.assertions.assert(new URL(popup.url()).searchParams.get("docQuery") === "?view=raw", "popout lost the current document query");
     t.assertions.assert(await page.getByRole("dialog", {name: "文件预览", exact: true}).isVisible(), "external open minimized the original preview");
     await popup.close();
-    if (saved.kind !== "receipt") throw new Error("saved receipt missing");
+    if (saved.id !== id) throw new Error("saved receipt missing");
     await page.getByRole("button", {name: "返回对话", exact: true}).click();
-    opened.mock.script({text: `[Open feedback record](${saved.data.workspacePath})`});
+    opened.mock.script({text: `[Open feedback record](${saved.workspacePath})`});
     await t.flows.main.sendPrompt(opened.client, session, "Show the saved feedback record.");
     await page.getByRole("link", {name: "Open feedback record", exact: true}).click();
     await page.getByRole("dialog", {name: "文件预览", exact: true}).getByText(/Keep this section readable/).waitFor();

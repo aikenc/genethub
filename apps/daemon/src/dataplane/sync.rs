@@ -955,7 +955,17 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let mut request: SyncRead = require_request!(stream, serde_json::from_slice(&body), _ => {
         "invalid sync request"
     });
-    let Some(view) = view_registration(&request.scope) else {
+    let caller = services.principal();
+    let view = view_registration(&request.scope);
+    if !caller.is_full() && (!view.is_some_and(|view| view.preview_share) || request.watch) {
+        return send_error(
+            stream,
+            ErrorCode::Forbidden,
+            "preview share does not allow this operation",
+        )
+        .await;
+    }
+    let Some(view) = view else {
         return send_error(stream, ErrorCode::NotFound, "unknown sync scope").await;
     };
     if request.watch
@@ -965,7 +975,6 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     }
     let maximum = super::sync_publication::frame_limit(Some(view));
     let state = &services.state;
-    let caller = services.principal();
     if view.human_only && caller.session_controller_id().is_some() {
         return send_error(
             stream,
@@ -1107,6 +1116,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                             after,
                             &refs,
                             bound_session,
+                            &services.access,
                         )
                         .await
                     }

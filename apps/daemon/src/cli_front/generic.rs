@@ -368,7 +368,6 @@ enum AliasResult {
     Agent,
     AgentTest,
     Invite,
-    PreviewReceipt,
     OpenSpace,
     SpaceConfigured,
 }
@@ -390,12 +389,6 @@ fn call_arguments(
         ("provider.operation", _) => return super::provider::operation_args(command, args),
         ("workspace.lifecycle", _) => {
             args.insert("operation".into(), json!(&command["workspace.".len()..]));
-        }
-        (_, "preview.feedback") => {
-            return Ok(json!({
-                "workspaceId": args.get("workspaceId").and_then(Value::as_str).unwrap_or_default(),
-                "operation": {"kind": "read", "id": args["id"]},
-            }))
         }
         ("session.ask", _) => {
             let choices = args
@@ -455,7 +448,7 @@ async fn call_alias(
     let call = Call::from_arguments(name, args.clone()).map_err(invalid_json)?;
     let wrong_reply =
         (result == AliasResult::OpenSpace).then_some("workspace.open returned the wrong reply");
-    let mut data: Value = rpc.call_result(&call, wrong_reply).await?;
+    let data: Value = rpc.call_result(&call, wrong_reply).await?;
     match result {
         AliasResult::Data(field) => Ok(project_data(field, data)),
         AliasResult::Echo => Ok(args),
@@ -477,12 +470,6 @@ async fn call_alias(
             output.insert(flag.into(), Value::Bool(value));
             Ok(output.into())
         }
-        AliasResult::PreviewReceipt if data["kind"] == "receipt" => {
-            Ok(json!({"feedback": data["data"].take()}))
-        }
-        AliasResult::PreviewReceipt => Err(CliFailure::protocol(
-            "the daemon returned action, expected preview feedback receipt",
-        )),
         AliasResult::Agent => {
             let mut output = args;
             let id = output["agentId"].as_str().expect("required Agent id");
@@ -1118,7 +1105,7 @@ commands! {
     "preview.remove" (LocalOnly, Write) => "genet preview remove <id> [--workspace <id>]", {
         id: Text, workspaceId: Text = "--workspace", keepService: Flag = "--keep-service"
     }, [ id ] locally super::preview::remove;
-    "preview.feedback" (Routable, Read) => "genet preview feedback show <id> [--workspace <workspace-id>]", { id: Text, workspaceId: Text = "--workspace" }, [ id ] calls "preview.feedback" => { AliasResult::PreviewReceipt };
+    "preview.feedback" (Routable, Read) => "genet preview feedback show <id> [--workspace <workspace-id>]", { id: Text, workspaceId: Text = "--workspace" }, [ id ] reads "preview.feedback.receipt" => ("feedback");
     "session.list" (Routable, Read) => "genet session list [--limit <1..100>] [--cursor <nextCursor>] [--active] [--workspace <id>] [--include-archived] [--lean] | --since <start|cursor> --workspace <id>... [--include-archived] [--lean]", {
         workspaceIds: Texts = "--workspace" as workspaceId @ ["description" => "--workspace; scope to a project; ordinary discovery defaults to one page of 50; repeat only with --since to sync several projects", "minLength" => 1, "type" => json!(["string", "null"])],
         limit: MaybeNumber = "--limit" @ ["description" => "--limit; one summary page, default 50; does not auto-follow nextCursor; excludes label/source filters", "maximum" => 100, "minimum" => 1],

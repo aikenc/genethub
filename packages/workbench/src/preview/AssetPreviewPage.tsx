@@ -4,7 +4,7 @@ import { UI_SCALE_OPTIONS, type UiScale } from "../theme/scale";
 import { PreviewVideo } from "./PreviewVideo";
 import { PreviewReceivedFeedback } from "./PreviewReceivedFeedback";
 import previewReviewBridge from "./previewReviewBridge.js?raw";
-import { previewFeedback, useFileFeedback, type FileFeedbackReview } from "./fileFeedback";
+import { useFileFeedback, type FileFeedbackReview } from "./fileFeedback";
 import { PreviewFeedbackPanel } from "./PreviewFeedbackPanel";
 import { PreviewShareButton, PreviewShareCopyButton } from "./PreviewShareButton";
 import { IndependentPreviewMenu } from "./IndependentPreviewMenu";
@@ -357,8 +357,10 @@ export function AssetPreviewPage({
     if (!feedbackClient || !fileFeedbackAvailable) return;
     // Metadata is optional and can arrive after the document begins to render.
     let cancelled = false;
-    void previewFeedback(feedbackClient, isAbsoluteFilePath(feedbackPath) ? "" : source.workspaceHandle, {kind: "source", path: feedbackPath}).then(reply => {
-      if (!cancelled && reply.kind === "source") setSourceInfo(reply.data);
+    void feedbackClient.readScope("preview.feedback.source", {
+      workspaceId: isAbsoluteFilePath(feedbackPath) ? "" : source.workspaceHandle, path: feedbackPath,
+    }).then(info => {
+      if (!cancelled) setSourceInfo(info);
     }).catch(() => {});
     return () => { cancelled = true; };
   }, [feedbackClient, fileFeedbackAvailable, feedbackPath, source.workspaceHandle]);

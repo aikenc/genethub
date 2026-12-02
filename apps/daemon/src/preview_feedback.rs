@@ -410,12 +410,10 @@ async fn authorize_scope(
 ) -> Result<()> {
     use PreviewFeedbackOperation as Op;
     let path = match operation {
-        Op::Source { path }
-        | Op::Share { path, .. }
+        Op::Share { path, .. }
         | Op::Open { path, .. }
         | Op::ShareStatic { path, .. }
-        | Op::OpenStatic { path, .. }
-        | Op::List { path } => {
+        | Op::OpenStatic { path, .. } => {
             crate::file_access::display(&resolve_source(state, workspace, path).await?.absolute)
         }
         Op::Revoke { share_id } => {
@@ -426,15 +424,13 @@ async fn authorize_scope(
                     .absolute,
             )
         }
-        Op::Draft { id }
-        | Op::Upsert { id, .. }
+        Op::Upsert { id, .. }
         | Op::Remove { id, .. }
         | Op::BeginArtifact { id, .. }
         | Op::Chunk { id, .. }
         | Op::FinishArtifact { id, .. }
         | Op::AbortArtifact { id, .. }
-        | Op::Submit { id, .. }
-        | Op::Read { id } => {
+        | Op::Submit { id, .. } => {
             load_draft(state, caller, workspace, id, visitor)
                 .await?
                 .1
@@ -742,6 +738,166 @@ async fn open_static(
         .await
 }
 
+fn client_workspace<'a>(
+    caller: &Principal,
+    workspace: &'a str,
+    peer: &'a crate::dataplane::endpoint::PeerAccess,
+) -> &'a str {
+    if caller.is_full() && peer.workspace_handle.as_deref() == Some(workspace) {
+        return peer.workspace_id.as_deref().unwrap_or(workspace);
+    }
+    workspace
+}
+
+fn scoped_workspace<'a>(
+    caller: &Principal,
+    workspace: &str,
+    peer: Option<&'a crate::dataplane::endpoint::PeerAccess>,
+) -> Result<Option<&'a str>> {
+    let scope = match caller {
+        Principal::PreviewShare { .. } => peer.and_then(|peer| peer.workspace_id.as_deref()),
+        _ => None,
+    };
+    if let Some(scope) = scope {
+        anyhow::ensure!(
+            workspace.is_empty() || workspace == scope,
+            "feedback workspace mismatch"
+        );
+    }
+    Ok(scope)
+}
+
+pub(crate) async fn read_source(
+    state: &Shared,
+    caller: &Principal,
+    query: genehub_proto::PreviewSourceQuery,
+    peer: &crate::dataplane::endpoint::PeerAccess,
+) -> Result<genehub_proto::PreviewSourceInfo> {
+    let workspace = client_workspace(caller, &query.workspace_id, peer);
+    let path = &query.path;
+    if let Some(scope) = scoped_workspace(caller, workspace, Some(peer))? {
+        let absolute = resolve_source(state, workspace, path).await?.absolute;
+        crate::file_access::resolve(state, &crate::file_access::display(&absolute), Some(scope))
+            .await?;
+    }
+    authorize_asset(state, caller, workspace, path).await?;
+    let mut info = source(state, workspace, path, caller).await?;
+    if let Some(id) = share_id(caller) {
+        let share = grant(state, workspace, id).await?;
+        info.feedback_writable = Some(!share.view_only);
+        info.machine_name.clear();
+        info.project_name.clear();
+        info.absolute_path.clear();
+        info.display_path.clone_from(&info.relative_path);
+    }
+    Ok(info)
+}
+
+pub(crate) async fn read_draft(
+    state: &Shared,
+    caller: &Principal,
+    query: genehub_proto::PreviewDraftQuery,
+    peer: &crate::dataplane::endpoint::PeerAccess,
+) -> Result<genehub_proto::PreviewFeedbackDraft> {
+    let workspace = client_workspace(caller, &query.workspace_id, peer);
+    let scope = scoped_workspace(caller, workspace, Some(peer))?;
+    let visitor = if let Some(id) = share_id(caller) {
+        anyhow::ensure!(
+            !grant(state, workspace, id).await?.view_only,
+            "preview share allows viewing only"
+        );
+        query
+            .visitor_key
+            .as_deref()
+            .map(visitor_digest)
+            .transpose()?
+    } else {
+        None
+    };
+    let (_, draft) = load_draft(state, caller, workspace, &query.id, visitor.as_deref()).await?;
+    if let Some(scope) = scope {
+        crate::file_access::resolve(state, &draft.data.source.absolute_path, Some(scope)).await?;
+    }
+    if let Some(expected) = query.source {
+        authorize_entry(state, caller, workspace, &expected.path).await?;
+        anyhow::ensure!(
+            draft.data.source.path == expected.path
+                && draft.data.source.version == expected.version,
+            "preview feedback source mismatch"
+        );
+    }
+    Ok(draft.data)
+}
+
+pub(crate) async fn read_receipt(
+    state: &Shared,
+    caller: &Principal,
+    query: genehub_proto::PreviewReceiptQuery,
+    peer: &crate::dataplane::endpoint::PeerAccess,
+) -> Result<PreviewFeedbackRecord> {
+    anyhow::ensure!(
+        caller.is_full(),
+        "share permission does not include project feedback retrieval"
+    );
+    let workspace = client_workspace(caller, &query.workspace_id, peer);
+    let (dir, _) = load_draft(state, caller, workspace, &query.id, None).await?;
+    read(&dir.join("feedback.json"))
+}
+
+pub(crate) async fn read_list(
+    state: &Shared,
+    caller: &Principal,
+    query: genehub_proto::PreviewSourceQuery,
+    peer: &crate::dataplane::endpoint::PeerAccess,
+) -> Result<Vec<genehub_proto::PreviewFeedbackSummary>> {
+    anyhow::ensure!(
+        caller.is_full(),
+        "share permission does not include project feedback retrieval"
+    );
+    let workspace = client_workspace(caller, &query.workspace_id, peer);
+    let path = &query.path;
+    let file = resolve_preview_source(state, workspace, path, caller).await?;
+    let absolute = crate::file_access::display(&file.absolute);
+    let drafts = home(state, workspace).await?.join("drafts");
+    let entries = match fs::read_dir(drafts) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error.into()),
+    };
+    let mut results: Vec<genehub_proto::PreviewFeedbackSummary> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if valid_id(&id, "pf_").is_err() {
+            continue;
+        }
+        let Ok(record) = read::<PreviewFeedbackRecord>(&entry.path().join("feedback.json")) else {
+            continue;
+        };
+        if record.id != id || record.source.absolute_path != absolute {
+            continue;
+        }
+        results.push(genehub_proto::PreviewFeedbackSummary {
+            id,
+            description: record.description.chars().take(160).collect(),
+            version: record.source.version,
+            submitted_at_ms: record.submitted_at_ms,
+        });
+        results.sort_unstable_by(|a, b| {
+            b.submitted_at_ms
+                .cmp(&a.submitted_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        results.truncate(25);
+    }
+    Ok(results)
+}
+
 pub(crate) async fn handle(
     state: &Shared,
     caller: &Principal,
@@ -761,44 +917,20 @@ pub(crate) async fn handle(
         None
     };
     let visitor = visitor.as_deref();
-    let workspace_scope = match caller {
-        Principal::PreviewShare { .. } => peer.and_then(|peer| peer.workspace_id.as_deref()),
-        _ => None,
-    };
+    let workspace_scope = scoped_workspace(caller, workspace, peer)?;
     if let Some(scope) = workspace_scope {
-        if !workspace.is_empty() && workspace != scope {
-            bail!("feedback workspace mismatch");
-        }
         authorize_scope(state, caller, workspace, scope, &request.operation, visitor).await?;
     }
     let share = if let Some(id) = share_id(caller) {
         let share = grant(state, workspace, id).await?;
-        if share.view_only
-            && !matches!(
-                &request.operation,
-                Op::Source { .. } | Op::OpenStatic { .. }
-            )
-        {
+        if share.view_only && !matches!(&request.operation, Op::OpenStatic { .. }) {
             bail!("preview share allows viewing only");
         }
         Some(share)
     } else {
         None
     };
-    // Metadata and immutable receipt reads also work on read-only roots.
     match &request.operation {
-        Op::Source { path } => {
-            authorize_asset(state, caller, workspace, path).await?;
-            let mut info = source(state, workspace, path, caller).await?;
-            if let Some(share) = &share {
-                info.feedback_writable = Some(!share.view_only);
-                info.machine_name.clear();
-                info.project_name.clear();
-                info.absolute_path.clear();
-                info.display_path.clone_from(&info.relative_path);
-            }
-            return Ok(Out::Source(info));
-        }
         Op::OpenStatic {
             path,
             document_suffix,
@@ -835,81 +967,6 @@ pub(crate) async fn handle(
             })
             .await?
             .map(Out::StaticPreview);
-        }
-        Op::List { path } => {
-            if share.is_some() {
-                bail!("share permission does not include project feedback retrieval");
-            }
-            let file = resolve_preview_source(state, workspace, path, caller).await?;
-            let absolute = crate::file_access::display(&file.absolute);
-            let drafts = home(state, workspace).await?.join("drafts");
-            let entries = match fs::read_dir(drafts) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Out::List(vec![]))
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let mut results: Vec<genehub_proto::PreviewFeedbackSummary> = Vec::new();
-            for entry in entries {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if valid_id(&id, "pf_").is_err() {
-                    continue;
-                }
-                let Ok(record) = read::<PreviewFeedbackRecord>(&entry.path().join("feedback.json"))
-                else {
-                    continue;
-                };
-                if record.id != id || record.source.absolute_path != absolute {
-                    continue;
-                }
-                results.push(genehub_proto::PreviewFeedbackSummary {
-                    id,
-                    description: record.description.chars().take(160).collect(),
-                    version: record.source.version,
-                    submitted_at_ms: record.submitted_at_ms,
-                });
-                results.sort_unstable_by(|a, b| {
-                    b.submitted_at_ms
-                        .cmp(&a.submitted_at_ms)
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-                results.truncate(25);
-            }
-            return Ok(Out::List(results));
-        }
-        Op::Read { id } => {
-            if share_id(caller).is_some() {
-                bail!("share permission does not include project feedback retrieval");
-            }
-            let (dir, _) = load_draft(state, caller, workspace, id, visitor).await?;
-            return Ok(Out::Receipt(Box::new(read(&dir.join("feedback.json"))?)));
-        }
-        Op::Draft { id } => {
-            return Ok(Out::Draft(Box::new(
-                load_draft(state, caller, workspace, id, visitor)
-                    .await?
-                    .1
-                    .data,
-            )));
-        }
-        Op::Open {
-            path,
-            version,
-            draft_id: Some(id),
-        } => {
-            authorize_entry(state, caller, workspace, path).await?;
-            let (_, draft) = load_draft(state, caller, workspace, id, visitor).await?;
-            if &draft.data.source.path != path || &draft.data.source.version != version {
-                bail!("preview feedback source mismatch");
-            }
-            return Ok(Out::Draft(Box::new(draft.data)));
         }
         _ => {}
     }
@@ -1026,11 +1083,7 @@ pub(crate) async fn handle(
             tokio::spawn(async move { static_preview.revoke_share(&id).await }).await?;
             Ok(Out::Ack)
         }
-        Op::Open {
-            path,
-            version,
-            draft_id: None,
-        } => {
+        Op::Open { path, version } => {
             authorize_entry(state, caller, workspace, &path).await?;
             if share.is_some() && visitor.is_none() {
                 bail!("refresh this preview to open a browser-bound draft");

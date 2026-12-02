@@ -150,8 +150,13 @@ describe("session artifact upload", () => {
       { name: "trace.bin", mime: "application/octet-stream", blob: new Blob([new Uint8Array([1, 2, 3])]) },
     ] };
     const client = {
+      async readScope(name: string, query: {id: string}) {
+        expect(name).toBe("preview.feedback.draft");
+        expect(query.id).toBe("draft-one");
+        return { id: "draft-one", bundles: [bundle] };
+      },
       async act(name: string, { operation }: { operation: PreviewFeedbackOperation }) {
-        expect(name).toBe("preview.feedback");
+        expect(name).toBe("preview.feedback.write");
         calls.push(operation);
         switch (operation.kind) {
           case "open":
@@ -166,8 +171,6 @@ describe("session artifact upload", () => {
             return { kind: "ack" };
           case "finishArtifact":
             return { kind: "artifact", data: bundle };
-          case "draft":
-            return { kind: "draft", data: { id: "draft-one", bundles: [bundle] } };
           default:
             throw new Error(`unexpected feedback operation ${operation.kind}`);
         }

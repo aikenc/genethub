@@ -393,6 +393,7 @@ describe("image Preview", () => {
     Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: () => {} });
     const client = {
       identity: { machineId: "m_device", features: ["asset.preview.image.v1"] },
+      readScope: vi.fn().mockRejectedValue(new Error("Preview metadata unavailable")),
     };
     vi.mocked(fetchPreview).mockImplementation(async (_client, _workspace, _path, representation) => ({
         metadata: {
@@ -454,6 +455,7 @@ describe("image Preview", () => {
     Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: () => {} });
     const client = {
       identity: { machineId: "m_device", features: [] },
+      readScope: vi.fn().mockRejectedValue(new Error("Preview metadata unavailable")),
     };
     vi.mocked(fetchPreview).mockImplementation(async () => ({
         metadata: { kind: "image", mediaType: "image/png", sourceBytes: 1, version: "a".repeat(32) },

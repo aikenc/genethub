@@ -21,6 +21,33 @@ wire_types! {
         pub feedback_writable: Option<bool>,
     }
 
+    pub struct PreviewSourceQuery {
+        #[serde(default)]
+        pub workspace_id: String,
+        pub path: String,
+    }
+
+    pub struct PreviewDraftSource {
+        pub path: String,
+        pub version: String,
+    }
+
+    pub struct PreviewDraftQuery {
+        #[serde(default)]
+        pub workspace_id: String,
+        #[wire_optional]
+        pub visitor_key: Option<String>,
+        pub id: String,
+        #[wire_optional]
+        pub source: Option<PreviewDraftSource>,
+    }
+
+    pub struct PreviewReceiptQuery {
+        #[serde(default)]
+        pub workspace_id: String,
+        pub id: String,
+    }
+
     pub struct PreviewFeedbackRequest {
         pub workspace_id: String,
         #[wire_optional]
@@ -36,9 +63,6 @@ wire_types! {
 )]
 #[ts(export, export_to = "index.ts")]
 pub enum PreviewFeedbackOperation {
-    Source {
-        path: String,
-    },
     Share {
         path: String,
         ttl_seconds: u32,
@@ -78,11 +102,6 @@ pub enum PreviewFeedbackOperation {
     Open {
         path: String,
         version: String,
-        #[serde(default)]
-        draft_id: Option<String>,
-    },
-    Draft {
-        id: String,
     },
     Upsert {
         id: String,
@@ -122,12 +141,6 @@ pub enum PreviewFeedbackOperation {
         description: String,
         annotation_ids: Vec<String>,
         bundle_paths: Vec<String>,
-    },
-    List {
-        path: String,
-    },
-    Read {
-        id: String,
     },
 }
 wire_types! {
@@ -178,13 +191,11 @@ wire_types! {
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 #[ts(export, export_to = "index.ts")]
 pub enum PreviewFeedbackResponse {
-    Source(PreviewSourceInfo),
     Share(PreviewShareLink),
     StaticPreview(StaticPreviewGrant),
     Draft(Box<PreviewFeedbackDraft>),
     Upload(SessionArtifactUpload),
     Artifact(SessionArtifactBundle),
     Receipt(Box<PreviewFeedbackRecord>),
-    List(Vec<PreviewFeedbackSummary>),
     Ack,
 }

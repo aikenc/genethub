@@ -15,19 +15,19 @@ defineSpecialty({
   resources: { environments: 1, cpu: 2, memoryMb: 1024, io: 1, browser: 0 },
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
   surfaces: ["daemon", "agent", "genet-cli", "filesystem"],
-  productInterfaces: ["@genehub/workbench/client", "preview.feedback", "genet preview feedback show", "genet context"],
+  productInterfaces: ["@genehub/workbench/client", "preview.feedback.write", "genet preview feedback show", "genet context"],
 }, async t => {
   const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   try {
     const entry = path.join(opened.workspaceRoot, "entry.txt");
     await writeFile(entry, "machine feedback source");
     const source = await fetchPreview(opened.client, "", entry);
-    const draft = await act(opened.client, "preview.feedback", {
-      workspaceId: "", operation: { kind: "open", path: entry, version: source.metadata.version, draftId: null },
+    const draft = await act(opened.client, "preview.feedback.write", {
+      workspaceId: "", operation: { kind: "open", path: entry, version: source.metadata.version },
     });
     if (draft.kind !== "draft") throw new Error("machine feedback draft absent");
     const id = draft.data.id;
-    const submitted = await act(opened.client, "preview.feedback", {
+    const submitted = await act(opened.client, "preview.feedback.write", {
       workspaceId: "", operation: { kind: "submit", id, description: "Agent machine feedback proof", annotationIds: [], bundlePaths: [] },
     });
     t.assertions.assert(submitted.kind === "receipt", "feedback was not submitted");

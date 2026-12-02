@@ -15,7 +15,7 @@ defineJourney({
   llm: { default: "none" }, expectedDurationMs: 20_000, timeoutMs: 60_000,
   surfaces: ["daemon", "asset-preview", "genet-cli"],
   requiredArtifacts: ["genet", "genehub-host-local", "genehub_guest.wasm"],
-  productInterfaces: ["preview.feedback", "genet preview feedback show"],
+  productInterfaces: ["preview.feedback.write", "genet preview feedback show"],
 }, async t => {
   const secondary = path.join(t.env.root, "secondary");
   await mkdir(secondary);
@@ -30,20 +30,19 @@ defineJourney({
     await act(opened.client, "workspace.rename", {workspaceId, name: "Friendly project"});
     const sourcePath = `${ws.folders[1]!.rootHandle}/notes.md`;
     const call = async (operation: PreviewFeedbackOperation): Promise<PreviewFeedbackResponse> => {
-      const reply = await act(opened.client, "preview.feedback", { workspaceId, operation });
+      const reply = await act(opened.client, "preview.feedback.write", { workspaceId, operation });
       return reply;
     };
     const hadFeedbackHome = existsSync(path.join(opened.workspaceRoot, ".genethub/preview-feedback"));
-    const source = await call({ kind: "source", path: sourcePath });
+    const source = await opened.client.readScope("preview.feedback.source", {workspaceId, path: sourcePath});
     t.assertions.assert(existsSync(path.join(opened.workspaceRoot, ".genethub/preview-feedback")) === hadFeedbackHome, "metadata read initialized feedback storage");
-    if (source.kind !== "source") throw new Error("missing source info");
-    t.assertions.assert(source.data.rootName === "Assets" && source.data.displayPath.includes("Friendly project") && !source.data.displayPath.includes("r_"), `info still exposes the root handle instead of names: ${JSON.stringify(source.data)}`);
-    t.assertions.assert(Boolean(source.data.machineName) && source.data.absolutePath === path.join(secondary, "notes.md"), "info omitted machine or owning absolute path");
-    const created = await call({ kind: "open", path: sourcePath, version: source.data.version, draftId: null });
+    t.assertions.assert(source.rootName === "Assets" && source.displayPath.includes("Friendly project") && !source.displayPath.includes("r_"), `info still exposes the root handle instead of names: ${JSON.stringify(source)}`);
+    t.assertions.assert(Boolean(source.machineName) && source.absolutePath === path.join(secondary, "notes.md"), "info omitted machine or owning absolute path");
+    const created = await call({ kind: "open", path: sourcePath, version: source.version });
     if (created.kind !== "draft") throw new Error("missing feedback draft");
     t.assertions.assert(!existsSync(path.join(opened.workspaceRoot, ".genethub/preview-feedback")), "new feedback still writes into the project");
     const id = created.data.id;
-    const annotation = { id: "ann-file-review", source: { root: { kind: "primary" as const }, relativePath: sourcePath, contentVersion: source.data.version }, target: { kind: "markdownLines" as const, startLine: 3, endLine: 3, excerpt: "Review this line." }, comment: "Keep the example", createdAtMs: Date.now() };
+    const annotation = { id: "ann-file-review", source: { root: { kind: "primary" as const }, relativePath: sourcePath, contentVersion: source.version }, target: { kind: "markdownLines" as const, startLine: 3, endLine: 3, excerpt: "Review this line." }, comment: "Keep the example", createdAtMs: Date.now() };
     await call({ kind: "upsert", id, annotation, expectedRevision: 0 });
     const retry = await call({ kind: "upsert", id, annotation, expectedRevision: 0 });
     t.assertions.assert(retry.kind === "draft" && retry.data.review.annotations.length === 1 && retry.data.review.revision === 1, "annotation retry duplicated evidence");
@@ -64,14 +63,19 @@ defineJourney({
     const manifest = await fetchPreview(opened.client, "", bundle.data.manifestPath);
     const evidence = await fetchPreview(opened.client, "", `${bundle.data.workspacePath}/events.jsonl`);
     t.assertions.assert(JSON.parse(new TextDecoder().decode(record.bytes)).id === id && JSON.parse(new TextDecoder().decode(manifest.bytes)).files.length === 1 && Buffer.from(evidence.bytes).equals(logs), "returned receipt or attachment link cannot be read by the real preview client");
-    const restored = await call({ kind: "open", path: sourcePath, version: source.data.version, draftId: id });
-    t.assertions.assert(restored.kind === "draft" && restored.data.receipt?.id === id && restored.data.bundles.length === 1, "reload lost receipt or duplicated logs");
-    const resumed = await call({ kind: "draft", id });
-    t.assertions.assert(JSON.stringify(resumed) === JSON.stringify(restored), "direct draft read and versioned reopen did not return the same confirmed draft");
-    for (const operation of [{ kind: "upsert" as const, id, annotation: { ...annotation, comment: "Changed" }, expectedRevision: 1 }, { ...submit, description: "Changed" }, { kind: "open" as const, path: sourcePath, version: "other-version", draftId: id }]) {
+    const restored = await opened.client.readScope("preview.feedback.draft", {workspaceId, id, source: {path: sourcePath, version: source.version}});
+    t.assertions.assert(restored.receipt?.id === id && restored.bundles.length === 1, "reload lost receipt or duplicated logs");
+    const resumed = await opened.client.readScope("preview.feedback.draft", {workspaceId, id});
+    t.assertions.assert(JSON.stringify(resumed) === JSON.stringify(restored), "direct draft read and versioned reopen disagree");
+    const rejected = [
+      () => call({ kind: "upsert", id, annotation: { ...annotation, comment: "Changed" }, expectedRevision: 1 }),
+      () => call({ ...submit, description: "Changed" }),
+      () => opened.client.readScope("preview.feedback.draft", {workspaceId, id, source: {path: sourcePath, version: "other-version"}}),
+    ];
+    for (const action of rejected) {
       let denied = false;
-      try { await call(operation); } catch { denied = true; }
-      t.assertions.assert(denied, `accepted invalid ${operation.kind} after submission`);
+      try { await action(); } catch { denied = true; }
+      t.assertions.assert(denied, "accepted changed feedback or a foreign source version after submission");
     }
     const cli = await runGenetAsync(opened.daemon.genet, ["preview", "feedback", "show", id, "--workspace", workspaceId], opened.daemon.env);
     t.assertions.assert(cli.code === 0 && cli.stdout.includes("Visitor feedback") && cli.stdout.includes("visitor log") === false, "public feedback CLI did not retrieve the record with evidence references");

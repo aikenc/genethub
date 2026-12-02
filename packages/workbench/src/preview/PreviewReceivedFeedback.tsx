@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { PreviewFeedbackRecord, PreviewFeedbackSummary } from "@genehub/proto";
 import type { Client } from "../protocol/client";
 import { usePendingAction } from "../protocol/scopes";
-import { feedbackReceiptText, previewFeedback } from "./fileFeedback";
+import { feedbackReceiptText } from "./fileFeedback";
 import { previewTextButton, PreviewToolbarPortal } from "./PreviewToolbar";
 
 export function PreviewReceivedFeedback({ client, workspaceId, path, version, onAddToChat }: {
@@ -21,12 +21,11 @@ export function PreviewReceivedFeedback({ client, workspaceId, path, version, on
   async function load(id?: string) {
     setProblem("");
     await run(async () => {
-      const result = await previewFeedback(client, workspaceId, id ? { kind: "read", id } : { kind: "list", path });
-      if (result.kind === "list") {
-        setRecords(result.data);
+      if (id) {
+        setSelected(await client.readScope("preview.feedback.receipt", {workspaceId, id}));
+      } else {
+        setRecords(await client.readScope("preview.feedback.list", {workspaceId, path}));
         setSelected(undefined);
-      } else if (result.kind === "receipt") {
-        setSelected(result.data);
       }
     }).catch(error => setProblem(error instanceof Error ? error.message : String(error)));
   }

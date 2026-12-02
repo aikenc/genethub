@@ -149,7 +149,7 @@ export function IndependentPreviewLaunch({ source, client, host, staticOnly = fa
       }
       const serviceRunId = descriptor?.runId;
       mark("requesting-grant");
-      const reply = await connection.act("preview.feedback", {
+      const reply = await connection.act("preview.feedback.write", {
         workspaceId: serviceWorkspace,
         operation: {
           kind: "openStatic", path,

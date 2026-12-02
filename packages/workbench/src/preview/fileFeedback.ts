@@ -5,7 +5,7 @@ import type { Client } from "../protocol/client";
 import type { RuntimeArtifactSubmission } from "./PreviewRuntimeControls";
 import { uploadArtifact, type ArtifactUploadProgress } from "./sessionArtifactUpload";
 export async function previewFeedback(client: Client, workspaceId: string, operation: PreviewFeedbackOperation, visitorKey?: string): Promise<PreviewFeedbackResponse> {
-    return client.act("preview.feedback", { workspaceId, operation, visitorKey });
+    return client.act("preview.feedback.write", { workspaceId, operation, visitorKey });
 }
 // This key stays on the trusted shell origin. A share grants access to the
 // work, while this key grants access to the browser's own feedback drafts.
@@ -48,16 +48,22 @@ export function useFileFeedback(client: Client | null, workspaceId: string, path
                 draftId = localStorage.getItem(storageKey);
             }
             catch { /* storage may be disabled */ }
-            const response = await previewFeedback(client, workspaceId, { kind: "open", path, version, draftId }, bindVisitor ? previewVisitorKey() : undefined);
-            if (response.kind !== "draft")
-                throw new Error("无法打开文件反馈草稿");
+            const visitorKey = bindVisitor ? previewVisitorKey() : undefined;
+            const draft = await (async () => {
+                if (draftId) return client.readScope("preview.feedback.draft", {
+                    workspaceId, visitorKey, id: draftId, source: { path, version },
+                });
+                const response = await previewFeedback(client, workspaceId, { kind: "open", path, version }, visitorKey);
+                if (response.kind !== "draft") throw new Error("无法打开文件反馈草稿");
+                return response.data;
+            })();
             if (generation.current !== epoch)
                 throw new Error("预览文件已切换，请重新打开反馈");
             try {
-                localStorage.setItem(storageKey, response.data.id);
+                localStorage.setItem(storageKey, draft.id);
             }
             catch { /* daemon owns persistence */ }
-            return accept(response.data);
+            return accept(draft);
         })();
         opening.current = promise;
         try {
@@ -98,6 +104,8 @@ export function useFileFeedback(client: Client | null, workspaceId: string, path
         },
     }), [ensure, operation, resetVersion]);
     const upload = useCallback(async (artifact: RuntimeArtifactSubmission, progress?: (value: ArtifactUploadProgress) => void) => {
+        if (!client) throw new Error("设备尚未连接");
+        const epoch = generation.current;
         const { id } = await ensure();
         const bundle = await uploadArtifact(artifact, {
             async begin(files, metadata) {
@@ -114,10 +122,13 @@ export function useFileFeedback(client: Client | null, workspaceId: string, path
             },
             abort: uploadId => operation({ kind: "abortArtifact", id, uploadId }),
         }, progress);
-        const latest = await operation({ kind: "draft", id });
-        if (latest.kind !== "draft") throw new Error("无法读取已保存的反馈附件");
+        const latest = await client.readScope("preview.feedback.draft", {
+            workspaceId, id, visitorKey: bindVisitor ? previewVisitorKey() : undefined,
+        });
+        if (generation.current !== epoch) throw new Error("预览文件已切换，操作结果已保存在原文件反馈");
+        accept(latest);
         return bundle;
-    }, [ensure, operation]);
+    }, [client, workspaceId, ensure, operation, bindVisitor, accept]);
     const reset = useCallback(() => { try {
         localStorage.removeItem(storageKey);
     }

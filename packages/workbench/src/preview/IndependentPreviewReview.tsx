@@ -8,7 +8,7 @@ import modernScreenshotSource from "modern-screenshot/dist/index.js?raw";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PreviewSourceInfo, StaticPreviewGrant } from "@genehub/proto";
 import type { Client } from "../protocol/client";
-import { previewFeedback, useFileFeedback } from "./fileFeedback";
+import { useFileFeedback } from "./fileFeedback";
 import { HtmlAnnotationOverlay, PreviewReviewChrome } from "./PreviewAnnotation";
 import { PreviewFeedbackPanel } from "./PreviewFeedbackPanel";
 import {
@@ -312,11 +312,10 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
     if (!ready) return;
     let current = true;
     setFeedbackProblem("");
-    void previewFeedback(client, workspaceId, { kind: "source", path: filePath })
+    void client.readScope("preview.feedback.source", {workspaceId, path: filePath})
       .then(reply => {
         if (!current) return;
-        if (reply.kind !== "source") throw new Error("无法读取独立预览的文件版本");
-        setInfo(reply.data);
+        setInfo(reply);
       })
       .catch(error => { if (current) setFeedbackProblem(String(error)); });
     return () => { current = false; };
