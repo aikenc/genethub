@@ -342,16 +342,20 @@ struct ActiveRound {
 }
 
 /// A confirmed round with its physical owner. Only selected rounds open trunks.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct RoundView {
     owner: Arc<CatalogSessionRef>,
-    inherited: bool,
+    inherited: Option<Projection>,
     ord: u32,
     summary: RoundSummary,
 }
 
 impl RoundView {
-    fn from_record(record: &RoundRecord, owner: &Arc<CatalogSessionRef>, inherited: bool) -> Self {
+    fn from_record(
+        record: &RoundRecord,
+        owner: &Arc<CatalogSessionRef>,
+        inherited: Option<Projection>,
+    ) -> Self {
         Self {
             owner: owner.clone(),
             inherited,
@@ -2309,7 +2313,7 @@ impl SessionManager {
             records
                 .iter()
                 .map(|record| {
-                    let mut view = RoundView::from_record(record, &owner, false);
+                    let mut view = RoundView::from_record(record, &owner, None);
                     if let Some(round) =
                         running.filter(|round| round.record.round_id == record.round_id)
                     {
@@ -2362,6 +2366,7 @@ impl SessionManager {
                             return Ok((inherited, false));
                         };
                         let parent_owner = Arc::new(parent.catalog_ref());
+                        let source = self.store.metadata_source((*parent_owner).clone());
                         inherited.extend(
                             rounds
                                 .iter()
@@ -2374,7 +2379,13 @@ impl SessionManager {
                                             .all(|id| captured.contains(id))
                                         && known.insert(record.round_id.clone())
                                 })
-                                .map(|record| RoundView::from_record(record, &parent_owner, true)),
+                                .map(|record| {
+                                    RoundView::from_record(
+                                        record,
+                                        &parent_owner,
+                                        Some(source.clone()),
+                                    )
+                                }),
                         );
                         lineage = parent.lineage;
                     }
@@ -2394,7 +2405,7 @@ impl SessionManager {
         view: &RoundView,
     ) -> Result<(Vec<TrunkSummary>, Option<RoundTrunk>)> {
         let mut summaries = view.load_index(&self.store)?;
-        let open = if !view.inherited {
+        let open = if view.inherited.is_none() {
             live.project_open_trunks(&view.summary.round_id, None, false)
                 .await
                 .and_then(|(trunks, _)| trunks.into_iter().next())
@@ -2430,7 +2441,7 @@ impl SessionManager {
 
     /// One trunk's contents: a single small file, or memory when it is the
     /// trunk still being written.
-    fn build_round_trunk(
+    async fn build_round_trunk(
         &self,
         view: &RoundView,
         summary: &TrunkSummary,
@@ -2440,20 +2451,53 @@ impl SessionManager {
         let CatalogSessionRef { workspace_id, id } = &*view.owner;
         let mut trunk = match open.filter(|open| open.summary.index == summary.index) {
             Some(open) => open.clone(),
-            None => self.store.read_trunk(
-                workspace_id,
-                id,
-                view.ord,
-                summary,
-                |id| {
-                    let item = live.filter(|_| !view.inherited)?.items.get(id)?;
-                    match item.as_ref() {
-                        TimelineItem::AssistantMessage { text, .. } => Some(text.clone()),
-                        _ => None,
-                    }
-                },
-                true,
-            )?,
+            None => {
+                // Inherited trunk rows refer to the physical owner's dialogue IDs.
+                // Reuse that owner's confirmed text across the visible rounds and
+                // forks; a child adapter can reuse the same ID for a new item.
+                let inherited = match &view.inherited {
+                    Some(source) => source
+                        .snapshot_if(
+                            "session.inherited-message-text",
+                            || async { self.store.chat_version(workspace_id, id) },
+                            || async {
+                                let texts: HashMap<_, _> = self
+                                    .store
+                                    .load_chat(workspace_id, id)?
+                                    .items
+                                    .into_iter()
+                                    .filter_map(|item| match item {
+                                        TimelineItem::AssistantMessage { id, text, .. } => {
+                                            Some((id, text))
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                Ok::<_, anyhow::Error>((texts, true))
+                            },
+                        )
+                        .await
+                        .ok(),
+                    None => None,
+                };
+                self.store.read_trunk(
+                    workspace_id,
+                    id,
+                    view.ord,
+                    summary,
+                    |id| {
+                        if let Some(text) = inherited.as_ref().and_then(|texts| texts.get(id)) {
+                            return Some(text.clone());
+                        }
+                        let item = live.filter(|_| view.inherited.is_none())?.items.get(id)?;
+                        match item.as_ref() {
+                            TimelineItem::AssistantMessage { text, .. } => Some(text.clone()),
+                            _ => None,
+                        }
+                    },
+                    true,
+                )?
+            }
         };
         if let Ok(root) = self.store.workspace_root(workspace_id) {
             images::hydrate_produced_images(
@@ -2509,8 +2553,9 @@ impl SessionManager {
                 crate::dataplane::sync::before_page(&index, cursor, limit.unwrap_or(20))?;
             let expanded_trunk = match (expand, trunks.last_mut()) {
                 (true, Some(summary)) => {
-                    let trunk =
-                        self.build_round_trunk(view, summary, open.as_ref(), Some(&live))?;
+                    let trunk = self
+                        .build_round_trunk(view, summary, open.as_ref(), Some(&live))
+                        .await?;
                     *summary = trunk.summary.clone();
                     Some(trunk)
                 }
@@ -2558,7 +2603,10 @@ impl SessionManager {
                     .iter()
                     .find(|summary| summary.index == locator.trunk_index)
                     .ok_or_else(|| anyhow!("no such trunk: {}", locator.trunk_index))?;
-                trunks.push(self.build_round_trunk(view, summary, open.as_ref(), Some(&live))?);
+                trunks.push(
+                    self.build_round_trunk(view, summary, open.as_ref(), Some(&live))
+                        .await?,
+                );
             }
             Ok(trunks)
         })
@@ -2590,7 +2638,7 @@ impl SessionManager {
                     .round_views(&live)
                     .await?
                     .iter()
-                    .filter(|view| view.inherited)
+                    .filter(|view| view.inherited.is_some())
                 {
                     let CatalogSessionRef { workspace_id, id } = &*view.owner;
                     for summary in view.load_index(&self.store)? {
@@ -13345,6 +13393,7 @@ mod tests {
 
         let current = sessions
             .build_round_trunk(&views[0], &old_summary, None, None)
+            .await
             .unwrap();
         assert_eq!(current.summary.title, "new");
     }
