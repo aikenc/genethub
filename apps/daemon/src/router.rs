@@ -1256,20 +1256,15 @@ async fn provider_operation(
         operation,
     }: genehub_proto::ProviderOperationArgs,
 ) -> Result<genehub_proto::ProviderOperationReceipt, ProtocolError> {
-    if let Some(controller) = caller.session_controller_id() {
-        if matches!(
+    if caller.session_controller_id().is_some()
+        && matches!(
             operation,
             genehub_proto::ProviderOperationCommand::Submit { .. }
-        ) {
-            return provider_requires_human();
-        }
-        if controller != session_id {
-            return rejected(
-                ErrorCode::Forbidden,
-                "provider operation belongs to another Session",
-            );
-        }
+        )
+    {
+        return provider_requires_human();
     }
+    provider_session(caller, &session_id)?;
     // Preparing a card stops the initiating execution, so persistence is independent of the CLI call.
     let state = state.clone();
     match tokio::spawn(async move {
@@ -1277,24 +1272,44 @@ async fn provider_operation(
     })
     .await
     {
-        Ok(Ok(receipt)) => Ok(receipt),
-        Ok(Err(error)) if error.is::<crate::session::manager::SessionMissing>() => {
-            Err(protocol_failure(error))
-        }
-        Ok(Err(error))
-            if error.root_cause().is::<std::io::Error>()
-                || error.root_cause().is::<serde_json::Error>() =>
-        {
-            rejected(
-                ErrorCode::Internal,
-                "配置操作存储不可用；请检查原操作回执后重试，不会盲目重复保存",
-            )
-        }
-        Ok(Err(error)) => rejected(ErrorCode::BadRequest, error.to_string()),
+        Ok(reply) => reply.map_err(provider_operation_failure),
         Err(_) => rejected(
             ErrorCode::Internal,
             "配置请求处理意外中止；请读取原操作回执",
         ),
+    }
+}
+
+fn provider_session(
+    caller: &crate::authz::Principal,
+    session_id: &str,
+) -> Result<(), ProtocolError> {
+    if caller
+        .session_controller_id()
+        .is_some_and(|id| id != session_id)
+    {
+        return rejected(
+            ErrorCode::Forbidden,
+            "provider operation belongs to another Session",
+        );
+    }
+    Ok(())
+}
+
+fn provider_operation_failure(error: anyhow::Error) -> ProtocolError {
+    if error.is::<crate::session::manager::SessionMissing>() {
+        return protocol_failure(error);
+    }
+    let root = error.root_cause();
+    if root.is::<std::io::Error>() || root.is::<serde_json::Error>() {
+        return ProtocolError {
+            code: ErrorCode::Internal,
+            message: "配置操作存储不可用；请检查原操作回执后重试，不会盲目重复保存".into(),
+        };
+    }
+    ProtocolError {
+        code: ErrorCode::BadRequest,
+        message: error.to_string(),
     }
 }
 

@@ -3928,11 +3928,14 @@ impl SessionManager {
         session_id: &str,
         action_id: &str,
     ) -> Result<std::path::PathBuf> {
-        let live = self.live(session_id).await?;
-        let meta = live.meta.lock().await;
+        let summary = self.metadata_summary(session_id, None).await?;
+        anyhow::ensure!(
+            summary.history_only != Some(true),
+            "retired execution history cannot configure providers; fork to continue"
+        );
         Ok(self
             .store
-            .session_dir(&meta.workspace_id, &meta.id)?
+            .session_dir(&summary.workspace_id, &summary.id)?
             .join("provider-operations")
             .join(format!("{action_id}.json")))
     }

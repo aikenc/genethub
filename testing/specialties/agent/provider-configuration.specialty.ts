@@ -18,6 +18,9 @@ async function operation(s: Opened, command: ProviderOperationCommand, client = 
   if (!reply?.actionId) throw new Error("provider receipt missing");
   return reply;
 }
+function readReceipt(s: Opened, client = s.client) {
+  return client.readScope("provider.receipt", { sessionId: s.sessionId, actionId: s.actionId });
+}
 async function prepare(t: CaseContext, s: Opened) {
   await t.flows.main.sendPrompt(s.client, s.sessionId, "给 GeneHub 配置模型服务，密钥我来输入。", null, "u_" + randomBytes(16).toString("hex"));
   await t.tools.waitUntil(async () => (await snapshot(s)).pendingPermissions.some(p => p.kind === "providerConfiguration"), 20_000);
@@ -66,7 +69,7 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.browser"
     await browser.page.getByLabel("Provider API Key").fill(key);
     await browser.page.getByRole("button", { name: "保存并验证", exact: true }).click();
     await t.tools.waitUntil(async () => (await snapshot(s, client)).summary.status === "idle" && s.journal().some(e => e.event === "continuation-received" && e.matched), 25_000);
-    const receipt = await operation(s, { type: "get", actionId: s.actionId }, client);
+    const receipt = await readReceipt(s, client);
     t.assertions.assert(receipt.state === "saved" && receipt.validation.status === "ready", "saved configuration did not verify a model");
     const after = await snapshot(s, client);
     t.assertions.assert(after.summary.modeId === before.summary.modeId && after.pendingPermissions.length === 0, "configuration changed permission mode or left the card");
@@ -95,14 +98,19 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.authoriz
     const request = await prepare(t, s);
     reader = await t.flows.main.pairDevice(s.client, s.daemon, "provider-reader");
     await t.assertions.expectProtocolCode(() => act(s.client, "session.respondPermission", { sessionId: s.sessionId, requestId: request.id, outcome: { outcome: "selected", optionId: "approve" } }), "forbidden");
-    const pending = await operation(s, { type: "get", actionId: s.actionId });
+    const pending = await readReceipt(s);
+    const got = await runGenetAsync(s.daemon.genet, ["provider", "get", s.actionId, "--session", s.sessionId], s.daemon.env);
+    t.assertions.assert(got.code === 0, "provider get failed through the CLI");
+    const cli = parseJson(got.stdout).data as { operation?: { actionId: string; sessionId: string; state: string } };
+    t.assertions.assert(cli.operation?.actionId === pending.actionId && cli.operation.sessionId === pending.sessionId
+      && cli.operation.state === pending.state, "provider get lost its existing receipt envelope");
     await t.assertions.expectProtocolCode(() => operation(s, { type: "prepare", actionId: s.actionId, draft: { ...pending.draft, label: "changed" } }), "badRequest");
     const bad = runGenet(s.daemon.genet, ["provider", "configure", "new", "--api-key", "masked"], s.daemon.env);
     t.assertions.assert(bad.code === 2, "credential argument accepted by CLI");
     const existingKey = "existing-" + randomBytes(16).toString("hex");
     await act(reader.client, "settings.provider", { operation: "set", providerId: "fixture-provider", apiKey: existingKey, baseUrl: s.mock.origin, label: "Manual change", dialect: "openai", models: ["mock-llm"] });
     await t.assertions.expectProtocolCode(() => operation(s, { type: "submit", actionId: s.actionId, approved: true, apiKey: "replacement" }), "badRequest");
-    t.assertions.assert((await operation(s, { type: "get", actionId: s.actionId })).state === "stale", "changed settings did not fence the plan");
+    t.assertions.assert((await readReceipt(s)).state === "stale", "changed settings did not fence the plan");
     await operation(s, { type: "submit", actionId: s.actionId, approved: false });
     await t.tools.waitUntil(async () => (await snapshot(s)).summary.status === "idle", 15_000);
     t.assertions.assert(JSON.parse(readFileSync(path.join(t.env.data, "config.json"), "utf8")).agents.providers["fixture-provider"].apiKey === existingKey, "stale or rejected operation overwrote existing key");
@@ -128,7 +136,7 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.endpoint
       provider.id === "fixture-provider" && provider.baseUrl === origin && provider.hasApiKey));
     await t.tools.waitUntil(() => providerAt(old.origin), 10_000);
     await prepare(t, s);
-    const prepared = await operation(s, { type: "get", actionId: s.actionId });
+    const prepared = await readReceipt(s);
     t.assertions.assert(prepared.replacesEndpoint && prepared.keyRequired, "endpoint change offered the old credential");
     await t.assertions.expectProtocolCode(() => operation(s, { type: "submit", actionId: s.actionId, approved: true }), "badRequest");
     t.assertions.assert(s.mock.calls.length === 0, "old key was sent before Human input");
@@ -175,7 +183,7 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.crash",
     t.assertions.assert(started.code === 0, "restart after host kill failed");
     client = await connectProductClient(await waitForDaemonEndpoint(s.daemon));
     await t.tools.waitUntil(async () => (await snapshot(s, client)).summary.status === "idle" && s.journal().some(e => e.event === "continuation-received"), 25_000);
-    const receipt = await operation(s, { type: "get", actionId: s.actionId }, client);
+    const receipt = await readReceipt(s, client);
     t.assertions.assert(receipt.state === "saved" && receipt.validation.status === "interrupted", "crash hid verification uncertainty");
     t.assertions.assert(!sessionText(path.join(s.workspaceRoot, ".genethub", "sessions", s.sessionId)).includes(key), "crash persisted secret in Session");
     s.mock.script({ text: "ok" });
@@ -192,7 +200,7 @@ defineSpecialty({ ...shape, id: "specialty.agent.provider-configuration.stop",
   const s = await openProviderSession(t, "openai");
   try {
     await prepare(t, s);
-    const pending = await operation(s, { type: "get", actionId: s.actionId });
+    const pending = await readReceipt(s);
     await act(s.client, "session.interrupt", { sessionId: s.sessionId });
     await t.assertions.expectProtocolCode(() => operation(s, { type: "submit", actionId: s.actionId, approved: true, apiKey: "late-input" }), "badRequest");
     const retired = await operation(s, { type: "prepare", actionId: s.actionId, draft: pending.draft });

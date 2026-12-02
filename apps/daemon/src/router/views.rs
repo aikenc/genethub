@@ -3,9 +3,9 @@ use std::path::Path;
 use genehub_proto::{
     AgentSpaceChangePlan, AgentSpacePlanQuery, AgentSpaceReceiptQuery, BackgroundProcess,
     CatalogSessionRef, DeviceInventory, DirectoryListing, ErrorCode, FileAccessInfo, HubMachine,
-    HubStatus, LogEntry, LogTail, PreviewReviewDraft, ProtocolError, SessionChangesQuery,
-    SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery, SessionQuery, SessionSummary,
-    SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
+    HubStatus, LogEntry, LogTail, PreviewReviewDraft, ProtocolError, ProviderReceiptQuery,
+    SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery,
+    SessionQuery, SessionSummary, SupportDiagnostics, WorkspaceInfo, WorkspaceQuery,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -280,6 +280,17 @@ async fn devices(
         devices: state.devices.list(),
         remote: super::remote_status(state).await,
     })
+}
+
+async fn provider_receipt(
+    state: &Shared,
+    caller: &Principal,
+    query: ProviderReceiptQuery,
+) -> Result<ProviderOperationReceipt, ProtocolError> {
+    super::provider_session(caller, &query.session_id)?;
+    crate::provider_control::receipt(state, &query.session_id, &query.action_id)
+        .await
+        .map_err(super::provider_operation_failure)
 }
 
 async fn session_creation_receipt(

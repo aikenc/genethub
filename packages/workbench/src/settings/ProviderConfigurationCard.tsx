@@ -35,7 +35,7 @@ export function ProviderConfigurationCard({ request, sessionId }: { request: Per
     let disposed = false;
     const current = historySource(useWorkbench.getState, client, sessionId, () => !disposed);
     void settleScopeRead(current, () => Promise.all([
-      client.act("provider.operation", { sessionId, type: "get", actionId }),
+      client.readScope("provider.receipt", { sessionId, actionId }),
       client.readScope<CallerAuthority>("caller.authority"),
     ]), ([operation, access]) => setRequestView({ actionId, operation, principal: access.principalType, current }),
     () => setError("无法读取配置请求，请重新连接后再试。"));

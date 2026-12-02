@@ -22,6 +22,12 @@ impl std::fmt::Debug for ProviderOperationArgs {
 
 wire_types! {
     #[serde(deny_unknown_fields)]
+    pub struct ProviderReceiptQuery {
+        pub session_id: String,
+        pub action_id: String,
+    }
+
+    #[serde(deny_unknown_fields)]
     pub struct ProviderDraft {
         pub provider_id: String,
         pub label: String,
@@ -45,8 +51,6 @@ pub enum ProviderOperationCommand {
         action_id: String,
         draft: ProviderDraft,
     },
-    #[serde(rename_all = "camelCase")]
-    Get { action_id: String },
     #[serde(rename_all = "camelCase")]
     Submit {
         action_id: String,
@@ -101,7 +105,6 @@ impl std::fmt::Debug for ProviderOperationCommand {
                 .field("action_id", action_id)
                 .field("draft", draft)
                 .finish(),
-            Self::Get { action_id } => f.debug_struct("Get").field("action_id", action_id).finish(),
             Self::Verify { action_id } => f
                 .debug_struct("Verify")
                 .field("action_id", action_id)

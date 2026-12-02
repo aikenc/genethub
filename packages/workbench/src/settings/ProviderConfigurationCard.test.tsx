@@ -7,11 +7,14 @@ import { useWorkbench } from "../session/store";
 import { ProviderConfigurationCard } from "./ProviderConfigurationCard";
 
 it("keeps an entered provider credential on its original source", async () => {
-  const exchange = vi.fn(async () => ({ state: "pending", keyRequired: true }));
+  const exchange = vi.fn();
+  const readScope = vi.fn(async (scope: string) => scope === "provider.receipt"
+    ? { state: "pending", keyRequired: true }
+    : { principalType: "localUser" });
   const connection = {
     identity: { daemonInstanceId: "original" },
     act: exchange,
-    readScope: async () => ({ principalType: "localUser" }),
+    readScope,
   };
   const request: PermissionRequest = {
     id: "provider-op", kind: "providerConfiguration", title: "模型配置", options: [],
@@ -30,9 +33,9 @@ it("keeps an entered provider credential on its original source", async () => {
 
     connection.identity.daemonInstanceId = "replacement";
     await act(async () => { fireEvent.click(submit); });
-    expect(exchange).toHaveBeenCalledTimes(1);
-    expect(exchange).toHaveBeenCalledWith(
-      "provider.operation", { sessionId: "original-session", type: "get", actionId: "op" },
+    expect(exchange).not.toHaveBeenCalled();
+    expect(readScope).toHaveBeenCalledWith(
+      "provider.receipt", { sessionId: "original-session", actionId: "op" },
     );
   } finally {
     view.unmount();

@@ -45,6 +45,7 @@ macro_rules! native_sync_views {
             "settings" => ((), (await settings) => $crate::Settings, "settings", false, NativeWatch: settings_sync);
             "hub-machines" => ((), hub_machines, "machines", false);
             "providers" => ((), (await configured_providers), "providers", false);
+            "provider.receipt" => (ProviderReceiptQuery, provider_receipt => ProviderOperationReceipt, "receipt", false);
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
             "workspace-list" => ((), (read workspaces.confirmed_list), "workspaces", false; &[("", &["/id"])]);
             "session.summary" => (SessionQuery, (observed (session metadata_summary)) => SessionSummary, "summary", false, SessionWatch: session);

@@ -56,7 +56,6 @@ fn load(path: &Path) -> Result<Option<Record>> {
 fn action_id(command: &ProviderOperationCommand) -> &str {
     match command {
         ProviderOperationCommand::Prepare { action_id, .. }
-        | ProviderOperationCommand::Get { action_id }
         | ProviderOperationCommand::Submit { action_id, .. }
         | ProviderOperationCommand::Verify { action_id } => action_id,
     }
@@ -301,22 +300,39 @@ pub(crate) async fn execute(
     command: ProviderOperationCommand,
 ) -> Result<ProviderOperationReceipt> {
     let id = action_id(&command).to_owned();
-    ensure!(
-        valid_id(&id),
-        "actionId must be a stable identifier of at most 96 characters"
-    );
-    let summary = state.sessions.metadata_summary(session_id, None).await?;
-    ensure!(
-        summary.history_only != Some(true),
-        "retired execution history cannot configure providers; fork to continue"
-    );
+    validate_action_id(&id)?;
     advance(state, session_id, &id, Some(command))
         .await?
         .context("provider operation not found")
 }
 
-// A read, an explicit command and restart reconciliation all follow the
-// same receipt. Only a command that carries Human input can apply settings.
+pub(crate) async fn receipt(
+    state: &Shared,
+    session_id: &str,
+    id: &str,
+) -> Result<ProviderOperationReceipt> {
+    validate_action_id(id)?;
+    let path = state
+        .sessions
+        .provider_operation_path(session_id, id)
+        .await?;
+    // Atomic replacement makes each saved receipt a complete read, even
+    // while a separate operation is verifying or recovering it.
+    let record = load(&path)?.context("provider operation not found")?;
+    check_owner(state, &record, session_id, id)?;
+    Ok(record.receipt)
+}
+
+fn validate_action_id(id: &str) -> Result<()> {
+    ensure!(
+        valid_id(id),
+        "actionId must be a stable identifier of at most 96 characters"
+    );
+    Ok(())
+}
+
+// Explicit commands and independently scheduled restart reconciliation
+// advance the same durable receipt.
 async fn advance(
     state: &Shared,
     session_id: &str,
@@ -531,7 +547,7 @@ async fn advance(
             );
             verify_record(state, &path, record).await?;
         }
-        Some(ProviderOperationCommand::Get { .. }) | None => {}
+        None => {}
     }
     if let Some(record) = record {
         continue_session(state, &record).await?;

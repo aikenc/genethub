@@ -1314,9 +1314,9 @@ modelCapabilities?: { [key in string]?: ModelCapabilityInfo },
  */
 problem?: string, };
 
-export type ProviderOperationArgs = { sessionId: string, } & ({ "type": "prepare", actionId: string, draft: ProviderDraft, } | { "type": "get", actionId: string, } | { "type": "submit", actionId: string, approved: boolean, apiKey?: string, } | { "type": "verify", actionId: string, });
+export type ProviderOperationArgs = { sessionId: string, } & ({ "type": "prepare", actionId: string, draft: ProviderDraft, } | { "type": "submit", actionId: string, approved: boolean, apiKey?: string, } | { "type": "verify", actionId: string, });
 
-export type ProviderOperationCommand = { "type": "prepare", actionId: string, draft: ProviderDraft, } | { "type": "get", actionId: string, } | { "type": "submit", actionId: string, approved: boolean, apiKey?: string, } | { "type": "verify", actionId: string, };
+export type ProviderOperationCommand = { "type": "prepare", actionId: string, draft: ProviderDraft, } | { "type": "submit", actionId: string, approved: boolean, apiKey?: string, } | { "type": "verify", actionId: string, };
 
 export type ProviderOperationReceipt = { actionId: string, sessionId: string, draft: ProviderDraft, 
 /**
@@ -1332,6 +1332,8 @@ export type ProviderPreset = { id: string, label: string, baseUrl: string,
  * `openai` | `anthropic`.
  */
 dialect: string, };
+
+export type ProviderReceiptQuery = { sessionId: string, actionId: string, };
 
 /**
  * Human-authorized changes to one provider. Credentials are write-only.

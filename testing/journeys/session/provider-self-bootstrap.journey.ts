@@ -77,7 +77,7 @@ defineJourney({
     }, 90_000);
     const request = (await snapshot()).pendingPermissions.find(p => p.kind === "providerConfiguration")!;
     const actionId = request.id.slice("provider-".length);
-    const prepared = await act(s.client, "provider.operation", { sessionId, type: "get", actionId });
+    const prepared = await s.client.readScope("provider.receipt", { sessionId, actionId });
     t.assertions.assert(prepared?.draft.providerId === "discovery-provider" && prepared.draft.dialect === "anthropic" && prepared.draft.baseUrl === s.mock.origin, "real model configured a different target");
     const key = "test-discovery-" + randomBytes(20).toString("hex");
     const before = events.length;

@@ -27,7 +27,7 @@ pub(super) fn operation_args(
             json!({"sessionId": session, "type":"prepare", "actionId": action_id, "draft": fields})
         }
         "provider.verify" => json!({"sessionId": session, "type":"verify", "actionId": action_id}),
-        _ => json!({"sessionId": session, "type":"get", "actionId": action_id}),
+        _ => unreachable!("non-mutating provider commands use the view registry"),
     };
     Ok(operation)
 }
