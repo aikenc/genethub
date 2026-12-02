@@ -656,33 +656,6 @@ impl Projection {
         .await
     }
 
-    /// Cache a projection against its source invalidation and durable version.
-    /// A matching caller version avoids a read; otherwise the version is
-    /// rechecked after IO before the snapshot can be returned.
-    #[cfg(test)]
-    pub(crate) async fn snapshot_versioned<T, E, Tag, F, Fut, V, Vut>(
-        &self,
-        scope: &str,
-        version: V,
-        read: F,
-    ) -> Result<Arc<T>, E>
-    where
-        T: Send + Sync + 'static,
-        Tag: Eq + Send + Sync + 'static,
-        F: Fn() -> Fut,
-        Fut: Future<Output = Result<T, E>>,
-        V: Fn() -> Vut,
-        Vut: Future<Output = Option<Tag>>,
-    {
-        self.snapshot_versioned_if(
-            scope,
-            version,
-            || async { read().await.map(|snapshot| (snapshot, true)) },
-            true,
-        )
-        .await
-    }
-
     /// Cache only a complete projection at the confirmed source and dependency
     /// revisions. An incomplete scan can still return the facts it found.
     pub(crate) async fn snapshot_if<T, E, Tag, F, Fut, V, Vut>(
@@ -699,8 +672,16 @@ impl Projection {
         V: Fn() -> Vut,
         Vut: Future<Output = Option<Tag>>,
     {
-        self.snapshot_versioned_if(scope, version, read, false)
-            .await
+        self.observe_snapshot(
+            scope,
+            ReconcileSnapshot::Cached,
+            None,
+            None,
+            version,
+            |_| read(),
+        )
+        .await
+        .map(|value| value.expect("foreground snapshot always reads"))
     }
 
     /// Seed a newly created source with the confirmed facts from its open.
@@ -731,13 +712,48 @@ impl Projection {
         Tag: Clone + PartialEq + Send + Sync + 'static,
         Fut: Future<Output = Result<T, E>>,
     {
+        self.observe_snapshot(
+            scope,
+            mode,
+            required_revision,
+            Some(T::eq),
+            || async { tag.cloned() },
+            |prior| async { read(prior).await.map(|value| (value, true)) },
+        )
+        .await
+    }
+
+    async fn observe_snapshot<T, Tag, E, F, Fut, V, Vut>(
+        &self,
+        scope: &str,
+        mode: ReconcileSnapshot,
+        required_revision: Option<u64>,
+        compare: Option<fn(&T, &T) -> bool>,
+        version: V,
+        read: F,
+    ) -> Result<Option<Arc<T>>, E>
+    where
+        T: Send + Sync + 'static,
+        Tag: PartialEq + Send + Sync + 'static,
+        F: Fn(Option<Arc<T>>) -> Fut,
+        Fut: Future<Output = Result<(T, bool), E>>,
+        V: Fn() -> Vut,
+        Vut: Future<Output = Option<Tag>>,
+    {
         let entry = self.source_entry(scope, SourceSnapshot::<T, Tag>::default);
-        let mut observing = None;
+        // Asynchronous dependency stamps are read under the observation lease.
+        // For an already observed tag, a warm reader can reuse the current value.
+        let mut observing = if compare.is_none() {
+            Some(entry.observe.lock().await)
+        } else {
+            None
+        };
         let background = mode == ReconcileSnapshot::Background;
         retry_confirmed_read!(self, |revision, stable| 'read: {
             if required_revision.is_some_and(|expected| expected != revision) {
                 return Ok(None);
             }
+            let tag = version().await;
             let prior = entry.current(revision);
             let prior = prior.as_deref();
             if !stable() || background && prior.is_none() {
@@ -747,9 +763,7 @@ impl Projection {
                 break 'read;
             }
             if mode == ReconcileSnapshot::Cached {
-                if let Some((_, _, view)) =
-                    prior.filter(|(_, observed, _)| observed.as_ref() == tag)
-                {
+                if let Some((_, _, view)) = prior.filter(|(_, accepted, _)| *accepted == tag) {
                     return Ok(Some(view.clone()));
                 }
             }
@@ -757,14 +771,19 @@ impl Projection {
                 observing = Some(entry.observe.lock().await);
                 break 'read;
             }
-            let observed = read(prior.map(|(_, _, view)| view.clone())).await;
+            let loaded = read(prior.map(|(_, _, view)| view.clone())).await;
+            if compare.is_none() && version().await != tag {
+                break 'read;
+            }
             if let Some(view) = self.commit_at(revision, || {
-                let next = observed?;
-                let (view, changed) = match prior {
-                    Some((_, _, view)) if **view == next => (view.clone(), false),
-                    _ => (Arc::new(next), prior.is_some()),
+                let (next, cacheable) = loaded?;
+                let (view, changed) = match prior.zip(compare) {
+                    Some(((_, _, view), equal)) if equal(view, &next) => (view.clone(), false),
+                    _ => (Arc::new(next), compare.is_some() && prior.is_some()),
                 };
-                entry.install(revision + u64::from(changed), tag.cloned(), view.clone());
+                if cacheable {
+                    entry.install(revision + u64::from(changed), tag, view.clone());
+                }
                 Ok((view, changed))
             })? {
                 return Ok(Some(view));
@@ -772,50 +791,6 @@ impl Projection {
             if background {
                 return Ok(None);
             }
-        })
-    }
-
-    async fn snapshot_versioned_if<T, E, Tag, F, Fut, V, Vut>(
-        &self,
-        scope: &str,
-        version: V,
-        read: F,
-        retain_confirmed_on_error: bool,
-    ) -> Result<Arc<T>, E>
-    where
-        T: Send + Sync + 'static,
-        Tag: Eq + Send + Sync + 'static,
-        F: Fn() -> Fut,
-        Fut: Future<Output = Result<(T, bool), E>>,
-        V: Fn() -> Vut,
-        Vut: Future<Output = Option<Tag>>,
-    {
-        let entry = self.source_entry(scope, SourceSnapshot::<T, Tag>::default);
-        let _observing = entry.observe.lock().await;
-        retry_confirmed_read!(self, |generation, stable| 'read: {
-            let observed = version().await;
-            if !stable() {
-                break 'read;
-            }
-            let cached = entry.current(generation);
-            if let Some((_, _, view)) = cached.as_deref().filter(|(_, tag, _)| *tag == observed) {
-                return Ok(view.clone());
-            }
-            let loaded = read().await;
-            if version().await != observed || !stable() {
-                break 'read;
-            }
-            if retain_confirmed_on_error && loaded.is_err() {
-                if let Some((_, _, view)) = cached.as_deref() {
-                    return Ok(view.clone());
-                }
-            }
-            let (snapshot, cacheable) = loaded?;
-            let view = Arc::new(snapshot);
-            if cacheable {
-                entry.install(generation, observed, view.clone());
-            }
-            return Ok(view);
         })
     }
 }
@@ -1592,7 +1567,7 @@ mod tests {
 
         let advanced = AtomicBool::new(false);
         let warm = source
-            .snapshot_versioned(
+            .snapshot_if(
                 "commit-visibility",
                 || async {
                     if !advanced.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1602,7 +1577,7 @@ mod tests {
                     }
                     None::<String>
                 },
-                || async { Snapshot::single("value", &"later") },
+                || async { Snapshot::single("value", &"later").map(|snapshot| (snapshot, true)) },
             )
             .await
             .unwrap();
@@ -1936,15 +1911,17 @@ mod tests {
         let source = Projection::default();
         let revision = std::cell::Cell::new(3);
         let first = source
-            .snapshot_versioned(
+            .snapshot_if(
                 "rounds",
                 || async { Some(revision.get()) },
-                || async { Snapshot::single("rounds", &revision.get()) },
+                || async {
+                    Snapshot::single("rounds", &revision.get()).map(|snapshot| (snapshot, true))
+                },
             )
             .await
             .unwrap();
         let warm = source
-            .snapshot_versioned::<Snapshot, anyhow::Error, _, _, _, _, _>(
+            .snapshot_if::<Snapshot, anyhow::Error, _, _, _, _, _>(
                 "rounds",
                 || async { Some(revision.get()) },
                 || async { panic!("a current durable version must not load again") },
@@ -1954,7 +1931,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &warm));
 
         let changed = source
-            .snapshot_versioned(
+            .snapshot_if(
                 "rounds",
                 || async {
                     let before = revision.get();
@@ -1968,7 +1945,9 @@ mod tests {
                     }
                     Some(before)
                 },
-                || async { Snapshot::single("rounds", &revision.get()) },
+                || async {
+                    Snapshot::single("rounds", &revision.get()).map(|snapshot| (snapshot, true))
+                },
             )
             .await
             .unwrap();
@@ -1982,7 +1961,7 @@ mod tests {
         let reads = std::sync::atomic::AtomicUsize::new(0);
 
         let snapshot = source
-            .snapshot_versioned(
+            .snapshot_if(
                 "directory.workspaces",
                 || async {
                     let read = versions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1994,6 +1973,7 @@ mod tests {
                         "catalog".into(),
                         json!({"version": if read == 0 { "v1" } else { "v2" }}),
                     )]))
+                    .map(|snapshot| (snapshot, true))
                 },
             )
             .await
@@ -2003,7 +1983,7 @@ mod tests {
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         let cached = source
-            .snapshot_versioned::<Snapshot, anyhow::Error, _, _, _, _, _>(
+            .snapshot_if::<Snapshot, anyhow::Error, _, _, _, _, _>(
                 "directory.workspaces",
                 || async { Some("v2".to_owned()) },
                 || async { panic!("a current durable version must reuse its snapshot") },
@@ -2017,7 +1997,7 @@ mod tests {
         let checks = std::cell::Cell::new(0);
         let value = std::cell::Cell::new("before");
         let latest = source
-            .snapshot_versioned(
+            .snapshot_if(
                 "directory.workspaces",
                 || async {
                     checks.set(checks.get() + 1);
@@ -2031,7 +2011,9 @@ mod tests {
                     }
                     Some("same-durable-stamp".to_owned())
                 },
-                || async { Snapshot::single("workspace", &value.get()) },
+                || async {
+                    Snapshot::single("workspace", &value.get()).map(|snapshot| (snapshot, true))
+                },
             )
             .await
             .unwrap();
@@ -2042,27 +2024,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typed_snapshot_seed_survives_a_failed_read_in_the_same_projection_revision() {
+    async fn a_failed_read_preserves_only_the_matching_confirmed_snapshot() {
         let source = Projection::default();
         source.seed_snapshot("rounds", vec![1_u32], Some(1_u64));
-        let unreadable = || async { Err::<Vec<u32>, _>(anyhow::anyhow!("unreadable")) };
+        let unreadable = || async { Err::<(Vec<u32>, bool), _>(anyhow::anyhow!("unreadable")) };
         let version = || async { Some(1_u64) };
-        let seeded = source
-            .snapshot_versioned("rounds", version, || async {
-                Ok::<_, anyhow::Error>(vec![2_u32])
-            })
+        assert!(source
+            .snapshot_if("rounds", || async { Some(2_u64) }, unreadable)
             .await
-            .unwrap();
-        assert_eq!(seeded.as_slice(), &[1]);
+            .is_err());
         let confirmed = source
-            .snapshot_versioned("rounds", || async { Some(2_u64) }, unreadable)
+            .snapshot_if("rounds", version, unreadable)
             .await
             .unwrap();
         assert_eq!(confirmed.as_slice(), &[1]);
-
         source.invalidate();
         assert!(source
-            .snapshot_versioned("rounds", version, unreadable)
+            .snapshot_if("rounds", version, unreadable)
             .await
             .is_err());
     }
