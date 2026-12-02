@@ -62,46 +62,6 @@ macro_rules! owner_call {
     }};
 }
 
-macro_rules! view_value {
-    ((observed $handler:tt $(, $field:ident)?), $state:ident, $caller:ident, $query:ident, $bound:ident, $peer:ident) => {{
-        let (revision, value) = $state.sessions.summary_source().confirmed_read(|_| async {
-            let (value, _): (_, Option<Value>) = view_value!($handler, $state, $caller, $query.clone(), $bound, $peer);
-            Ok::<_, ProtocolError>(value)
-        }).await;
-        let value = value?;
-        let (_, version) = crate::session::manager::summary_version(&value$(.$field)?).map_err(protocol_failure)?;
-        (value, Some(serde_json::json!([revision, version])))
-    }};
-    ((with_observation $handler:ident), $state:ident, $caller:ident, $query:ident, $bound:ident, $peer:ident) => {
-        $handler($state, $caller, $query, $bound).await?
-    };
-    ((session $reader:ident $(, $field:ident $(.$convert:ident)?)*), $state:ident, $caller:ident, $query:expr, $bound:ident, $peer:ident) => {{
-        let input = $query;
-        ($state.sessions.$reader(input.session_id.as_str(), $bound $(, input.$field$(.$convert())?)*).await.map_err(protocol_failure)?, None)
-    }};
-    ((config $module:ident::$reader:ident), $state:ident, $caller:ident, $query:expr, $bound:ident, $peer:ident) => {
-        { let () = $query; (crate::$module::$reader(&*$state.config.read().await), None) }
-    };
-    (($owner:ident $method:ident, $($fields:tt)+), $state:ident, $caller:ident, $query:expr, $bound:ident, $peer:ident) => {
-        (owner_call!($state.$owner, $method, $query, $($fields)+).map_err(protocol_failure)?, None)
-    };
-    ((read $($method:ident).+), $state:ident, $caller:ident, $query:expr, $bound:ident, $peer:ident) => {{
-        let () = $query;
-        ($state.$($method).+().await.map_err(protocol_failure)?, None)
-    }};
-    ((query $reader:path, $($field:ident.$convert:ident),+), $state:ident, $caller:ident, $query:expr, $bound:ident, $peer:ident) => {
-        ($reader($state, $(( $query ).$field.$convert()),+).await.map_err(protocol_failure)?, None)
-    };
-    ((caller $method:ident), $state:ident, $caller:ident, $query:expr, $bound:ident, $peer:ident) => {{ let () = $query; ($caller.$method(), None) }};
-    ((await $($method:ident).+), $state:ident, $caller:ident, $query:expr, $bound:ident, $peer:ident) => {{ let () = $query; ($state.$($method).+().await, None) }};
-    ((await $reader:path), $state:ident, $caller:ident, $query:expr, $bound:ident, $peer:ident) => {{ let () = $query; ($reader($state).await, None) }};
-    (($($method:ident).+), $state:ident, $caller:ident, $query:expr, $bound:ident, $peer:ident) => {{ let () = $query; ($state.$($method).+(), None) }};
-    ((with_peer $handler:path), $state:ident, $caller:ident, $query:expr, $bound:ident, $peer:ident) => {
-        ($handler($state, $caller, $query, $peer).await.map_err(super::bad_request)?, None)
-    };
-    ($handler:ident, $state:ident, $caller:ident, $query:expr, $bound:ident, $peer:ident) => { ($handler($state, $caller, $query).await?, None) };
-}
-
 macro_rules! view_snapshot {
     ((workspace_view) $(: $output:ty)?, $state:ident, $caller:ident, $query:ident, $key:literal, $rows:expr, $after:ident, $known:ident, $bound:ident, $peer:ident) => {{
         let () = $query;
@@ -110,8 +70,9 @@ macro_rules! view_snapshot {
     ((indexed $handler:ident) $(: $output:ty)?, $state:ident, $caller:ident, $query:ident, $key:literal, $rows:expr, $after:ident, $known:ident, $bound:ident, $peer:ident) => {
         $handler($state, $query, $after, $known).await.map_err(protocol_failure)
     };
-    ($handler:tt $(: $output:ty)?, $state:ident, $caller:ident, $query:ident, $key:literal, $rows:expr, $after:ident, $known:ident, $bound:ident, $peer:ident) => {{
-        let (value, observation) $(: ($output, Option<Value>))? = view_value!($handler, $state, $caller, $query, $bound, $peer);
+    ((($($parameter:pat),+) $body:block) $(: $output:ty)?, $state:ident, $caller:ident, $query:ident, $key:literal, $rows:expr, $after:ident, $known:ident, $bound:ident, $peer:ident) => {{
+        let ($($parameter),+) = ($state, $caller, $query, $bound, $peer);
+        let (value, observation) $(: ($output, Option<Value>))? = $body;
         let mut value = serde_json::to_value(value).map_err(|error| protocol_failure(error.into()))?;
         let mut objects = genehub_proto::session_views::project_rows(&mut value, $rows);
         objects.extend(observation.map(|revision| ("catalog.revision".into(), revision)));
@@ -329,7 +290,6 @@ async fn session_creation_receipt(
 
 async fn session_read(
     state: &Shared,
-    _caller: &Principal,
     query: HistoryQuery,
     bound: Option<&CatalogSessionRef>,
 ) -> Result<(HistoryRead, Option<Value>), ProtocolError> {
