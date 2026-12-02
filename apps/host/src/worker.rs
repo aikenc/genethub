@@ -1,6 +1,7 @@
 //! One Store per worker thread, owned by a daemon component generation.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -9,7 +10,7 @@ use anyhow::Context as _;
 use tokio::sync::mpsc::{self, error::TryRecvError, Receiver, Sender};
 use wasmtime::component::{Component, Resource};
 use wasmtime::{Engine, StoreLimitsBuilder, UpdateDeadline};
-use wasmtime_wasi::WasiCtxBuilder;
+use wasmtime_wasi::{FsPerms, WasiCtxBuilder};
 
 use crate::bindings::{genehub::host::worker as wit, Daemon};
 use crate::load::{add_daemon_imports, worker_capable_instance, Host};
@@ -107,6 +108,7 @@ impl Manager {
         let state = WorkerState {
             mailbox,
             receive,
+            metadata_directory: None,
             target: ConnectionTarget {
                 id,
                 connections: self.connections.clone(),
@@ -216,6 +218,7 @@ impl Drop for ConnectionTarget {
 pub(crate) struct WorkerState {
     mailbox: Mailbox,
     receive: Receiver<Connection>,
+    metadata_directory: Option<PathBuf>,
     target: ConnectionTarget,
 }
 
@@ -226,6 +229,28 @@ pub(crate) enum State {
 }
 
 impl State {
+    pub(crate) fn permits_session_metadata_permissions(&self, path: &Path) -> bool {
+        let Self::Worker(worker) = self else {
+            return false;
+        };
+        let Some(root) = worker.metadata_directory.as_deref() else {
+            return false;
+        };
+        if path.parent() != Some(root) {
+            return false;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        name == "meta.json"
+            || name
+                .strip_prefix(".meta.json.")
+                .and_then(|name| name.strip_suffix(".tmp"))
+                .is_some_and(|nonce| {
+                    nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+    }
+
     pub(crate) fn transfer(&self, id: u64, connection: Connection) -> Result<(), String> {
         let registry = match self {
             Self::Manager(manager) => &manager.connections,
@@ -250,7 +275,7 @@ impl State {
 fn run(
     engine: &Engine,
     component: &Component,
-    state: WorkerState,
+    mut state: WorkerState,
     cancelled: &Arc<AtomicBool>,
     entry: &str,
     arguments: &[String],
@@ -263,9 +288,23 @@ fn run(
         wasi.inherit_network()
             .allow_tcp(true)
             .allow_ip_name_lookup(true);
+        if let ("session-meta-write", [directory]) = (entry, arguments) {
+            let host = crate::guest_paths::host_path_from_guest(directory);
+            let parent = host.parent().and_then(|path| path.file_name());
+            anyhow::ensure!(
+                host.is_absolute()
+                    && parent.is_some_and(|name| name == "sessions")
+                    && std::fs::symlink_metadata(&host)?.is_dir(),
+                "invalid session metadata preopen",
+            );
+            wasi.preopened_dir(&host, directory, FsPerms::ReadWrite)
+                .map_err(anyhow::Error::from)
+                .context("preopen the new session directory")?;
+            state.metadata_directory = Some(host);
+        }
         let (mut store, mut linker) = worker_capable_instance(engine, wasi)?;
         // The component carries all imports. The worker has no inherited
-        // arguments, process stdin or filesystem preopens.
+        // process arguments or stdin. Only the writer gets a scoped preopen.
         add_daemon_imports(&mut linker)?;
         store.data_mut().worker = State::Worker(state);
         store.data_mut().limits = StoreLimitsBuilder::new()
