@@ -524,6 +524,9 @@ pub enum Request {
     SessionSwitchAgent {
         session_id: String,
         target: SessionAgentTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        next_turn: Option<bool>,
     },
     /// Resolves all tags with AND semantics against the latest machine-global
     /// costs, then migrates this same Session when the winning route changes.

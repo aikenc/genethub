@@ -3170,6 +3170,7 @@ mod tests {
             id: "s_1".into(),
             workspace_id: "w_1".into(),
             agent_id: "genet".into(),
+            pending_agent_target: None,
             routing_tags: Vec::new(),
             media_tags: Vec::new(),
             title: None,

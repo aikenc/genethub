@@ -447,6 +447,38 @@ describe("the exact model composer control", () => {
     expect(within(dialog).getByRole("option", { name: /Genet · DeepSeek/ })).toBeEnabled();
   });
 
+  it("lets the user choose a model from another Agent for the next turn", async () => {
+    const callbacks = controls({
+      busy: true,
+      canScheduleAgentTarget: true,
+      preferences: {
+        ...PREFERENCES,
+        modelProfiles: [
+          ...PREFERENCES.modelProfiles!,
+          { agentId: "codex", tags: ["Pro"], cost: "low" },
+        ],
+      },
+    });
+    const { dialog } = await openSettings();
+
+    await userEvent.click(within(dialog).getByRole("option", { name: /Codex · Agent 默认/ }));
+    await userEvent.click(within(dialog).getByRole("button", { name: "下一轮使用" }));
+    expect(callbacks.onPickTarget).toHaveBeenCalledWith(
+      expect.objectContaining({ agentId: "codex" }),
+      ["Pro"],
+    );
+  });
+
+  it("keeps the next-turn selection visible after reopening the picker", async () => {
+    controls({
+      pendingAgentTarget: { agentId: "genet", modelId: "vision", runtimeValues: {} },
+    });
+    const { trigger, dialog } = await openSettings();
+
+    expect(trigger).toHaveTextContent("下一轮 · Genet · Vision");
+    expect(within(dialog).getByRole("option", { name: /Genet · Vision/ })).toHaveAttribute("aria-selected", "true");
+  });
+
   it("offers every Agent again once the turn has finished", async () => {
     controls({
       busy: false,

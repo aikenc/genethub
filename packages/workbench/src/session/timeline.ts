@@ -299,6 +299,8 @@ export function apply(state: TimelineState, event: SessionEvent): TimelineState 
     case "modelChanged":
       return { ...state, modelId: event.modelId };
 
+    case "pendingAgentTargetChanged":
+      return state;
     case "agentChanged":
       return {
         ...state,

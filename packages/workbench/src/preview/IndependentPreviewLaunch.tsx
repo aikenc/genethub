@@ -23,7 +23,13 @@ export function validateStaticPreviewGrant(grant: StaticPreviewGrant): StaticPre
     throw new Error("设备返回了无效的独立预览凭证");
   }
   const storageScope = typeof grant.storageScope === "string" && /^[a-f0-9]{64}$/.test(grant.storageScope) ? grant.storageScope : undefined;
-  return { action: action.href, code: grant.code, ...(storageScope ? { storageScope } : {}) };
+  const expiresAtMs = grant.expiresAtMs;
+  return {
+    action: action.href,
+    code: grant.code,
+    ...(storageScope ? { storageScope } : {}),
+    ...(typeof expiresAtMs === "number" && Number.isSafeInteger(expiresAtMs) && expiresAtMs > 0 ? { expiresAtMs } : {}),
+  };
 }
 
 function waitForIdentity(client: Client, signal: AbortSignal): Promise<void> {
@@ -88,7 +94,7 @@ export function IndependentPreviewLaunch({ source, client, host, staticOnly = fa
   useEffect(() => {
     const cancellation = new AbortController();
     const signal = cancellation.signal;
-    const deadline = setTimeout(() => cancellation.abort(new Error("开启独立预览超时")), 40_000);
+    let deadline = setTimeout(() => cancellation.abort(new Error("开启独立预览超时")), 40_000);
     let owned: Client | undefined;
     let active = true;
     let retainClient = false;
@@ -148,6 +154,11 @@ export function IndependentPreviewLaunch({ source, client, host, staticOnly = fa
         return;
       }
       const serviceRunId = descriptor?.runId;
+      const managed = connection.identity.features?.includes("asset.preview.automatic.v1");
+      if (managed) {
+        clearTimeout(deadline);
+        deadline = setTimeout(() => cancellation.abort(new Error("独立预览还未就绪，请重试")), 115_000);
+      }
       mark("requesting-grant");
       const reply = await connection.call({
         type: "preview.feedback",
@@ -161,7 +172,7 @@ export function IndependentPreviewLaunch({ source, client, host, staticOnly = fa
             ...(review ? { review } : {}),
           },
         },
-      }, { timeoutMs: 30_000 });
+      }, { timeoutMs: managed ? 110_000 : 30_000 });
       signal.throwIfAborted();
       if (reply?.type !== "previewFeedback" || reply.data.kind !== "staticPreview") {
         throw new Error("设备未签发独立预览凭证");

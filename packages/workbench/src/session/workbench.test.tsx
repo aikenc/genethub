@@ -511,6 +511,45 @@ describe("what the user sees in a session", () => {
     expect(screen.getByText("先看看目录结构")).toBeInTheDocument();
   });
 
+  it("keeps a Cursor question and its status visible outside a collapsed trunk", () => {
+    const round = {
+      roundId: "r1",
+      userItemId: "u1",
+      startedAtMs: 1,
+      endedAtMs: 2,
+      outcome: "completed" as const,
+      trunkCount: 1,
+    };
+    const batch = { index: 0, firstItemId: "tool-ask", blobCount: 1, text: "调用工具" };
+    const trunk = {
+      index: 0,
+      firstItemId: "tool-ask",
+      blobCount: 1,
+      title: "调用工具",
+      batches: [batch],
+    };
+    const state = showRounds(emptyTimeline(), {
+      rounds: [round],
+      roundLayers: { r1: { round, trunks: [trunk] } },
+      items: [
+        { type: "userMessage", id: "u1", text: "先确认范围", attachments: [] },
+        {
+          type: "error",
+          id: "question",
+          message: "要检查哪些关卡？\n• 启动关卡\n• 全部关卡\nCursor 自动跳过了这次提问。",
+        },
+      ],
+    });
+
+    render(<TimelineView state={state} />);
+    const process = screen.getByTestId("round-trunk");
+    const question = screen.getByText(/要检查哪些关卡/);
+    expect(within(process).getByRole("button")).toHaveAttribute("aria-expanded", "false");
+    expect(process).not.toContainElement(question);
+    expect(question).toHaveTextContent("• 启动关卡 • 全部关卡 Cursor 自动跳过了这次提问。");
+    expect(question).toHaveClass("whitespace-pre-wrap");
+  });
+
   it("renders the daemon's visible round, trunk, batch and blob hierarchy", async () => {
     const round = {
       roundId: "r1",

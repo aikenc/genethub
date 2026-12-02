@@ -133,6 +133,58 @@ modelCase(
 );
 
 modelCase(
+  "user-selection-wins-the-next-turn",
+  "A model selected during a CLI-routed turn becomes the next turn's model",
+  "The running provider request completes, the pending choice is visible in a fresh session snapshot, and the next accepted message runs once on the exact selected model",
+  ["a running turn blocks the picker", "selecting a model interrupts the active turn", "tag routing undoes the user's choice", "the next message is lost or duplicated"],
+  async (t, { cli, client, workspaceId, snapshot, mock }) => {
+    mock.script({ text: "first response", delayMs: 8000 }, { text: "next response" });
+    const created = succeeded(t, cli([
+      "agent", "run", "--tag", "Flash", "--workspace", workspaceId,
+      "--message-id", "model.first", "--no-wait", "Start work",
+    ]), "session.result");
+    const id = String(created.sessionId);
+    await t.tools.waitUntil(async () =>
+      mock.calls.length === 1 && (await snapshot(id)).summary.status === "running",
+    30000);
+
+    const reply = await client.call({
+      type: "session.switchAgent",
+      payload: {
+        sessionId: id,
+        target: { agentId: "genet", modelId: PRO, runtimeValues: {} },
+        nextTurn: true,
+      },
+    });
+    t.assertions.assert(reply?.type === "session" && reply.data.pendingAgentTarget?.modelId === PRO,
+      "the workbench's next-turn choice was not accepted");
+    const cliAttempt = cli(["session", "model", id, "--tag", "Flash"]);
+    t.assertions.assert(cliAttempt.code !== 0, "a CLI route switch interrupted the current turn");
+    const current = (await snapshot(id)).summary;
+    t.assertions.assert(current.modelId === FLASH && current.pendingAgentTarget?.modelId === PRO,
+      "the current model changed or the next-turn selection was overwritten");
+
+    await client.call({ type: "session.send", payload: {
+      sessionId: id, messageId: "model.next", text: "Continue this work", attachments: [],
+      artifactPreviewBaseUrl: null, continuesRound: null,
+    } });
+    await t.tools.waitUntil(async () => {
+      const next = (await snapshot(id)).summary;
+      return mock.calls.length === 2 && next.status === "idle" &&
+        next.inputSummary?.pendingMessageIds.length === 0;
+    }, 45000);
+    const finished = await snapshot(id);
+    t.assertions.assert(finished.summary.modelId === PRO && !finished.summary.pendingAgentTarget,
+      "the selected model was not applied to the dispatched turn");
+    t.assertions.assert(mock.requests[0]?.model === FLASH.split("/")[1] && mock.requests[1]?.model === PRO.split("/")[1],
+      "provider traffic did not use the original model for turn one and the user's model for turn two");
+    t.assertions.assert(finished.items.filter(item => item.type === "assistantMessage").length === 2
+      && finished.items.filter(item => item.type === "userMessage" && item.id === "model.next").length === 1,
+      "the old response or the newly queued message did not complete exactly once");
+  },
+);
+
+modelCase(
   "routes-are-listed-one-per-line-and-filtered-by-every-tier",
   "agent list --routes prints one line per routable model and filters by every tier and medium",
   "`genet agent list --routes` lists genet's flash (Flash, low) and pro (Pro, medium) routes each with agentId, modelId, tags, cost and default; --tag keeps only routes carrying every tier and implies route mode, --media keeps only routes that understand the medium; no match is an empty list, not an error; an unknown medium exits 2",

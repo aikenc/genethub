@@ -480,7 +480,8 @@ impl SessionManager {
         let items = live.items.lock().await.clone();
         let (ids, messages) = {
             let meta = live.meta.lock().await;
-            if meta.pending_permission.is_some()
+            if meta.pending_agent_target.is_some()
+                || meta.pending_permission.is_some()
                 || meta
                     .human_continuation
                     .as_ref()
@@ -628,11 +629,12 @@ impl SessionManager {
         }
         let execution = live.execution.lock().await.clone();
         if let Some(execution) = execution {
-            let user_waiting = meta
-                .inbox
-                .entries
-                .iter()
-                .any(|entry| entry.state == "queued" && conversational(&entry.source));
+            let user_waiting = meta.pending_agent_target.is_none()
+                && meta
+                    .inbox
+                    .entries
+                    .iter()
+                    .any(|entry| entry.state == "queued" && conversational(&entry.source));
             let capabilities = self.registry.require(&meta.agent_id)?.capabilities();
             let decision_waiting = execution.consultation
                 && meta
@@ -696,8 +698,14 @@ impl SessionManager {
         };
         crate::agent_routing::route_session(state, &meta.id, None, media_tags).await?;
         let _interaction = live.interaction_lock.lock().await;
-        if live.execution.lock().await.is_some() || live.meta.lock().await.inbox.paused {
+        if live.execution.lock().await.is_some() {
             return Ok(());
+        }
+        {
+            let meta = live.meta.lock().await;
+            if meta.inbox.paused || meta.pending_agent_target.is_some() {
+                return Ok(());
+            }
         }
         let human_delivery = self.prepare_human_delivery(live).await?;
         let meta = live.meta.lock().await.clone();

@@ -3,7 +3,7 @@ import { Share2, ExternalLink } from "lucide-react";
 import type { Client, ProtocolDial } from "../protocol/client";
 import type { PreviewShareLink } from "@genehub/proto";
 import { previewFeedback } from "./fileFeedback";
-import { assetPreviewUrl, independentPreviewUrl, isAbsoluteFilePath, type AssetPreviewLocation } from "./url";
+import { assetPreviewUrl, directoryPreviewSharePath, independentPreviewUrl, isAbsoluteFilePath, type AssetPreviewLocation } from "./url";
 export type PreviewShareCredential = {
     token: string;
     redeemUrl: string;
@@ -42,6 +42,17 @@ export function previewShareUrl(source: AssetPreviewLocation, link: PreviewShare
     url.hash = new URLSearchParams({ genehubPreviewShare: link.token, genehubPreviewRedeem: link.redeemUrl }).toString();
     return url.toString();
 }
+
+function directoryShareUrl(source: AssetPreviewLocation, link: PreviewShareLink): string {
+    const redeem = new URL(link.redeemUrl);
+    const base = redeem.pathname.slice(0, -"api/preview-shares/redeem".length);
+    const url = new URL(directoryPreviewSharePath(base), redeem.origin);
+    if (source.docQuery) url.searchParams.set("docQuery", source.docQuery);
+    if (source.docFragment) url.searchParams.set("docFragment", source.docFragment);
+    url.hash = new URLSearchParams({ genehubPreviewShare: link.token, genehubPreviewRedeem: link.redeemUrl }).toString();
+    return url.href;
+}
+
 export async function mintPreviewShare(client: Client, source: AssetPreviewLocation, ttlSeconds: number, resources: Iterable<string> = [], independent = false, viewOnly = false): Promise<{
     url: string;
     link: PreviewShareLink;
@@ -75,6 +86,33 @@ export function PreviewShareButton({ client, source, defaultTtl = 3600, label = 
     const [review, setReview] = useState(allowReview);
     const [mode, setMode] = useState<"timed" | "existing">("timed");
     const [viewOnly, setViewOnly] = useState(false);
+    const [directoryMode, setDirectoryMode] = useState(false);
+    const [directoryText, setDirectoryText] = useState("");
+    const [scanning, setScanning] = useState(false);
+    const [scanNote, setScanNote] = useState("");
+    const canShareDirectories = independent && !quick
+        && client.identity?.features?.includes("preview.share.directories.v1");
+    const shareWorkspace = isAbsoluteFilePath(source.path) ? "" : source.workspaceHandle;
+    const enteredDirectories = Array.from(new Set(directoryText.split("\n").map(line => line.trim()).filter(Boolean)));
+    const selected = enteredDirectories.filter(directory => !enteredDirectories.some(parent =>
+        parent !== directory && (parent === "." || directory.startsWith(parent + "/"))));
+    const scanDirectories = async () => {
+        setScanning(true);
+        setProblem("");
+        setScanNote("");
+        try {
+            const result = await previewFeedback(client, shareWorkspace, {
+                kind: "suggestShareDirectories", path: source.path, resources: Array.from(resources ?? []),
+            });
+            if (result.kind !== "directorySuggestion") throw new Error("源机没有返回目录建议");
+            setDirectoryText(result.data.directories.join("\n"));
+            if (result.data.incomplete) setScanNote("已找到部分资源目录，可以补充其他目录。");
+        } catch (error) {
+            setProblem(String(error));
+        } finally {
+            setScanning(false);
+        }
+    };
     const canSelectViewing = client.identity?.features?.includes("preview.share.view-only.v1");
     const existingUrl = independent
         ? new URL(independentPreviewUrl(source))
@@ -91,7 +129,16 @@ export function PreviewShareButton({ client, source, defaultTtl = 3600, label = 
     const shareUrl = value ? new URL(value.url) : null;
     if (allowReview && review) shareUrl?.searchParams.set("review", "1");
     const generate = async (seconds: number) => { setBusy(true); setProblem(""); setCopied(false); try {
-        setValue(await mintPreviewShare(client, source, seconds, resources, independent, !!canSelectViewing && viewOnly));
+        if (directoryMode && canShareDirectories) {
+            const result = await previewFeedback(client, shareWorkspace, {
+                kind: "shareDirectories", path: source.path, directories: selected,
+                ttlSeconds: seconds, ...(viewOnly ? { viewOnly } : {}),
+            });
+            if (result.kind !== "share") throw new Error("源机没有确认目录分享");
+            setValue({ link: result.data, url: directoryShareUrl(source, result.data) });
+        } else {
+            setValue(await mintPreviewShare(client, source, seconds, resources, independent, !!canSelectViewing && viewOnly));
+        }
     }
     catch (e) {
         setProblem(String(e));
@@ -119,12 +166,28 @@ export function PreviewShareButton({ client, source, defaultTtl = 3600, label = 
       {canSelectViewing && !quick && !value ? <label className="ml-3"><input type="checkbox" checked={viewOnly}
         onChange={event => setViewOnly(event.target.checked)} /> 仅观看</label> : null}
       {allowReview ? <label className="ml-3"><input type="checkbox" checked={review} onChange={e => { setReview(e.target.checked); setCopied(false); }} /> 打开批注和运行日志</label> : null}
+      {canShareDirectories && !value ? <fieldset className="mt-3 space-y-2">
+        <legend className="text-xs text-muted">分享范围</legend>
+        <label className="mr-3"><input type="radio" checked={!directoryMode} onChange={() => { setDirectoryMode(false); setProblem(""); }} /> 按文件</label>
+        <label><input type="radio" checked={directoryMode} disabled={scanning} onChange={() => {
+          setDirectoryMode(true);
+          if (!directoryText) void scanDirectories();
+        }} /> 按目录</label>
+        {directoryMode ? <>
+          <textarea aria-label="分享目录，每行一个" value={directoryText} onChange={event => setDirectoryText(event.target.value)}
+            disabled={scanning} className="block h-24 w-full rounded border border-line bg-bg p-2 text-xs" />
+          <p className="text-xs text-muted">每行一个工作区相对目录，最多 5 个。授权期间新加入这些目录的文件也可访问。</p>
+          {selected.length > 5 ? <p role="alert" className="text-xs text-danger">识别到 {selected.length} 个目录，请调整为最多 5 个。</p> : null}
+          {scanNote ? <p role="status" className="text-xs text-muted">{scanNote}</p> : null}
+          <button type="button" disabled={scanning} className="underline" onClick={() => void scanDirectories()}>{scanning ? "正在扫描引用…" : "重新扫描引用"}</button>
+        </> : null}
+      </fieldset> : null}
       {value && shareUrl ? <><p className="mt-2 text-xs">有效至 {new Date(value.link.expiresAtMs).toLocaleString()}</p><textarea aria-label="预览分享链接" readOnly value={shareUrl.href} className="mt-2 h-24 w-full rounded border border-line bg-bg p-2 text-xs"/><p className="mt-2 text-xs text-muted">{viewOnly || (independent && !review) ? "持有链接的人可在授权时间内观看作品。" : "访客可以提交批注和运行日志，作者可在作品的反馈里查看。"}</p></> : null}
       {problem ? <p role="alert" className="mt-2 text-danger">{problem}</p> : null}
       <footer className="mt-3 flex justify-end gap-2">{value ? <><button className="rounded border border-line px-3 py-2" onClick={() => { void previewFeedback(client, isAbsoluteFilePath(source.path) ? "" : source.workspaceHandle, { kind: "revoke", shareId: value.link.shareId }).then(() => { setValue(null); setProblem("分享已撤销"); }).catch(e => setProblem(String(e))); }}>撤销分享</button><button className="rounded bg-accent px-3 py-2 text-white" onClick={() => { if (!navigator.clipboard) {
             setProblem("请选择上面的链接手动复制");
             return;
-        } void navigator.clipboard.writeText(shareUrl?.href ?? value.url).then(() => setCopied(true)).catch(() => setProblem("复制失败，请选择上面的链接手动复制")); }}>{copied ? "已复制" : "复制链接"}</button></> : <button disabled={busy} className="rounded bg-accent px-3 py-2 text-white disabled:opacity-50" onClick={() => void generate(quick ? 3600 : ttl)}>{busy ? "正在生成…" : "生成链接"}</button>}</footer>
+        } void navigator.clipboard.writeText(shareUrl?.href ?? value.url).then(() => setCopied(true)).catch(() => setProblem("复制失败，请选择上面的链接手动复制")); }}>{copied ? "已复制" : "复制链接"}</button></> : <button disabled={busy || (directoryMode && (scanning || selected.length === 0 || selected.length > 5))} className="rounded bg-accent px-3 py-2 text-white disabled:opacity-50" onClick={() => void generate(quick ? 3600 : ttl)}>{busy ? "正在生成…" : "生成链接"}</button>}</footer>
       </>}
     </section></div> : null}
   </>;

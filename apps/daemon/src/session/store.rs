@@ -247,6 +247,8 @@ pub struct SessionMeta {
     /// their explicit Agent/model, even when they contain media.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tag_routing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_agent_target: Option<genehub_proto::SessionAgentTarget>,
     /// Human-selected routing tags. Concrete Agent/model identity is derived
     /// afresh from these tags before every ordinary dispatch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -391,6 +393,7 @@ impl SessionMeta {
             format: header.format,
             agent_id: String::new(),
             tag_routing: false,
+            pending_agent_target: None,
             routing_tags: Vec::new(),
             media_tags: Vec::new(),
             title: header.title,
@@ -468,6 +471,7 @@ impl SessionMeta {
             id: self.id.clone(),
             workspace_id: self.workspace_id.clone(),
             agent_id: self.agent_id.clone(),
+            pending_agent_target: self.pending_agent_target.clone(),
             routing_tags: self.routing_tags.clone(),
             media_tags: self.media_tags.clone(),
             history_only: self.history_only.then_some(true),
@@ -4387,6 +4391,7 @@ mod project_home_tests {
             format: SESSION_FORMAT,
             agent_id: "genet".into(),
             tag_routing: false,
+            pending_agent_target: None,
             routing_tags: Vec::new(),
             media_tags: Vec::new(),
             title: Some(id.into()),

@@ -73,7 +73,52 @@
       }).observe({ type: "resource", buffered: true });
     } catch (e) { /* Resource Timing is optional. */ }
   }
-  if (reviewParentOrigin !== "*") observePreviewResources();
+  function workerProbe(type, source) {
+    return new Promise(function(resolve) {
+      var url, worker, timer;
+      function finish(success) {
+        clearTimeout(timer);
+        if (worker) worker.terminate();
+        if (url) URL.revokeObjectURL(url);
+        resolve(success);
+      }
+      try {
+        url = URL.createObjectURL(new Blob([source], {type: "text/javascript"}));
+        worker = new Worker(url, {type: type});
+        worker.onmessage = function(event) { finish(event.data === 1); };
+        worker.onerror = function(event) { event.preventDefault(); finish(false); };
+        timer = setTimeout(function() { finish(false); }, 3000);
+      } catch (error) { finish(false); }
+    });
+  }
+  function probePreviewCapabilities() {
+    function report(name, result) {
+      sendRuntime("capability", "", {name: name, result: result});
+    }
+    if (typeof WebAssembly === "object") {
+      WebAssembly.instantiate(new Uint8Array([0,97,115,109,1,0,0,0])).then(
+        function() { report("wasm", true); }, function() { report("wasm", false); });
+    } else report("wasm", false);
+    try {
+      report("sharedMemory", self.crossOriginIsolated &&
+        typeof SharedArrayBuffer === "function" && new SharedArrayBuffer(8).byteLength === 8);
+      report("wasmThreads", self.crossOriginIsolated && typeof SharedArrayBuffer === "function" &&
+        new WebAssembly.Memory({initial: 1, maximum: 1, shared: true}).buffer instanceof SharedArrayBuffer);
+    } catch (e) { report("wasmThreads", false); }
+    workerProbe("classic", "postMessage(1);").then(function(result) { report("classicWorker", result); });
+    workerProbe("module", "export {}; postMessage(1);").then(function(result) { report("moduleWorker", result); });
+    if (navigator.gpu) {
+      navigator.gpu.requestAdapter().then(function(adapter) { report("webgpu", !!adapter); },
+        function() { report("webgpu", false); });
+    } else report("webgpu", false);
+  }
+  if (reviewParentOrigin !== "*") {
+    observePreviewResources();
+    window.addEventListener("load", function() {
+      if (typeof requestIdleCallback === "function") requestIdleCallback(probePreviewCapabilities);
+      else setTimeout(probePreviewCapabilities, 0);
+    }, {once: true});
+  }
   function text(value, limit){
     var rendered;
     if (typeof value === "string") rendered = value;

@@ -1197,7 +1197,7 @@ function Item({ item }: { item: TimelineItem }) {
     case "error":
       return (
         <div className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-danger">
-          <p>{item.message}</p>
+          <p className="whitespace-pre-wrap break-words">{item.message}</p>
           <LogLink />
         </div>
       );

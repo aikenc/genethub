@@ -551,20 +551,47 @@ impl Client {
     pub(crate) async fn preview_uplink(
         &self,
         enrollment: &Enrollment,
+        suffix: Option<&str>,
     ) -> Result<crate::static_preview::Uplink> {
-        let response = self
+        let request = self
             .http
             .post(self.url(&format!(
                 "/api/machines/{}/preview-relay/uplink",
                 enrollment.daemon_id
             ))?)
-            .bearer_auth(&enrollment.secret)
-            .send()
-            .await?;
+            .bearer_auth(&enrollment.secret);
+        let request = match suffix {
+            Some(suffix) => request.json(&serde_json::json!({"suffix":suffix})),
+            None => request,
+        };
+        let response = request.send().await?;
         if !response.status().is_success() {
             anyhow::bail!("Hub refused preview uplink: {}", response.status());
         }
         read_json(response, 4096, "preview uplink reply").await
+    }
+
+    pub(crate) async fn preview_certificate(
+        &self,
+        enrollment: &Enrollment,
+    ) -> Result<Option<Option<crate::preview_certificate::Envelope>>> {
+        let response = self
+            .http
+            .post(self.url(&format!(
+                "/api/machines/{}/preview-relay/certificate",
+                enrollment.daemon_id
+            ))?)
+            .bearer_auth(&enrollment.secret)
+            .send()
+            .await?;
+        match response.status().as_u16() {
+            200 => Ok(Some(Some(
+                read_json(response, 112 * 1024, "preview certificate reply").await?,
+            ))),
+            404 => Ok(None),
+            503 => Ok(Some(None)),
+            status => anyhow::bail!("Hub could not prepare preview certificate: {status}"),
+        }
     }
 
     pub(crate) async fn register_preview_view(
@@ -572,7 +599,12 @@ impl Client {
         enrollment: &Enrollment,
         host: &str,
         expires_at_ms: i64,
+        renew: bool,
     ) -> Result<()> {
+        let mut request = serde_json::json!({"hostname": host, "expiresAtMs": expires_at_ms});
+        if renew {
+            request["renew"] = true.into();
+        }
         let response = self
             .http
             .post(self.url(&format!(
@@ -580,7 +612,7 @@ impl Client {
                 enrollment.daemon_id
             ))?)
             .bearer_auth(&enrollment.secret)
-            .json(&serde_json::json!({"hostname": host, "expiresAtMs": expires_at_ms}))
+            .json(&request)
             .send()
             .await?;
         if !response.status().is_success() {

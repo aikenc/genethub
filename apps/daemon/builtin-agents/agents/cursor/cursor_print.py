@@ -182,6 +182,7 @@ class TurnState:
         # that same segment again, still with `timestamp_ms`, before a tool,
         # retry, or question. The end-of-run copy omits `timestamp_ms`.
         self.text_segment = ""
+        self.question_notices: Dict[str, Tuple[str, str, bool]] = {}
         self.usage = usage_mod.Usage()
         # The user's words for this turn and what Cursor had answered so far,
         # kept for the next prompt if this run is canceled.
@@ -289,6 +290,28 @@ def translate_event(event: dict, state: TurnState, emit: Emit) -> Optional[str]:
         item = tool_item(event, subtype == "completed", state)
         if item is not None:
             emit(events.item(turn_id, item))
+            if item.get("name") == "askQuestion":
+                call = event["tool_call"]["askQuestionToolCall"]
+                args = call.get("args")
+                result = call.get("result")
+                show_question_notice(
+                    state, emit, item["id"], args, rejected_question(result)
+                )
+    elif kind == "interaction_query" and event.get("query_type") == "askQuestionInteractionQuery":
+        response = event.get("response")
+        reply = response.get("askQuestionInteractionResponse") if isinstance(response, dict) else None
+        if isinstance(reply, dict) and rejected_question(reply.get("result")):
+            query = event.get("query")
+            question = query.get("askQuestionInteractionQuery") if isinstance(query, dict) else None
+            call_id = _str_at(question, "toolCallId") or _str_at(event, "call_id")
+            if call_id:
+                call_id = call_id.replace("\n", ":").replace("\r", ":")
+            elif len(state.question_notices) == 1:
+                # Without an ID, a response can only be attributed when
+                # the turn has exactly one observed question call.
+                call_id = next(iter(state.question_notices))
+            if call_id in state.question_notices:
+                show_question_notice(state, emit, call_id, None, True)
     elif kind == "result":
         is_error = event.get("is_error") is True or subtype != "success"
         if is_error:
@@ -298,6 +321,46 @@ def translate_event(event: dict, state: TurnState, emit: Emit) -> Optional[str]:
         else:
             state.outcome = ("success", event.get("usage"))
     return chat_id
+
+
+def rejected_question(result: Any) -> bool:
+    return isinstance(result, dict) and isinstance(result.get("rejected"), dict)
+
+
+def question_notice_text(args: Any) -> str:
+    lines = [_str_at(args, "title").strip()]
+    questions = args.get("questions") if isinstance(args, dict) else None
+    for question in questions if isinstance(questions, list) else []:
+        prompt = _str_at(question, "prompt").strip() or _str_at(question, "question").strip()
+        if not prompt:
+            continue
+        lines.append(prompt)
+        options = question.get("options")
+        for option in options if isinstance(options, list) else []:
+            label = (option if isinstance(option, str) else _str_at(option, "label")).strip()
+            if label:
+                lines.append("• " + label)
+    return clip("\n".join(line for line in lines if line), 4096)
+
+
+def show_question_notice(state: TurnState, emit: Emit, call_id: str, args: Any, skipped: bool) -> None:
+    previous = state.question_notices.get(call_id)
+    item_id = previous[0] if previous else state.next_item_id()
+    detail = question_notice_text(args) or (previous[1] if previous else "")
+    skipped = skipped or bool(previous and previous[2])
+    next_notice = (item_id, detail, skipped)
+    if next_notice == previous:
+        return
+    state.question_notices[call_id] = next_notice
+    status = (
+        "Cursor 自动跳过了这次提问。可以在下一条消息中补答。"
+        if skipped
+        else "可以在下一条消息中补答。"
+    )
+    text = "\n\n".join(part for part in ("Cursor 原生提问", detail, status) if part)
+    # The print bridge cannot answer the original interaction. Keep the
+    # diagnostic in the durable narrative so it survives a collapsed trunk.
+    emit(events.item(state.id or "", events.error_item(item_id, text)))
 
 
 def compact_json(value: Any) -> str:

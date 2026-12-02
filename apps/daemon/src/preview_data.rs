@@ -54,6 +54,8 @@ use guest_io::{open_file, open_site, Dir};
 #[cfg(not(target_family = "wasm"))]
 const MAX_COMMAND_BYTES: u64 = 1024 * 1024;
 const MAX_ALLOWED_FILES: usize = 4096;
+// This worker also builds inside the native front door, without the protocol crate.
+const MAX_SHARE_DIRECTORIES: usize = 5;
 const MAX_VIEWS: usize = 64;
 const MAX_CONNECTIONS: usize = 128;
 const MAX_READS_PER_SITE: usize = 16;
@@ -95,13 +97,37 @@ struct View {
     bootstrap_redeemed: AtomicBool,
     cookie: String,
     scope: FileScope,
-    deadline: Instant,
+    deadline: watch::Sender<Instant>,
     revoked: watch::Sender<bool>,
+}
+
+impl View {
+    fn deadline(&self) -> Instant {
+        *self.deadline.borrow()
+    }
+
+    async fn wait_until_closed(&self) {
+        let mut deadline = self.deadline.subscribe();
+        let mut revoked = self.revoked.subscribe();
+        loop {
+            let expiration = *deadline.borrow_and_update();
+            tokio::select! {
+                _ = revoked.wait_for(|revoked| *revoked) => return,
+                change = deadline.changed() => {
+                    if change.is_err() { return; }
+                }
+                _ = tokio::time::sleep_until(expiration) => {
+                    if self.deadline() <= Instant::now() { return; }
+                }
+            }
+        }
+    }
 }
 
 enum FileScope {
     Site,
     Files(HashSet<PathBuf>),
+    Directories(Vec<PathBuf>),
 }
 
 #[derive(Deserialize)]
@@ -109,12 +135,28 @@ enum FileScope {
 enum Scope {
     Site,
     Files { paths: Vec<String> },
+    Directories { paths: Vec<String> },
 }
 
 impl FileScope {
     fn from_command(scope: Scope, entry: &Path) -> Result<Self> {
-        let Scope::Files { paths } = scope else {
-            return Ok(Self::Site);
+        let paths = match scope {
+            Scope::Site => return Ok(Self::Site),
+            Scope::Files { paths } => paths,
+            Scope::Directories { paths } => {
+                if paths.is_empty() || paths.len() > MAX_SHARE_DIRECTORIES {
+                    bail!("preview grant must cover one to five directories");
+                }
+                let paths = paths
+                    .iter()
+                    .map(|path| local_path(path, true).context("invalid preview directory"))
+                    .collect::<Result<Vec<_>>>()?;
+                let scope = Self::Directories(paths);
+                if !scope.permits(entry) {
+                    bail!("preview grant does not cover the entry");
+                }
+                return Ok(scope);
+            }
         };
         if paths.len() > MAX_ALLOWED_FILES {
             bail!("too many files in preview grant");
@@ -133,7 +175,20 @@ impl FileScope {
         match self {
             Self::Site => true,
             Self::Files(paths) => paths.contains(path),
+            Self::Directories(paths) => paths.iter().any(|root| path.starts_with(root)),
         }
+    }
+
+    fn entry_root_alias(&self, entry: &Path, requested: &Path) -> Option<PathBuf> {
+        if !matches!(self, Self::Directories(_)) {
+            return None;
+        }
+        let parent = entry.parent()?;
+        if requested.starts_with(parent) {
+            return None;
+        }
+        let candidate = parent.join(requested);
+        self.permits(&candidate).then_some(candidate)
     }
 }
 
@@ -158,6 +213,10 @@ enum Control {
     },
     Close {
         host: String,
+    },
+    Extend {
+        host: String,
+        expires_at_ms: u64,
     },
     #[cfg(target_family = "wasm")]
     Route {
@@ -547,7 +606,7 @@ async fn apply(command: Control, views: &Views, suffix: &str) -> Result<()> {
                 directory
             };
             let mut views = views.write().await;
-            views.retain(|_, view| view.deadline > Instant::now());
+            views.retain(|_, view| view.deadline() > Instant::now());
             if views.contains_key(&host) || views.len() >= MAX_VIEWS {
                 bail!("view already exists or view budget exhausted");
             }
@@ -585,7 +644,7 @@ async fn apply(command: Control, views: &Views, suffix: &str) -> Result<()> {
                     bootstrap_redeemed: AtomicBool::new(false),
                     cookie: uuid::Uuid::new_v4().simple().to_string(),
                     scope,
-                    deadline,
+                    deadline: watch::channel(deadline).0,
                     revoked: watch::channel(false).0,
                 }),
             );
@@ -594,6 +653,33 @@ async fn apply(command: Control, views: &Views, suffix: &str) -> Result<()> {
             if let Some(view) = views.write().await.remove(&host) {
                 view.revoked.send_replace(true);
             }
+        }
+        Control::Extend {
+            host,
+            expires_at_ms,
+        } => {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let remaining = UNIX_EPOCH
+                .checked_add(Duration::from_millis(expires_at_ms))
+                .context("invalid preview renewal date")?
+                .duration_since(SystemTime::now())
+                .context("preview view expired")?;
+            if remaining.is_zero() || remaining > MAX_LEASE {
+                bail!("invalid preview renewal deadline");
+            }
+            let views = views.read().await;
+            let view = views
+                .get(&host)
+                .filter(|view| view.deadline() > Instant::now())
+                .context("preview view expired")?;
+            let deadline = Instant::now() + remaining;
+            view.deadline.send_if_modified(|current| {
+                if *current >= deadline {
+                    return false;
+                }
+                *current = deadline;
+                true
+            });
         }
         #[cfg(target_family = "wasm")]
         Control::Route { .. } => unreachable!("handled by control loop"),
@@ -737,11 +823,10 @@ where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let view = views.read().await.get(&host).cloned();
-    let Some(view) = view.filter(|view| view.deadline > Instant::now()) else {
+    let Some(view) = view.filter(|view| view.deadline() > Instant::now()) else {
         return;
     };
-    let mut revoked = view.revoked.subscribe();
-    let deadline = view.deadline;
+    let lifetime = view.clone();
     let service = service_fn(move |request| {
         let view = view.clone();
         let host = host.clone();
@@ -754,13 +839,24 @@ where
         .header_read_timeout(TLS_TIMEOUT);
     builder.http2().max_concurrent_streams(32);
     tokio::select! {
-        _ = revoked.wait_for(|revoked| *revoked) => {}
-        _ = tokio::time::sleep_until(deadline) => {}
+        _ = lifetime.wait_until_closed() => {}
         _ = builder.serve_connection_with_upgrades(TokioIo::new(client), service) => {}
     }
 }
 
 async fn respond(request: Request<Incoming>, view: Arc<View>, host: &str) -> Response<Body> {
+    let navigation = view.review
+        && request
+            .headers()
+            .get("sec-fetch-dest")
+            .is_some_and(|value| value == "iframe" || value == "document");
+    let navigation_error = |status| {
+        if navigation {
+            review::navigation_error(&view, status)
+        } else {
+            empty(status)
+        }
+    };
     let authority = request.uri().authority();
     let host_header = request.headers().get(header::HOST);
     let matches =
@@ -779,7 +875,12 @@ async fn respond(request: Request<Incoming>, view: Arc<View>, host: &str) -> Res
         return empty(StatusCode::MISDIRECTED_REQUEST);
     }
     if request.uri().path() == BOOTSTRAP_PATH {
-        return bootstrap(request, &view).await;
+        let response = bootstrap(request, &view).await;
+        return if response.status().is_client_error() || response.status().is_server_error() {
+            navigation_error(response.status())
+        } else {
+            response
+        };
     }
     if view.review && request.uri().path() == review::FRAME_PATH && request.method() == Method::GET
     {
@@ -818,13 +919,15 @@ async fn respond(request: Request<Incoming>, view: Arc<View>, host: &str) -> Res
         return response;
     }
     if !has_view_cookie(request.headers(), &view.cookie) {
-        return empty(StatusCode::FORBIDDEN);
+        return navigation_error(StatusCode::FORBIDDEN);
     }
     let Some(path) = request_path(request.uri().path(), &view.entry) else {
-        return empty(StatusCode::FORBIDDEN);
+        return navigation_error(StatusCode::FORBIDDEN);
     };
-    if !view.scope.permits(&path) {
-        return empty(StatusCode::FORBIDDEN);
+    let in_scope = view.scope.permits(&path);
+    let entry_root_alias = view.scope.entry_root_alias(&view.entry, &path);
+    if !in_scope && entry_root_alias.is_none() {
+        return navigation_error(StatusCode::FORBIDDEN);
     }
     if request.uri().path() == "/" {
         let mut response = empty(StatusCode::TEMPORARY_REDIRECT);
@@ -837,7 +940,7 @@ async fn respond(request: Request<Incoming>, view: Arc<View>, host: &str) -> Res
         Ok(permit) => permit,
         Err(_) => {
             let Ok(_pending) = view.budget.pending.try_acquire() else {
-                return empty(StatusCode::SERVICE_UNAVAILABLE);
+                return navigation_error(StatusCode::SERVICE_UNAVAILABLE);
             };
             let Ok(Ok(permit)) = tokio::time::timeout(
                 READ_QUEUE_TIMEOUT,
@@ -845,27 +948,56 @@ async fn respond(request: Request<Incoming>, view: Arc<View>, host: &str) -> Res
             )
             .await
             else {
-                return empty(StatusCode::SERVICE_UNAVAILABLE);
+                return navigation_error(StatusCode::SERVICE_UNAVAILABLE);
             };
             permit
         }
     };
-    #[cfg(not(target_family = "wasm"))]
-    let opened = tokio::task::spawn_blocking({
+    let open_requested = |path: PathBuf| {
         let view = view.clone();
-        let path = path.clone();
-        move || open_file(&view.directory, &path)
-    })
-    .await;
-    #[cfg(target_family = "wasm")]
-    let opened: Result<_, tokio::task::JoinError> = Ok(open_file(&view.directory, &path));
+        async move {
+            #[cfg(not(target_family = "wasm"))]
+            return tokio::task::spawn_blocking(move || open_file(&view.directory, &path)).await;
+            #[cfg(target_family = "wasm")]
+            return Ok::<_, tokio::task::JoinError>(open_file(&view.directory, &path));
+        }
+    };
+    let opened = if in_scope {
+        open_requested(path.clone()).await
+    } else {
+        Ok(Err(io::ErrorKind::PermissionDenied.into()))
+    };
+    // Multi-directory shares can move the entry under the shared origin's
+    // common root. Resolve old site-root URLs only when the literal URL
+    // has no accessible file, and stay inside the visitor's directory grant.
+    let try_alias = !in_scope
+        || matches!(&opened, Ok(Err(error)) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory));
+    if let Some(alias) = entry_root_alias.filter(|_| try_alias) {
+        if matches!(open_requested(alias.clone()).await, Ok(Ok(_))) {
+            let alias_path = alias
+                .iter()
+                .map(|part| part.to_str())
+                .collect::<Option<Vec<_>>>();
+            let query = request.uri().query().map(|query| format!("?{query}"));
+            if let Some(location) =
+                alias_path.and_then(|parts| entry_location(&parts.join("/"), query.as_deref()).ok())
+            {
+                let mut response = empty(StatusCode::TEMPORARY_REDIRECT);
+                response.headers_mut().insert(header::LOCATION, location);
+                if view.review {
+                    review::headers(response.headers_mut(), &view);
+                }
+                return response;
+            }
+        }
+    }
     let (file, size) = match opened {
         Ok(Ok(opened)) => opened,
         Ok(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
-            return empty(StatusCode::FORBIDDEN)
+            return navigation_error(StatusCode::FORBIDDEN)
         }
-        Ok(Err(_)) => return empty(StatusCode::NOT_FOUND),
-        Err(_) => return empty(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(Err(_)) => return navigation_error(StatusCode::NOT_FOUND),
+        Err(_) => return navigation_error(StatusCode::INTERNAL_SERVER_ERROR),
     };
     let range = if request.method() == Method::GET {
         request.headers().get(header::RANGE)
@@ -917,7 +1049,7 @@ async fn respond(request: Request<Incoming>, view: Arc<View>, host: &str) -> Res
         let (prefix, consumed) = if review_page {
             match review::read_prefix(&mut file, length, &view.workbench_origin).await {
                 Ok((prefix, consumed)) => (Some(prefix), consumed),
-                Err(_) => return empty(StatusCode::INTERNAL_SERVER_ERROR),
+                Err(_) => return navigation_error(StatusCode::INTERNAL_SERVER_ERROR),
             }
         } else {
             (None, 0)
@@ -1035,7 +1167,7 @@ async fn bootstrap(request: Request<Incoming>, view: &View) -> Response<Body> {
         return empty(StatusCode::FORBIDDEN);
     }
     let max_age = view
-        .deadline
+        .deadline()
         .saturating_duration_since(Instant::now())
         .as_secs();
     if max_age == 0 {
@@ -1054,7 +1186,7 @@ async fn bootstrap(request: Request<Incoming>, view: &View) -> Response<Body> {
     headers.insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&format!(
-            "{COOKIE_NAME}={}; Max-Age={max_age}; Secure; HttpOnly; {cookie_policy}; Path=/",
+            "{COOKIE_NAME}={}; Secure; HttpOnly; {cookie_policy}; Path=/",
             view.cookie,
         ))
         .expect("cookie contains only ASCII"),
@@ -1129,6 +1261,39 @@ fn content_type(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_shares_cover_paths_on_component_boundaries_and_at_most_five_roots() {
+        let paths: Vec<_> = ["app", "asset/levels", "models", "sounds", "textures"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let entry = Path::new("app/index.html");
+        let scope = FileScope::from_command(
+            Scope::Directories {
+                paths: paths.clone(),
+            },
+            entry,
+        )
+        .unwrap();
+        assert!(scope.permits(Path::new("asset/levels/created-later.wasm")));
+        assert!(!scope.permits(Path::new("asset/levels-private/scene.wasm")));
+        assert!(!scope.permits(Path::new("app-private/scene.wasm")));
+        assert!(FileScope::from_command(
+            Scope::Directories {
+                paths: paths.into_iter().chain(["sixth".to_owned()]).collect(),
+            },
+            entry
+        )
+        .is_err());
+        assert!(FileScope::from_command(
+            Scope::Directories {
+                paths: vec!["assets".into()]
+            },
+            entry
+        )
+        .is_err());
+    }
 
     #[test]
     fn a_bootstrap_cannot_be_replayed_or_consumed_with_an_invalid_code() {

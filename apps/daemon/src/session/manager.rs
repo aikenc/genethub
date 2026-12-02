@@ -516,6 +516,21 @@ pub struct SessionManager {
     workspace_config: std::sync::OnceLock<Arc<tokio::sync::RwLock<crate::config::Config>>>,
 }
 
+fn ensure_switchable_history(meta: &SessionMeta) -> Result<()> {
+    anyhow::ensure!(
+        !meta.history_only,
+        "this is retired execution history; fork to continue"
+    );
+    anyhow::ensure!(
+        !meta
+            .imported
+            .as_ref()
+            .is_some_and(|imported| imported.continuation == ImportContinuation::ReadOnly),
+        "this imported conversation is read-only and cannot switch Agent"
+    );
+    Ok(())
+}
+
 impl SessionManager {
     pub fn new(store: Store, registry: Arc<Registry>, replay_window: usize) -> Self {
         Self::new_with_diagnostics(store, registry, replay_window, Arc::new(Diagnostics::new()))
@@ -695,6 +710,7 @@ impl SessionManager {
             format: SESSION_FORMAT,
             agent_id: agent_id.to_string(),
             tag_routing,
+            pending_agent_target: None,
             routing_tags,
             media_tags,
             title,
@@ -985,6 +1001,7 @@ impl SessionManager {
             format: SESSION_FORMAT,
             agent_id: target.agent_id,
             tag_routing,
+            pending_agent_target: None,
             routing_tags,
             media_tags,
             title,
@@ -1245,6 +1262,7 @@ impl SessionManager {
             format: SESSION_FORMAT,
             agent_id: target.agent_id,
             tag_routing,
+            pending_agent_target: None,
             routing_tags,
             media_tags,
             title: transfer
@@ -1468,6 +1486,7 @@ impl SessionManager {
             format: SESSION_FORMAT,
             agent_id: candidate.agent_id.clone(),
             tag_routing: false,
+            pending_agent_target: None,
             routing_tags: Vec::new(),
             media_tags: Vec::new(),
             title: history.title.or(Some(candidate.title)),
@@ -1713,16 +1732,20 @@ impl SessionManager {
     pub(crate) async fn routing_requirements(
         &self,
         session_id: &str,
-    ) -> Result<(bool, Vec<String>, Vec<String>)> {
+    ) -> Result<(bool, Vec<String>, Vec<String>, Option<SessionAgentTarget>)> {
         let live = self.live(session_id).await?;
         let meta = live.meta.lock().await.clone();
         let items = live.items.lock().await;
         let historical = crate::agent_routing::media_tags_for_timeline(&items);
-        let enabled =
-            meta.tag_routing || !meta.routing_tags.is_empty() || !meta.media_tags.is_empty();
+        let enabled = meta.tag_routing || !meta.routing_tags.is_empty();
         let media_tags =
             crate::agent_routing::normalize_tags(meta.media_tags.into_iter().chain(historical));
-        Ok((enabled, meta.routing_tags, media_tags))
+        Ok((
+            enabled,
+            meta.routing_tags,
+            media_tags,
+            meta.pending_agent_target,
+        ))
     }
 
     /// A route switch deliberately clears the old Agent's native handle. It
@@ -4160,7 +4183,43 @@ impl SessionManager {
         target: SessionAgentTarget,
         providers: &ProviderMap,
     ) -> Result<SessionSummary> {
-        self.switch_agent_with_routing(session_id, target, providers, None)
+        self.switch_agent_with_routing(session_id, target, providers, None, false)
+            .await
+    }
+
+    pub(crate) async fn schedule_agent_target(
+        &self,
+        session_id: &str,
+        target: SessionAgentTarget,
+    ) -> Result<SessionSummary> {
+        let live = self.live(session_id).await?;
+        let _interaction = live.interaction_lock.lock().await;
+        let _retirement = live.retirement.lock().await;
+        let status = *live.status.lock().await;
+        let next = {
+            let mut meta = live.meta.lock().await;
+            ensure_switchable_history(&meta)?;
+            let mut next = meta.clone();
+            next.pending_agent_target = Some(target.clone());
+            next.updated_at_ms = now_ms();
+            self.store.save_meta(&next)?;
+            *meta = next.clone();
+            next
+        };
+        live.publish(SessionEvent::PendingAgentTargetChanged {
+            target: Some(target),
+        })
+        .await;
+        Ok(next.summary(status))
+    }
+
+    pub(crate) async fn apply_scheduled_agent_target(
+        &self,
+        session_id: &str,
+        target: SessionAgentTarget,
+        providers: &ProviderMap,
+    ) -> Result<SessionSummary> {
+        self.switch_agent_with_routing(session_id, target, providers, None, true)
             .await
     }
 
@@ -4177,6 +4236,7 @@ impl SessionManager {
             target,
             providers,
             Some((routing_tags, media_tags)),
+            false,
         )
         .await
     }
@@ -4187,6 +4247,7 @@ impl SessionManager {
         target: SessionAgentTarget,
         providers: &ProviderMap,
         routing: Option<(Vec<String>, Vec<String>)>,
+        apply_scheduled: bool,
     ) -> Result<SessionSummary> {
         let live = self.live(session_id).await?;
         let _interaction = live.interaction_lock.lock().await;
@@ -4211,16 +4272,12 @@ impl SessionManager {
         }
 
         let source_meta = live.meta.lock().await.clone();
-        anyhow::ensure!(
-            !source_meta.history_only,
-            "this is retired execution history; fork to continue"
-        );
-        if source_meta
-            .imported
-            .as_ref()
-            .is_some_and(|imported| imported.continuation == ImportContinuation::ReadOnly)
-        {
-            bail!("this imported conversation is read-only and cannot switch Agent");
+        ensure_switchable_history(&source_meta)?;
+        if apply_scheduled {
+            anyhow::ensure!(
+                source_meta.pending_agent_target.as_ref() == Some(&target),
+                "the scheduled model changed; retry to use the latest selection"
+            );
         }
         let (tag_routing, routing_tags, media_tags) = match routing {
             Some((routing_tags, media_tags)) => (true, routing_tags, media_tags),
@@ -4233,7 +4290,8 @@ impl SessionManager {
             && source_meta.fast == target.fast
             && source_meta.runtime_values == target.runtime_values;
         if same_runtime {
-            if source_meta.tag_routing == tag_routing
+            if !apply_scheduled
+                && source_meta.tag_routing == tag_routing
                 && source_meta.routing_tags == routing_tags
                 && source_meta.media_tags == media_tags
             {
@@ -4242,13 +4300,18 @@ impl SessionManager {
             // A new tag or newly observed medium can still resolve to the
             // exact running destination. Persist that intent atomically, but
             // keep the Agent-native thread and its context alive.
-            let mut next = source_meta.clone();
+            let mut meta = live.meta.lock().await;
+            let mut next = meta.clone();
             next.tag_routing = tag_routing;
+            if apply_scheduled {
+                next.pending_agent_target = None;
+            }
             next.routing_tags = routing_tags;
             next.media_tags = media_tags;
             next.updated_at_ms = now_ms();
             self.store.save_meta(&next)?;
-            *live.meta.lock().await = next.clone();
+            *meta = next.clone();
+            drop(meta);
             live.publish(SessionEvent::AgentChanged {
                 agent_id: next.agent_id.clone(),
                 model_id: next.model_id.clone(),
@@ -4260,6 +4323,10 @@ impl SessionManager {
                 media_tags: next.media_tags.clone(),
             })
             .await;
+            if apply_scheduled {
+                live.publish(SessionEvent::PendingAgentTargetChanged { target: None })
+                    .await;
+            }
             return Ok(next.summary(status));
         }
         let adapter = self.registry.require(&target.agent_id)?;
@@ -4281,6 +4348,9 @@ impl SessionManager {
         next.fast = target.fast;
         next.runtime_values = target.runtime_values.clone();
         next.tag_routing = tag_routing;
+        if apply_scheduled {
+            next.pending_agent_target = None;
+        }
         next.routing_tags = routing_tags;
         next.media_tags = media_tags;
         let requested = (
@@ -4303,7 +4373,14 @@ impl SessionManager {
             bail!("the selected Agent runtime is no longer available; refresh the Agent list");
         }
 
-        let items = migration_seed_history(&source_meta, &live.items.lock().await);
+        // A new input can be accepted during the adapter probe or while the
+        // old process is closing. Snapshot the inbox after both have finished
+        // so an acknowledged message stays queued and out of the history seed.
+        live.stop_pump().await?;
+        close_current_agent(&live).await?;
+        let admission = live.inbox_lock.lock().await;
+        let current = live.meta.lock().await.clone();
+        let items = migration_seed_history(&current, &live.items.lock().await);
         let last_turn = items.iter().rev().find_map(|item| match item {
             TimelineItem::TurnSummary { stats, .. } => Some(stats.turn_id.clone()),
             _ => None,
@@ -4346,12 +4423,6 @@ impl SessionManager {
             Some(built)
         };
 
-        // Stop the event pump before closing the old process so its channel
-        // closure cannot be mistaken for a failed turn after the new binding
-        // has been committed.
-        live.stop_pump().await?;
-        close_current_agent(&live).await?;
-
         let old_seed = self
             .store
             .load_seed(&source_meta.workspace_id, &source_meta.id)?;
@@ -4359,9 +4430,23 @@ impl SessionManager {
             self.store
                 .save_seed(&source_meta.workspace_id, &source_meta.id, seed)?;
         }
-        next.persist = None;
-        next.agent_pid = None;
-        next.updated_at_ms = now_ms();
+        let mut current = live.meta.lock().await;
+        let next = SessionMeta {
+            agent_id: next.agent_id,
+            model_id: next.model_id,
+            mode_id: next.mode_id,
+            effort_id: next.effort_id,
+            fast: next.fast,
+            runtime_values: next.runtime_values,
+            tag_routing: next.tag_routing,
+            pending_agent_target: next.pending_agent_target,
+            routing_tags: next.routing_tags,
+            media_tags: next.media_tags,
+            persist: None,
+            agent_pid: None,
+            updated_at_ms: now_ms(),
+            ..current.clone()
+        };
         if let Err(error) = self.store.save_meta(&next) {
             if let Some(seed) = old_seed.as_ref() {
                 let _ = self
@@ -4370,7 +4455,9 @@ impl SessionManager {
             }
             return Err(error).context("persisting the new Agent binding");
         }
-        *live.meta.lock().await = next.clone();
+        *current = next.clone();
+        drop(current);
+        drop(admission);
         *live.additional_system_prompt.lock().await = None;
         live.publish(SessionEvent::AgentChanged {
             agent_id: next.agent_id.clone(),
@@ -4383,6 +4470,10 @@ impl SessionManager {
             media_tags: next.media_tags.clone(),
         })
         .await;
+        if apply_scheduled {
+            live.publish(SessionEvent::PendingAgentTargetChanged { target: None })
+                .await;
+        }
         Ok(next.summary(status))
     }
 
@@ -8064,6 +8155,8 @@ async fn apply(live: &Live, event: &SessionEvent) {
                 SessionStatus::Failed
             };
         }
+        // The scheduling RPC persists this before publishing the event.
+        SessionEvent::PendingAgentTargetChanged { .. } => {}
         SessionEvent::ModelChanged { model_id } => {
             let mut meta = live.meta.lock().await;
             meta.model_id = Some(model_id.clone());
@@ -8418,6 +8511,7 @@ mod tests {
             format: SESSION_FORMAT,
             agent_id: "genet".into(),
             tag_routing: false,
+            pending_agent_target: None,
             routing_tags: Vec::new(),
             media_tags: Vec::new(),
             title: None,

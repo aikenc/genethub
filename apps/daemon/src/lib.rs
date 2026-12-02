@@ -33,6 +33,7 @@ pub(crate) mod image_preview;
 pub mod isolation;
 pub mod link;
 pub(crate) mod os_process;
+mod preview_certificate;
 pub(crate) mod preview_feedback;
 
 #[cfg(test)]
@@ -51,6 +52,7 @@ pub mod background_worker;
 pub mod logs;
 #[cfg(target_family = "wasm")]
 mod preview_data;
+mod preview_directories;
 pub mod process;
 pub mod processes;
 pub mod provider;

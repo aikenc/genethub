@@ -163,6 +163,8 @@ export function Composer({
   effortId,
   fast,
   runtimeValues,
+  canScheduleAgentTarget,
+  pendingAgentTarget,
   commands,
   restoreDraft,
   insertDraft,
@@ -205,6 +207,8 @@ export function Composer({
   effortId?: string | null;
   fast?: boolean | null;
   runtimeValues?: Record<string, string> | null;
+  canScheduleAgentTarget?: boolean;
+  pendingAgentTarget?: SessionAgentTarget;
   /** The current agent's slash commands, if it named any. */
   commands?: CommandInfo[];
   /** A message coming back for editing after it failed to send. */
@@ -234,7 +238,7 @@ export function Composer({
   onConsumePreviewReview?(ids: string[]): Promise<boolean>;
   onUpdateDraft?(draft: SessionDraft, videoFiles?: File[], files?: File[]): Promise<boolean>;
   onInterrupt(): void;
-  onPickTarget?(target: SessionAgentTarget, filterTags: string[]): Promise<void> | void;
+  onPickTarget?(target: SessionAgentTarget, filterTags: string[]): Promise<boolean | void> | boolean | void;
   /** Reports the complete overlay height in unzoomed layout pixels. */
   onHeightChange?(height: number): void;
   /** Acknowledges that `restoreDraft` has been taken into the field. */
@@ -1167,6 +1171,8 @@ export function Composer({
               runtimeValues={runtimeValues}
               disabled={disabled}
               busy={phase !== "idle"}
+              canScheduleAgentTarget={canScheduleAgentTarget}
+              pendingAgentTarget={pendingAgentTarget}
               onOpenChange={setSettingsOpen}
               onPickTarget={onPickTarget}
             />
