@@ -731,7 +731,7 @@ impl SessionManager {
             history_only: false,
             imported: None,
         };
-        self.store.save_meta(&meta)?;
+        self.store.save_new_meta(&meta).await?;
         // On a Windows host the guest spelling of the cwd is what every
         // adapter payload had been leaking (fb_M5CQD86STboK); log both forms
         // so the next path bug is diagnosable from the daemon log alone. The

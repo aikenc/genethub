@@ -6,6 +6,7 @@ mod context_seed;
 pub(super) mod coordination;
 pub mod images;
 pub mod manager;
+pub(crate) mod meta_writer;
 pub mod overview;
 pub(crate) mod preview_review;
 pub mod rounds;

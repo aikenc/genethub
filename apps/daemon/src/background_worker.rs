@@ -11,6 +11,9 @@ pub async fn run(entry: &str, arguments: Vec<String>) -> Result<(), String> {
         )
         .await
         .map_err(|error| format!("{error:#}")),
+        ("session-meta-write", [directory]) => crate::session::meta_writer::run(directory)
+            .await
+            .map_err(|error| format!("{error:#}")),
         _ => Err(format!("unknown background worker entry: {entry}")),
     }
 }

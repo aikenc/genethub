@@ -1476,6 +1476,7 @@ impl PageCatalog {
 #[derive(Clone)]
 pub struct Store {
     homes: WorkspaceHomes,
+    new_meta_writer: super::meta_writer::Writer,
     coordination: super::coordination::Cache,
     catalog_reads: Arc<crate::blocking::InFlightReads<Option<String>, Arc<CatalogScan>>>,
     /// Coalesce global sweeps and the initial catalog load. Scoped reads
@@ -1489,6 +1490,7 @@ impl Store {
     pub fn new(homes: WorkspaceHomes) -> Self {
         Store {
             homes,
+            new_meta_writer: Default::default(),
             coordination: Default::default(),
             catalog_reads: Default::default(),
             sweep: Default::default(),
@@ -1788,6 +1790,27 @@ impl Store {
     /// says what wrote it" cannot be forgotten at one of the dozen places a
     /// session is touched.
     pub fn save_meta(&self, meta: &SessionMeta) -> Result<()> {
+        let (path, raw) = self.prepare_meta_commit(meta)?;
+        observe_write(FileWork::SessionMetaCommit, &meta.id, raw.len(), || {
+            crate::config::save_private(&path, raw.as_bytes())
+        })?;
+        self.publish_meta(meta, &path, &raw);
+        Ok(())
+    }
+
+    pub(super) async fn save_new_meta(&self, meta: &SessionMeta) -> Result<()> {
+        let (path, raw) = self.prepare_meta_commit(meta)?;
+        let started = std::time::Instant::now();
+        self.new_meta_writer.save(path.clone(), raw.clone()).await?;
+        tracing::debug!(
+            session = %meta.id, bytes = raw.len(), duration_ms = started.elapsed().as_millis() as u64,
+            "persisted new session metadata"
+        );
+        self.publish_meta(meta, &path, &raw);
+        Ok(())
+    }
+
+    fn prepare_meta_commit(&self, meta: &SessionMeta) -> Result<(PathBuf, String)> {
         let path = self.meta_path(&meta.workspace_id, &meta.id)?;
         self.prepare_write(
             &meta.workspace_id,
@@ -1823,40 +1846,40 @@ impl Store {
         value["projectKey"] =
             serde_json::Value::String(self.homes.project_key(&meta.workspace_id)?);
         let raw = serde_json::to_string_pretty(&value)?;
-        observe_write(FileWork::SessionMetaCommit, &meta.id, raw.len(), || {
-            crate::config::save_private(&path, raw.as_bytes())
-        })?;
+        Ok((path, raw))
+    }
+
+    fn publish_meta(&self, meta: &SessionMeta, path: &Path, raw: &str) {
         // Reuse the same normalization/owner selection as an actual catalog
         // read, including aliased project views and history-only records.
         let normalized = (|| -> Result<SessionMeta> {
             let dirs = self.homes.session_dirs_for(Some(&meta.workspace_id));
             let projects = &dirs.first().context("session home disappeared")?.0;
-            let header: MetaHeader = serde_json::from_str(&raw)?;
+            let header: MetaHeader = serde_json::from_str(raw)?;
             let owner = Self::metadata_owner(projects, &header.project_key)
                 .context("session owner disappeared")?;
-            self.load_meta_from(&owner, &meta.id, &raw, header)
+            self.load_meta_from(&owner, &meta.id, raw, header)
         })();
         if let Ok(mut cache) = self.page_catalog.lock() {
             if let Ok(meta) = normalized {
                 cache.write_revision = cache.write_revision.wrapping_add(1);
                 let changed = cache.write_revision;
                 cache.put(
-                    path.clone(),
+                    path.to_owned(),
                     CatalogFile {
-                        stamp: MetadataStamp::read(&path),
+                        stamp: MetadataStamp::read(path),
                         meta: Some(Arc::new(meta)),
                         error: None,
                         changed,
                     },
                 );
-                cache.wrote(&path);
+                cache.wrote(path);
             } else {
                 cache.generation = cache.generation.wrapping_add(1);
                 cache.checked_at = None;
             }
         }
         self.catalog_wake.notify_one();
-        Ok(())
     }
 
     pub fn load_meta(&self, workspace_id: &str, session_id: &str) -> Result<SessionMeta> {
