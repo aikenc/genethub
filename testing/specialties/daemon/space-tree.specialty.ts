@@ -1,4 +1,4 @@
-import { act } from "../../framework/drivers/client.ts";
+import { act, exportFork, forkSession } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
 // A Space tree is a directory with `agent-space.genet.json` files, nothing more.
 // A script (or a person) lays one down under `<data>/spaces/`, and the daemon
@@ -83,7 +83,7 @@ function treeCase(
       timeoutMs: 120_000,
       resources: { environments: 1, cpu: 1, memoryMb: 768, io: 1, browser: 0, pool: "standard" },
       surfaces: ["daemon", "builtin-agent", "genet-cli"],
-      productInterfaces: ["workspace.list", "session.create", "session.createRouted", "session.fork", "session.forkImport", "genet agent run"],
+      productInterfaces: ["workspace.list", "session.create", "session.fork", "session.forkExport", "genet agent run"],
     },
     async (t) => {
       hideHostAgentClis(t.env);
@@ -144,14 +144,10 @@ treeCase(
     const workspaceId = admin.id;
     const front = path.join(tree.admin, "front");
     const moved = path.join(tree.admin, "moved-front");
-    const concrete = (cwd: string | null) => opened.client.call({
-      type: "session.create",
-      payload: { workspaceId, agentId: "genet", modelId: "deepseek/deepseek-v4-flash", modeId: null, title: null, cwd },
+    const concrete = (cwd: string | null) => act(opened.client, "session.create", {
+      workspaceId, agentId: "genet", modelId: "deepseek/deepseek-v4-flash", modeId: null, title: null, cwd,
     });
-    const routed = () => opened.client.call({
-      type: "session.createRouted",
-      payload: { workspaceId, tags: [], mediaTags: [], title: null, cwd: null },
-    });
+    const routed = () => act(opened.client, "session.create", { workspaceId, tags: [], mediaTags: [], title: null, cwd: null });
     const rejects = async (start: () => Promise<unknown>, expected: string) => {
       let problem: unknown;
       try {
@@ -173,17 +169,13 @@ treeCase(
     await rejects(() => concrete(front), "session working directory");
     unlinkSync(front);
 
-    const listed = await opened.client.call({
-      type: "session.list",
-      payload: { workspaceId, includeArchived: true, lean: true },
-    });
-    t.assertions.assert(listed?.type === "sessions" && listed.data.length === 0,
-      "An invalid directory left a session in the catalog");
+    const listed = await readAllSessions(opened.client, workspaceId, true);
+    t.assertions.assert(listed.length === 0, "An invalid directory left a session in the catalog");
 
     renameSync(moved, front);
     for (const cwd of [null, "front"]) {
       const session = await concrete(cwd);
-      t.assertions.assert(session?.type === "session" && session.data.cwd === front,
+      t.assertions.assert(session?.cwd === front,
         "Restored directory was not used during session creation");
     }
   },
@@ -223,46 +215,41 @@ treeCase(
     if (!completed?.turnId) throw new Error("missing completed turn");
     const boundary = { sessionId: source.id, turnId: completed.turnId };
     const target = { agentId: "genet", workspaceId: sourceWorkspace.id };
-    const reply = await opened.client.call({ type: "session.fork", payload: { ...boundary, target } });
-    if (reply?.type !== "session") throw new Error("the explicit fork was not created");
-    const snapshot = await opened.client.call({ type: "session.get", payload: { sessionId: reply.data.id } });
+    const reply = await forkSession(opened.client, boundary.sessionId, boundary.turnId, { target });
+    if (!reply?.id) throw new Error("the explicit fork was not created");
     t.assertions.assert(
-      snapshot?.type === "snapshot" && snapshot.data.summary.cwd === front &&
-        snapshot.data.summary.lineage?.method === "reconstructedContext",
+      reply.cwd === front && reply.lineage?.method === "reconstructedContext",
       "same-workspace reconstruction did not preserve the source working directory",
     );
     const firstCommand = path.join(t.env.root, "branch-cwd.txt");
     opened.mock.script({ tool: { name: "bash", arguments: { command: `{ pwd -P; cat AGENTS.md; } > '${firstCommand}'` } } }, { text: "Done." });
-    await t.flows.main.sendPrompt(opened.client, reply.data.id, "Check the working directory and the project instructions.");
+    await t.flows.main.sendPrompt(opened.client, reply.id, "Check the working directory and the project instructions.");
     await t.tools.waitUntil(() => existsSync(firstCommand) && readFileSync(firstCommand, "utf8").includes("instructions"), 30_000);
     t.assertions.assert(readFileSync(firstCommand, "utf8").trim() ===
       `${realpathSync(front)}\ninstructions for the front office`, "the Agent ran with the wrong project instructions");
 
-    const exported = await opened.client.call({ type: "session.forkExport", payload: boundary });
-    if (exported?.type !== "forkTransfer") throw new Error("the fork could not be exported");
-    const imported = await opened.client.call({ type: "session.forkImport", payload: {
-      transfer: exported.data, target: { ...target, workspaceId: destination.id },
-    } });
-    if (imported?.type !== "session") throw new Error("the portable import was not created");
+    const transfer = await exportFork(opened.client, boundary);
+    const imported = await act(opened.client, "session.fork", {
+      source: { kind: "transfer", data: transfer },
+      destination: { target: { ...target, workspaceId: destination.id } },
+    });
+    if (!imported?.id) throw new Error("the portable import was not created");
     t.assertions.assert(
-      await startingDirectory(t, opened, imported.data.id, path.join(t.env.root, "import-cwd.txt")) === realpathSync(targetCwd),
+      await startingDirectory(t, opened, imported.id, path.join(t.env.root, "import-cwd.txt")) === realpathSync(targetCwd),
       "portable import did not start in the destination's configured subdirectory",
     );
-    const withinMachine = await opened.client.call({ type: "session.fork", payload: {
-      ...boundary, target: { ...target, workspaceId: destination.id },
-    } });
-    t.assertions.assert(withinMachine?.type === "session" && withinMachine.data.cwd === targetCwd,
+    const forkInto = (workspaceId: string) => forkSession(opened.client, boundary.sessionId, boundary.turnId, {
+      target: { ...target, workspaceId },
+    });
+    t.assertions.assert((await forkInto(destination.id))?.cwd === targetCwd,
       "a directed fork ignored the other workspace's configured working directory");
-    const atRoot = await opened.client.call({ type: "session.fork", payload: {
-      ...boundary, target: { ...target, workspaceId: unconfigured.id },
-    } });
-    t.assertions.assert(atRoot?.type === "session" && atRoot.data.cwd === tree.work,
+    t.assertions.assert((await forkInto(unconfigured.id))?.cwd === tree.work,
       "an unconfigured workspace did not keep its root as the default");
 
     const rejectDirectory = async (workspaceId: string): Promise<void> => {
       let problem: unknown;
       try {
-        await opened.client.call({ type: "session.fork", payload: { ...boundary, target: { ...target, workspaceId } } });
+        await forkInto(workspaceId);
       } catch (error) {
         problem = error;
       }

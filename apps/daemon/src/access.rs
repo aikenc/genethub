@@ -15,6 +15,7 @@
 //!
 //! "Asked" is never reported as "granted": every outcome comes with the state
 //! re-read afterwards.
+use crate::dataplane::file_table::FileTableAdapter;
 use crate::os_process::Command;
 use crate::state::Shared;
 use anyhow::{anyhow, Result};
@@ -179,19 +180,25 @@ fn record_path(state: &Shared) -> PathBuf {
 }
 
 fn load(state: &Shared) -> Record {
-    std::fs::read_to_string(record_path(state))
+    FileTableAdapter(&record_path(state))
+        .read()
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .flatten()
         .unwrap_or_default()
 }
 
-fn save(state: &Shared, record: &Record) {
+fn update_record(state: &Shared, edit: impl FnOnce(&mut Record)) {
     let path = record_path(state);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(record) {
-        let _ = std::fs::write(path, text);
+    if let Err(error) = FileTableAdapter(&path).try_merge(
+        &path.with_extension("lock"),
+        |prior: Result<Option<Record>>| {
+            let mut record = prior?.unwrap_or_default();
+            edit(&mut record);
+            Ok(record)
+        },
+        |_, commit| commit(),
+    ) {
+        tracing::warn!(%error, "could not record the system access observation");
     }
 }
 
@@ -310,7 +317,7 @@ fn item(
 }
 
 async fn mac_items(state: &Shared) -> Vec<AccessItem> {
-    let mut record = load(state);
+    let record = load(state);
     let programs = mac_programs().await;
     let mut items = Vec::new();
 
@@ -349,23 +356,27 @@ async fn mac_items(state: &Shared) -> Vec<AccessItem> {
                         }
                     }
                 }
-                let changed: Vec<String> = files
+                let requirements: BTreeMap<String, String> = files
                     .iter()
+                    .filter(|file| file["stable"] == true)
                     .filter_map(|file| {
-                        let path = file["path"].as_str()?;
-                        let requirement = file["requirement"].as_str()?;
-                        let before = record.requirements.get(path)?;
-                        (file["stable"] == true && before != requirement).then(|| path.to_string())
+                        Some((
+                            file["path"].as_str()?.to_owned(),
+                            file["requirement"].as_str()?.to_owned(),
+                        ))
                     })
                     .collect();
-                for file in &files {
-                    if file["stable"] == true {
-                        if let (Some(path), Some(requirement)) =
-                            (file["path"].as_str(), file["requirement"].as_str())
-                        {
-                            record.requirements.insert(path.into(), requirement.into());
-                        }
-                    }
+                let changed = requirements.iter().any(|(path, requirement)| {
+                    record
+                        .requirements
+                        .get(path)
+                        .is_some_and(|before| before != requirement)
+                });
+                if requirements
+                    .iter()
+                    .any(|(path, value)| record.requirements.get(path) != Some(value))
+                {
+                    update_record(state, |record| record.requirements.extend(requirements));
                 }
                 native = files
                     .iter()
@@ -380,7 +391,7 @@ async fn mac_items(state: &Shared) -> Vec<AccessItem> {
                         "{} 个程序用临时签名，每次更新都会被系统当成新程序。点“申请”会用本机生成的证书签名（不需要 Apple ID）。",
                         unstable.len()
                     ));
-                } else if !changed.is_empty() {
+                } else if changed {
                     identity_item.state = AccessState::NeedsRecheck;
                     identity_item.detail = Some(
                         "程序身份发生过变化，之前授予的权限可能已失效，请重新检查下面的权限。"
@@ -402,7 +413,6 @@ async fn mac_items(state: &Shared) -> Vec<AccessItem> {
             Err(error) => identity_item.detail = Some(format!("无法检查：{error}")),
         }
     }
-    save(state, &record);
     items.push(identity_item);
 
     // 2. Executable: nothing the system quarantined for being downloaded.
@@ -486,17 +496,18 @@ async fn mac_items(state: &Shared) -> Vec<AccessItem> {
             format!("{h}/Downloads"),
         ),
     ];
+    let record = load(state);
     for (id, label, _) in folders {
-        items.push(fine_grained(state, id, label, covered));
+        items.push(fine_grained(&record, id, label, covered));
     }
     items.push(fine_grained(
-        state,
+        &record,
         "mac.removable-volumes",
         "外接盘与网络卷",
         covered,
     ));
     items.push(fine_grained(
-        state,
+        &record,
         "mac.app-data",
         "其他 App 的数据",
         covered,
@@ -565,8 +576,7 @@ async fn mac_items(state: &Shared) -> Vec<AccessItem> {
     items
 }
 
-fn fine_grained(state: &Shared, id: &str, label: &str, covered: bool) -> AccessItem {
-    let record = load(state);
+fn fine_grained(record: &Record, id: &str, label: &str, covered: bool) -> AccessItem {
     let (item_state, detail) = if covered {
         (AccessState::Granted, "已由“完全磁盘访问”覆盖。".to_string())
     } else {
@@ -722,12 +732,10 @@ async fn mac_request(state: &Shared, id: &str, locked: bool) -> AccessOutcome {
                                 .count()
                         })
                         .unwrap_or(0);
-                    let mut record = load(state);
                     if signed > 0 {
-                        record.signed_before_boot = Some(boot().to_string());
-                    }
-                    save(state, &record);
-                    if signed > 0 {
+                        update_record(state, |record| {
+                            record.signed_before_boot = Some(boot().into())
+                        });
                         outcome(AccessOutcomeKind::NeedsUser, &format!("已签名 {signed} 个程序。请先重启 daemon（桌面 App 退出再打开，或运行 genet daemon restart），新身份才生效；之后再授予磁盘权限，往后的更新就不会让它失效。"))
                     } else {
                         outcome(AccessOutcomeKind::Done, "程序身份已经是稳定的。")
@@ -852,26 +860,27 @@ async fn mac_request(state: &Shared, id: &str, locked: bool) -> AccessOutcome {
                 }
             };
             let touch = run("/bin/ls", &[&target], DIALOG).await;
-            let mut record = load(state);
-            let result = if touch.timed_out {
+            if touch.timed_out {
                 outcome(
                     AccessOutcomeKind::NeedsUser,
                     "系统对话框还在等你点“允许”；点完后再检查一次。",
                 )
             } else if touch.ok() {
-                record.results.insert(id.into(), "granted".into());
+                update_record(state, |record| {
+                    record.results.insert(id.into(), "granted".into());
+                });
                 outcome(AccessOutcomeKind::Done, "已允许。")
             } else if touch.text.contains("Operation not permitted") {
-                record.results.insert(id.into(), "denied".into());
+                update_record(state, |record| {
+                    record.results.insert(id.into(), "denied".into());
+                });
                 outcome(
                     AccessOutcomeKind::Denied,
                     "被拒绝；到系统设置“隐私与安全性”里重新开启。",
                 )
             } else {
                 outcome(AccessOutcomeKind::Failed, touch.text.trim())
-            };
-            save(state, &record);
-            result
+            }
         }
         "mac.screen-recording" | "mac.accessibility" => {
             if locked {

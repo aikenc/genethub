@@ -51,10 +51,10 @@
   writer.lock                      此会话写入权的内核锁，内容始终为空
   writer                           持锁者的名字，只用于提示
   meta.json                        会话元数据，含数据格式版本号
-  chat.jsonl                       会话层：叙事行 + 每个 round 一行折叠态
-  rounds/r-000/index.jsonl         旧格式摘要索引；新 trunk 从文件头读取摘要
-  rounds/r-000/t-0000.jsonl        trunk 的摘要头、batch 行与 blob overview 行
-  rounds/r-001/…
+  history/n-00000000000000000000.jsonl  已提交的对话项和轮次事实
+  history/working/open.jsonl          当前尚未提交的对话检查点
+  history/r-000/t-0000.jsonl            轮次过程摘要、批次和 blob 引用
+  chat.jsonl, rounds/r-000/            旧会话的只读兼容来源
   blobs/b-9f.jsonl                 blob 正文，按内容 id 前两位合批
   state/                           adapter 私有 scratch
   images/<id>.<ext>                会话内的图片附件
@@ -80,44 +80,23 @@
 
 用 `.gitignore` 而不是 `.git/info/exclude`：前者对非 git 仓库、对 jj/hg、对还没 `git init` 的目录同样成立，且一份文件解决所有情况，不需要探测版本控制系统。
 
-### 3.1 chat.jsonl
+### 3.1 对话与轮次记录
 
-一行一个 JSON 对象，`t` 是行类型，追加写。
-
-```jsonc
-{"t":"item","item":{"type":"userMessage","id":"…","text":"帮我重构存储层"}}
-{"t":"round","roundId":"rd_…","ord":0,"userItemId":"…","startedAtMs":…,"endedAtMs":…,
- "outcome":"completed","trunkCount":12,"adapterTurnIds":["…"],"blockedMs":0}
-{"t":"item","item":{"type":"assistantMessage","id":"…","text":"改完了，验证通过。"}}
-```
-
-- `item` 行是会话叙事：`userMessage`、`assistantMessage`、`todo`、`error`、`compaction`、`turnSummary`。**`toolCall` 与 `reasoning` 永远不出现在这里**，它们属于 round 层。
-- `round` 行是折叠态需要的全部信息，同时**取代了旧的 `RoundRecord`**。它不再携带 `itemIds`（work item 现在由路径定位）也不再携带 `trunkSummaries`（挪进了 round 索引）。
-- round 开始时先写一条只有 `userItemId` 与 `startedAtMs` 的 provisional 行，结算时再追加一条完整行；读取按 `roundId` 后写覆盖先写。保持只追加、不回改。
-
-一个 round 跑一天，chat.jsonl 只增长两行。这是「打开会话与 round 长度无关」的根据。
-
-### 3.2 rounds/r-NNN/
-
-`NNN` 是 round 在会话内的序号，与 `chat.jsonl` 里的 `ord` 一致。协议里用的是 `roundId`，映射关系在 chat.jsonl 里，而它在打开会话时已经读过了。
-
-新格式的 `t-NNNN.jsonl` 用同一个 JSONL 文件保存确认摘要和明细。第一行是提交头，后续是 batch 与 blob 行：
+会话在 `history/` 下按序号原子提交 JSONL 分段。用户输入接收时先确认正文和消息 ID。轮次结算的分段同时记录轮次结果、发起消息和可见对话项，通过轮次序号定位对应的过程批次。先前的收件回执保留原始消息顺序。运行中尚未提交的回复进入 `working/open.jsonl`；提交成功后清理检查点。重开会话按消息 ID 合并，已提交正文优先。
 
 ```jsonc
-{"t":"header","summary":{"index":0,"firstItemId":"…","blobCount":100,"title":"先把 store 的读写面摸清楚","batches":[…]}}
+{"t":"round","round":{"roundId":"r_…","ord":0,"userItemId":"u_…","outcome":"completed"}}
+{"t":"item","item":{"type":"userMessage","id":"u_…","text":"帮我重构存储层"}}
+{"t":"item","item":{"type":"assistantMessage","id":"a_…","text":"改完了，验证通过。"}}
 ```
 
-写入先在同目录写临时文件、同步文件内容，再原子替换稳定 trunk 路径；这一次替换同时提交摘要与正文。崩溃前读者看到完整旧文件，崩溃后看到完整新文件。目录摘要从 trunk 文件头读取，`index.jsonl` 只为旧格式提供回退。旧的无摘要正文和带 `bodySha256` 的代际正文仍可读取，并会在下次保存时转成新格式。
+轮次从执行前开始记账，结算时追加结果。读取时同一轮次沿用最后一次确认的记录。旧 `chat.jsonl` 的确认前缀先投影到同一视图，新分段接续其后。
 
-```jsonc
-{"t":"batch","index":0,"firstItemId":"…","blobCount":24,"text":"先读 store.rs","monologue":"我先把…"}
-{"t":"blob","itemId":"…","kind":"toolCall","overview":"cargo test -p genehub-daemon · 通过",
- "blob":{"id":"9f3ac1…","bytes":20480,"at":"9f:81920:20480"}}
-```
+### 3.2 轮次过程分页
 
-一个 trunk 在工具调用超过 100 次后，会在下一个 batch 边界切换（`TRUNK_TOOL_CALL_THRESHOLD`）；100 是软阈值，不会为了凑数拆开 batch。batch 优先按语义分组：新独白总是开启新 batch；累计至少 16 次工具调用后出现的 thinking 也开启新 batch；若 Agent 一直不叙述，64 次工具调用会强制关闭当前 batch。另有 128 个 blob 的内部安全上限，避免异常的 thinking 流无限增长。`trunk.get` 仍然直接读取单个 trunk 文件，**不需要 offset 运算，也不存在偏移漂移**。
+`history/r-NNN/t-NNNN.jsonl` 的首行是摘要，后续是批次和 blob 引用。批次的 `messageId` 指向同一份对话正文。展开批次时，公开接口仍返回完整的独白。长轮次通过稳定的过程片段分页，读取摘要只需打开每个片段的首行。
 
-`trunk.list` 通过顺序读取每个 trunk 的首行取得摘要，不必解析批次和 blob 行；确认状态只在一处提交，避免摘要索引与正文各自确认。
+每个片段用同目录的原子替换提交。旧 `rounds/` 中带摘要头、独立索引或带 `bodySha256` 的正文仍可读取。
 
 ### 3.3 blobs/
 
@@ -163,7 +142,7 @@ Chat 只发送 `manifest.json` 的工作区相对路径、文件数和总字节�
 
 **身份由位置决定，不由文件内容决定。** `workspaceId` 是每次安装各自随机生成的 uuid，beta 写下的那个对正式版毫无意义。所以它**不再存进 `meta.json`**，而是在读取时由会话所在的目录反推——目录本身就是那个不会变的事实。这也是「路径即索引」在身份上的同一条规则。
 
-**版本号是会话级的一个整数。** `meta.json` 里的 `format` 说明这份会话是什么形状写下的（当前为 `11`）。读的时候先只解析 `{format, title, createdAtMs, updatedAtMs}` 这个**永不改形状的头部**，再决定要不要解析其余部分：一个必须先完整解析成功才能发现的版本号，等于没有版本号——它要应付的恰恰是「文件其余部分已经变了」的情况。
+**版本号是会话级的一个整数。** `meta.json` 里的 `format` 说明这份会话是什么形状写下的（当前为 `13`）。读的时候先只解析 `{format, title, createdAtMs, updatedAtMs}` 这个**永不改形状的头部**，再决定要不要解析其余部分：一个必须先完整解析成功才能发现的版本号，等于没有版本号——它要应付的恰恰是「文件其余部分已经变了」的情况。
 
 - `format` 高于本机支持：会话**仍然列出**（它就在用户自己的工作区里，无声消失比一行灰掉的记录糟糕得多），但打不开。列表行带 `unsupported: {written, supported}`，前端灰掉并说明「升级后才能打开」；daemon 侧任何 `live()` 一律拒绝。
 - `format` 缺失：按 `4` 处理，那是唯一进过工作目录的布局。
@@ -171,8 +150,9 @@ Chat 只发送 `manifest.json` 的工作区相对路径、文件数和总字节�
 - **什么时候该 +1：** 只有当旧版本读了会**读错**的时候。加字段不算——serde 会忽略不认识的字段，旧版本照常工作，为此升版号纯属把人白白挡在外面。每次 +1 对新版本写过的每个会话都是单向门，这个分量正合适。
 - **11：** trunk 正文使用内容寻址不可变文件，`index.jsonl` 增加 `bodySha256`。新版本可继续读取这一布局。
 - **12：** 每个稳定 trunk 文件的首行带已确认摘要，正文行跟在同一文件内；文件原子替换是唯一提交点。旧 `index.jsonl` 和 v11 digest 正文只作读取回退。写入前升级 `meta.json`，旧版本会提示“升级后才能打开”。
+- **13：** 新对话项按原子段写入 `history/`，新过程批次以消息 ID 引用正文。旧聊天文件和过程目录进入兼容读取。
 
-**写入互斥用 `<session>/writer.lock`。** 两个 daemon 同时往同一个 `chat.jsonl` 里追加 round，谁也说不清结果。所以第一次写入某个会话时抢一把内核文件锁（`fs2::try_lock_exclusive`），拿到才写。锁不放在 workspace：不同 channel 可以同时在同一项目里写不同会话，从已完成 turn Fork 出来的新会话也不会被源会话的 writer 阻塞。
+**写入互斥用 `<session>/writer.lock`。** 内核锁让同一会话的提交顺序只有一个写入者决定。所以第一次写入某个会话时抢一把内核文件锁（`fs2::try_lock_exclusive`），拿到才写。锁不放在 workspace：不同 channel 可以同时在同一项目里写不同会话，从已完成 turn Fork 出来的新会话也不会被源会话的 writer 阻塞。
 
 滚动升级期间，新版还会共享持有旧 `<work>/.genethub/owner.lock`：多个新版的共享锁互不阻塞，但会与旧版的 workspace 排他锁互斥。这样旧、新 channel 不会因锁协议不同而双写；全部升级后它只是一道无竞争的兼容门，不再限制 workspace 并发。
 
@@ -210,7 +190,7 @@ N = 会话总 item 数，R = round 数，T = 某个 round 的 trunk 数，B = �
 
 **`layered:false` 的全量时间线。** 新布局下重建一条完整时间线要打开每个 round 的每个 trunk 文件再归并，正是重排要消灭的 O(N)；而带宽上它本来就是无上限的。核查过消费者：`packages/workbench` 始终传 `layered:true`，relay 只转发不解析这个字段，CLI 还没有会话面，只有 `testing/` 在用 `false`。为一个没有生产消费者的路径保留一套更差的读法，是纯负债。`subscribe` 的 `layered` 参数一并去掉，分层成为唯一行为。
 
-**`session.rounds.jsonl` 与 `RoundRecord.item_ids`。** 前者的内容并进了 chat.jsonl 的 round 行，后者不再有存在理由：work item 由 `rounds/r-NNN/t-NNNN.jsonl` 的路径定位，不需要一份 id 清单来指认归属。
+**`session.rounds.jsonl` 与 `RoundRecord.item_ids`。** 轮次事实进入历史分段，过程条目由 `history/r-NNN/t-NNNN.jsonl` 定位。
 
 **`session.blobrefs.jsonl`。** 引用内联进 trunk 行。
 

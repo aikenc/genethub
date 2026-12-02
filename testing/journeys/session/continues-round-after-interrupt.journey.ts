@@ -1,4 +1,5 @@
 import { act } from "../../framework/drivers/client.ts";
+import type { SessionRoundPage } from "@genehub/proto";
 import { defineJourney } from "../../framework/public.ts";
 
 defineJourney(
@@ -39,6 +40,9 @@ defineJourney(
         "r_whatever_the_ui_remembered",
       );
       await t.tools.waitUntil(() => events.some((item) => item.type === "turnCompleted"), 45_000);
+      const { rounds } = await opened.client.readScope<SessionRoundPage>("session.history", { sessionId, layer: "rounds", limit: 10 });
+      t.assertions.assert(rounds.length === 2, "an unknown round id starts a distinct round");
+      t.assertions.assert(rounds[0]?.outcome === "superseded" && rounds[1]?.outcome === "completed", "the interrupted round should be superseded");
     } finally {
       opened.client.close();
       opened.daemon.stop();

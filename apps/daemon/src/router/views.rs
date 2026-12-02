@@ -308,35 +308,32 @@ async fn session_creation_receipt(
         .map_err(protocol_failure)
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SessionHistoryQuery {
-    Window(SnapshotQuery),
-    Layer(HistoryQuery),
-}
-
 async fn session_read(
     state: &Shared,
     _caller: &Principal,
-    query: SessionHistoryQuery,
-    _bound: Option<&CatalogSessionRef>,
+    query: HistoryQuery,
+    bound: Option<&CatalogSessionRef>,
 ) -> Result<(HistoryRead, Option<Value>), ProtocolError> {
-    let query = match query {
-        SessionHistoryQuery::Window(window) => {
-            let (snapshot, observation) = view_value!(
-                (observed (sessions history_snapshot, session_id.as_str, recent_rounds, before_item_id.as_deref), summary),
-                state, _caller, window, _bound
-            );
-            return Ok((HistoryRead::Snapshot(Box::new(snapshot)), observation));
-        }
-        SessionHistoryQuery::Layer(query) => query,
-    };
-    let layer = state
+    if !query.timeline() {
+        let history = state
+            .sessions
+            .read_history(query, bound)
+            .await
+            .map_err(protocol_failure)?;
+        return Ok((history, None));
+    }
+    let (revision, history) = state
         .sessions
-        .read_history_layer(query)
-        .await
-        .map_err(protocol_failure)?;
-    Ok((layer, None))
+        .summary_source()
+        .confirmed_read(|_| async { state.sessions.read_history(query.clone(), bound).await })
+        .await;
+    let history = history.map_err(protocol_failure)?;
+    let HistoryRead::Timeline(snapshot) = &history else {
+        unreachable!("timeline query returned a different history projection");
+    };
+    let (_, version) =
+        crate::session::manager::summary_version(&snapshot.summary).map_err(protocol_failure)?;
+    Ok((history, Some(serde_json::json!([revision, version]))))
 }
 
 #[derive(Deserialize)]
@@ -368,14 +365,6 @@ async fn session_import_candidates(
         .list_imports(&query.workspace_id, workspace.root, query.limit)
         .await
         .map_err(protocol_failure)
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SnapshotQuery {
-    session_id: String,
-    recent_rounds: Option<u32>,
-    before_item_id: Option<String>,
 }
 
 async fn session_pages(

@@ -93,6 +93,7 @@ function stubClient(answers: Partial<Record<PickerRequest["type"], (payload: nev
     observeView: () => () => {},
     watchScope: (scope: string) => ({
       snapshot: () => undefined,
+      confirmed: () => false,
       subscribe: (onChange: (agents: AgentInfo[]) => void) => {
         if (scope === "agents") {
           const inventory = answers.agents?.(undefined as never);
@@ -856,10 +857,10 @@ describe("the first run", () => {
         agentId: "genet",
         modelId: "deepseek/deepseek-v4-flash",
       });
-    });
-    expect(calls.find((call) => call.type === "session.send")?.payload).toMatchObject({
-      sessionId: "s1",
-      text: "在这里改一行",
+      expect(calls.find((call) => call.type === "session.send")?.payload).toMatchObject({
+        sessionId: "s1",
+        text: "在这里改一行",
+      });
     });
   });
 

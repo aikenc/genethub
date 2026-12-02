@@ -4,7 +4,7 @@
 //! and never learns which adapter produced it. Sessions persist across
 //! reloads, so a Live update swaps the binary under a running conversation.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -36,11 +36,14 @@ use super::context_seed::{
 };
 use super::images;
 use super::overview;
-use super::rounds::{self, RoundOutcome, RoundRecord, TrunkBuilder, TrunkItem, TrunkSummary};
+use super::rounds::{
+    self, Boundary, RoundOutcome, RoundRecord, TrunkBuilder, TrunkItem, TrunkSummary,
+};
 use super::store::{
     self, agent_title_fits_current, is_catalog_noise_title, normalize_session_title, now_ms,
     prompt_title, title_from, ChatLog, ContextSeed, ContextSeedState, HumanContinuation,
-    ImportedSessionMeta, OpenTurnMarker, SessionMeta, Store, SESSION_FORMAT,
+    HumanInteraction, ImportedSessionMeta, LiveMetadata, OpenTurnMarker, SessionCheckpoint,
+    SessionMeta, Store, SESSION_FORMAT,
 };
 use crate::adapter::registry::Registry;
 use crate::adapter::usage::{self as token_usage};
@@ -120,108 +123,27 @@ struct CachedImportCandidate {
     expires_at_ms: i64,
 }
 
-/// LLM request round counter for one round. `turn` is the current adapter
-/// turn's high-water mark — the adapter counts from zero every turn — and
-/// `round_base` folds in every earlier turn of the round, so the value handed
-/// to the trunk builder stays cumulative across permission resumes.
-///
-/// Turn boundaries are explicit: a progress event whose `turn_id` differs
-/// from the current one opens a new turn and folds the previous mark into the
-/// base. A progress event from an already-finished turn (a late frame still
-/// sitting in the channel) is ignored, so it cannot double-fold the base.
-#[derive(Default)]
-struct LlmRounds {
-    round_base: u32,
-    turn: u32,
-    turn_id: Option<String>,
-    finished_turns: Vec<String>,
-}
-
-impl LlmRounds {
-    /// Records the current turn's merged counter.
-    fn observe(&mut self, turn_id: &str, turn_rounds: u32) {
-        if self.turn_id.as_deref() == Some(turn_id) {
-            self.turn = turn_rounds;
-            return;
-        }
-        if self.finished_turns.iter().any(|id| id == turn_id) {
-            return;
-        }
-        if let Some(previous) = self.turn_id.take() {
-            self.round_base = self.round_base.saturating_add(self.turn);
-            self.finished_turns.push(previous);
-        }
-        self.turn = turn_rounds;
-        self.turn_id = Some(turn_id.to_string());
-    }
-
-    fn cumulative(&self) -> u32 {
-        self.round_base.saturating_add(self.turn)
-    }
-
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
-}
-
-/// Mutable execution checkpoints stage edits without replacing the last
-/// installed metadata, even after its directory row is removed.
-struct LiveMeta {
-    installed: Arc<SessionMeta>,
-    staged: Option<Arc<SessionMeta>>,
-}
-
-impl std::ops::Deref for LiveMeta {
-    type Target = SessionMeta;
-    fn deref(&self) -> &SessionMeta {
-        self.staged.as_deref().unwrap_or(&self.installed)
-    }
-}
-
-impl std::ops::DerefMut for LiveMeta {
-    fn deref_mut(&mut self) -> &mut SessionMeta {
-        Arc::make_mut(self.staged.get_or_insert_with(|| self.installed.clone()))
-    }
-}
-
-impl LiveMeta {
-    fn confirmed(&self, store: &Store) -> Arc<SessionMeta> {
-        store
-            .confirmed_metadata(&self.installed.catalog_ref())
-            .unwrap_or_else(|| self.installed.clone())
-    }
-
-    /// Preserve live execution fields while preparing an edit to durable user facts.
-    fn editing(&self, published: &Arc<SessionMeta>) -> SessionMeta {
-        let candidate = self.staged.as_ref().unwrap_or(&self.installed);
-        let mut next = (**candidate).clone();
-        if !Arc::ptr_eq(published, candidate) {
-            next.title.clone_from(&published.title);
-            next.title_locked = published.title_locked;
-            next.archived = published.archived;
-            next.labels.clone_from(&published.labels);
-            next.description.clone_from(&published.description);
-            next.drafts.clone_from(&published.drafts);
-        }
-        next
-    }
-}
-
 struct ExecutionFacts {
     status: SessionStatus,
-    pending: Vec<PermissionRequest>,
+    visible_request: Option<String>,
 }
 
 impl ExecutionFacts {
-    fn present_permission(&mut self, request: PermissionRequest) {
-        self.pending = vec![request];
+    fn present_permission(&mut self, request: &PermissionRequest) {
+        self.visible_request = Some(request.id.clone());
         self.status = SessionStatus::Waiting;
+    }
+
+    fn permission<'a>(&self, meta: &'a SessionMeta) -> Option<&'a PermissionRequest> {
+        meta.interaction
+            .request()
+            .filter(|request| self.visible_request.as_deref() == Some(&request.id))
     }
 }
 
 struct Live {
+    owner: CatalogSessionRef,
     projection: Projection,
-    round_records_source: Projection,
     /// A fork's captured ancestor rounds are immutable for its lifetime. Keep
     /// their memoization key independent from ordinary metadata changes.
     inherited_rounds_source: Projection,
@@ -238,7 +160,7 @@ struct Live {
     /// can run from inside the event pump, which is the only place that knows
     /// when a trunk closed.
     store: Store,
-    meta: Mutex<LiveMeta>,
+    meta: Mutex<LiveMetadata>,
     execution_facts: Mutex<ExecutionFacts>,
     /// The session narrative, plus the work items of the trunk currently being
     /// built. Bounded on both counts: narrative grows with what was said, and
@@ -270,34 +192,12 @@ struct Live {
     reminded_skills: Mutex<HashSet<String>>,
     /// Serializes presentation, Human decisions and continuation dispatch.
     interaction_lock: Mutex<()>,
-    /// Execution guard only. The decision and delivery obligation live in meta.
-    continuation_dispatched: std::sync::atomic::AtomicBool,
     /// Derived from the existing durable update continuation, not from having
     /// opened history. Ordinary cached sessions never poll missing records.
     update_waiting: AtomicBool,
-    /// Item ids settled during the current turn, flushed to disk when it ends.
-    turn_items: Mutex<Vec<String>>,
-    /// When the turn in progress last had its narrative written out, which
-    /// paces that write rather than doing it per streamed token.
-    open_turn_written_ms: AtomicI64,
-    open_trunk_written_ms: AtomicI64,
-    open_turn_dirty: AtomicBool,
-    open_trunk: Mutex<OpenTrunk>,
-    /// LLM request round counter feeding trunk pagination, mirrored from the
-    /// pump's `TurnProgress` merge. The adapter's counter is cumulative within
-    /// one turn only, but a round spans several turns (permission resumes,
-    /// client-declared continuations), so each finished turn's high-water mark
-    /// is folded into a round base the moment the counter is seen resetting.
-    llm_rounds: Mutex<LlmRounds>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pump_stop: tokio::sync::watch::Sender<bool>,
-    /// Daemon-owned round bookkeeping — one user request, possibly several
-    /// adapter turns (`docs/agent-analysis-substrate-proposal.md` §3.2).
-    /// `None` before the first `session.send` on this session. Kept around
-    /// (not cleared) once a round settles, so the last one stays inspectable
-    /// in memory until the next round replaces it; the durable copy lives in
-    /// the round ledger (`session/rounds.rs`, §8 step 2).
-    active_round: Mutex<Option<ActiveRound>>,
+    round_state: Mutex<RoundState>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -365,7 +265,11 @@ impl Handover {
                 result.unwrap_or_else(|_| Err(anyhow!(expired()))),
         };
         if let Err(error) = &result {
-            retire_execution(&self.live, self.id, Some(error.to_string()), false).await?;
+            retire_execution(
+                &self.live,
+                Retirement::Requested(self.id, Some(error.to_string()), false),
+            )
+            .await?;
         }
         self.complete = true;
         result
@@ -382,9 +286,11 @@ impl Drop for Handover {
         self.live.cleanup.spawn(async move {
             if let Err(error) = retire_execution(
                 &live,
-                id,
-                Some("handover was abandoned; delivery may be unknown".into()),
-                false,
+                Retirement::Requested(
+                    id,
+                    Some("handover was abandoned; delivery may be unknown".into()),
+                    false,
+                ),
             )
             .await
             {
@@ -432,9 +338,7 @@ struct ActiveRound {
     /// trunk's rebuild reports the same rounds the builder counted while
     /// streaming. Deltas are absolute: a rebuild needs no base counter.
     round_deltas: HashMap<String, u32>,
-    /// The cumulative round counter as of the last recorded trunk item — the
-    /// next item's delta is measured from here.
-    last_attributed_rounds: u32,
+    unattributed_rounds: u32,
 }
 
 /// A confirmed round with its physical owner. Only selected rounds open trunks.
@@ -472,44 +376,91 @@ impl RoundView {
     fn load_index(&self, store: &Store) -> Result<Vec<TrunkSummary>> {
         store.load_trunk_index(&self.owner.workspace_id, &self.owner.id, self.ord)
     }
-
-    fn load_trunk(&self, store: &Store, summary: &TrunkSummary) -> Result<RoundTrunk> {
-        store.load_trunk(&self.owner.workspace_id, &self.owner.id, self.ord, summary)
-    }
 }
 
 #[derive(Default)]
 struct RoundLedger {
-    pending: BTreeMap<(u32, String), RoundRecord>,
+    confirmed: Option<(Option<store::ChatVersion>, Arc<Vec<RoundRecord>>)>,
+    pending: Option<(RoundRecord, Vec<Arc<TimelineItem>>)>,
 }
 
 impl RoundLedger {
-    fn next_ordinal(&self, confirmed: Option<u32>) -> Result<u32> {
-        let pending = self.pending.last_key_value().map(|((ord, _), _)| *ord);
-        match confirmed.max(pending) {
-            Some(last) => last.checked_add(1).context("session round limit reached"),
-            None => Ok(0),
+    fn confirmed(
+        &mut self,
+        store: &Store,
+        owner: &CatalogSessionRef,
+    ) -> Result<Arc<Vec<RoundRecord>>> {
+        let version = || store.chat_version(&owner.workspace_id, &owner.id);
+        loop {
+            let tag = version();
+            if let Some((known, rows)) = &self.confirmed {
+                if *known == tag {
+                    return Ok(rows.clone());
+                }
+            }
+            let rows = Arc::new(store.load_round_records(&owner.workspace_id, &owner.id)?);
+            if version() == tag {
+                self.confirmed = Some((tag, rows.clone()));
+                return Ok(rows);
+            }
         }
     }
 
-    fn stage(&mut self, record: RoundRecord) {
-        // Starting a round assigns its ordinal once. Retry and settlement
-        // replace the same pending record without changing its position.
-        self.pending
-            .insert((record.ord, record.round_id.clone()), record);
-    }
-
-    fn flush(&mut self, live: &Live, owner: &genehub_proto::CatalogSessionRef) -> Result<()> {
-        live.store.append_history_confirmed(
-            Some(&live.round_records_source),
+    fn flush(
+        &mut self,
+        live: &Live,
+        owner: &CatalogSessionRef,
+        items: &[TimelineItem],
+    ) -> Result<()> {
+        if items.is_empty() && self.pending.is_none() {
+            return Ok(());
+        }
+        let store = &live.store;
+        let version = || store.chat_version(&owner.workspace_id, &owner.id);
+        // A local writer can incorporate a committed frame into the rows it
+        // already knows. A first write following a rebind has to reread disk.
+        let before = version();
+        let can_install = store.writes_session(&owner.workspace_id, &owner.id)
+            && self
+                .confirmed
+                .as_ref()
+                .is_some_and(|(tag, _)| tag == &before);
+        // A closing frame carries the prompt and transcript for the round.
+        // Earlier receipt frames keep their original insertion order on replay.
+        let mut ids = HashSet::new();
+        let narrative = self
+            .pending
+            .iter()
+            .flat_map(|(_, transcript)| transcript)
+            .map(Arc::as_ref)
+            .chain(items)
+            .filter(|item| ids.insert(item.id()));
+        store.append_history_confirmed(
+            Some(&live.projection),
             &owner.workspace_id,
             &owner.id,
             self.pending
-                .values()
-                .map(|round| store::ChatRow::Round { round }),
+                .iter()
+                .map(|(round, _)| store::ChatRow::Round { round })
+                .chain(narrative.map(|item| store::ChatRow::Item { item })),
             || {},
         )?;
-        self.pending.clear();
+        let pending = self.pending.take();
+        if can_install {
+            let (tag, confirmed) = self.confirmed.as_mut().expect("confirmed cut");
+            *tag = version();
+            if let Some((record, _)) = pending {
+                let rows = Arc::make_mut(confirmed);
+                if let Some(row) = rows.iter_mut().find(|row| row.round_id == record.round_id) {
+                    *row = record;
+                } else {
+                    let index = rows.partition_point(|row| row.ord <= record.ord);
+                    rows.insert(index, record);
+                }
+            }
+        } else {
+            self.confirmed = None;
+        }
         Ok(())
     }
 }
@@ -520,6 +471,24 @@ struct OpenTrunk {
     items: Vec<String>,
     refs: HashMap<String, BlobRef>,
     hints: HashMap<String, rounds::BlobSearchHint>,
+}
+
+#[derive(Default)]
+struct RoundState {
+    active: Option<ActiveRound>,
+    open: OpenTrunk,
+    turn_items: Vec<String>,
+    dialogue_dirty: bool,
+    dialogue_written_at: i64,
+    trunk_written_at: i64,
+    dialogue_generation: u64,
+}
+
+impl RoundState {
+    fn note_dialogue(&mut self) {
+        self.dialogue_dirty = true;
+        self.dialogue_generation = self.dialogue_generation.wrapping_add(1);
+    }
 }
 
 fn timeline_rows(items: Vec<TimelineItem>) -> Vec<(String, Arc<TimelineItem>)> {
@@ -540,32 +509,66 @@ fn narrative_window(
         .filter(|item| !store::is_work_item(item))
 }
 
-/// Reserve a due checkpoint only after the caller has prepared work to save.
-fn checkpoint_slot(clock: &AtomicI64, interval_ms: i64) -> Option<impl FnOnce() -> bool + '_> {
-    let now = now_ms();
-    let last = clock.load(Ordering::SeqCst);
-    (now.saturating_sub(last) >= interval_ms).then_some(move || {
-        clock
-            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    })
+fn round_transcript(
+    rows: &TimelineRows,
+    round: &RoundRecord,
+    before: Option<&str>,
+) -> Vec<Arc<TimelineItem>> {
+    let Some(start) = round
+        .user_item_id
+        .as_deref()
+        .and_then(|id| rows.sort_key(id))
+    else {
+        return Vec::new();
+    };
+    let boundary = before.and_then(|id| rows.sort_key(id)).copied();
+    let end = rows
+        .window(boundary)
+        .find_map(|item| match item.as_ref() {
+            TimelineItem::TurnSummary { stats, .. }
+                if round.adapter_turn_ids.contains(&stats.turn_id) =>
+            {
+                rows.sort_key(item.id())
+            }
+            _ => None,
+        })
+        .map(|end| end.saturating_add(1))
+        .or(boundary)
+        .unwrap_or(start.saturating_add(1));
+    let mut items = narrative_window(rows, Some(end))
+        .take_while(|item| rows.sort_key(item.id()).is_some_and(|at| at >= start))
+        .cloned()
+        .collect::<Vec<_>>();
+    items.reverse();
+    items
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct HistoryQuery {
     session_id: String,
-    through_round_id: Option<String>,
+    #[serde(default)]
     layer: HistoryLayer,
+    recent_rounds: Option<u32>,
+    before_item_id: Option<String>,
+    through_round_id: Option<String>,
     cursor: Option<String>,
     limit: Option<u32>,
     item_id: Option<String>,
     token_budget: Option<u64>,
 }
 
-#[derive(serde::Deserialize)]
+impl HistoryQuery {
+    pub(crate) fn timeline(&self) -> bool {
+        matches!(self.layer, HistoryLayer::Timeline)
+    }
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum HistoryLayer {
+    #[default]
+    Timeline,
     Inspect,
     Narrative,
     Rounds,
@@ -575,7 +578,7 @@ enum HistoryLayer {
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 pub(crate) enum HistoryRead {
-    Snapshot(Box<SessionSnapshot>),
+    Timeline(Box<SessionSnapshot>),
     Inspection(SessionInspection),
     Narrative(SessionNarrativePage),
     Rounds(SessionRoundPage),
@@ -626,7 +629,7 @@ impl ActiveRound {
             blocked_intervals: Vec::new(),
             current_trunk: TrunkBuilder::default(),
             round_deltas: HashMap::new(),
-            last_attributed_rounds: 0,
+            unattributed_rounds: 0,
         }
     }
 
@@ -645,20 +648,10 @@ impl ActiveRound {
     }
 
     /// Assigns the newly observed LLM rounds to the item that opened them.
-    fn record_trunk_item(
-        &mut self,
-        item: &TimelineItem,
-        cumulative_rounds: u32,
-    ) -> Option<rounds::ClosedTrunk> {
-        let kind = TrunkItem::from_item(item)?;
-        // The rounds this item answers for are the counter's movement since
-        // the previous recorded item; adapters emit progress before the item
-        // that opens a round, so that item carries the round.
-        let delta = cumulative_rounds.saturating_sub(self.last_attributed_rounds);
-        self.last_attributed_rounds = cumulative_rounds;
-        self.round_deltas.insert(item.id().to_string(), delta);
-        self.current_trunk
-            .push(item.id(), kind, rounds::item_timing(item), delta)
+    fn record_trunk_item(&mut self, id: &str, kind: TrunkItem) -> Boundary {
+        let delta = std::mem::take(&mut self.unattributed_rounds);
+        self.round_deltas.insert(id.to_owned(), delta);
+        self.current_trunk.push(kind, delta)
     }
 }
 
@@ -1012,7 +1005,7 @@ impl SessionManager {
         target.fast = target.fast.or(source_meta.fast);
 
         let (persist, method, context_seed, context) = if native {
-            self.ensure_started(&source, providers).await?;
+            self.ensure_started(&source, providers, false).await?;
             let checkpoint = checkpoint.expect("native was selected only with a checkpoint");
             let persist = source
                 .agent
@@ -1066,7 +1059,10 @@ impl SessionManager {
             media_tags,
             title,
             title_locked: source_meta.title_locked,
-            persist,
+            checkpoint: SessionCheckpoint {
+                persist,
+                ..Default::default()
+            },
             lineage: Some(SessionLineage {
                 source_session_id: session_id.to_string(),
                 source_turn_id: turn_id.to_string(),
@@ -1099,7 +1095,7 @@ impl SessionManager {
         ) = source
             .read_history(None, || async {
                 let cut = source.fork_cut(turn_id).await?;
-                Ok::<_, anyhow::Error>((cut, source.open_trunk.lock().await.refs.clone()))
+                Ok::<_, anyhow::Error>((cut, source.round_state.lock().await.open.refs.clone()))
             })
             .await?;
         let through_boundary = items.len();
@@ -1391,7 +1387,7 @@ impl SessionManager {
             title: history.title.or(Some(candidate.title)),
             created_at_ms,
             updated_at_ms,
-            persist: history.persist,
+            checkpoint: SessionCheckpoint { persist: history.persist, ..Default::default() },
             imported: Some(ImportedSessionMeta {
                 source_key: candidate.source_key,
                 agent_id: candidate.agent_id,
@@ -1484,13 +1480,12 @@ impl SessionManager {
         session_id: &str,
         bound: Option<&CatalogSessionRef>,
     ) -> Result<Arc<Live>> {
-        let cached = async || self.sessions.read().await.get(session_id).cloned();
-        if let Some(live) = cached().await {
-            return self.check_live_binding(live, bound).await;
+        if let Some(live) = self.resident(session_id).await {
+            return self.check_live_binding(live, bound);
         }
         let _loading = self.rehydration_gate(session_id).lock_owned().await;
-        if let Some(live) = cached().await {
-            return self.check_live_binding(live, bound).await;
+        if let Some(live) = self.resident(session_id).await {
+            return self.check_live_binding(live, bound);
         }
         // Not in memory: rehydrate from disk so a restart does not lose access
         // to past conversations.
@@ -1505,8 +1500,12 @@ impl SessionManager {
         if let Some(repaired) = self.store.repair_catalog_noise_title(&meta, Some(&chat)) {
             meta = repaired;
         }
-        let unsaved = self.recover_interrupted_turn(&meta, &mut chat).await?;
-        let restored_round = if meta.has_pending_interaction() {
+        let restored_round = if meta.has_pending_interaction()
+            && meta
+                .interaction
+                .decision()
+                .is_none_or(|decision| !decision.completed_in(&chat))
+        {
             chat.rounds
                 .last()
                 .map(|record| -> Result<ActiveRound> {
@@ -1525,21 +1524,23 @@ impl SessionManager {
         // Reuse the decoded rounds only if the log and its append marker still
         // match the version seen before opening the chat.
         let version = observed.filter(|tag| {
-            tag.1.is_some()
-                && self
-                    .store
-                    .chat_version(&meta.workspace_id, &meta.id)
-                    .as_ref()
-                    == Some(tag)
+            self.store
+                .chat_version(&meta.workspace_id, &meta.id)
+                .as_ref()
+                == Some(tag)
         });
+        let unsaved = chat.add_checkpoint(self.store.load_open_turn(&meta.workspace_id, &meta.id)?);
         let live = Arc::new(Live::new_with_history(
             meta,
             self.store.clone(),
             chat,
             version,
         ));
-        *live.turn_items.lock().await = unsaved;
-        *live.active_round.lock().await = restored_round;
+        {
+            let mut state = live.round_state.lock().await;
+            state.turn_items = unsaved;
+            state.active = restored_round;
+        }
         let admitted = self
             .sessions
             .write()
@@ -1547,7 +1548,7 @@ impl SessionManager {
             .entry(session_id.to_string())
             .or_insert(live)
             .clone();
-        self.check_live_binding(admitted, bound).await
+        self.check_live_binding(admitted, bound)
     }
 
     /// Share concurrent opens of the same ID without blocking other sessions.
@@ -1565,65 +1566,20 @@ impl SessionManager {
             .map_err(|_| SessionMissing(key.id.clone()).into())
     }
 
-    async fn check_live_binding(
+    fn check_live_binding(
         &self,
         live: Arc<Live>,
         bound: Option<&CatalogSessionRef>,
     ) -> Result<Arc<Live>> {
-        let owner = live.meta.lock().await.catalog_ref();
-        if let Some(key) = bound.filter(|key| *key != &owner) {
+        if let Some(key) = bound.filter(|key| *key != &live.owner) {
             return Err(SessionMissing(key.id.clone()).into());
         }
-        self.require_bound_workspace(&owner)?;
+        self.require_bound_workspace(&live.owner)?;
         Ok(live)
     }
 
-    /// Moves the narrative of a turn that never finished into the log.
-    ///
-    /// Reached when the previous process died with an answer in flight. The
-    /// items are promoted rather than merely displayed, so the log is the one
-    /// durable home again and the next start does not have to know any of this
-    /// happened. Anything already in the log wins: a crash between the append
-    /// and the removal below would otherwise show the answer twice.
-    async fn recover_interrupted_turn(
-        &self,
-        meta: &SessionMeta,
-        chat: &mut ChatLog,
-    ) -> Result<Vec<String>> {
-        let recovered = self.store.load_open_turn(&meta.workspace_id, &meta.id)?;
-        if recovered.is_empty() {
-            return Ok(Vec::new());
-        }
-        let known: HashSet<_> = chat.items.iter().map(TimelineItem::id).collect();
-        let fresh: Vec<_> = recovered
-            .into_iter()
-            .filter(|item| !known.contains(item.id()))
-            .collect();
-        let source = self.store.metadata_source(meta.catalog_ref());
-        let unsaved = match self.store.append_chat_items(
-            Some(&source),
-            &meta.workspace_id,
-            &meta.id,
-            &fresh,
-        ) {
-            Ok(()) => {
-                self.store.clear_open_turn(&meta.workspace_id, &meta.id);
-                Vec::new()
-            }
-            Err(error) => {
-                // Keep the only copy for the next durable retry.
-                tracing::warn!(session = %meta.id, %error, "could not recover the interrupted turn");
-                fresh.iter().map(|item| item.id().to_owned()).collect()
-            }
-        };
-        chat.items.extend(fresh);
-        Ok(unsaved)
-    }
-
-    async fn loaded_binding(&self, session_id: &str) -> Option<(Arc<Live>, CatalogSessionRef)> {
-        let live = self.sessions.read().await.get(session_id).cloned()?;
-        let key = live.meta.lock().await.catalog_ref();
-        Some((live, key))
+    async fn resident(&self, session_id: &str) -> Option<Arc<Live>> {
+        self.sessions.read().await.get(session_id).cloned()
     }
 
     /// Select the same durable owner for metadata views and conversation admission.
@@ -1632,8 +1588,8 @@ impl SessionManager {
         session_id: &str,
         bound: Option<&CatalogSessionRef>,
     ) -> Result<(Option<Arc<Live>>, Arc<SessionMeta>)> {
-        let loaded = self.loaded_binding(session_id).await;
-        let owner = bound.or(loaded.as_ref().map(|(_, key)| key));
+        let loaded = self.resident(session_id).await;
+        let owner = bound.or(loaded.as_ref().map(|live| &live.owner));
         if let Some(key) = owner {
             self.require_bound_workspace(key)?;
         }
@@ -1650,8 +1606,7 @@ impl SessionManager {
             None => self.store.find_meta(session_id).await.map(Arc::new),
         }
         .ok_or_else(|| SessionMissing(session_id.to_string()))?;
-        let live =
-            loaded.and_then(|(live, key)| bound.is_none_or(|bound| bound == &key).then_some(live));
+        let live = loaded.filter(|live| bound.is_none_or(|bound| bound == &live.owner));
         Ok((live, meta))
     }
 
@@ -1667,8 +1622,8 @@ impl SessionManager {
     /// Resolve a session's workspace for CLI project selection without loading its history.
     pub(crate) async fn workspace_of(&self, session_id: &str) -> Option<String> {
         // Retain the executing owner's binding when multiple homes have this ID.
-        if let Some((_, key)) = self.loaded_binding(session_id).await {
-            return Some(key.workspace_id);
+        if let Some(live) = self.resident(session_id).await {
+            return Some(live.owner.workspace_id.clone());
         }
         self.store
             .find_meta(session_id)
@@ -1712,7 +1667,7 @@ impl SessionManager {
         session_id: &str,
     ) -> Result<super::artifacts::ArtifactStorage> {
         let live = self.live(session_id).await?;
-        let workspace_id = live.meta.lock().await.workspace_id.clone();
+        let workspace_id = &live.owner.workspace_id;
         self.store.artifact_storage(&workspace_id, session_id)
     }
 
@@ -1768,21 +1723,26 @@ impl SessionManager {
     /// One wedged Agent must not leave the others running, so every session
     /// is tried and the first failure is returned afterwards.
     pub async fn stop_workspaces(&self, workspace_ids: &[String]) -> Result<usize> {
-        let loaded: Vec<Arc<Live>> = self.sessions.read().await.values().cloned().collect();
-        let mut targets = std::collections::BTreeSet::new();
-        for live in loaded {
-            let meta = live.meta.lock().await;
-            if workspace_ids.contains(&meta.workspace_id) {
-                targets.insert(meta.id.clone());
+        let mut targets: std::collections::BTreeSet<_> = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter(|live| workspace_ids.contains(&live.owner.workspace_id))
+            .map(|live| live.owner.id.clone())
+            .collect();
+        let mut first_error = match self.store.pending_interactions(workspace_ids).await {
+            Ok(pending) => {
+                targets.extend(pending);
+                None
             }
-        }
-        targets.extend(self.store.pending_interactions(workspace_ids).await?);
+            Err(error) => Some(error),
+        };
         let mut closed = 0;
-        let mut first_error = None;
         for session_id in targets {
             let result = match self.live(&session_id).await {
                 Ok(live) => {
-                    let workspace_id = live.meta.lock().await.workspace_id.clone();
+                    let workspace_id = &live.owner.workspace_id;
                     let held = self.store.writes_session(&workspace_id, &session_id);
                     match self.close(&session_id).await {
                         Ok(()) if !held => self.store.release_session(&workspace_id, &session_id),
@@ -1836,11 +1796,10 @@ impl SessionManager {
 
     /// Project existing execution and collaboration facts without reading message bodies.
     async fn project_meta(&self, meta: &SessionMeta, lean: bool) -> SessionSummary {
-        let live = self.sessions.read().await.get(&meta.id).cloned();
-        let live = match live {
-            Some(live) if live.meta.lock().await.workspace_id == meta.workspace_id => Some(live),
-            _ => None,
-        };
+        let live = self
+            .resident(&meta.id)
+            .await
+            .filter(|live| live.owner.workspace_id == meta.workspace_id);
         let mut summary = self.project_summary(meta, live.as_deref()).await;
         if lean {
             lean_summary(&mut summary);
@@ -1904,7 +1863,7 @@ impl SessionManager {
         for live in lives {
             let status = live.status().await;
             if states.contains(&status) {
-                ids.push(live.meta.lock().await.catalog_ref());
+                ids.push(live.owner.clone());
             }
         }
         ids
@@ -2055,31 +2014,36 @@ impl SessionManager {
         .await
     }
 
-    /// The same history cut serves views and live admission.
-    pub async fn history_snapshot(
+    /// Workbench and the CLI request bounded timeline cuts.
+    async fn read_timeline(
         &self,
         session_id: &str,
+        bound: Option<&CatalogSessionRef>,
         recent_rounds: Option<u32>,
         before_item_id: Option<&str>,
     ) -> Result<SessionSnapshot> {
-        let live = self.live(session_id).await?;
-        let read = || async {
+        let live = self.bound_live(session_id, bound).await?;
+        live.read_history(None, || async {
             let mut snapshot = live.snapshot_fields().await;
-            let Some(limit) = recent_rounds else {
+            let Some(recent_rounds) = recent_rounds else {
                 snapshot.items = live.items.ordered().map(Arc::unwrap_or_clone).collect();
                 return Ok(snapshot);
             };
-            // The conversation CLI only needs the current status and live cut.
-            if limit == 0 && before_item_id.is_none() {
-                return Ok(snapshot);
+            if recent_rounds != 0 || before_item_id.is_some() {
+                let views = self.round_views(&live).await?;
+                live.items.read(|items| {
+                    Self::select_history_window(
+                        &mut snapshot,
+                        &views,
+                        items,
+                        recent_rounds,
+                        before_item_id,
+                    )
+                })?;
             }
-            let views = self.round_views(&live).await?;
-            live.items.read(|items| {
-                Self::select_history_window(&mut snapshot, &views, items, limit, before_item_id)
-            })?;
             Ok(snapshot)
-        };
-        live.read_history(None, read).await
+        })
+        .await
     }
 
     fn select_history_window(
@@ -2174,10 +2138,10 @@ impl SessionManager {
     /// composition, so this stays ignorant of the project registry.
     pub async fn component_scope(&self, session_id: &str) -> Result<(String, PathBuf, PathBuf)> {
         let live = self.live(session_id).await?;
-        let workspace_id = live.meta.lock().await.workspace_id.clone();
+        let workspace_id = &live.owner.workspace_id;
         let space_home = self.store.space_home(&workspace_id)?;
         let session_dir = self.store.session_dir(&workspace_id, session_id)?;
-        Ok((workspace_id, space_home, session_dir))
+        Ok((workspace_id.clone(), space_home, session_dir))
     }
 
     /// A bounded-reader view frozen at an optional round boundary. This is the
@@ -2186,9 +2150,10 @@ impl SessionManager {
     async fn read_view(
         &self,
         session_id: &str,
+        bound: Option<&CatalogSessionRef>,
         through_round_id: Option<&str>,
     ) -> Result<Arc<SessionReadView>> {
-        let live = self.live(session_id).await?;
+        let live = self.bound_live(session_id, bound).await?;
         let key = serde_json::to_string(&("session.history-facts", through_round_id))?;
         let read = || async {
             let views = self.round_views(&live).await?;
@@ -2230,14 +2195,42 @@ impl SessionManager {
         live.read_history(Some(&key), read).await
     }
 
-    pub(crate) async fn read_history_layer(&self, query: HistoryQuery) -> Result<HistoryRead> {
+    pub(crate) async fn read_history(
+        &self,
+        query: HistoryQuery,
+        bound: Option<&CatalogSessionRef>,
+    ) -> Result<HistoryRead> {
         use HistoryLayer::*;
+        if query.timeline() {
+            ensure!(
+                query.through_round_id.is_none()
+                    && query.limit.is_none()
+                    && query.cursor.is_none()
+                    && query.item_id.is_none()
+                    && query.token_budget.is_none(),
+                "invalid view query"
+            );
+            return self
+                .read_timeline(
+                    &query.session_id,
+                    bound,
+                    query.recent_rounds,
+                    query.before_item_id.as_deref(),
+                )
+                .await
+                .map(|snapshot| HistoryRead::Timeline(Box::new(snapshot)));
+        }
+        ensure!(
+            query.recent_rounds.is_none() && query.before_item_id.is_none(),
+            "invalid view query"
+        );
         let view = self
-            .read_view(&query.session_id, query.through_round_id.as_deref())
+            .read_view(&query.session_id, bound, query.through_round_id.as_deref())
             .await?;
         let limit = query.limit.unwrap_or(20);
         let cursor = query.cursor.as_deref();
         Ok(match query.layer {
+            Timeline => unreachable!("timeline cut handled before reading the archive"),
             Inspect => HistoryRead::Inspection(SessionInspection {
                 summary: view.summary.clone(),
                 source: view.source().await?,
@@ -2304,11 +2297,12 @@ impl SessionManager {
             let meta = live.meta.lock().await;
             (Arc::new(meta.catalog_ref()), meta.lineage.clone())
         };
-        let has_open_trunk = !live.open_trunk.lock().await.items.is_empty();
         let records = live.confirmed_round_records().await?;
         let mut views = {
-            let active = live.active_round.lock().await;
-            let running = active
+            let state = live.round_state.lock().await;
+            let has_open_trunk = !state.open.items.is_empty();
+            let running = state
+                .active
                 .as_ref()
                 .filter(|round| round.record.outcome.is_none());
             // Opening and recovery install the round record before admitting it as active.
@@ -2441,12 +2435,26 @@ impl SessionManager {
         view: &RoundView,
         summary: &TrunkSummary,
         open: Option<&RoundTrunk>,
+        live: Option<&Live>,
     ) -> Result<RoundTrunk> {
+        let CatalogSessionRef { workspace_id, id } = &*view.owner;
         let mut trunk = match open.filter(|open| open.summary.index == summary.index) {
             Some(open) => open.clone(),
-            None => view.load_trunk(&self.store, summary)?,
+            None => self.store.read_trunk(
+                workspace_id,
+                id,
+                view.ord,
+                summary,
+                |id| {
+                    let item = live.filter(|_| !view.inherited)?.items.get(id)?;
+                    match item.as_ref() {
+                        TimelineItem::AssistantMessage { text, .. } => Some(text.clone()),
+                        _ => None,
+                    }
+                },
+                true,
+            )?,
         };
-        let CatalogSessionRef { workspace_id, id } = &*view.owner;
         if let Ok(root) = self.store.workspace_root(workspace_id) {
             images::hydrate_produced_images(
                 &root,
@@ -2501,7 +2509,8 @@ impl SessionManager {
                 crate::dataplane::sync::before_page(&index, cursor, limit.unwrap_or(20))?;
             let expanded_trunk = match (expand, trunks.last_mut()) {
                 (true, Some(summary)) => {
-                    let trunk = self.build_round_trunk(view, summary, open.as_ref())?;
+                    let trunk =
+                        self.build_round_trunk(view, summary, open.as_ref(), Some(&live))?;
                     *summary = trunk.summary.clone();
                     Some(trunk)
                 }
@@ -2549,7 +2558,7 @@ impl SessionManager {
                     .iter()
                     .find(|summary| summary.index == locator.trunk_index)
                     .ok_or_else(|| anyhow!("no such trunk: {}", locator.trunk_index))?;
-                trunks.push(self.build_round_trunk(view, summary, open.as_ref())?);
+                trunks.push(self.build_round_trunk(view, summary, open.as_ref(), Some(&live))?);
             }
             Ok(trunks)
         })
@@ -2569,7 +2578,7 @@ impl SessionManager {
 
         let live = self.live(session_id).await?;
         live.read_history(None, || async {
-            let workspace = live.meta.lock().await.workspace_id.clone();
+            let workspace = &live.owner.workspace_id;
             let mut payloads: Vec<_> = blobs
                 .iter()
                 .map(|blob| self.store.get_blob(&workspace, session_id, blob))
@@ -2585,7 +2594,14 @@ impl SessionManager {
                 {
                     let CatalogSessionRef { workspace_id, id } = &*view.owner;
                     for summary in view.load_index(&self.store)? {
-                        let trunk = view.load_trunk(&self.store, &summary)?;
+                        let trunk = self.store.read_trunk(
+                            workspace_id,
+                            id,
+                            view.ord,
+                            &summary,
+                            |_| None,
+                            false,
+                        )?;
                         for visible in trunk
                             .batches
                             .iter()
@@ -2637,7 +2653,7 @@ impl SessionManager {
             return Ok(());
         }
         let live = self.live(session_id).await?;
-        let workspace_id = live.meta.lock().await.workspace_id.clone();
+        let workspace_id = &live.owner.workspace_id;
         let workspace_root = self.store.workspace_root(&workspace_id)?;
         let session_dir = self.store.session_dir(&workspace_id, session_id)?;
         super::chat_files::validate_attachments(attachments, &workspace_root, &session_dir)
@@ -2652,11 +2668,11 @@ impl SessionManager {
         attachments: Vec<Attachment>,
         providers: &ProviderMap,
         continues_round: Option<String>,
-        prepared: Option<(TimelineItem, Vec<String>)>,
+        prepared: Option<DeferredTurn>,
         origin: Option<InputOrigin>,
     ) -> Result<String> {
         let live = self.live(session_id).await?;
-        let workspace_id = live.meta.lock().await.workspace_id.clone();
+        let workspace_id = &live.owner.workspace_id;
         self.refuse_if_terminated(&workspace_id).await?;
         let meta = live.meta.lock().await.clone();
         anyhow::ensure!(
@@ -2672,13 +2688,13 @@ impl SessionManager {
                 "this imported conversation is read-only because its Agent cannot resume it"
             );
         }
-        let input_ids = prepared.as_ref().map(|(_, ids)| ids.clone());
-        let human_request_id = input_ids.as_ref().and_then(|_| {
-            meta.human_continuation
-                .as_ref()
-                .filter(|decision| !decision.completed && decision.grant_recorded)
-                .map(|decision| decision.request.id.clone())
-        });
+        let input_ids = prepared
+            .as_ref()
+            .and_then(|turn| turn.anchor.as_ref().map(|_| turn.inputs.clone()));
+        let human_request_id = prepared
+            .as_ref()
+            .and_then(|turn| turn.decision.as_ref())
+            .map(|(id, _)| id.clone());
         let handover = live
             .claim_execution(prepared.is_some(), input_ids, human_request_id)
             .await?;
@@ -2716,29 +2732,15 @@ impl SessionManager {
         providers: &ProviderMap,
         continues_round: Option<String>,
         execution_id: u64,
-        prepared: Option<(TimelineItem, Vec<String>)>,
+        prepared: Option<DeferredTurn>,
         origin: Option<InputOrigin>,
     ) -> Result<String> {
-        let human_id = live
-            .execution
-            .lock()
-            .await
+        let standalone = prepared.as_ref().is_some_and(|turn| turn.anchor.is_none());
+        let elevated = prepared
             .as_ref()
-            .and_then(|execution| execution.human_request_id.clone());
-        let elevated = match live
-            .meta
-            .lock()
-            .await
-            .human_continuation
-            .as_ref()
-            .filter(|decision| Some(&decision.request.id) == human_id.as_ref())
-        {
-            Some(decision) => continuation_for(&decision.request, &decision.outcome)?
-                .is_some_and(|continuation| continuation.elevated),
-            None => false,
-        };
-        self.ensure_started_with_permission(live, providers, elevated)
-            .await?;
+            .and_then(|turn| turn.decision.as_ref())
+            .is_some_and(|(_, decision)| decision.elevated);
+        self.ensure_started(live, providers, elevated).await?;
 
         // Use the running session's binding for its seed, route and files.
         let (owner, agent_id, model_id, cwd, seed) = {
@@ -2748,7 +2750,11 @@ impl SessionManager {
                 meta.agent_id.clone(),
                 meta.model_id.clone(),
                 meta.cwd.clone(),
-                self.store.context_seed(&meta)?,
+                if standalone {
+                    None
+                } else {
+                    self.store.context_seed(&meta)?
+                },
             )
         };
         let host_paths = self.host_form_payloads(&agent_id);
@@ -2785,8 +2791,11 @@ impl SessionManager {
         // §6.4: imported history counts, which is why this reads the text
         // with its seed. Only what reaches the Agent carries it; the timeline
         // keeps what the person wrote.
-        if let Some(reminder) = self.skill_reminder(live, &agent_text, host_paths).await {
-            agent_text = format!("{agent_text}\n\n{reminder}");
+        if !standalone {
+            if let Some(reminder) = self.skill_reminder(live, &agent_text, host_paths).await {
+                agent_text.push_str("\n\n");
+                agent_text.push_str(&reminder);
+            }
         }
         // Media attachments keep the provider's native path. Everything else
         // is a stored file: the Agent gets a bounded manifest instead, so a
@@ -2803,10 +2812,13 @@ impl SessionManager {
             ));
         }
 
-        let item = if let Some((item, ids)) = &prepared {
-            live.mark_inputs(ids, inbox::InputDelivery::Starting)
-                .await?;
-            item.clone()
+        let immediate = prepared.is_none();
+        let item = if let Some(turn) = prepared {
+            if !turn.inputs.is_empty() {
+                live.mark_inputs(&turn.inputs, inbox::InputDelivery::Starting)
+                    .await?;
+            }
+            turn.anchor
         } else {
             // Record the prompt before handing it over: if the agent dies on the
             // next line, the user's question is still in the log.
@@ -2816,7 +2828,7 @@ impl SessionManager {
                 attachments: attachments.clone(),
                 origin: origin.clone(),
             };
-            live.commit_prompt(&item, Some(&live.projection), |next| {
+            live.commit_prompt(&item, Some(&live.projection), false, |next| {
                 let title = match next.title.as_deref() {
                     Some(current) if next.title_locked || !is_catalog_noise_title(current) => None,
                     _ => prompt_title(&text),
@@ -2827,10 +2839,10 @@ impl SessionManager {
                 }
             })
             .await?;
-            item
+            Some(item)
         };
 
-        if prepared.is_some() && live.meta.lock().await.inbox.paused {
+        if !standalone && !immediate && live.meta.lock().await.inbox.paused {
             bail!("PM continuation was explicitly paused before handover");
         }
         let agent = live
@@ -2871,88 +2883,50 @@ impl SessionManager {
         execution.phase = ExecutionPhase::Running;
         if execution.consultation || execution.human_request_id.is_some() {
             live.continue_round(&turn_id).await;
-        } else {
-            if let Some(superseded) = live
-                .begin_round(continues_round.as_deref(), &turn_id, item.id())
-                .await?
-            {
-                tracing::info!(
-                    "round {} superseded by a new message ({} adapter turn(s), {}ms blocked)",
-                    superseded.round_id,
-                    superseded.adapter_turn_ids.len(),
-                    superseded.blocked_ms
-                );
-                live.record_round(superseded).await?;
-            }
-        }
-        if prepared.is_some() {
-            live.edit_meta(|next| {
-                for entry in &mut next.inbox.entries {
-                    if execution.input_ids.contains(&entry.message_id) {
-                        entry.turn_id = Some(turn_id.clone());
-                    }
+            if standalone {
+                let record = live
+                    .round_state
+                    .lock()
+                    .await
+                    .active
+                    .as_ref()
+                    .map(|round| round.record.clone());
+                if let Some(record) = record {
+                    live.record_round(record).await?;
                 }
-            })
+            }
+        } else {
+            live.begin_round(
+                continues_round.as_deref(),
+                &turn_id,
+                item.as_ref().expect("ordinary prompt").id(),
+            )
             .await?;
         }
-
-        // The user message belongs to the turn it started.
-        live.publish(SessionEvent::Item {
-            turn_id: turn_id.clone(),
-            item,
-        })
-        .await;
+        if !execution.input_ids.is_empty() || execution.human_request_id.is_some() {
+            live.mark_inputs(
+                &execution.input_ids,
+                inbox::InputDelivery::HandedOver(
+                    Some(&turn_id),
+                    execution.human_request_id.as_deref(),
+                ),
+            )
+            .await?;
+        }
+        if let Some(item) = item {
+            live.publish(SessionEvent::Item {
+                turn_id: turn_id.clone(),
+                item,
+            })
+            .await;
+        }
         execution.ready.send_replace(true);
         Ok(turn_id)
     }
 
-    /// Starts the agent process if it is not already running.
-    ///
-    /// Lazily, on first send: creating a session should not cost a process, or
-    /// clicking through the sidebar would spawn one per session.
-    async fn ensure_started(&self, live: &Arc<Live>, providers: &ProviderMap) -> Result<()> {
-        self.ensure_started_with_permission(live, providers, false)
-            .await
-    }
-
-    /// The saved handle names a store the current adapter cannot read (Cursor
-    /// ACP session ids after the move to print mode). The conversation goes on
-    /// from GeneHub's own log, handed over once like an Agent switch.
-    async fn seed_unresumable_history(
-        &self,
-        live: &Arc<Live>,
-        meta: &mut SessionMeta,
-        catalog: &Catalog,
-    ) -> Result<()> {
-        let window = seed_window(
-            catalog,
-            [meta
-                .model_id
-                .as_deref()
-                .or(catalog.default_model.as_deref())],
-        );
-        let (seed, item_count) = live
-            .binding_seed(meta, &meta.agent_id, meta.model_id.as_deref(), window)
-            .await?;
-        tracing::info!(
-            agent = %meta.agent_id,
-            session = %meta.id,
-            items = item_count,
-            "saved resume handle is not readable by this adapter; continuing from GeneHub history"
-        );
-        *meta = live
-            .edit_seeded_meta(seed, |current| {
-                current.persist = None;
-                current.agent_pid = None;
-                current.clone()
-            })
-            .await?;
-        Ok(())
-    }
-
     /// A stopped Agent may need its default mode to resume a Human-approved
     /// action. The saved mode remains the user's choice for future starts.
-    async fn ensure_started_with_permission(
+    async fn ensure_started(
         &self,
         live: &Arc<Live>,
         providers: &ProviderMap,
@@ -2977,7 +2951,7 @@ impl SessionManager {
             // Pin the selected default unless a seed requires the original binding.
             let mut shared = live.meta.lock().await;
             let pin = !self.has_pending_migration_seed(&shared)?;
-            live.edit_locked_meta(&mut shared, |_, _, next| {
+            live.store.commit_live_metadata(&mut shared, &live.projection, |_, next| {
                 let pinned = pin && pin_default_model(next, &offered);
                 let normalized =
                     !adapter.owns_runtime_selection() && normalize_runtime_selection(next, &offered);
@@ -2993,23 +2967,23 @@ impl SessionManager {
             .as_ref()
             .is_some_and(|handle| !adapter.accepts_resume(handle))
         {
-            self.seed_unresumable_history(live, &mut meta, &offered)
+            let model = meta.model_id.as_deref();
+            let window = seed_window(&offered, [model.or(offered.default_model.as_deref())]);
+            let (seed, items) = live
+                .binding_seed(&meta, &meta.agent_id, model, window)
+                .await?;
+            tracing::info!(agent = %meta.agent_id, session = %meta.id, items,
+                "saved resume handle is unreadable; continuing from GeneHub history");
+            meta = live
+                .edit_meta(seed, |next| {
+                    next.persist = None;
+                    next.agent_pid = None;
+                    next.clone()
+                })
                 .await?;
         }
 
-        // One start of this kind of agent at a time.
-        //
-        // Third-party CLIs do first-run work in one place for the whole machine:
-        // OpenCode migrates a SQLite database under the user's data directory,
-        // and two servers doing that at once lose the race — one exits on a
-        // failed `CREATE TABLE` and the person is told "OpenCode stopped before
-        // it was ready", with a SQL statement attached. Opening two sessions and
-        // asking both a question is an ordinary thing to do, and whether it
-        // works must not depend on which process reaches the schema first.
-        //
-        // Only the start, and only per kind: different agents still come up in
-        // parallel, and once a process is running it is out of this path
-        // entirely.
+        // Native CLIs with shared first-run migrations start one at a time.
         let gate = {
             let mut gates = STARTING.lock().await;
             gates
@@ -3017,12 +2991,6 @@ impl SessionManager {
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
         };
-        // Bounded, because this gate is the one place where one conversation can
-        // stop another. Everything inside it has its own deadline; waiting for
-        // it did not, so a single CLI that never finishes its first run took
-        // every other session of that kind down with it — the caller sits here,
-        // having already announced a running turn, with no round behind it and
-        // no way to withdraw. That is the shape of the "状态坏了？" report.
         let Ok(_starting) = tokio::time::timeout(START_GATE_BUDGET, gate.lock()).await else {
             anyhow::bail!(
                 "another {} session is still starting up; try again in a moment",
@@ -3067,13 +3035,7 @@ impl SessionManager {
                 "the accepted messages require the original Agent context, but no native resume handle is available"
             );
         }
-        // A resume handle points at state the session directory does not own —
-        // the agent CLI's own thread store, under the user's home. That store
-        // can be pruned by the CLI, wiped by the user, or simply absent on the
-        // machine the project was copied to. Refusing to start would strand the
-        // conversation for good, so a fresh thread is started instead and the
-        // timeline says plainly that the agent no longer remembers what is
-        // above — which is the one thing the user must not have to guess.
+        // An accepted delivery still depends on the original native context.
         let mut abandoned_handle = false;
         let session = match adapter.start(config(meta.persist.clone())).await {
             Ok(session) => session,
@@ -3083,10 +3045,7 @@ impl SessionManager {
                     .entries
                     .iter()
                     .any(|entry| entry.state != "handled")
-                    || meta
-                        .human_continuation
-                        .as_ref()
-                        .is_some_and(|c| !c.completed)
+                    || meta.interaction.decision().is_some_and(|c| !c.completed)
                 {
                     return Err(error).context("cannot resume approved Session history; restore the Agent session before continuing");
                 }
@@ -3122,32 +3081,8 @@ impl SessionManager {
         };
 
         let receiver = session.events();
-        // Written back when the agent produced a handle, and cleared when this
-        // start had to abandon one that no longer resolves — otherwise every
-        // later start would pay for the same discovery. Not touched otherwise:
-        // several agents only learn their thread id after the first turn, and
-        // a `None` there means "not yet", not "gone".
-        let handle = session.persistence();
-        if handle.is_some() || abandoned_handle {
-            let mut meta = live.meta.lock().await;
-            if meta.persist != handle {
-                meta.persist = handle;
-                live.checkpoint_meta(&mut meta)?;
-            }
-        }
-        // Recorded before the pump starts, so that a turn which ends quickly
-        // still finds an agent to attribute its leftovers to.
-        if let Some(pid) = session.pid().await {
-            let owner = live.meta.lock().await.catalog_ref();
-            self.processes
-                .set_owner(&owner.id, Some((&owner.workspace_id, pid)))
-                .await;
-            let mut meta = live.meta.lock().await;
-            if meta.agent_pid != Some(pid) {
-                meta.agent_pid = Some(pid);
-                live.checkpoint_meta(&mut meta)?;
-            }
-        }
+        live.checkpoint_agent(Some(session.as_ref()), abandoned_handle, &self.processes)
+            .await?;
         live.stop_pump().await?;
         live.pump_stop.send_replace(false);
         *live.agent.lock().await = Some(Arc::from(session));
@@ -3169,10 +3104,10 @@ impl SessionManager {
         // A durable-input PM instead preserves the Human card during a stop.
         let provider_interaction = {
             let meta = live.meta.lock().await;
-            meta.pending_permission
-                .as_ref()
+            meta.interaction
+                .request()
                 .is_some_and(|request| request.kind == PermissionRequestKind::ProviderConfiguration)
-                || meta.human_continuation.as_ref().is_some_and(|decision| {
+                || meta.interaction.decision().is_some_and(|decision| {
                     !decision.completed
                         && decision.request.kind == PermissionRequestKind::ProviderConfiguration
                 })
@@ -3231,7 +3166,7 @@ impl SessionManager {
                 let _ = tokio::time::timeout(INTERRUPT_ASK, agent.interrupt()).await;
                 let _ = tokio::time::timeout(INTERRUPT_GRACE, terminal.wait_for(|seen| *seen)).await;
             }
-            if let Err(error) = retire_execution(&task_live, execution.id, None, false).await {
+            if let Err(error) = retire_execution(&task_live, Retirement::Requested(execution.id, None, false)).await {
                 tracing::error!(execution = execution.id, %error, "could not retire interrupted execution");
             }
         });
@@ -3274,7 +3209,7 @@ impl SessionManager {
         change: SessionDraftEdit,
     ) -> Result<()> {
         let live = self.live(session_id).await?;
-        let edit = |known: &SessionMeta, _: &SessionMeta, next: &mut SessionMeta| match change {
+        let edit = |known: &SessionMeta, next: &mut SessionMeta| match change {
             SessionDraftEdit::Save {
                 draft,
                 version,
@@ -3350,7 +3285,7 @@ impl SessionManager {
                 annotation,
                 expected_revision,
             } => {
-                let workspace_id = live.meta.lock().await.workspace_id.clone();
+                let workspace_id = &live.owner.workspace_id;
                 let root = self.store.workspace_root(&workspace_id)?;
                 let preview = open_annotation_source(
                     workspaces,
@@ -3368,7 +3303,7 @@ impl SessionManager {
                 let (_metadata, mut source, _) = preview.into_parts();
                 self.commit_preview_edit(&live, |meta, dir, stored| {
                     anyhow::ensure!(
-                        meta.workspace_id == workspace_id,
+                        &meta.workspace_id == workspace_id,
                         "工作区已变化，请重新打开预览后再批注"
                     );
                     let changed = super::preview_review::apply_upsert(
@@ -3673,7 +3608,7 @@ impl SessionManager {
     ) -> Result<()> {
         let live = self.live(session_id).await?;
         let _interaction = live.interaction_lock.lock().await;
-        let previous = live.meta.lock().await.human_continuation.clone();
+        let previous = live.meta.lock().await.interaction.decision().cloned();
         if let Some(previous) = previous {
             if previous.request.id == request_id {
                 if previous.outcome != outcome
@@ -3682,27 +3617,26 @@ impl SessionManager {
                 {
                     bail!("this interaction already has a different Human decision");
                 }
-                self.record_human_response(&live, &previous).await?;
+                self.record_human_response(
+                    &live,
+                    human_response(&previous.request, &previous.outcome)?.0,
+                )
+                .await?;
                 if !previous.completed && live.status().await == SessionStatus::Failed {
-                    live.edit_meta(|next| {
+                    live.edit_meta(None, |next| {
                         next.inbox.paused = false;
                         next.inbox.error = None;
                     })
                     .await?;
-                    live.continuation_dispatched.store(false, Ordering::SeqCst);
                     live.execution_facts.lock().await.status = SessionStatus::Waiting;
                 }
                 return Ok(());
             }
         }
         let request = live
-            .execution_facts
-            .lock()
+            .pending_request()
             .await
-            .pending
-            .iter()
-            .find(|request| request.id == request_id)
-            .cloned()
+            .filter(|request| request.id == request_id)
             .ok_or_else(|| anyhow!("no pending interaction called '{request_id}'"))?;
 
         let deferred = matches!(
@@ -3715,166 +3649,69 @@ impl SessionManager {
             request,
             outcome: outcome.clone(),
             decided_at_ms: now_ms(),
-            grant_recorded: false,
             completed: false,
+            turn_id: None,
         };
-        // Record the validated answer before clearing the pending interaction.
-        let continuation = continuation_for(&decision.request, &outcome)?;
-        self.record_human_response(&live, &decision).await?;
-        let resolved = SessionEvent::PermissionResolved {
-            request_id: request_id.into(),
-            outcome,
-        };
-        if deferred {
-            live.edit_meta(|next| {
-                if continuation.is_none() {
-                    for entry in &mut next.inbox.entries {
-                        if entry.state == "sent" {
-                            entry.state = "handled".into();
-                        }
-                    }
-                }
-                next.format = SESSION_FORMAT;
-                next.human_continuation = Some(decision);
-                next.pending_permission = None;
-            })
-            .await?;
-            live.continuation_dispatched.store(false, Ordering::SeqCst);
-            live.apply_update(resolved).await;
-            if live.execution.lock().await.is_none() {
-                live.change_status(SessionStatus::Waiting).await;
-            }
-            tracing::info!(
-                event = "human_continuation_queued",
-                session = session_id,
-                request = request_id
-            );
-            return Ok(());
-        }
-
+        let (receipt, continuation) = human_response(&decision.request, &outcome)?;
         let canceled = continuation.is_none();
-        if let Some(continuation) = continuation {
-            self.continue_after_human_response(&live, providers, continuation, None)
-                .await?;
-        }
-        let _owner = live.execution.lock().await;
-        if canceled {
-            live.commit_round_outcome(Settling::Kernel, RoundOutcome::Canceled)
-                .await?;
-        }
-        live.edit_meta(|meta| {
-            meta.pending_permission = None;
-            meta.updated_at_ms = now_ms();
+        live.edit_meta(None, |next| {
+            if canceled {
+                for entry in next
+                    .inbox
+                    .entries
+                    .iter_mut()
+                    .filter(|entry| entry.state == "sent")
+                {
+                    entry.state = "handled".into();
+                }
+            }
+            next.interaction = HumanInteraction::Decided(decision);
+            if !deferred {
+                next.updated_at_ms = now_ms();
+            }
         })
         .await?;
-        live.apply_update(resolved).await;
-        if live.status().await == SessionStatus::Idle {
+        let result = async {
+            self.record_human_response(&live, receipt).await?;
+            if !deferred {
+                self.resume_human_delivery(&live, providers).await?;
+            }
+            Ok(())
+        }
+        .await;
+        live.apply_update(SessionEvent::PermissionResolved {
+            request_id: request_id.into(),
+            outcome,
+        })
+        .await;
+        if result.is_err() {
+            live.change_status(SessionStatus::Failed).await;
+        } else if deferred && live.execution.lock().await.is_none() {
+            live.change_status(SessionStatus::Waiting).await;
+        } else if !deferred && live.status().await == SessionStatus::Idle {
             live.publish(SessionEvent::SessionStatusChanged {
                 status: SessionStatus::Idle,
             })
             .await;
         }
-        Ok(())
+        result
     }
 
     /// Decisions are conversation history as well as execution obligations.
     /// The stable item id repairs an interrupted append and deduplicates an
     /// ACK retry. This item is never admitted into the input queue.
-    async fn record_human_response(
-        &self,
-        live: &Arc<Live>,
-        decision: &HumanContinuation,
-    ) -> Result<()> {
-        let request = &decision.request;
-        let body = match &decision.outcome {
-            PermissionOutcome::Answered { .. } => {
-                question_answer(request, &decision.outcome)?.unwrap_or_default()
-            }
-            PermissionOutcome::Selected { .. } if request.options.is_empty() => {
-                question_answer(request, &decision.outcome)?.unwrap_or_default()
-            }
-            PermissionOutcome::Selected { .. } => selected_option(request, &decision.outcome)?
-                .map(|option| option.label.clone())
-                .unwrap_or_default(),
-            PermissionOutcome::Canceled => "已取消".into(),
-            PermissionOutcome::TimedOut { .. } => "确认已过期".into(),
-        };
-        let item = TimelineItem::UserMessage {
-            id: format!("u_answer_{:x}", Sha256::digest(request.id.as_bytes())),
-            text: format!("回答「{}」\n{}", request.title, body),
-            attachments: Vec::new(),
-            origin: None,
-        };
-        let (workspace, session) = {
-            let meta = live.meta.lock().await;
-            (meta.workspace_id.clone(), meta.id.clone())
-        };
-        self.store
-            .confirm_chat_item(&workspace, &session, &item, None, || {})?;
-        let missing = live.items.get(item.id()).is_none();
-        if missing {
-            let event = SessionEvent::Item {
+    async fn record_human_response(&self, live: &Live, item: TimelineItem) -> Result<()> {
+        if live
+            .confirm_narrative(&item, Some(&live.projection), true)
+            .await?
+        {
+            live.publish(SessionEvent::Item {
                 turn_id: String::new(),
                 item,
-            };
-            live.apply_update(event).await;
+            })
+            .await;
         }
         Ok(())
-    }
-
-    /// Resume a persisted native session with a new adapter turn in the same round.
-    async fn continue_after_human_response(
-        &self,
-        live: &Arc<Live>,
-        providers: &ProviderMap,
-        continuation: Continuation,
-        human_request_id: Option<String>,
-    ) -> Result<bool> {
-        let workspace_id = live.meta.lock().await.workspace_id.clone();
-        self.refuse_if_terminated(&workspace_id).await?;
-        let claim = live.claim_execution(true, None, human_request_id).await?;
-        let execution_id = claim.id;
-        let continue_turn = async {
-            self.ensure_started_with_permission(live, providers, continuation.elevated)
-                .await?;
-            let agent = live
-                .agent()
-                .await
-                .ok_or_else(|| anyhow!("the resumed session has no agent"))?;
-            let turn_id = agent
-                .send(PromptInput {
-                    text: continuation.prompt,
-                    attachments: Vec::new(),
-                })
-                .await?;
-            let mut owner = live.execution.lock().await;
-            let current = owner
-                .as_mut()
-                .filter(|current| current.id == execution_id)
-                .ok_or_else(|| anyhow!("this continuation no longer owns the session"))?;
-            live.continue_round(&turn_id).await;
-            if let Some(record) = live
-                .active_round
-                .lock()
-                .await
-                .as_ref()
-                .map(|round| round.record.clone())
-            {
-                live.record_round(record).await?;
-            }
-            current.turn_id = Some(turn_id);
-            current.phase = ExecutionPhase::Running;
-            current.ready.send_replace(true);
-            Ok::<_, anyhow::Error>(())
-        };
-        claim
-            .run(
-                continue_turn,
-                "continuation stopped during handover",
-                || "continuation handover timed out; delivery may be unknown".into(),
-            )
-            .await
-            .map(|()| true)
     }
 
     /// Persist and stop before exposing the Human card. The CLI is a submission,
@@ -3934,147 +3771,82 @@ impl SessionManager {
         }
         let live = self.live(session_id).await?;
         let _interaction = live.interaction_lock.lock().await;
-        {
-            let facts = live.execution_facts.lock().await;
-            if let Some(existing) = facts.pending.iter().find(|item| item.id == request.id) {
-                anyhow::ensure!(*existing == request, "同一请求标识不能改写问题");
-                return Ok(());
-            }
-            if !facts.pending.is_empty() {
-                bail!("answer the current Human interaction before asking another question");
-            }
+        ensure!(
+            !live.closing.load(Ordering::SeqCst),
+            "the session is closing"
+        );
+        if let Some(existing) = live.pending_request().await {
+            ensure!(
+                existing.id == request.id,
+                "answer the current Human interaction before asking another question"
+            );
+            ensure!(existing == request, "同一请求标识不能改写问题");
+            return Ok(());
         }
+        if let Some(decision) = live
+            .meta
+            .lock()
+            .await
+            .interaction
+            .decision()
+            .filter(|decision| decision.request.id == request.id)
         {
-            let meta = live.meta.lock().await;
-            if let Some(decision) = meta
-                .human_continuation
-                .as_ref()
-                .filter(|decision| decision.request.id == request.id)
-            {
-                anyhow::ensure!(decision.request == request, "同一请求标识不能改写问题");
-                return Ok(());
-            }
+            ensure!(decision.request == request, "同一请求标识不能改写问题");
+            return Ok(());
         }
         if require_running && live.execution.lock().await.is_none() {
             bail!("只能在当前执行中发起会话提问");
         }
-        if let Err(error) = stop_agent_for_interaction(&live, &request).await {
-            let message = format!("{error:#}");
-            fail_human_pause(&live, error).await;
-            return Err(anyhow!(message));
-        }
-        live.stop_pump().await?;
-        let mut owner = live.execution.lock().await;
-        if let Some(turn_id) = owner
-            .as_ref()
-            .and_then(|execution| execution.turn_id.clone())
-        {
-            live.publish(SessionEvent::TurnCanceled { turn_id }).await;
-        }
-        live.finish_execution(
-            &mut owner,
-            SessionEvent::PermissionRequested { request },
-            false,
-        )
-        .await?;
-        Ok(())
+        pause_for_human(&live, request, live.stop_pump()).await
     }
 
-    /// Called under the interaction lock by either delivery path. Authority is
-    /// recorded once; a chat input can carry an already accepted decision, but
-    /// can never synthesize one from a pending card.
-    async fn prepare_human_delivery(
-        &self,
-        live: &Arc<Live>,
-    ) -> Result<Option<(String, Continuation)>> {
-        let Some(mut decision) = live
+    /// The accepted decision may accompany an inbox turn or start a turn on its own.
+    async fn prepare_human_delivery(&self, live: &Live) -> Result<Option<(String, Continuation)>> {
+        let decision = live
             .meta
             .lock()
             .await
-            .human_continuation
-            .clone()
-            .filter(|decision| !decision.completed)
-        else {
+            .interaction
+            .awaiting_delivery()
+            .cloned();
+        let Some(decision) = decision else {
             return Ok(None);
         };
-        if !decision.grant_recorded {
-            decision.grant_recorded = true;
-            live.edit_meta(|next| next.human_continuation = Some(decision.clone()))
-                .await?;
+        let (receipt, continuation) = human_response(&decision.request, &decision.outcome)?;
+        self.record_human_response(live, receipt).await?;
+        let id = decision.request.id.clone();
+        if let Some(continuation) = continuation {
+            return Ok(Some((id, continuation)));
         }
-        if let Some(continuation) = continuation_for(&decision.request, &decision.outcome)? {
-            Ok(Some((decision.request.id, continuation)))
-        } else {
-            let _owner = live.execution.lock().await;
-            live.commit_round_outcome(Settling::Kernel, RoundOutcome::Canceled)
-                .await?;
-            finish_human_continuation(live, &decision.request.id).await?;
-            live.execution_facts.lock().await.status = SessionStatus::Idle;
-            Ok(None)
-        }
+        let _owner = live.execution.lock().await;
+        live.commit_round_outcome(Settling::Kernel, RoundOutcome::Canceled)
+            .await?;
+        live.edit_meta(None, |meta| meta.interaction.record_delivery(&id, None))
+            .await?;
+        live.execution_facts.lock().await.status = SessionStatus::Idle;
+        Ok(None)
     }
 
-    /// Called by the same per-Session dispatcher as accepted chat inputs.
-    async fn deliver_human_continuation(&self, live: &Arc<Live>, providers: &ProviderMap) {
-        let Ok(_interaction) = live.interaction_lock.try_lock() else {
-            return;
-        };
-        let status = live.status().await;
-        if status == SessionStatus::Closed || live.execution.lock().await.is_some() {
-            return;
+    async fn resume_human_delivery(&self, live: &Live, providers: &ProviderMap) -> Result<()> {
+        if let Some((id, decision)) = self.prepare_human_delivery(live).await? {
+            let session = &live.owner.id;
+            let text = decision.prompt.clone();
+            self.send(
+                &session,
+                text,
+                Vec::new(),
+                providers,
+                None,
+                Some(DeferredTurn {
+                    anchor: None,
+                    inputs: Vec::new(),
+                    decision: Some((id, decision)),
+                }),
+                None,
+            )
+            .await?;
         }
-        // The common input batch includes the accepted decision. Starting
-        // a separate continuation here would starve or repeatedly preempt it.
-        let decision = {
-            let meta = live.meta.lock().await;
-            if meta.inbox.paused
-                || meta
-                    .inbox
-                    .entries
-                    .iter()
-                    .any(|entry| matches!(entry.state.as_str(), "queued" | "sent"))
-            {
-                return;
-            }
-            meta.human_continuation
-                .as_ref()
-                .filter(|decision| !decision.completed)
-                .cloned()
-        };
-        let Some(decision) = decision else {
-            return;
-        };
-        if live.continuation_dispatched.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let result: Result<()> = async {
-            if let Some((request_id, continuation)) = self.prepare_human_delivery(live).await? {
-                self.continue_after_human_response(live, providers, continuation, Some(request_id))
-                    .await?;
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = result {
-            let id = live.meta.lock().await.id.clone();
-            tracing::error!(event = "human_continuation_failed", session = %id, request = %decision.request.id, %error);
-            // No hot retry loop, no lost decision. A restart retries the
-            // durable obligation; the failure remains visible meanwhile.
-            live.change_status(SessionStatus::Failed).await;
-            let event = SessionEvent::Item {
-                turn_id: String::new(),
-                item: TimelineItem::Error {
-                    id: format!("approval-resume-{}", decision.request.id),
-                    message: format!(
-                        "授权结果已保存，继续执行失败：{error:#}。请重启 daemon 后重试恢复。"
-                    ),
-                },
-            };
-            live.apply_update(event).await;
-            if let Err(save_error) = flush_turn(live, false).await {
-                tracing::error!(%save_error, "could not persist continuation failure");
-            }
-        }
+        Ok(())
     }
 
     pub(crate) async fn apply_provider_confirmation<T>(
@@ -4094,12 +3866,9 @@ impl SessionManager {
             "original Session was explicitly stopped; submit a new goal before configuring it"
         );
         anyhow::ensure!(
-            live.execution_facts
-                .lock()
+            live.pending_request()
                 .await
-                .pending
-                .iter()
-                .any(|request| request.id == request_id
+                .is_some_and(|request| request.id == request_id
                     && request.kind == PermissionRequestKind::ProviderConfiguration),
             "original Session stopped or no longer holds this configuration request"
         );
@@ -4128,13 +3897,15 @@ impl SessionManager {
         self.request_question(session_id, request, false).await
     }
 
-    pub(crate) async fn pending_questions(
+    pub(crate) async fn has_provider_request(
         &self,
         session_id: &str,
-    ) -> Result<Vec<PermissionRequest>> {
+        request_id: &str,
+    ) -> Result<bool> {
         let live = self.live(session_id).await?;
-        let facts = live.execution_facts.lock().await;
-        Ok(facts.pending.iter().take(16).cloned().collect())
+        Ok(live.pending_request().await.is_some_and(|request| {
+            request.kind == PermissionRequestKind::ProviderConfiguration && request.id == request_id
+        }))
     }
 
     pub async fn pending_permission_kind(
@@ -4144,19 +3915,16 @@ impl SessionManager {
     ) -> Result<Option<PermissionRequestKind>> {
         let live = self.live(session_id).await?;
         let kind = live
-            .execution_facts
-            .lock()
+            .pending_request()
             .await
-            .pending
-            .iter()
-            .find(|request| request.id == request_id)
+            .filter(|request| request.id == request_id)
             .map(|request| request.kind);
         let answer = kind.or(live
             .meta
             .lock()
             .await
-            .human_continuation
-            .as_ref()
+            .interaction
+            .decision()
             .filter(|c| c.request.id == request_id)
             .map(|c| c.request.kind));
         Ok(answer)
@@ -4180,7 +3948,7 @@ impl SessionManager {
             .transpose()
             .map_err(|error| anyhow!("invalid session description: {error}"))?;
         let live = self.live(session_id).await?;
-        let edit = |known: &SessionMeta, _: &SessionMeta, next: &mut SessionMeta| {
+        let edit = |known: &SessionMeta, next: &mut SessionMeta| {
             if patch.add.is_some() || patch.remove.is_some() {
                 next.labels = super::store::apply_session_labels(
                     &next.labels,
@@ -4208,55 +3976,54 @@ impl SessionManager {
         Ok(meta.summary(status))
     }
 
-    /// Erases a session: timeline, metadata and scratch space.
-    ///
-    /// Deleting one that is already gone succeeds. The caller asked for it not
-    /// to exist, and it does not — reporting that as a failure would only make
-    /// two clients deleting the same row look broken.
     pub async fn delete(&self, session_id: &str) -> Result<()> {
-        // Keep the session addressable until its files are actually gone. A
-        // cleanup failure then leaves a consistent, retryable row instead of
-        // an entry that vanished from the UI but still exists on disk.
-        let live = self.sessions.read().await.get(session_id).cloned();
-        let workspace_id = match &live {
-            Some(live) => Some(live.meta.lock().await.workspace_id.clone()),
+        let workspace = match self.resident(session_id).await {
+            Some(live) => {
+                self.retire_session(&live, false).await?;
+                Some(live.owner.workspace_id.clone())
+            }
             None => self
                 .store
                 .find_meta_latest(session_id)
                 .await
                 .map(|meta| meta.workspace_id),
         };
-        // Stopped before the files go. An agent still running would keep
-        // appending to a timeline we just removed, and the session would
-        // reappear a moment after being deleted.
-        if let Some(live) = live {
-            inbox::pause_delivery(&live).await?;
-            let _interaction = live.interaction_lock.lock().await;
-            cancel_human_continuation(&live).await?;
-            self.end_what_it_left(session_id).await;
-            live.shutdown().await?;
-        }
         self.processes.set_owner(session_id, None).await;
-        let Some(workspace_id) = workspace_id else {
-            return Ok(());
-        };
-        self.store.delete(&workspace_id, session_id)?;
-        // Anything that read the session between the removal above and the tombstone (a script
-        // polling it, say) rehydrated it from the files that were still there, and that copy
-        // would otherwise answer for a deleted session until the daemon restarted. A reader
-        // arriving after the tombstone finds nothing to rehydrate, so this closes the window.
-        self.sessions.write().await.remove(session_id);
+        if let Some(workspace) = workspace {
+            self.store.delete(&workspace, session_id)?;
+            // A concurrent reader may have opened the session before its tombstone.
+            self.sessions.write().await.remove(session_id);
+        }
         Ok(())
     }
 
     pub async fn close(&self, session_id: &str) -> Result<()> {
-        let live = match self.sessions.read().await.get(session_id).cloned() {
-            Some(live) => live,
-            None => return Ok(()),
-        };
-        inbox::pause_delivery(&live).await?;
+        if let Some(live) = self.resident(session_id).await {
+            self.retire_session(&live, true).await?;
+            self.sessions.write().await.remove(session_id);
+            self.processes.set_owner(session_id, None).await;
+        }
+        Ok(())
+    }
+
+    async fn retire_session(&self, live: &Arc<Live>, confirm_cleanup: bool) -> Result<()> {
+        inbox::pause_delivery(live).await?;
         let _interaction = live.interaction_lock.lock().await;
-        cancel_human_continuation(&live).await?;
+        cancel_human_continuation(live).await?;
+        let session = &live.owner.id;
+
+        // Detached processes lose their attribution after the Agent exits.
+        if !confirm_cleanup {
+            let ended = self.processes.stop_all(session).await;
+            if ended > 0 {
+                tracing::info!(
+                    session,
+                    count = ended,
+                    "ended what the session left running"
+                );
+            }
+            return live.shutdown().await;
+        }
         let saved = live
             .meta
             .lock()
@@ -4264,48 +4031,22 @@ impl SessionManager {
             .execution_cleanup
             .clone()
             .filter(|receipt| !receipt.completed);
-        let mut receipt = match saved {
-            Some(receipt) => receipt,
-            None => {
-                let receipt = self.processes.prepare_cleanup(session_id).await;
-                live.edit_meta(|next| next.execution_cleanup = Some(receipt.clone()))
-                    .await?;
-                receipt
-            }
+        let mut receipt = if let Some(receipt) = saved {
+            receipt
+        } else {
+            let receipt = self.processes.prepare_cleanup(session).await;
+            live.edit_meta(None, |next| next.execution_cleanup = Some(receipt.clone()))
+                .await?;
+            receipt
         };
-        // Still stop the owned adapter when observation fails. The persisted
-        // receipt keeps uncertainty visible across retries and daemon restart.
-        if let Err(error) = self.processes.stop_all_checked(session_id).await {
-            tracing::warn!(session = session_id, %error, "descendant cleanup needs verification");
+        if let Err(error) = self.processes.stop_all_checked(session).await {
+            tracing::warn!(session, %error, "descendant cleanup needs verification");
         }
         live.shutdown().await?;
         self.processes.verify_cleanup(&receipt).await?;
         receipt.completed = true;
-        live.edit_meta(|next| next.execution_cleanup = Some(receipt))
-            .await?;
-        self.sessions.write().await.remove(session_id);
-        self.processes.set_owner(session_id, None).await;
-        Ok(())
-    }
-
-    /// Ends the processes a session left running, before the agent that
-    /// answers for them goes away.
-    ///
-    /// Killing the agent stops its process group, which is most of what it
-    /// started — but not a process that started a session of its own, and
-    /// those are exactly the ones long enough lived to still be here. Left
-    /// alone they would keep running with nothing left that knows whose they
-    /// were: not listed, not stoppable, just a held port. So they are ended
-    /// here, while the agent is still alive to identify them.
-    ///
-    /// Before, not after, for that reason: once the agent is gone the
-    /// descendants are reparented and there is no longer any way to tell they
-    /// were ever this session's.
-    async fn end_what_it_left(&self, session_id: &str) {
-        let ended = self.processes.stop_all(session_id).await;
-        if ended > 0 {
-            tracing::info!(session = %session_id, count = ended, "ended what the session left running");
-        }
+        live.edit_meta(None, |next| next.execution_cleanup = Some(receipt))
+            .await
     }
 
     /// Fence delivery before the daemon concurrently stops Registry processes.
@@ -4323,52 +4064,45 @@ impl SessionManager {
         // The host has its own exit budget. Bound the whole drain instead of
         // letting one wedged Agent multiply its per-step timeouts.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let total = sessions.len();
         let ids: Vec<String> = sessions.iter().map(|(id, _)| id.clone()).collect();
         // One census for every session, before any Agent closes: detached
         // tools are still attributable here. Same-group tools are killed by
         // each Agent's own close, so they are deliberately left to it.
-        let detached = tokio::time::timeout(
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-            self.processes.stop_detached_for(&ids),
-        )
-        .await
-        .unwrap_or(0);
+        let detached = tokio::time::timeout_at(deadline, self.processes.stop_detached_for(&ids))
+            .await
+            .unwrap_or(0);
         if detached > 0 {
             tracing::info!(
                 count = detached,
                 "ended detached processes before stopping Agents"
             );
         }
-        let mut abandoned: Vec<String> = Vec::new();
-        let mut index = 0;
-        while index < sessions.len() {
-            let (session_id, live) = &sessions[index];
-            if tokio::time::Instant::now() >= deadline {
-                tracing::error!(
-                    sessions = total,
-                    "daemon shutdown deadline reached; remaining sessions are abandoned"
-                );
-                abandoned.extend(sessions[index..].iter().map(|(id, _)| id.clone()));
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match tokio::time::timeout(remaining, live.shutdown()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
+        let mut abandoned = Vec::new();
+        let mut sessions = sessions.into_iter();
+        while let Some((session_id, live)) = sessions.next() {
+            let stopped = if tokio::time::Instant::now() < deadline {
+                tokio::time::timeout_at(deadline, live.shutdown())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            match stopped {
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
                     tracing::error!(session = %session_id, %error, "session shutdown did not complete");
-                    abandoned.push(session_id.clone());
+                    abandoned.push(session_id);
                 }
-                Err(_) => {
+                None => {
                     tracing::error!(
                         session = %session_id,
                         "daemon shutdown deadline reached inside a session; it was abandoned"
                     );
-                    abandoned.extend(sessions[index..].iter().map(|(id, _)| id.clone()));
+                    abandoned.push(session_id);
+                    abandoned.extend(sessions.map(|(id, _)| id));
                     break;
                 }
             }
-            index += 1;
         }
         if !abandoned.is_empty() {
             // Their Agents were dropped without finishing their abort path;
@@ -4614,94 +4348,103 @@ fn draft_title(drafts: &[SessionDraft]) -> Option<String> {
 }
 
 impl Live {
-    fn checkpoint_meta(&self, current: &mut LiveMeta) -> Result<()> {
-        self.edit_locked_meta(current, |_, _, _| Ok(((), true)))
+    fn checkpoint_meta(&self, current: &mut LiveMetadata) -> Result<()> {
+        self.store
+            .commit_live_metadata(current, &self.projection, |_, _| Ok(((), true)))
             .map(drop)
+    }
+
+    /// Install the confirmed row once and preserve the current round cut when
+    /// the journal advances with dialogue alone.
+    async fn confirm_narrative(
+        &self,
+        item: &TimelineItem,
+        source: Option<&Projection>,
+        retry: bool,
+    ) -> Result<bool> {
+        let owner = &self.owner;
+        let mut ledger = self.rounds.lock().await;
+        let newly_visible = self.items.get(item.id()).is_none();
+        if !newly_visible && !retry {
+            return Ok(false);
+        }
+        let version = || self.store.chat_version(&owner.workspace_id, &owner.id);
+        let current = ledger.confirmed.as_mut().filter(|(tag, _)| {
+            self.store.writes_session(&owner.workspace_id, &owner.id) && *tag == version()
+        });
+        self.store.confirm_chat_item(
+            &owner.workspace_id,
+            &owner.id,
+            item,
+            source,
+            retry,
+            || {
+                if newly_visible {
+                    self.items.append(item.id().into(), Arc::new(item.clone()));
+                }
+            },
+        )?;
+        if let Some((tag, _)) = current {
+            *tag = version();
+        }
+        Ok(newly_visible)
     }
 
     async fn commit_prompt(
         &self,
         item: &TimelineItem,
         fresh_source: Option<&Projection>,
+        retry: bool,
         update: impl FnOnce(&mut SessionMeta),
     ) -> Result<()> {
         let mut meta = self.meta.lock().await;
-        self.store
-            .confirm_chat_item(&meta.workspace_id, &meta.id, item, fresh_source, || {
-                if self.items.get(item.id()).is_none() {
-                    self.items.append(item.id().into(), Arc::new(item.clone()));
-                }
-            })?;
+        self.confirm_narrative(item, fresh_source, retry).await?;
         // The prompt remains durable when the later title or receipt write fails.
-        self.edit_locked_meta(&mut meta, |_, _, next| {
-            next.message_preview = visible_message_preview(std::slice::from_ref(item));
-            update(next);
-            Ok(((), true))
-        })
-        .map(drop)
+        self.store
+            .commit_live_metadata(&mut meta, &self.projection, |_, next| {
+                next.message_preview = visible_message_preview(std::slice::from_ref(item));
+                update(next);
+                Ok(((), true))
+            })
+            .map(drop)
     }
 
-    /// Edit the currently published metadata under its write lock. The
-    /// staged fields become visible only after the durable write succeeds.
-    async fn edit_meta<T>(&self, edit: impl FnOnce(&mut SessionMeta) -> T) -> Result<T> {
-        self.edit_seeded_meta(None, edit).await
-    }
-
-    async fn edit_seeded_meta<T>(
+    /// The staged execution facts and an optional new seed commit as one row.
+    async fn edit_meta<T>(
         &self,
         seed: Option<ContextSeed>,
         edit: impl FnOnce(&mut SessionMeta) -> T,
     ) -> Result<T> {
         let mut current = self.meta.lock().await;
-        let generation = match seed {
-            Some(seed) => Some(self.store.stage_context_seed(&current, seed)?),
-            None => current.context_seed_generation,
-        };
-        self.edit_locked_meta(&mut current, |_, _, next| {
-            next.context_seed_generation = generation;
-            Ok((edit(next), true))
-        })
-        .map(|(_, result)| result)
+        let generation = seed
+            .map(|seed| self.store.stage_context_seed(&current, seed))
+            .transpose()?;
+        self.store
+            .commit_live_metadata(&mut current, &self.projection, |_, next| {
+                if let Some(generation) = generation {
+                    next.context_seed_generation = Some(generation);
+                }
+                Ok((edit(next), true))
+            })
+            .map(|(_, result)| result)
     }
 
     /// Publish edits against the confirmed user facts and the current execution state.
     async fn edit_user_meta(
         &self,
         updated_at: impl FnOnce() -> Option<i64>,
-        edit: impl FnOnce(&SessionMeta, &SessionMeta, &mut SessionMeta) -> Result<bool>,
+        edit: impl FnOnce(&SessionMeta, &mut SessionMeta) -> Result<bool>,
     ) -> Result<Arc<SessionMeta>> {
         let mut current = self.meta.lock().await;
-        self.edit_locked_meta(&mut current, |known, current, next| {
-            let changed = edit(known, current, next)?;
-            if changed {
-                next.updated_at_ms = updated_at().unwrap_or(next.updated_at_ms);
-            }
-            Ok(((), changed))
-        })
-        .map(|(meta, ())| meta)
-    }
-
-    fn edit_locked_meta<T>(
-        &self,
-        current: &mut LiveMeta,
-        edit: impl FnOnce(&SessionMeta, &SessionMeta, &mut SessionMeta) -> Result<(T, bool)>,
-    ) -> Result<(Arc<SessionMeta>, T)> {
-        let mut authority = self.store.edit_metadata()?;
-        let known = authority
-            .confirmed(&current.installed.catalog_ref())
-            .unwrap_or_else(|| current.installed.clone());
-        let mut next = current.editing(&known);
-        let (value, changed) = edit(&known, current, &mut next)?;
-        if !changed {
-            return Ok((known, value));
-        }
-        authority.save_live_meta_confirmed(next, &self.projection, |installed| {
-            *current = LiveMeta {
-                installed,
-                staged: None,
-            };
-        })?;
-        Ok((current.installed.clone(), value))
+        self.store
+            .commit_live_metadata(&mut current, &self.projection, |known, next| {
+                let changed = edit(known, next)?;
+                if changed {
+                    next.updated_at_ms = updated_at().unwrap_or(next.updated_at_ms);
+                }
+                Ok(((), changed))
+            })
+            .map(|(meta, ())| meta)
     }
 
     /// User controls and native observations install the same durable binding.
@@ -4711,7 +4454,7 @@ impl Live {
         catalog: Option<&Catalog>,
         confirmed_at: Option<i64>,
     ) -> Result<Arc<SessionMeta>> {
-        let edit = |_: &SessionMeta, current: &SessionMeta, next: &mut SessionMeta| {
+        let edit = |known: &SessionMeta, next: &mut SessionMeta| {
             match event {
                 SessionEvent::ModelChanged { model_id } => {
                     next.model_id = Some(model_id.clone());
@@ -4745,9 +4488,43 @@ impl Live {
                 }
                 _ => return Ok(false),
             }
-            Ok(*next != *current)
+            Ok(next.agent_target() != known.agent_target())
         };
         self.edit_user_meta(|| confirmed_at, edit).await
+    }
+
+    /// Native adapter identity and pending execution facts share the same checkpoint.
+    async fn checkpoint_agent(
+        &self,
+        agent: Option<&dyn AgentSession>,
+        lost_resume: bool,
+        processes: &crate::processes::Processes,
+    ) -> Result<()> {
+        let (handle, pid) = match agent {
+            Some(agent) => (agent.persistence(), agent.pid().await),
+            None => (None, None),
+        };
+        let mut meta = self.meta.lock().await;
+        let current = meta.execution();
+        let new_pid = pid.filter(|pid| current.agent_pid != Some(*pid));
+        if (handle.is_some() || lost_resume) && current.persist != handle {
+            meta.stage_execution().persist = handle;
+        }
+        if let Some(pid) = new_pid {
+            meta.stage_execution().agent_pid = Some(pid);
+        }
+        let saved = if meta.needs_checkpoint() {
+            self.checkpoint_meta(&mut meta)
+        } else {
+            Ok(())
+        };
+        drop(meta);
+        if let Some(pid) = new_pid {
+            processes
+                .set_owner(&self.owner.id, Some((&self.owner.workspace_id, pid)))
+                .await;
+        }
+        saved
     }
 
     async fn commit_agent_binding(
@@ -4759,7 +4536,7 @@ impl Live {
     ) -> Result<SessionSummary> {
         // An independently accepted edit may have committed during target
         // discovery or native Agent shutdown. Replace only binding facts.
-        self.edit_seeded_meta(seed, |next| {
+        self.edit_meta(seed, |next| {
             next.tag_routing = proposed.tag_routing;
             next.routing_tags = proposed.routing_tags;
             next.media_tags = proposed.media_tags;
@@ -4785,7 +4562,13 @@ impl Live {
             bail!("this session is closing");
         }
         self.retry_execution_save(&mut owner).await?;
-        let waiting = !resume && self.status().await == SessionStatus::Waiting;
+        let waiting = if resume {
+            false
+        } else {
+            let meta = self.meta.lock().await;
+            self.status().await == SessionStatus::Waiting
+                || meta.has_pending_interaction() && !meta.inbox.paused
+        };
         if owner.is_some() || waiting {
             bail!("a turn is already running or awaiting a response in this session");
         }
@@ -4837,6 +4620,7 @@ impl Live {
             execution.ready.send_replace(true);
             execution.terminal.send_replace(true);
             execution.pending_finish = Some((event.clone(), closed));
+            publish_turn_summary(self, &event, execution).await;
         }
         let consultation = owner
             .as_ref()
@@ -4857,9 +4641,12 @@ impl Live {
                         .map(Settling::Turn)
                         .unwrap_or(Settling::Kernel)
                 };
-                self.commit_round_outcome(by, outcome).await?;
+                if let Some(round) = self.settle_round(by, outcome).await? {
+                    self.stage_round(round, None).await?;
+                }
             }
-            flush_turn(self, true).await
+            flush_turn(self, true).await?;
+            inbox::settle_delivery(self, owner.as_ref(), &event).await
         }
         .await;
         if let Err(error) = saved {
@@ -4882,28 +4669,6 @@ impl Live {
             self.change_status(SessionStatus::Failed).await;
             return Err(error)
                 .context("the answer remains pending on disk; a new send will retry saving it");
-        }
-        inbox::settle_inputs(self, owner.as_ref(), &event).await?;
-        if let Some(request_id) = owner
-            .as_ref()
-            .and_then(|execution| execution.human_request_id.as_deref())
-        {
-            if matches!(event, SessionEvent::TurnCompleted { .. }) {
-                finish_human_continuation(self, request_id).await?;
-            } else {
-                // A stopped continuation remains an obligation, and an explicit
-                // stop's inbox pause prevents the dispatcher from undoing it.
-                self.continuation_dispatched.store(false, Ordering::SeqCst);
-                if matches!(event, SessionEvent::TurnFailed { .. }) {
-                    self.edit_meta(|next| {
-                        next.inbox.paused = true;
-                        next.inbox.error = Some(
-                            "Human 决定已保存，PM 继续执行失败；发送新消息后核对并继续。".into(),
-                        );
-                    })
-                    .await?;
-                }
-            }
         }
         self.apply_update(event).await;
         if consultation && self.has_pending_permission().await && !closed {
@@ -4928,7 +4693,7 @@ impl Live {
         chat: ChatLog,
         version: Option<store::ChatVersion>,
     ) -> Self {
-        let pending = meta.pending_permission.clone();
+        let visible_request = meta.interaction.request().map(|request| request.id.clone());
         let status = meta.restored_status();
         let key = meta.catalog_ref();
         let projection = store.metadata_source(key.clone());
@@ -4938,11 +4703,9 @@ impl Live {
             .unwrap_or_else(|| Arc::new(meta));
         let items = projection.object_rows("session.timeline");
         items.replace_all(timeline_rows(chat.items));
-        let round_records_source = Projection::with_dependent(&projection);
-        round_records_source.seed_snapshot("session.rounds", chat.rounds, version);
         Live {
+            owner: key,
             projection,
-            round_records_source,
             inherited_rounds_source: Projection::default(),
             execution: Mutex::new(None),
             next_execution: AtomicU64::new(1),
@@ -4952,33 +4715,26 @@ impl Live {
             retirement: Mutex::new(()),
             cleanup: crate::adapter::SessionTasks::default(),
             store,
-            meta: Mutex::new(LiveMeta {
-                installed: meta.clone(),
-                staged: Some(meta),
-            }),
+            meta: Mutex::new(LiveMetadata::new(meta.clone())),
             execution_facts: Mutex::new(ExecutionFacts {
                 status,
-                pending: pending.into_iter().collect(),
+                visible_request,
             }),
             items,
-            rounds: Mutex::default(),
+            rounds: Mutex::new(RoundLedger {
+                confirmed: version.map(|tag| (Some(tag), Arc::new(chat.rounds))),
+                pending: None,
+            }),
             last_activity_ms: AtomicI64::new(0),
             activity_noted_ms: AtomicI64::new(0),
             events: LiveFeed::new(1024),
             agent: Mutex::new(None),
             reminded_skills: Mutex::new(HashSet::new()),
             interaction_lock: Mutex::new(()),
-            continuation_dispatched: std::sync::atomic::AtomicBool::new(false),
             update_waiting: AtomicBool::new(false),
-            turn_items: Mutex::new(Vec::new()),
-            open_turn_written_ms: AtomicI64::new(0),
-            open_trunk_written_ms: AtomicI64::new(0),
-            open_turn_dirty: AtomicBool::new(false),
-            open_trunk: Default::default(),
-            llm_rounds: Mutex::new(LlmRounds::default()),
             pump: Mutex::new(None),
             pump_stop: tokio::sync::watch::channel(false).0,
-            active_round: Mutex::new(None),
+            round_state: Mutex::default(),
         }
     }
 
@@ -5019,13 +4775,14 @@ impl Live {
     ) -> T {
         let facts = self.execution_facts.lock().await;
         let status = facts.status;
-        let summary = self.store.published_summary(
-            meta,
-            status,
-            self.activity_of(status),
-            Some(&facts.pending),
-        );
-        select(summary, &facts.pending)
+        let pending = facts.permission(meta);
+        let pending = pending
+            .as_ref()
+            .map_or(&[][..], |request| std::slice::from_ref(*request));
+        let summary =
+            self.store
+                .published_summary(meta, status, self.activity_of(status), Some(pending));
+        select(summary, pending)
     }
 
     async fn snapshot_fields(&self) -> SessionSnapshot {
@@ -5047,8 +4804,13 @@ impl Live {
         self.execution_facts.lock().await.status
     }
 
+    async fn pending_request(&self) -> Option<PermissionRequest> {
+        let meta = self.meta.lock().await.confirmed(&self.store);
+        self.execution_facts.lock().await.permission(&meta).cloned()
+    }
+
     async fn has_pending_permission(&self) -> bool {
-        !self.execution_facts.lock().await.pending.is_empty()
+        self.execution_facts.lock().await.visible_request.is_some()
     }
 
     async fn change_status(&self, status: SessionStatus) {
@@ -5082,7 +4844,7 @@ impl Live {
             })
             .is_ok()
         {
-            let session = self.meta.lock().await.catalog_ref();
+            let session = self.owner.clone();
             self.store
                 .note_activity(session, &self.projection, visible_activity, refresh_session);
         } else if refresh_session {
@@ -5093,6 +4855,7 @@ impl Live {
                 .meta
                 .lock()
                 .await
+                .execution()
                 .open_turn
                 .as_ref()
                 .filter(|open| &open.turn_id == turn_id)
@@ -5105,54 +4868,47 @@ impl Live {
         });
     }
 
-    /// Opens or continues a round for a fresh `session.send`.
-    ///
-    /// Only the "interrupted, then a new message arrives" case reaches this
-    /// decision at all — approval and guidance continuations never go
-    /// through `send`, they go through `continue_round` below, because the
-    /// daemon can already tell those are the same request. Here it cannot:
-    /// `continues_round` is the client's explicit word for "this is the same
-    /// request", and its absence — or a mismatch — means cut a new round
-    /// rather than guess a stitch that cannot be undone later (§3.2).
-    ///
-    /// Adds an item to the open trunk and feeds it into the round's trunk
-    /// pagination (`ActiveRound::record_trunk_item`, §3.2 direction three).
-    /// Idempotent: an item id already recorded is not counted twice, even if
-    /// the adapter re-sends a full `Item` event for it — this is also what
-    /// keeps trunk boundaries from double-counting a re-sent item.
-    async fn record_round_item(&self, item: &TimelineItem) {
-        if self
-            .open_trunk
-            .lock()
-            .await
-            .items
-            .iter()
-            .any(|id| id == item.id())
-        {
-            return;
+    async fn remember_reasoning(&self, id: &str, text: &str) {
+        let text = overview::shorten(text, overview::TRUNK_REASONING_CHARS);
+        if !text.is_empty() {
+            self.round_state.lock().await.open.hints.insert(
+                id.into(),
+                rounds::BlobSearchHint {
+                    overview: Some(text),
+                    ..Default::default()
+                },
+            );
         }
-        let llm_rounds = self.llm_rounds.lock().await.cumulative();
-        let closed = self
-            .active_round
-            .lock()
-            .await
-            .as_mut()
-            .filter(|round| round.record.outcome.is_none())
-            .and_then(|round| round.record_trunk_item(item, llm_rounds))
-            .is_some();
-        // Size boundaries close before the trigger; a compaction closes after it.
-        let compaction = matches!(item, TimelineItem::Compaction { .. });
-        if closed && !compaction {
+    }
+
+    /// A replayed full item can update its row without counting as new work.
+    async fn record_round_item(&self, item: &TimelineItem) {
+        let Some(kind) = TrunkItem::from_item(item) else {
+            return;
+        };
+        let boundary = {
+            let mut state = self.round_state.lock().await;
+            if state.open.items.iter().any(|id| id == item.id()) {
+                return;
+            }
+            state
+                .active
+                .as_mut()
+                .filter(|round| round.record.outcome.is_none())
+                .map(|round| round.record_trunk_item(item.id(), kind))
+        };
+        if boundary == Some(Boundary::TrunkBefore) {
             if let Err(error) = self.finish_trunk(None).await {
                 tracing::error!(%error, "could not write closed trunk; retaining it for retry");
             }
         }
-        self.open_trunk
+        self.round_state
             .lock()
             .await
+            .open
             .items
-            .push(item.id().to_string());
-        if closed && compaction {
+            .push(item.id().to_owned());
+        if boundary == Some(Boundary::TrunkAfter) {
             if let Err(error) = self.finish_trunk(None).await {
                 tracing::error!(%error, "could not write closed trunk; retaining it for retry");
             }
@@ -5165,25 +4921,23 @@ impl Live {
         finished_at_ms: Option<i64>,
         include_hints: bool,
     ) -> Option<(Vec<RoundTrunk>, HashMap<String, rounds::BlobSearchHint>)> {
-        let active = self.active_round.lock().await;
-        let round = active
+        let state = self.round_state.lock().await;
+        let round = state
+            .active
             .as_ref()
             .filter(|round| round.record.round_id == expected_round)?;
-        let open = self.open_trunk.lock().await;
+        let open = &state.open;
         let projected = self.items.select(&open.items, |_| true);
         if projected.is_empty() {
             return None;
         }
         let index = round.record.trunk_count;
-        let (round_deltas, blocked_intervals) =
-            (round.round_deltas.clone(), round.blocked_intervals.clone());
-        drop(active);
-        let mut trunks = rounds::trunks_from_items_with_rounds(&projected, &round_deltas);
+        let mut trunks = rounds::trunks_from_items_with_rounds(&projected, &round.round_deltas);
         if let Some((finished, trunk)) = finished_at_ms.zip(trunks.last_mut()) {
             rounds::extend_last_span(trunk, finished);
         }
         for (offset, trunk) in trunks.iter_mut().enumerate() {
-            rounds::exclude_blocked(trunk, &blocked_intervals);
+            rounds::exclude_blocked(trunk, &round.blocked_intervals);
             trunk.summary.index = index + offset as u32;
             for blob in trunk.batches.iter_mut().flat_map(|batch| &mut batch.blobs) {
                 blob.blob = open.refs.get(&blob.item_id).cloned();
@@ -5218,11 +4972,17 @@ impl Live {
             return Ok(());
         }
         let ids = {
-            let mut open = self.open_trunk.lock().await;
-            let ids = std::mem::take(&mut open.items);
+            let mut state = self.round_state.lock().await;
+            let ids = std::mem::take(&mut state.open.items);
             for id in &ids {
-                open.refs.remove(id);
-                open.hints.remove(id);
+                state.open.refs.remove(id);
+                state.open.hints.remove(id);
+            }
+            if let Some(round) = state.active.as_mut() {
+                round.record.trunk_count += saved;
+                for id in &ids {
+                    round.round_deltas.remove(id);
+                }
             }
             ids
         };
@@ -5235,12 +4995,6 @@ impl Live {
                 self.items.evict(id);
             }
         }
-        if let Some(round) = self.active_round.lock().await.as_mut() {
-            round.record.trunk_count += saved;
-            for id in ids {
-                round.round_deltas.remove(&id);
-            }
-        }
         Ok(())
     }
 
@@ -5251,49 +5005,30 @@ impl Live {
     /// that happens while the turn runs and the one that ends it, so the two
     /// cannot disagree about what a turn's narrative is.
     fn turn_narrative(&self, ids: &[String]) -> Vec<TimelineItem> {
-        let selected = self.items.select(ids, |item| {
-            !matches!(item.as_ref(), TimelineItem::UserMessage { .. }) && !store::is_work_item(item)
-        });
+        let selected = self.items.select(ids, |item| !store::is_work_item(item));
         selected.into_iter().map(Arc::unwrap_or_clone).collect()
     }
 
-    /// Writes the turn in progress, at most once a second.
-    ///
-    /// Called from the event pump as an answer streams in. The rate limit is
-    /// the whole design: writing per token would rewrite the file thousands of
-    /// times for one reply, and writing only at the end — which is what used
-    /// to happen — costs the reader the entire answer if this process dies
-    /// while producing it.
     async fn persist_open_turn_if_due(&self) {
-        /// Long enough that a fast stream does not turn into a write loop,
-        /// short enough that what it can cost is a sentence.
-        const AT_MOST_EVERY_MS: i64 = 1_000;
-
-        if !self.open_turn_dirty.load(Ordering::SeqCst) {
-            return;
+        if let Err(error) = self.checkpoint_dialogue(false).await {
+            tracing::warn!(%error, "could not persist the open turn");
         }
+    }
 
-        let Some(claim) = checkpoint_slot(&self.open_turn_written_ms, AT_MOST_EVERY_MS) else {
-            return;
-        };
-        // Emptiness is settled before the slot is claimed, not after. A turn
-        // whose only item so far is the prompt has nothing to write, and
-        // stamping the clock for it would delay the first real write by the
-        // full interval — which is exactly the moment worth not losing.
-        let ids: Vec<String> = self.turn_items.lock().await.clone();
-        let narrative = self.turn_narrative(&ids);
-        if narrative.is_empty() || !claim() {
-            return;
-        }
-        let meta = self.meta.lock().await.clone();
-        if let Err(error) = self
-            .store
-            .write_open_turn(&meta.workspace_id, &meta.id, &narrative)
+    async fn checkpoint_dialogue(&self, force: bool) -> Result<()> {
+        let mut state = self.round_state.lock().await;
+        let now = now_ms();
+        if state.dialogue_dirty && (force || now.saturating_sub(state.dialogue_written_at) >= 1_000)
         {
-            tracing::warn!("could not persist the open turn of {}: {error}", meta.id);
-        } else {
-            self.open_turn_dirty.store(false, Ordering::SeqCst);
+            let narrative = self.turn_narrative(&state.turn_items);
+            if !narrative.is_empty() {
+                self.store
+                    .write_open_turn(&self.owner.workspace_id, &self.owner.id, &narrative)?;
+                state.dialogue_written_at = now;
+            }
+            state.dialogue_dirty = false;
         }
+        Ok(())
     }
 
     /// Confirm either a checkpoint or the final revision of the same trunk.
@@ -5301,8 +5036,8 @@ impl Live {
         'current: loop {
             let mut revision = self.projection.revision();
             let (ord, round_id) = {
-                let active = self.active_round.lock().await;
-                let Some(round) = active.as_ref() else {
+                let state = self.round_state.lock().await;
+                let Some(round) = state.active.as_ref() else {
                     return Ok(0);
                 };
                 (round.record.ord, round.record.round_id.clone())
@@ -5328,6 +5063,15 @@ impl Live {
                     )
                 })?;
             drop(meta);
+            // Work rows link to the one durable dialogue item. Checkpoint any
+            // text that has not reached the confirmed archive before exposing its link.
+            if trunks
+                .iter()
+                .flat_map(|trunk| &trunk.batches)
+                .any(|batch| batch.monologue.is_some())
+            {
+                self.checkpoint_dialogue(true).await?;
+            }
             for trunk in &trunks {
                 let Some(committed) = self.projection.commit_if_current(
                     revision,
@@ -5360,49 +5104,57 @@ impl Live {
     /// long enough that the rewrite stays cheap and short enough that the
     /// lost window is visible rather than a whole round.
     async fn persist_open_trunk_if_due(&self) {
-        if checkpoint_slot(&self.open_trunk_written_ms, 30_000).is_some_and(|claim| claim()) {
-            if let Err(error) = self.write_current_trunk(None).await {
-                tracing::warn!(error = %format_args!("{error:#}"), "could not persist the open trunk");
+        {
+            let mut state = self.round_state.lock().await;
+            let now = now_ms();
+            if now.saturating_sub(state.trunk_written_at) < 30_000 {
+                return;
             }
+            state.trunk_written_at = now;
+        }
+        if let Err(error) = self.write_current_trunk(None).await {
+            tracing::warn!(error = %format_args!("{error:#}"), "could not persist the open trunk");
         }
     }
 
-    /// Returns the round that was cut short, if any — `None` both when the
-    /// round continues and when there was nothing open to cut short (an
-    /// already-settled round is just replaced, not "superseded": nothing was
-    /// taken from it). The caller records the returned round's final state.
     async fn begin_round(
         &self,
         continues_round: Option<&str>,
         turn_id: &str,
         user_item_id: &str,
-    ) -> Result<Option<RoundRecord>> {
+    ) -> Result<()> {
         {
-            let mut active = self.active_round.lock().await;
-            if let Some(current) = active.as_mut() {
+            let mut state = self.round_state.lock().await;
+            if let Some(current) = state.active.as_mut() {
                 if current.record.outcome.is_none()
                     && continues_round == Some(current.record.round_id.as_str())
                 {
                     current.include_turn(turn_id);
-                    return Ok(None);
+                    return Ok(());
                 }
             }
         }
-        let superseded = self
+        if let Some(superseded) = self
             .settle_round(Settling::Kernel, RoundOutcome::Superseded)
-            .await?;
-        if superseded.is_none() {
-            *self.open_trunk.lock().await = OpenTrunk::default();
-            self.llm_rounds.lock().await.clear();
+            .await?
+        {
+            self.stage_round(superseded, Some(user_item_id)).await?;
+            self.rounds.lock().await.flush(self, &self.owner, &[])?;
+        } else {
+            self.round_state.lock().await.open = OpenTrunk::default();
         }
-        let confirmed = self
+        let next_ordinal = self
             .confirmed_round_records()
             .await?
             .last()
-            .map(|round| round.ord);
-        let next_ordinal = self.rounds.lock().await.next_ordinal(confirmed)?;
-        let owner = self.meta.lock().await.catalog_ref();
-        let next_ordinal = self.store.unused_round_ordinal(&owner, next_ordinal)?;
+            .map_or(Ok(0), |round| {
+                round
+                    .ord
+                    .checked_add(1)
+                    .context("session round limit reached")
+            })?;
+        let owner = &self.owner;
+        let next_ordinal = self.store.unused_round_ordinal(owner, next_ordinal)?;
         let round = ActiveRound::new(
             RoundRecord {
                 schema_version: rounds::SCHEMA_VERSION,
@@ -5423,14 +5175,18 @@ impl Live {
         // Recorded before the agent runs, so a daemon that dies mid-request
         // still leaves proof the request happened.
         self.record_round(round.record.clone()).await?;
-        *self.active_round.lock().await = Some(round);
-        Ok(superseded)
+        self.round_state.lock().await.active = Some(round);
+        Ok(())
     }
 
-    /// Writes a round's current state to `chat.jsonl` and to the in-memory
-    /// list the session layer answers from. Last write per round wins in both;
-    /// a failed durable write stays an error so execution cannot outrun its ledger.
-    async fn record_round(&self, mut record: RoundRecord) -> Result<()> {
+    async fn record_round(&self, record: RoundRecord) -> Result<()> {
+        self.stage_round(record, None).await?;
+        let owner = &self.owner;
+        self.rounds.lock().await.flush(self, owner, &[])
+    }
+
+    /// A closing round and its narrative share the next confirmed append.
+    async fn stage_round(&self, mut record: RoundRecord, before: Option<&str>) -> Result<()> {
         let user_preview = if let Some(user_id) = record.user_item_id.as_deref() {
             match self.items.get(user_id).as_deref() {
                 Some(TimelineItem::UserMessage { text, .. }) => {
@@ -5450,24 +5206,30 @@ impl Live {
             0
         };
         record.user_preview = user_preview;
-        let owner = self.meta.lock().await.catalog_ref();
         let mut ledger = self.rounds.lock().await;
-        ledger.stage(record);
-        ledger.flush(self, &owner)
+        if ledger
+            .pending
+            .as_ref()
+            .is_some_and(|(row, _)| row.round_id != record.round_id)
+        {
+            bail!(
+                "another round must be saved before writing {}",
+                record.round_id
+            );
+        }
+        let transcript = if record.outcome.is_some() {
+            self.items
+                .read(|rows| round_transcript(rows, &record, before))
+        } else {
+            Vec::new()
+        };
+        ledger.pending = Some((record, transcript));
+        Ok(())
     }
 
     async fn confirmed_round_records(&self) -> Result<Arc<Vec<RoundRecord>>> {
-        let (workspace_id, session_id) = {
-            let meta = self.meta.lock().await;
-            (meta.workspace_id.clone(), meta.id.clone())
-        };
-        self.round_records_source
-            .snapshot_versioned(
-                "session.rounds",
-                || async { self.store.chat_version(&workspace_id, &session_id) },
-                || async { self.store.load_round_records(&workspace_id, &session_id) },
-            )
-            .await
+        let owner = &self.owner;
+        self.rounds.lock().await.confirmed(&self.store, owner)
     }
 
     async fn round_for_turn(&self, turn_id: &str) -> Result<Option<String>> {
@@ -5540,9 +5302,10 @@ impl Live {
     /// resume rather than being told to by the client.
     async fn continue_round(&self, turn_id: &str) {
         if let Some(round) = self
-            .active_round
+            .round_state
             .lock()
             .await
+            .active
             .as_mut()
             .filter(|round| round.record.outcome.is_none())
         {
@@ -5564,8 +5327,8 @@ impl Live {
     /// marked — two permission requests in a row must not double-count the
     /// gap between the first answer and the second question.
     async fn round_blocked(&self) {
-        let mut active = self.active_round.lock().await;
-        if let Some(round) = active.as_mut() {
+        let mut state = self.round_state.lock().await;
+        if let Some(round) = state.active.as_mut() {
             if round.record.outcome.is_none() && round.blocked_since_ms.is_none() {
                 round.blocked_since_ms = Some(now_ms());
             }
@@ -5598,8 +5361,8 @@ impl Live {
         outcome: RoundOutcome,
     ) -> Result<Option<RoundRecord>> {
         let round_id = {
-            let mut active = self.active_round.lock().await;
-            let Some(round) = active.as_mut() else {
+            let mut state = self.round_state.lock().await;
+            let Some(round) = state.active.as_mut() else {
                 return Ok(None);
             };
             if round.record.outcome.is_some() {
@@ -5625,16 +5388,13 @@ impl Live {
         };
         self.finish_trunk((outcome != RoundOutcome::Superseded).then(now_ms))
             .await?;
-        *self.open_trunk.lock().await = OpenTrunk::default();
-        self.llm_rounds.lock().await.clear();
-        Ok(self
-            .active_round
-            .lock()
-            .await
+        let mut state = self.round_state.lock().await;
+        state.open = OpenTrunk::default();
+        Ok(state
+            .active
             .as_mut()
             .filter(|round| round.record.round_id == round_id)
             .map(|round| {
-                round.current_trunk = TrunkBuilder::default();
                 round.record.outcome = Some(outcome);
                 round.record.clone()
             }))
@@ -5689,7 +5449,7 @@ impl Live {
                 })
                 .id
         };
-        retire_execution(self, id, None, true).await
+        retire_execution(self, Retirement::Requested(id, None, true)).await
     }
 }
 
@@ -5720,94 +5480,105 @@ const START_GATE_BUDGET: Duration = Duration::from_secs(40);
 const HANDOVER_BUDGET: Duration = Duration::from_secs(55);
 const REFRESH_EXPIRED_PLAN: &str = "refreshPlan";
 
+pub(crate) struct DeferredTurn {
+    anchor: Option<TimelineItem>,
+    inputs: Vec<String>,
+    decision: Option<(String, Continuation)>,
+}
+
 struct Continuation {
     elevated: bool,
     prompt: String,
 }
 
-fn continuation_for(
+fn human_response_id(request_id: &str) -> String {
+    format!("u_answer_{:x}", Sha256::digest(request_id.as_bytes()))
+}
+
+impl HumanContinuation {
+    fn completed_in(&self, chat: &ChatLog) -> bool {
+        let Some(turn) = self.turn_id.as_deref() else {
+            return false;
+        };
+        let answer = human_response_id(&self.request.id);
+        chat.items
+            .iter()
+            .skip_while(|item| item.id() != answer)
+            .any(|item| {
+                matches!(
+                    item, TimelineItem::TurnSummary { stats, .. }
+                        if stats.turn_id == turn && stats.outcome == TurnOutcome::Completed
+                )
+            })
+    }
+}
+
+/// Decode the stored Human choice once for both the transcript receipt and Agent handover.
+fn human_response(
     request: &PermissionRequest,
     outcome: &PermissionOutcome,
-) -> Result<Option<Continuation>> {
-    match request.kind {
-        PermissionRequestKind::Permission => {
-            let Some(option) = selected_option(request, outcome)? else {
-                return Ok(None);
-            };
-            if option.kind == PermissionOptionKind::Reject {
-                return Ok(None);
-            }
-            Ok(Some(Continuation {
-                elevated: true,
-                prompt: format!(
-                    "The user approved the interrupted permission request: {}. Resume the original \
-                     task from the current conversation state and do not repeat completed work.",
-                    option.label
-                ),
-            }))
-        }
-        PermissionRequestKind::PlanApproval => {
-            if is_expired_plan_refresh(outcome) {
-                return Ok(Some(Continuation {
-                    elevated: false,
-                    prompt: format!(
-                        "The user tried to approve the plan '{}' after its daemon challenge expired. Do not apply the expired plan or reuse its action ID. Re-read the current project facts, prepare a fresh plan for the same goal, and present a new PlanApproval for Human confirmation.",
-                        request.title
-                    ),
-                }));
-            }
-            let Some(option) = selected_option(request, outcome)? else {
-                return Ok(None);
-            };
-            if option.kind == PermissionOptionKind::Reject {
-                return Ok(Some(Continuation {
-                    elevated: false,
-                    prompt: format!(
-                        "The user rejected the interrupted plan '{}'. Do not apply it or perform any of its mutations. Briefly confirm that no changes were made, then stop unless the user gives a different goal.",
-                        request.title
-                    ),
-                }));
-            }
-            Ok(Some(Continuation {
-                elevated: false,
-                prompt: format!(
-                    "The user approved the interrupted plan '{}'. Continue implementing that plan \
-                     from the current conversation state and do not repeat completed work.",
-                    request.title
-                ),
-            }))
-        }
-        PermissionRequestKind::ProviderConfiguration => {
-            let Some(option) = selected_option(request, outcome)? else {
-                return Ok(None);
-            };
-            Ok(Some(Continuation {
-                elevated: false,
-                prompt: format!(
-                    "GeneHub provider operation {} was {}. The daemon has the durable receipt. Inspect it through provider get using the original Session and action ID before reporting success. Secrets were submitted directly to the daemon and are not part of this conversation. Do not repeat the mutation. Continue the original goal with the unchanged permission mode.",
-                    request.id,
-                    if option.kind == PermissionOptionKind::Reject {
-                        "rejected"
-                    } else {
-                        "saved; verification must be checked"
-                    }
-                ),
-            }))
-        }
-        PermissionRequestKind::Question => {
-            let answer = question_answer(request, outcome)?;
-            let Some(answer) = answer else {
-                return Ok(None);
-            };
-            Ok(Some(Continuation {
-                elevated: false,
-                prompt: format!(
-                    "The user answered the interrupted questions:\n{answer}\nResume the original \
-                     task from the current conversation state and do not repeat completed work."
-                ),
-            }))
-        }
-    }
+) -> Result<(TimelineItem, Option<Continuation>)> {
+    use PermissionRequestKind::*;
+    let option = if request.kind == Question && request.options.is_empty() {
+        None
+    } else {
+        selected_option(request, outcome)?
+    };
+    let question =
+        if request.kind == Question || matches!(outcome, PermissionOutcome::Answered { .. }) {
+            question_answer(request, outcome, option)?
+        } else {
+            None
+        };
+    let accepted = option.is_some_and(|option| option.kind != PermissionOptionKind::Reject);
+    let prompt = match (request.kind, option) {
+        (Permission, Some(option)) if accepted => Some(format!(
+            "The user approved the interrupted permission request: {}. Resume the original task from the current conversation state and do not repeat completed work.",
+            option.label,
+        )),
+        (PlanApproval, _) if is_expired_plan_refresh(outcome) => Some(format!(
+            "The user tried to approve the plan '{}' after its daemon challenge expired. Do not apply the expired plan or reuse its action ID. Re-read the current project facts, prepare a fresh plan for the same goal, and present a new PlanApproval for Human confirmation.",
+            request.title,
+        )),
+        (PlanApproval, Some(_)) if accepted => Some(format!(
+            "The user approved the interrupted plan '{}'. Continue implementing that plan from the current conversation state and do not repeat completed work.",
+            request.title,
+        )),
+        (PlanApproval, Some(_)) => Some(format!(
+            "The user rejected the interrupted plan '{}'. Do not apply it or perform any of its mutations. Briefly confirm that no changes were made, then stop unless the user gives a different goal.",
+            request.title,
+        )),
+        (ProviderConfiguration, Some(_)) => Some(format!(
+            "GeneHub provider operation {} was {}. The daemon has the durable receipt. Inspect it through provider get using the original Session and action ID before reporting success. Secrets were submitted directly to the daemon and are not part of this conversation. Do not repeat the mutation. Continue the original goal with the unchanged permission mode.",
+            request.id,
+            if accepted { "saved; verification must be checked" } else { "rejected" },
+        )),
+        (Question, _) => question.as_deref().map(|answer| format!(
+            "The user answered the interrupted questions:\n{answer}\nResume the original task from the current conversation state and do not repeat completed work."
+        )),
+        _ => None,
+    };
+    let body = match outcome {
+        PermissionOutcome::Canceled => "已取消",
+        PermissionOutcome::TimedOut { .. } => "确认已过期",
+        _ => option
+            .map(|option| option.label.as_str())
+            .or(question.as_deref())
+            .unwrap_or_default(),
+    };
+    let receipt = TimelineItem::UserMessage {
+        id: human_response_id(&request.id),
+        text: format!("回答「{}」\n{body}", request.title),
+        attachments: Vec::new(),
+        origin: None,
+    };
+    Ok((
+        receipt,
+        prompt.map(|prompt| Continuation {
+            elevated: request.kind == Permission,
+            prompt,
+        }),
+    ))
 }
 
 fn is_expired_plan_refresh(outcome: &PermissionOutcome) -> bool {
@@ -5847,6 +5618,7 @@ fn selected_option<'a>(
 fn question_answer(
     request: &PermissionRequest,
     outcome: &PermissionOutcome,
+    option: Option<&genehub_proto::PermissionOption>,
 ) -> Result<Option<String>> {
     if let PermissionOutcome::Selected { option_id } = outcome {
         if request.options.is_empty() {
@@ -5864,7 +5636,7 @@ fn question_answer(
             bail!("'{option_id}' is not a unique option for this question");
         }
     }
-    if let Some(option) = selected_option(request, outcome)? {
+    if let Some(option) = option {
         return Ok(Some(format!("- {}: {}", request.title, option.label)));
     }
     let PermissionOutcome::Answered { answers } = outcome else {
@@ -5948,63 +5720,91 @@ const INTERRUPT_ASK: Duration = Duration::from_secs(3);
 /// How long a cancelled turn has to end before the agent is stopped outright.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 
-/// Retire resources before releasing the execution claim. No newer send can
-/// enter while close awaits; the session lock itself stays available to reads
-/// and stop. A failed close keeps both the handle and the claim for retry.
-async fn retire_execution(
-    live: &Arc<Live>,
-    id: u64,
-    error: Option<String>,
-    closed: bool,
-) -> Result<()> {
-    {
+enum Retirement {
+    Requested(u64, Option<String>, bool),
+    EventChannel,
+}
+
+/// Retire the producer before releasing the execution claim. A failed close
+/// keeps both the handle and the claim so Stop can retry.
+async fn retire_execution(live: &Live, reason: Retirement) -> Result<()> {
+    let from_pump = matches!(reason, Retirement::EventChannel);
+    let (id, idle, closed, failure) = {
         let mut owner = live.execution.lock().await;
-        let Some(execution) = owner.as_mut().filter(|execution| execution.id == id) else {
-            return Ok(());
+        let idle = owner.is_none();
+        let (id, closed, failure) = match reason {
+            Retirement::Requested(id, message, closed) => {
+                if owner.as_ref().is_none_or(|execution| execution.id != id) {
+                    return Ok(());
+                }
+                (
+                    id,
+                    closed,
+                    message.map(|message| (TurnErrorCode::Internal, message)),
+                )
+            }
+            Retirement::EventChannel => {
+                if live.closing.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let execution = owner.get_or_insert_with(|| {
+                    Execution::new(live.next_execution.fetch_add(1, Ordering::SeqCst))
+                });
+                if execution.phase == ExecutionPhase::Stopping {
+                    execution.terminal.send_replace(true);
+                    return Ok(());
+                }
+                (
+                    execution.id,
+                    false,
+                    Some((
+                        TurnErrorCode::AgentCrashed,
+                        "the agent event channel closed".into(),
+                    )),
+                )
+            }
         };
+        let execution = owner.as_mut().expect("retiring execution");
         execution.phase = ExecutionPhase::Stopping;
         execution.cancel.send_replace(true);
         execution.ready.send_replace(true);
-    }
-    if let Err(error) = live.stop_pump().await {
-        report_cleanup_failure(live, &error).await;
-        return Err(error);
-    }
-    // Joining a pump cannot hold retirement: a terminal already being handled
-    // by that pump may itself be waiting to close the agent under this lock.
-    let _retirement = live.retirement.lock().await;
-    {
-        let mut owner = live.execution.lock().await;
-        if owner.as_ref().is_none_or(|execution| execution.id != id) {
-            if closed && owner.is_none() {
-                live.finish_execution(
-                    &mut owner,
-                    SessionEvent::SessionStatusChanged {
-                        status: SessionStatus::Closed,
-                    },
-                    true,
-                )
-                .await?;
-            }
-            return Ok(());
+        (id, idle, closed, failure)
+    };
+    // The pump cannot join itself. A caller joins it before taking retirement,
+    // since an admitted terminal event may be trying to acquire that lock.
+    if !from_pump {
+        if let Err(error) = live.stop_pump().await {
+            report_cleanup_failure(live, &error).await;
+            return Err(error);
         }
     }
-    close_current_agent(live).await?;
+    let _retirement = live.retirement.lock().await;
     let mut owner = live.execution.lock().await;
     if owner.as_ref().is_none_or(|execution| execution.id != id) {
+        if closed && owner.is_none() {
+            let event = SessionEvent::SessionStatusChanged {
+                status: SessionStatus::Closed,
+            };
+            live.finish_execution(&mut owner, event, true).await?;
+        }
         return Ok(());
     }
-    let turn_id = owner
-        .as_ref()
-        .and_then(|execution| execution.turn_id.clone())
-        .unwrap_or_default();
-    let event = match error {
-        Some(message) => SessionEvent::TurnFailed {
+    drop(owner);
+    close_current_agent(live).await?;
+
+    let mut owner = live.execution.lock().await;
+    let Some(execution) = owner.as_ref().filter(|execution| execution.id == id) else {
+        return Ok(());
+    };
+    if idle {
+        owner.take();
+        return Ok(());
+    }
+    let turn_id = execution.turn_id.clone().unwrap_or_default();
+    let event = match failure {
+        Some((code, message)) => SessionEvent::TurnFailed {
             turn_id,
-            error: genehub_proto::TurnError {
-                code: TurnErrorCode::Internal,
-                message,
-            },
+            error: genehub_proto::TurnError { code, message },
         },
         None => SessionEvent::TurnCanceled { turn_id },
     };
@@ -6012,7 +5812,7 @@ async fn retire_execution(
 }
 
 /// The caller holds retirement, never the execution lock, during agent IO.
-async fn close_current_agent(live: &Arc<Live>) -> Result<()> {
+async fn close_current_agent(live: &Live) -> Result<()> {
     let agent = live.agent().await;
     if let Some(agent) = agent {
         if let Err(error) = tokio::time::timeout(Duration::from_secs(8), agent.close())
@@ -6027,7 +5827,7 @@ async fn close_current_agent(live: &Arc<Live>) -> Result<()> {
     Ok(())
 }
 
-async fn report_cleanup_failure(live: &Arc<Live>, error: &anyhow::Error) {
+async fn report_cleanup_failure(live: &Live, error: &anyhow::Error) {
     let mut owner = live.execution.lock().await;
     if let Some(execution) = owner.as_mut() {
         execution.phase = ExecutionPhase::CleanupFailed;
@@ -6080,8 +5880,8 @@ async fn stop_agent_for_interaction(live: &Arc<Live>, request: &PermissionReques
         .meta
         .lock()
         .await
-        .pending_permission
-        .as_ref()
+        .interaction
+        .request()
         .is_some_and(|pending| pending.id != request.id)
     {
         bail!("a Human request is already pending; the new request cannot replace it");
@@ -6089,13 +5889,12 @@ async fn stop_agent_for_interaction(live: &Arc<Live>, request: &PermissionReques
     let _retirement = live.retirement.lock().await;
     let agent = live.agent().await;
     let persist = agent.as_ref().and_then(|agent| agent.persistence());
-    live.edit_meta(|next| {
+    live.edit_meta(None, |next| {
         if let Some(persist) = persist {
             next.persist = Some(persist);
         }
         next.format = SESSION_FORMAT;
-        next.pending_permission = Some(request.clone());
-        next.human_continuation = None;
+        next.interaction = HumanInteraction::Waiting(request.clone());
         next.updated_at_ms = now_ms();
     })
     .await
@@ -6117,22 +5916,16 @@ async fn stop_agent_for_interaction(live: &Arc<Live>, request: &PermissionReques
     live.execution_facts
         .lock()
         .await
-        .present_permission(request.clone());
+        .present_permission(request);
     tracing::info!(event = "human_interaction_stopped", request = %request.id);
     Ok(())
 }
 
 async fn cancel_human_continuation(live: &Arc<Live>) -> Result<()> {
     let pending = live
-        .edit_meta(|next| {
-            if let Some(decision) = &mut next.human_continuation {
-                decision.completed = true;
-            }
-            next.pending_permission.take()
-        })
+        .edit_meta(None, |next| next.interaction.cancel())
         .await?;
-    live.continuation_dispatched.store(true, Ordering::SeqCst);
-    live.execution_facts.lock().await.pending.clear();
+    live.execution_facts.lock().await.visible_request = None;
     if let Some(request) = pending {
         let event = SessionEvent::PermissionResolved {
             request_id: request.id,
@@ -6143,7 +5936,35 @@ async fn cancel_human_continuation(live: &Arc<Live>) -> Result<()> {
     Ok(())
 }
 
-async fn fail_human_pause(live: &Arc<Live>, error: anyhow::Error) {
+async fn pause_for_human(
+    live: &Arc<Live>,
+    request: PermissionRequest,
+    drain: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    if let Err(error) = stop_agent_for_interaction(live, &request).await {
+        fail_human_pause(live, &error).await;
+        return Err(error);
+    }
+    drain.await?;
+    let mut owner = live.execution.lock().await;
+    if let Some(execution) = owner.as_mut() {
+        if let Some(turn_id) = execution.turn_id.clone() {
+            let canceled = SessionEvent::TurnCanceled { turn_id };
+            if execution.turn_observation.start.is_some() {
+                publish_turn_summary(live, &canceled, execution).await;
+            }
+            live.publish(canceled).await;
+        }
+    }
+    live.finish_execution(
+        &mut owner,
+        SessionEvent::PermissionRequested { request },
+        false,
+    )
+    .await
+}
+
+async fn fail_human_pause(live: &Arc<Live>, error: &anyhow::Error) {
     tracing::error!(%error, "could not persist or stop Human interaction");
     let _retirement = live.retirement.lock().await;
     if close_current_agent(live).await.is_err() {
@@ -6165,19 +5986,6 @@ async fn fail_human_pause(live: &Arc<Live>, error: anyhow::Error) {
     if let Err(save_error) = live.finish_execution(&mut owner, event, false).await {
         tracing::error!(%save_error, "could not commit failed Human pause");
     }
-}
-
-async fn finish_human_continuation(live: &Live, request_id: &str) -> Result<()> {
-    live.edit_meta(|next| {
-        if let Some(decision) = next
-            .human_continuation
-            .as_mut()
-            .filter(|decision| decision.request.id == request_id)
-        {
-            decision.completed = true;
-        }
-    })
-    .await
 }
 
 /// Serialized payload awaiting a content address for its timeline item.
@@ -6224,7 +6032,12 @@ async fn preserve_tool_blob(
 ) {
     let id = item.id();
     if let Some(hint) = rounds::blob_search_hint(item) {
-        live.open_trunk.lock().await.hints.insert(id.into(), hint);
+        live.round_state
+            .lock()
+            .await
+            .open
+            .hints
+            .insert(id.into(), hint);
     }
     BlobWrite::item(sender, item);
 }
@@ -6265,16 +6078,9 @@ async fn flush_blob_writer(sender: &mpsc::UnboundedSender<BlobWrite>) {
     }
 }
 
-#[derive(Clone)]
-struct TurnStart {
-    started_at_ms: i64,
-    agent_id: String,
-    model_id: Option<String>,
-}
-
 #[derive(Clone, Default)]
 struct TrackedTurn {
-    start: Option<TurnStart>,
+    start: Option<OpenTurnMarker>,
     tools: HashSet<String>,
     usage: Option<Usage>,
 }
@@ -6284,14 +6090,16 @@ impl TrackedTurn {
         self.usage.get_or_insert_with(Usage::default)
     }
 
-    fn start(&mut self, at: i64, meta: &SessionMeta) {
-        self.start
-            .get_or_insert_with(|| TurnStart {
-                started_at_ms: at,
-                agent_id: meta.agent_id.clone(),
-                model_id: meta.model_id.clone(),
-            })
-            .started_at_ms = at;
+    fn start(&mut self, turn_id: &str, at: i64, meta: &SessionMeta) -> &OpenTurnMarker {
+        let marker = self.start.get_or_insert_with(|| OpenTurnMarker {
+            turn_id: turn_id.to_owned(),
+            started_at_ms: at,
+            agent_id: meta.agent_id.clone(),
+            model_id: meta.model_id.clone(),
+            first_event_at_ms: None,
+        });
+        marker.started_at_ms = at;
+        marker
     }
 }
 
@@ -6346,7 +6154,13 @@ async fn pump_events(
                         .and_then(std::convert::identity)
                     {
                         Ok(blob) => {
-                            blob_live.open_trunk.lock().await.refs.insert(item_id, blob);
+                            blob_live
+                                .round_state
+                                .lock()
+                                .await
+                                .open
+                                .refs
+                                .insert(item_id, blob);
                         }
                         Err(error) => tracing::warn!("could not preserve blob {item_id}: {error}"),
                     }
@@ -6360,7 +6174,6 @@ async fn pump_events(
     // The compact overview and source-preserved content have different
     // lifetimes. Only the former enters the timeline; the latter is flushed to
     // the content-addressed blob layer when the reasoning block moves on.
-    let mut thinking: HashMap<String, String> = HashMap::new();
     let mut raw_thinking: HashMap<String, String> = HashMap::new();
     let mut raw_tools: HashMap<String, TimelineItem> = HashMap::new();
     let mut counted_tools: HashSet<String> = HashSet::new();
@@ -6377,32 +6190,9 @@ async fn pump_events(
                 let _owner = live.execution.lock().await;
                 live.persist_open_turn_if_due().await;
                 live.persist_open_trunk_if_due().await;
-                // Some adapters learn their native thread id only after the
-                // first event. Persist it during active work, not only when a
-                // Human pause happens or the next Session start occurs.
-                let agent = live.agent().await;
-                let handle = agent.as_ref().and_then(|agent| agent.persistence());
-                let pid = match agent {
-                    Some(agent) => agent.pid().await,
-                    None => None,
-                };
-                let mut meta = live.meta.lock().await;
-                if let Some(handle) = handle.filter(|handle| meta.persist.as_ref() != Some(handle)) {
-                    meta.persist = Some(handle);
-                }
-                let changed_pid = pid.filter(|pid| meta.agent_pid != Some(*pid));
-                if let Some(pid) = changed_pid {
-                    meta.agent_pid = Some(pid);
-                }
-                if meta.staged.is_some() {
-                    if let Err(error) = live.checkpoint_meta(&mut meta) {
-                        tracing::error!(%error, "persisting execution checkpoint");
-                    }
-                }
-                if let Some(pid) = changed_pid {
-                    let owner = meta.catalog_ref();
-                    drop(meta);
-                    processes.set_owner(&owner.id, Some((&owner.workspace_id, pid))).await;
+                // Some adapters learn their native thread only after starting a prompt.
+                if let Err(error) = live.checkpoint_agent(live.agent().await.as_deref(), false, &processes).await {
+                    tracing::error!(%error, "persisting execution checkpoint");
                 }
                 continue;
             }
@@ -6477,17 +6267,16 @@ async fn pump_events(
             continue;
         }
 
-        activity::observe(&live, &event).await;
+        let added_rounds = activity::observe(&live, &event).await;
         let mut tracked = owner
             .as_mut()
             .map(|execution| &mut execution.turn_observation);
-        if let SessionEvent::TurnProgress { turn_id, usage } = &mut event {
+        if let SessionEvent::TurnProgress { usage, .. } = &mut event {
             let merged = tracked.as_deref_mut().expect("admitted turn").usage();
             token_usage::merge_progress(merged, usage);
-            live.llm_rounds
-                .lock()
-                .await
-                .observe(turn_id, merged.llm_rounds as u32);
+            if let Some(round) = live.round_state.lock().await.active.as_mut() {
+                round.unattributed_rounds = round.unattributed_rounds.saturating_add(added_rounds);
+            }
             *usage = merged.clone();
         }
         let tool_progress =
@@ -6566,17 +6355,12 @@ async fn pump_events(
                     *started_at_ms = now_ms();
                 }
                 let mut meta = live.meta.lock().await;
-                tracked
-                    .as_deref_mut()
-                    .expect("admitted turn")
-                    .start(*started_at_ms, &meta);
-                meta.open_turn = Some(OpenTurnMarker {
-                    turn_id: turn_id.clone(),
-                    agent_id: meta.agent_id.clone(),
-                    model_id: meta.model_id.clone(),
-                    started_at_ms: *started_at_ms,
-                    first_event_at_ms: None,
-                });
+                let marker = tracked.as_deref_mut().expect("admitted turn").start(
+                    turn_id,
+                    *started_at_ms,
+                    &meta,
+                );
+                meta.stage_execution().open_turn = Some(marker.clone());
                 if let Err(error) = live.checkpoint_meta(&mut meta) {
                     tracing::warn!("could not record the open turn {turn_id}: {error}");
                 }
@@ -6605,11 +6389,13 @@ async fn pump_events(
         if let Some(turn_id) = event_turn_id(&event).filter(|_| responds) {
             let mut meta = live.meta.lock().await;
             if meta
+                .execution()
                 .open_turn
                 .as_ref()
                 .is_some_and(|open| open.turn_id == turn_id && open.first_event_at_ms.is_none())
             {
-                meta.open_turn
+                meta.stage_execution()
+                    .open_turn
                     .as_mut()
                     .expect("matching open turn")
                     .first_event_at_ms = Some(now_ms());
@@ -6618,75 +6404,118 @@ async fn pump_events(
                 }
             }
         }
-        if let SessionEvent::Item { item, .. } = &event {
+        if let SessionEvent::Item { item, turn_id } = &event {
             let tracked = tracked.as_deref_mut().expect("admitted item");
             if tracked.start.is_none() {
                 let meta = live.meta.lock().await;
-                tracked.start(now_ms(), &meta);
+                tracked.start(turn_id, now_ms(), &meta);
             }
             collect_tool_ids(item, &mut tracked.tools);
         }
 
-        let reasoning = match &event {
+        let mut event = match event {
             SessionEvent::Item {
+                turn_id,
                 item:
                     TimelineItem::Reasoning {
                         id,
                         text,
-                        received_at_ms: None,
+                        received_at_ms,
                     },
-                ..
             } => {
-                raw_thinking.insert(id.clone(), text.clone());
-                Some((id, text.as_str()))
+                if received_at_ms.is_none() {
+                    live.remember_reasoning(&id, &text).await;
+                    raw_thinking.insert(id.clone(), text.clone());
+                } else {
+                    flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
+                }
+                let text = overview::shorten(&text, overview::REASONING_CHARS);
+                if text.is_empty() {
+                    continue;
+                }
+                SessionEvent::Item {
+                    turn_id,
+                    item: TimelineItem::Reasoning {
+                        id,
+                        text,
+                        received_at_ms,
+                    },
+                }
             }
             SessionEvent::ItemDelta {
+                turn_id,
                 item_id,
                 delta: ItemDelta::Text { delta },
-                ..
-            } => raw_thinking.get_mut(item_id).map(|text| {
-                text.push_str(delta);
-                (item_id, text.as_str())
-            }),
-            _ => None,
+            } => {
+                let prior = live.items.get(&item_id);
+                let shown = match prior.as_deref() {
+                    Some(TimelineItem::Reasoning { text, .. }) => Some(text.as_str()),
+                    _ => None,
+                };
+                let reasoning = if let Some(text) = raw_thinking.get_mut(&item_id) {
+                    text.push_str(&delta);
+                    live.remember_reasoning(&item_id, text).await;
+                    Some(overview::shorten(text, overview::REASONING_CHARS))
+                } else {
+                    flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
+                    shown.map(|text| {
+                        overview::shorten(&format!("{text}{delta}"), overview::REASONING_CHARS)
+                    })
+                };
+                if let Some(preview) = reasoning {
+                    if preview.is_empty()
+                        || shown.is_some_and(|text| {
+                            text == preview
+                                || text.ends_with('…')
+                                || text.chars().count() >= overview::REASONING_CHARS
+                        })
+                    {
+                        continue;
+                    }
+                    SessionEvent::Item {
+                        turn_id,
+                        item: TimelineItem::Reasoning {
+                            id: item_id,
+                            text: preview,
+                            received_at_ms: None,
+                        },
+                    }
+                } else {
+                    overview::condense_event(SessionEvent::ItemDelta {
+                        turn_id,
+                        item_id,
+                        delta: ItemDelta::Text { delta },
+                    })
+                }
+            }
+            event => {
+                flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
+                match &event {
+                    SessionEvent::Item {
+                        item: item @ TimelineItem::ToolCall { id, .. },
+                        ..
+                    } => {
+                        raw_tools.insert(id.clone(), item.clone());
+                        preserve_tool_blob(&live, &blob_sender, item).await;
+                    }
+                    SessionEvent::ItemDelta {
+                        item_id,
+                        delta: delta @ ItemDelta::ToolStatus { status, .. },
+                        ..
+                    } => {
+                        if let Some(item) = raw_tools.get_mut(item_id) {
+                            apply_item_delta(item, delta);
+                            preserve_tool_blob(&live, &blob_sender, item).await;
+                        }
+                        if TimelineItem::is_terminal_tool(*status) {
+                            raw_tools.remove(item_id);
+                        }
+                    }
+                    _ => {}
+                }
+                overview::condense_event(event)
+            }
         };
-        if let Some((id, text)) = reasoning {
-            let shortened = overview::shorten(text, overview::TRUNK_REASONING_CHARS);
-            if !shortened.is_empty() {
-                live.open_trunk.lock().await.hints.insert(
-                    id.clone(),
-                    rounds::BlobSearchHint {
-                        overview: Some(shortened),
-                        ..Default::default()
-                    },
-                );
-            }
-        } else {
-            flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
-        }
-        match &event {
-            SessionEvent::Item {
-                item: item @ TimelineItem::ToolCall { id, .. },
-                ..
-            } => {
-                raw_tools.insert(id.clone(), item.clone());
-                preserve_tool_blob(&live, &blob_sender, item).await;
-            }
-            SessionEvent::ItemDelta {
-                item_id,
-                delta: delta @ ItemDelta::ToolStatus { status, .. },
-                ..
-            } => {
-                if let Some(item) = raw_tools.get_mut(item_id) {
-                    apply_item_delta(item, delta);
-                    preserve_tool_blob(&live, &blob_sender, item).await;
-                }
-                if TimelineItem::is_terminal_tool(*status) {
-                    raw_tools.remove(item_id);
-                }
-            }
-            _ => {}
-        }
         if terminal
             || matches!(
                 event,
@@ -6696,64 +6525,12 @@ async fn pump_events(
                 }
             )
         {
-            // A compaction persists and releases its closing trunk immediately.
-            // Its blob references must already be durable, just as at turn end.
+            // The closing trunk contains addresses for the payloads already admitted.
             flush_blob_writer(&blob_sender).await;
+            if terminal {
+                raw_tools.clear();
+            }
         }
-
-        let mut event = match event {
-            SessionEvent::ItemDelta {
-                turn_id,
-                item_id,
-                delta: ItemDelta::Text { delta },
-            } if thinking.contains_key(&item_id) => {
-                let published = thinking
-                    .get_mut(&item_id)
-                    .expect("checked against the same map");
-                if published.ends_with('…')
-                    || published.chars().count() >= overview::REASONING_CHARS
-                {
-                    continue;
-                }
-                let sentence =
-                    overview::shorten(&format!("{published}{delta}"), overview::REASONING_CHARS);
-                if sentence == *published {
-                    // The first sentence is already on screen; the rest of the
-                    // block is the detail being filtered.
-                    continue;
-                }
-                *published = sentence.clone();
-                SessionEvent::Item {
-                    turn_id,
-                    item: TimelineItem::Reasoning {
-                        id: item_id,
-                        text: sentence,
-                        received_at_ms: None,
-                    },
-                }
-            }
-            event => {
-                let event = overview::condense_event(event);
-                if let SessionEvent::Item {
-                    item:
-                        TimelineItem::Reasoning {
-                            id,
-                            text,
-                            received_at_ms: None,
-                        },
-                    ..
-                } = &event
-                {
-                    // An Item frame carries the block's text so far, whole —
-                    // it replaces rather than extends what deltas built up.
-                    thinking.insert(id.clone(), text.clone());
-                    if text.is_empty() {
-                        continue;
-                    }
-                }
-                event
-            }
-        };
 
         if let SessionEvent::PermissionRequested { request } = &event {
             if let Some(execution) = owner.as_mut() {
@@ -6766,27 +6543,12 @@ async fn pump_events(
                 _ = async { let _ = stopping.wait_for(|stop| *stop).await; } => break 'events,
                 guard = live.interaction_lock.lock() => guard,
             };
-            if let Err(error) = stop_agent_for_interaction(&live, request).await {
-                fail_human_pause(&live, error).await;
-                break;
-            }
-            flush_blob_writer(&blob_sender).await;
-            let mut owner = live.execution.lock().await;
-
-            // End the old turn before exposing the request. Approval later
-            // starts a new native turn from the Agent's persisted session.
-            if let Some(execution) = owner
-                .as_mut()
-                .filter(|execution| execution.turn_observation.start.is_some())
+            if let Err(error) = pause_for_human(&live, request.clone(), async {
+                flush_blob_writer(&blob_sender).await;
+                Ok(())
+            })
+            .await
             {
-                if let Some(turn_id) = execution.turn_id.clone() {
-                    let canceled = SessionEvent::TurnCanceled { turn_id };
-                    publish_turn_summary(&live, &canceled, execution).await;
-                    live.publish(canceled).await;
-                }
-            }
-
-            if let Err(error) = live.finish_execution(&mut owner, event, false).await {
                 tracing::error!(%error, "could not commit waiting execution");
             }
             break;
@@ -6797,7 +6559,7 @@ async fn pump_events(
         let consultation = owner
             .as_ref()
             .is_some_and(|execution| execution.consultation);
-        if terminal && !consultation && live.meta.lock().await.pending_permission.is_some() {
+        if terminal && !consultation && live.meta.lock().await.interaction.request().is_some() {
             event = match event {
                 SessionEvent::TurnCompleted { turn_id, .. }
                 | SessionEvent::TurnFailed { turn_id, .. } => {
@@ -6806,22 +6568,6 @@ async fn pump_events(
                 other => other,
             };
         }
-        if terminal {
-            let cumulative = live.llm_rounds.lock().await.cumulative();
-            let last_item = live.open_trunk.lock().await.items.last().cloned();
-            if let (Some(id), Some(round)) = (last_item, live.active_round.lock().await.as_mut()) {
-                let delta = cumulative.saturating_sub(round.last_attributed_rounds);
-                *round.round_deltas.entry(id).or_default() += delta;
-                round.last_attributed_rounds = cumulative;
-            }
-            publish_turn_summary(
-                &live,
-                &event,
-                owner.as_mut().expect("admitted terminal turn"),
-            )
-            .await;
-        }
-
         // A consultation stays open across the events of its turn. Retiring on
         // the first of them (turnStarted) drops the rest, including the
         // terminal, so the Session CLI is never closed and the pause never
@@ -6834,9 +6580,10 @@ async fn pump_events(
                 ));
         if terminal {
             if let Some(execution) = owner
-                .as_ref()
+                .as_mut()
                 .filter(|execution| execution.phase == ExecutionPhase::Stopping)
             {
+                publish_turn_summary(&live, &event, execution).await;
                 execution.terminal.send_replace(true);
                 continue;
             }
@@ -6868,7 +6615,6 @@ async fn pump_events(
             break;
         }
         if terminal {
-            thinking.clear();
             // The end of a turn is when "what is still running" starts to mean
             // something. Until then everything the agent started is running
             // because the agent is still working.
@@ -6880,7 +6626,9 @@ async fn pump_events(
     drop(blob_sender);
     let _ = blob_writer.await;
     if channel_closed {
-        finalize_after_channel_closed(&live).await;
+        if let Err(error) = retire_execution(&live, Retirement::EventChannel).await {
+            tracing::error!(%error, "could not commit closed event channel");
+        }
     }
 }
 
@@ -6909,29 +6657,39 @@ fn collect_tool_ids(item: &TimelineItem, ids: &mut HashSet<String>) {
 }
 
 async fn publish_turn_summary(live: &Live, event: &SessionEvent, execution: &mut Execution) {
+    let Some(turn_id) = event_turn_id(event).filter(|id| execution.turn_id.as_deref() == Some(*id))
+    else {
+        return;
+    };
+    let id = format!("turn-summary-{turn_id}");
+    if live.items.get(&id).is_some() {
+        return;
+    }
     let meta = live.meta.lock().await;
     let (agent, model) = (Some(meta.agent_id.clone()), meta.model_id.clone());
     drop(meta);
-    let stats = turn_summary(
-        event,
-        std::mem::take(&mut execution.turn_observation),
-        live.items
-            .ordered()
-            .collect::<Vec<_>>()
-            .iter()
-            .map(Arc::as_ref),
-        agent,
-        model,
-    );
+    let stats = live.items.read(|rows| {
+        turn_summary(
+            event,
+            std::mem::take(&mut execution.turn_observation),
+            rows.ordered().map(Arc::as_ref),
+            agent,
+            model,
+        )
+    });
     if let Some(stats) = stats {
-        let summary = SessionEvent::Item {
+        let mut state = live.round_state.lock().await;
+        let last_item = state.open.items.last().cloned();
+        if let (Some(id), Some(round)) = (last_item, state.active.as_mut()) {
+            let delta = std::mem::take(&mut round.unattributed_rounds);
+            *round.round_deltas.entry(id).or_default() += delta;
+        }
+        drop(state);
+        live.apply_update(SessionEvent::Item {
             turn_id: stats.turn_id.clone(),
-            item: TimelineItem::TurnSummary {
-                id: format!("turn-summary-{}", stats.turn_id),
-                stats,
-            },
-        };
-        live.apply_update(summary).await;
+            item: TimelineItem::TurnSummary { id, stats },
+        })
+        .await;
     }
 }
 
@@ -7039,13 +6797,18 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             item.merge_tool_update(previous.as_deref());
             item.observe_times(previous.as_deref(), now_ms());
             live.items.append(item.id().into(), Arc::new(item.clone()));
-            let mut turn_items = live.turn_items.lock().await;
-            if !turn_items.iter().any(|id| id == item.id()) {
-                turn_items.push(item.id().to_string());
+            {
+                let mut state = live.round_state.lock().await;
+                if !matches!(item, TimelineItem::UserMessage { .. }) {
+                    if !state.turn_items.iter().any(|id| id == item.id()) {
+                        state.turn_items.push(item.id().to_owned());
+                    }
+                    if !store::is_work_item(item) {
+                        state.note_dialogue();
+                    }
+                }
             }
-            drop(turn_items);
             live.record_round_item(item).await;
-            live.open_turn_dirty.store(true, Ordering::SeqCst);
             live.persist_open_turn_if_due().await;
         }
         SessionEvent::ItemDelta { item_id, delta, .. } => {
@@ -7060,19 +6823,21 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             }) else {
                 return Some(event);
             };
-            live.open_turn_dirty.store(true, Ordering::SeqCst);
+            if matches!(delta, ItemDelta::Text { .. }) {
+                live.round_state.lock().await.note_dialogue();
+            }
             live.persist_open_turn_if_due().await;
         }
         SessionEvent::PermissionRequested { request } => {
             live.execution_facts
                 .lock()
                 .await
-                .present_permission(request.clone());
+                .present_permission(request);
         }
         SessionEvent::PermissionResolved { request_id, .. } => {
             let mut facts = live.execution_facts.lock().await;
-            facts.pending.retain(|request| &request.id != request_id);
-            if facts.pending.is_empty() && facts.status == SessionStatus::Waiting {
+            facts.visible_request.take_if(|id| id == request_id);
+            if facts.visible_request.is_none() && facts.status == SessionStatus::Waiting {
                 facts.status = SessionStatus::Idle;
             }
         }
@@ -7097,7 +6862,7 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
                 SessionStatus::Idle
             };
             let mut facts = live.execution_facts.lock().await;
-            facts.status = if facts.pending.is_empty() {
+            facts.status = if facts.visible_request.is_none() {
                 terminal
             } else {
                 SessionStatus::Waiting
@@ -7119,7 +6884,7 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
         }
         SessionEvent::TitleChanged { title } => {
             let title = normalize_session_title(title)?;
-            let edit = |_: &SessionMeta, _: &SessionMeta, next: &mut SessionMeta| {
+            let edit = |_: &SessionMeta, next: &mut SessionMeta| {
                 if next.title_locked
                     || next.title.as_deref() == Some(title.as_str())
                     || is_catalog_noise_title(&title)
@@ -7138,51 +6903,6 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
         }
     }
     Some(event)
-}
-
-/// Retire the producer before releasing the execution claim when its reader ends.
-async fn finalize_after_channel_closed(live: &Arc<Live>) {
-    if live.closing.load(Ordering::SeqCst) {
-        return;
-    }
-    let mut owner = live.execution.lock().await;
-    let turn = owner
-        .as_ref()
-        .map(|execution| execution.turn_id.clone().unwrap_or_default());
-    let execution = owner
-        .get_or_insert_with(|| Execution::new(live.next_execution.fetch_add(1, Ordering::SeqCst)));
-    if execution.phase == ExecutionPhase::Stopping {
-        execution.terminal.send_replace(true);
-        return;
-    }
-    let id = execution.id;
-    execution.phase = ExecutionPhase::Stopping;
-    execution.cancel.send_replace(true);
-    execution.ready.send_replace(true);
-    drop(owner);
-
-    let _retirement = live.retirement.lock().await;
-    if close_current_agent(live).await.is_err() {
-        return;
-    }
-    let mut owner = live.execution.lock().await;
-    if owner.as_ref().is_none_or(|execution| execution.id != id) {
-        return;
-    }
-    let Some(turn_id) = turn else {
-        owner.take();
-        return;
-    };
-    let event = SessionEvent::TurnFailed {
-        turn_id,
-        error: genehub_proto::TurnError {
-            code: TurnErrorCode::AgentCrashed,
-            message: "the agent event channel closed".into(),
-        },
-    };
-    if let Err(error) = live.finish_execution(&mut owner, event, false).await {
-        tracing::error!(%error, "could not commit closed event channel");
-    }
 }
 
 /// Told to the Agent ahead of a message another Agent Session wrote, so it
@@ -7229,38 +6949,47 @@ fn latest_reply(items: &[TimelineItem]) -> Option<genehub_proto::SessionReplyCur
 /// Save the narrative. Finishing an execution confirms its ended marker in the
 /// same metadata write; an incidental diagnostic flush leaves that marker open.
 async fn flush_turn(live: &Live, close_marker: bool) -> Result<()> {
-    let store = &live.store;
-    let owner = live.meta.lock().await.catalog_ref();
-    live.rounds.lock().await.flush(live, &owner)?;
-    let ids = live.turn_items.lock().await.clone();
-    let (workspace_id, session_id) = (owner.workspace_id, owner.id);
-    let mut meta;
-    if ids.is_empty() {
-        meta = live.meta.lock().await;
-    } else {
-        let settled = live.turn_narrative(&ids);
+    let owner = &live.owner;
+    let (generation, ids) = {
+        let state = live.round_state.lock().await;
+        (state.dialogue_generation, state.turn_items.clone())
+    };
+    let settled = live.turn_narrative(&ids);
+    if !ids.is_empty() {
         live.write_current_trunk(None).await?;
-        store.append_chat_items(Some(&live.projection), &workspace_id, &session_id, &settled)?;
-        live.turn_items.lock().await.retain(|id| !ids.contains(id));
-        meta = live.meta.lock().await;
-        meta.updated_at_ms = now_ms();
+    }
+    live.rounds.lock().await.flush(live, owner, &settled)?;
+    {
+        let mut state = live.round_state.lock().await;
+        if state.dialogue_generation == generation {
+            state.turn_items.retain(|id| !ids.contains(id));
+        }
+    }
+    let mut meta = live.meta.lock().await;
+    if !ids.is_empty() {
+        meta.mark_advanced(now_ms());
+        let next = meta.stage_execution();
         if let Some(preview) = visible_message_preview(&settled) {
-            meta.message_preview = Some(preview);
+            next.message_preview = Some(preview);
         }
         if let Some(reply) = latest_reply(&settled) {
-            meta.latest_reply = Some(reply);
+            next.latest_reply = Some(reply);
         }
     }
-    if close_marker && meta.open_turn.is_some() {
-        meta.open_turn = None;
+    if close_marker && meta.execution().open_turn.is_some() {
+        meta.stage_execution().open_turn = None;
     }
-    if meta.staged.is_some() {
+    if meta.needs_checkpoint() {
         live.checkpoint_meta(&mut meta)?;
     }
-    if live.open_turn_written_ms.swap(0, Ordering::SeqCst) != 0 || !ids.is_empty() {
-        store.clear_open_turn(&workspace_id, &session_id);
+    let mut state = live.round_state.lock().await;
+    if state.dialogue_generation == generation && state.turn_items.is_empty() {
+        if state.dialogue_written_at != 0 || !ids.is_empty() {
+            live.store.clear_open_turn(&owner.workspace_id, &owner.id);
+        }
+        state.dialogue_written_at = 0;
+        state.dialogue_dirty = false;
     }
-    live.open_turn_dirty.store(false, Ordering::SeqCst);
     Ok(())
 }
 
@@ -7369,6 +7098,12 @@ fn normalize_runtime_selection(meta: &mut SessionMeta, catalog: &Catalog) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
+
+    fn history_frame(session_dir: &Path, seq: u64) -> PathBuf {
+        session_dir.join(format!("history/n-{seq:020}.jsonl"))
+    }
+
     use genehub_proto::{ToolCallDetail, TurnError, TurnErrorCode, Usage};
 
     fn meta() -> SessionMeta {
@@ -7376,10 +7111,7 @@ mod tests {
             inbox: Default::default(),
             execution_retired: false,
             execution_cleanup: None,
-            activity: Default::default(),
-            message_preview: None,
-            latest_reply: None,
-            open_turn: None,
+            checkpoint: Default::default(),
             drafts: vec![],
             effort_id: None,
             fast: None,
@@ -7401,11 +7133,8 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
             archived: false,
-            persist: None,
             context_seed_generation: None,
-            agent_pid: None,
-            pending_permission: None,
-            human_continuation: None,
+            interaction: HumanInteraction::None,
             lineage: None,
             history_only: false,
             imported: None,
@@ -7529,7 +7258,8 @@ mod tests {
             1,
         );
         let session_dir = manager.store.session_dir("w1", &meta.id).unwrap();
-        std::fs::create_dir_all(session_dir.join("chat.jsonl")).unwrap();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::write(session_dir.join("history"), b"not a history directory").unwrap();
         let before = manager.summary_source().revision();
         let items = vec![TimelineItem::UserMessage {
             id: "u_restored".into(),
@@ -7569,11 +7299,7 @@ mod tests {
             dir.path().into(),
             1,
         );
-        let history = manager
-            .store
-            .session_dir("w1", &meta.id)
-            .unwrap()
-            .join("chat.jsonl");
+        let history = history_frame(&manager.store.session_dir("w1", &meta.id).unwrap(), 0);
         let before = manager.summary_source().revision();
         let items = vec![TimelineItem::UserMessage {
             id: "u_restored".into(),
@@ -7582,7 +7308,7 @@ mod tests {
             origin: None,
         }];
 
-        Store::fail_next_chat_append_after_sync(&history);
+        fail_next_file_replace_at(&history, Step::Replaced);
         let published = manager
             .commit_restored_session(meta, items.clone(), None, &[])
             .await
@@ -7595,46 +7321,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metadata_checkpoint_stays_clean_until_a_write_and_retries_after_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = test_store(dir.path());
-        let mut session = meta();
-        session.cwd = dir.path().to_path_buf();
-        let live = Live::new(session, store.clone());
-        let mut state = live.meta.lock().await;
-        live.checkpoint_meta(&mut state).unwrap();
-        assert_eq!(state.id, "s1");
-        assert!(state.staged.is_none());
-        let committed = store.confirmed_metadata(&state.catalog_ref()).unwrap();
-        assert!(Arc::ptr_eq(&state.installed, &committed));
-        let mut other = store.load_meta("w1", "s1").unwrap();
-        other.title = Some("Confirmed while the Agent was running".into());
-        other.title_locked = true;
-        store.save_meta(&other).unwrap();
-        state.mode_id = Some("planning".into());
-        assert!(Arc::ptr_eq(&state.installed, &committed));
-        assert!(!Arc::ptr_eq(state.staged.as_ref().unwrap(), &committed));
-        assert_ne!(state.mode_id, committed.mode_id);
-        live.checkpoint_meta(&mut state).unwrap();
-        assert!(state.staged.is_none());
-        assert!(Arc::ptr_eq(
-            &state.installed,
-            &store.confirmed_metadata(&state.catalog_ref()).unwrap(),
-        ));
-        let saved = store.load_meta("w1", "s1").unwrap();
-        assert_eq!(saved.mode_id.as_deref(), Some("planning"));
-        assert_eq!(saved.title, other.title);
-        assert!(saved.title_locked);
-        assert_eq!(state.title, saved.title);
-
-        store.delete("w1", "s1").unwrap();
-        state.mode_id = Some("read-only".into());
-        assert!(live.checkpoint_meta(&mut state).is_err());
-        assert_eq!(state.mode_id.as_deref(), Some("read-only"));
-        assert_eq!(state.confirmed(&store).mode_id.as_deref(), Some("planning"));
-    }
-
-    #[tokio::test]
     async fn inspect_reads_the_confirmed_summary_of_a_resident_session() {
         let dir = tempfile::tempdir().unwrap();
         let sessions = manager(dir.path());
@@ -7644,7 +7330,7 @@ mod tests {
         sessions.store.save_meta(&saved).unwrap();
         assert_eq!(
             sessions
-                .history_snapshot(&saved.id, None, None)
+                .read_timeline(&saved.id, None, Some(10), None)
                 .await
                 .unwrap()
                 .summary
@@ -7655,11 +7341,12 @@ mod tests {
         saved.title = Some("confirmed later".into());
         sessions.store.save_meta(&saved).unwrap();
         let HistoryRead::Inspection(inspect) = sessions
-            .read_history_layer(
+            .read_history(
                 serde_json::from_value(
                     serde_json::json!({"sessionId": saved.id, "layer": "inspect"}),
                 )
                 .unwrap(),
+                None,
             )
             .await
             .unwrap()
@@ -7689,18 +7376,18 @@ mod tests {
         };
         let mut revisions = live.projection.subscribe();
 
-        Store::fail_next_chat_append(&path.join("chat.jsonl"), store::ChatAppendPoint::BeforeSync);
+        fail_next_file_replace_at(&history_frame(&path, 0), Step::BeforeReplace);
         assert!(live
-            .commit_prompt(&message, Some(&live.projection), |_| {})
+            .commit_prompt(&message, Some(&live.projection), false, |_| {})
             .await
             .is_err());
         assert!(!revisions.has_changed().unwrap());
         assert!(live.items.get(message.id()).is_none());
 
-        Store::fail_next_chat_append_after_sync(&path.join("chat.jsonl"));
+        fail_next_file_replace_at(&history_frame(&path, 0), Step::Replaced);
         crate::config::fail_next_private_save(&path.join("meta.json"));
         assert!(live
-            .commit_prompt(&message, Some(&live.projection), |next| {
+            .commit_prompt(&message, Some(&live.projection), false, |next| {
                 next.title = Some("unconfirmed".into());
             })
             .await
@@ -7729,7 +7416,7 @@ mod tests {
             .unwrap();
 
         let write = live
-            .edit_meta(|next| next.title = Some("uncommitted".into()))
+            .edit_meta(None, |next| next.title = Some("uncommitted".into()))
             .await;
         assert!(write.is_err());
         assert_eq!(live.meta.lock().await.title, confirmed.title);
@@ -7816,7 +7503,7 @@ mod tests {
 
         let mut proposal = before;
         proposal.routing_tags = vec!["fast".into()];
-        live.edit_meta(|edited| {
+        live.edit_meta(None, |edited| {
             edited.title = Some("title edited while choosing an Agent".into());
             edited.mode_id = Some("read-only".into());
         })
@@ -8099,12 +7786,8 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let sessions = manager(workspace.path());
         sessions.store.save_meta(&meta()).unwrap();
-        let chat_path = sessions
-            .store
-            .session_dir("w1", "s1")
-            .unwrap()
-            .join("chat.jsonl");
-        Store::fail_next_chat_append_after_sync(&chat_path);
+        let path = sessions.store.session_dir("w1", "s1").unwrap();
+        fail_next_file_replace_at(&history_frame(&path, 0), Step::Replaced);
         sessions
             .accept_input(
                 "s1",
@@ -8156,7 +7839,7 @@ mod tests {
             ["m_retry"]
         );
         assert_eq!(
-            std::fs::read_to_string(chat_path)
+            std::fs::read_to_string(history_frame(&path, 0))
                 .unwrap()
                 .matches("\"id\":\"m_retry\"")
                 .count(),
@@ -8218,36 +7901,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metadata_edits_hold_the_store_admission_through_preparation() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = test_store(dir.path());
-        let original = meta();
-        store.save_meta(&original).unwrap();
-        let live = Live::new(original.clone(), store.clone());
-        live.edit_user_meta(
-            || None,
-            |known, _, next| {
-                assert_eq!(known.title, original.title);
-                std::thread::scope(|scope| {
-                    assert!(!scope
-                        .spawn(|| store.metadata_admission_available())
-                        .join()
-                        .unwrap());
-                });
-                next.title = Some("confirmed".into());
-                Ok(true)
-            },
-        )
-        .await
-        .unwrap();
-        assert!(store.metadata_admission_available());
-        assert_eq!(
-            store.load_meta("w1", "s1").unwrap().title.as_deref(),
-            Some("confirmed")
-        );
-    }
-
-    #[tokio::test]
     async fn pinning_the_startup_model_preserves_confirmed_user_metadata() {
         let work = tempfile::tempdir().unwrap();
         let sessions = SessionManager::new(
@@ -8271,7 +7924,7 @@ mod tests {
         sessions.store.save_meta(&saved).unwrap();
 
         sessions
-            .ensure_started(&live, &ProviderMap::new())
+            .ensure_started(&live, &ProviderMap::new(), false)
             .await
             .unwrap();
 
@@ -9246,13 +8899,15 @@ mod tests {
         {
             let live = sessions.live(&created.id).await.unwrap();
             live.items.replace_all(timeline_rows(completed_turn(None)));
-            let mut meta = live.meta.lock().await;
-            meta.persist = Some(PersistHandle {
-                agent_id: "cursor".into(),
-                value: serde_json::json!({ "sessionId": "acp-session-1" }),
-            });
-            meta.inbox.has_delivered = true;
-            sessions.store.save_meta(&meta).unwrap();
+            live.edit_meta(None, |meta| {
+                meta.persist = Some(PersistHandle {
+                    agent_id: "cursor".into(),
+                    value: serde_json::json!({ "sessionId": "acp-session-1" }),
+                });
+                meta.inbox.has_delivered = true;
+            })
+            .await
+            .unwrap();
         }
 
         let mut renamed = sessions.store.load_meta("w1", &created.id).unwrap();
@@ -9360,9 +9015,10 @@ mod tests {
             bytes: 48,
             at: "ab:0:48".into(),
         };
-        live.open_trunk
+        live.round_state
             .lock()
             .await
+            .open
             .refs
             .insert("tool-1".into(), blob_ref.clone());
 
@@ -9478,11 +9134,12 @@ mod tests {
             .unwrap();
 
         let HistoryRead::Inspection(inspection) = sessions
-            .read_history_layer(
+            .read_history(
                 serde_json::from_value(
                     serde_json::json!({"sessionId": source.id, "layer": "inspect"}),
                 )
                 .unwrap(),
+                None,
             )
             .await
             .unwrap()
@@ -9494,7 +9151,7 @@ mod tests {
         assert_eq!(inspection.coverage.omitted_item_count, 0);
         assert!(inspection.layers.iter().any(|layer| layer == "blobs"));
         let HistoryRead::Narrative(exact) = sessions
-            .read_history_layer(serde_json::from_value(serde_json::json!({"sessionId": source.id, "layer": "narrative", "itemId": "assistant-1", "limit": 1})).unwrap())
+            .read_history(serde_json::from_value(serde_json::json!({"sessionId": source.id, "layer": "narrative", "itemId": "assistant-1", "limit": 1})).unwrap(), None)
             .await
             .unwrap()
         else {
@@ -9502,11 +9159,12 @@ mod tests {
         };
         assert_eq!(exact.items.len(), 1);
         let HistoryRead::Rounds(round_page) = sessions
-            .read_history_layer(
+            .read_history(
                 serde_json::from_value(
                     serde_json::json!({"sessionId": source.id, "layer": "rounds", "limit": 1}),
                 )
                 .unwrap(),
+                None,
             )
             .await
             .unwrap()
@@ -9532,7 +9190,7 @@ mod tests {
             format!("sha256:{:x}", Sha256::digest(original))
         );
         let HistoryRead::Context(context) = sessions
-            .read_history_layer(serde_json::from_value(serde_json::json!({"sessionId": source.id, "layer": "context", "tokenBudget": 2_048})).unwrap())
+            .read_history(serde_json::from_value(serde_json::json!({"sessionId": source.id, "layer": "context", "tokenBudget": 2_048})).unwrap(), None)
             .await
             .unwrap()
         else {
@@ -9690,7 +9348,22 @@ mod tests {
         }
         live.items.replace_all(timeline_rows(source_items));
 
-        live.meta.lock().await.title = Some("unconfirmed title".into());
+        let path = source
+            .store
+            .session_dir("w1", &summary.id)
+            .unwrap()
+            .join("meta.json");
+        crate::config::fail_next_private_save(&path);
+        assert!(source
+            .update_meta(
+                &summary.id,
+                SessionMetaPatch {
+                    title: Some("unconfirmed title".into()),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
         let transfer = source
             .fork_export(&summary.id, "source-turn")
             .await
@@ -10161,7 +9834,7 @@ mod tests {
         assert_eq!(coverage.retrieval, RetrievalCapability::Genehub);
         assert_eq!(
             sessions
-                .history_snapshot(&imported.id, None, None)
+                .read_timeline(&imported.id, None, Some(10), None)
                 .await
                 .unwrap()
                 .items
@@ -10242,19 +9915,19 @@ mod tests {
                 inbox: Default::default(),
                 execution_retired: false,
                 execution_cleanup: None,
-                activity: Default::default(),
-                message_preview: None,
-                latest_reply: None,
                 drafts: vec![],
                 agent_id: "amnesiac".into(),
-                persist: Some(stale),
+                checkpoint: SessionCheckpoint {
+                    persist: Some(stale),
+                    ..Default::default()
+                },
                 ..meta()
             })
             .unwrap();
 
         let live = sessions.live("s1").await.unwrap();
         sessions
-            .ensure_started(&live, &ProviderMap::new())
+            .ensure_started(&live, &ProviderMap::new(), false)
             .await
             .expect("a conversation whose thread is gone is stranded for good");
 
@@ -10289,9 +9962,6 @@ mod tests {
                 inbox: Default::default(),
                 execution_retired: false,
                 execution_cleanup: None,
-                activity: Default::default(),
-                message_preview: None,
-                latest_reply: None,
                 drafts: vec![],
                 agent_id: "recorder".into(),
                 ..meta()
@@ -10347,9 +10017,6 @@ mod tests {
                 inbox: Default::default(),
                 execution_retired: false,
                 execution_cleanup: None,
-                activity: Default::default(),
-                message_preview: None,
-                latest_reply: None,
                 drafts: vec![],
                 agent_id: "recorder".into(),
                 ..meta()
@@ -10488,7 +10155,9 @@ mod tests {
         let store = Store::new(homes);
         store
             .save_meta(&SessionMeta {
-                pending_permission: Some(interaction(PermissionRequestKind::Permission)),
+                interaction: HumanInteraction::Waiting(interaction(
+                    PermissionRequestKind::Permission,
+                )),
                 ..meta()
             })
             .unwrap();
@@ -10643,10 +10312,7 @@ mod tests {
             inbox: Default::default(),
             execution_retired: false,
             execution_cleanup: None,
-            activity: Default::default(),
-            message_preview: None,
-            latest_reply: None,
-            open_turn: None,
+            checkpoint: Default::default(),
             drafts: vec![],
             title: Some("Fix the login redirect".into()),
             ..meta()
@@ -10689,7 +10355,7 @@ mod tests {
             renamed.title
         );
 
-        live.edit_meta(|next| next.effort_id = Some("high".into()))
+        live.edit_meta(None, |next| next.effort_id = Some("high".into()))
             .await
             .unwrap();
         let saved = live.store.load_meta("w1", "s1").unwrap();
@@ -10718,159 +10384,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_narrative_is_retained_until_the_log_accepts_it_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let sessions = manager(dir.path());
-        let store = &sessions.store;
-        let meta = meta();
-        store.save_meta(&meta).unwrap();
-        let message = |id: &str, text: &str| TimelineItem::UserMessage {
-            id: id.into(),
-            text: text.into(),
-            origin: None,
-            attachments: Vec::new(),
-        };
-        let settled = message("u1", "durable");
-        let pending = message("u2", "interrupted");
-        store
-            .append_chat_items(None, "w1", "s1", std::slice::from_ref(&settled))
-            .unwrap();
-        store
-            .write_open_turn(
-                "w1",
-                "s1",
-                &[message("u1", "old checkpoint"), pending.clone()],
-            )
-            .unwrap();
-
-        let mut chat = store.load_chat("w1", "s1").unwrap();
-        let path = store.session_dir("w1", "s1").unwrap().join("chat.jsonl");
-        let saved = path.with_extension("saved");
-        std::fs::rename(&path, &saved).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        assert_eq!(
-            sessions
-                .recover_interrupted_turn(&meta, &mut chat)
-                .await
-                .unwrap(),
-            ["u2"]
-        );
-        assert_eq!(chat.items, [settled.clone(), pending.clone()]);
-        assert_eq!(store.load_open_turn("w1", "s1").unwrap().len(), 2);
-
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::rename(saved, &path).unwrap();
-        let mut chat = store.load_chat("w1", "s1").unwrap();
-        assert!(sessions
-            .recover_interrupted_turn(&meta, &mut chat)
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(store.load_open_turn("w1", "s1").unwrap().is_empty());
-        assert_eq!(
-            store.load_chat("w1", "s1").unwrap().items,
-            [settled, pending]
-        );
-    }
-
-    #[tokio::test]
-    async fn round_ledger_retries_without_publishing_a_failed_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = test_store(dir.path());
-        let meta = meta();
-        store.save_meta(&meta).unwrap();
-        let owner = meta.catalog_ref();
-        let live = Live::new(meta, store.clone());
-        let mut ledger = live.rounds.lock().await;
-        let record = RoundRecord {
-            schema_version: rounds::SCHEMA_VERSION,
-            round_id: "r1".into(),
-            ord: 0,
-            user_item_id: None,
-            started_at_ms: 1,
-            ended_at_ms: 0,
-            outcome: None,
-            adapter_turn_ids: vec!["t1".into()],
-            blocked_ms: 0,
-            synthesized: false,
-            trunk_count: 0,
-            user_preview: None,
-        };
-        ledger.stage(record.clone());
-        ledger.flush(&live, &owner).unwrap();
-        assert_eq!(
-            live.confirmed_round_records().await.unwrap().as_slice(),
-            [record.clone()]
-        );
-        let next = item("between-rounds", "confirmed narrative");
-        store
-            .append_chat_items(
-                Some(&live.projection),
-                &owner.workspace_id,
-                &owner.id,
-                &[next],
-            )
-            .unwrap();
-        assert_eq!(live.round_records_source.revision(), 1);
-        let revision = live.projection.revision();
-        assert_eq!(revision, 2);
-        let path = store
-            .session_dir(&owner.workspace_id, &owner.id)
-            .unwrap()
-            .join("chat.jsonl");
-        let backup = path.with_extension("saved");
-        std::fs::rename(&path, &backup).unwrap();
-        std::fs::create_dir(&path).unwrap();
-
-        ledger.stage(RoundRecord {
-            outcome: Some(RoundOutcome::Completed),
-            ended_at_ms: 2,
-            ..record
-        });
-        assert!(ledger.flush(&live, &owner).is_err());
-        assert_eq!(
-            live.confirmed_round_records().await.unwrap()[0].outcome,
-            None
-        );
-        assert_eq!(live.projection.revision(), revision);
-        assert_eq!(ledger.next_ordinal(None).unwrap(), 1);
-
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::rename(&backup, &path).unwrap();
-        ledger.flush(&live, &owner).unwrap();
-        assert!(ledger.pending.is_empty());
-        assert_eq!(live.projection.revision(), revision + 1);
-        assert_eq!(
-            live.confirmed_round_records().await.unwrap()[0].outcome,
-            Some(RoundOutcome::Completed)
-        );
-        let persisted = store.load_chat(&owner.workspace_id, &owner.id).unwrap();
-        assert_eq!(persisted.rounds.len(), 1);
-        assert_eq!(persisted.rounds[0].outcome, Some(RoundOutcome::Completed));
-    }
-
-    #[tokio::test]
     async fn begin_round_does_not_start_an_unconfirmed_round() {
         let dir = tempfile::tempdir().unwrap();
         let store = test_store(dir.path());
         let meta = meta();
         store.save_meta(&meta).unwrap();
         let live = Live::new(meta.clone(), store.clone());
-        let chat = store
-            .session_dir(&meta.workspace_id, &meta.id)
-            .unwrap()
-            .join("chat.jsonl");
-        std::fs::create_dir(&chat).unwrap();
+        let dir = store.session_dir(&meta.workspace_id, &meta.id).unwrap();
+        fail_next_file_replace_at(&history_frame(&dir, 0), Step::BeforeReplace);
 
         assert!(live.confirmed_round_records().await.unwrap().is_empty());
         live.begin_round(None, "t1", "u1").await.unwrap_err();
-        assert!(live.active_round.lock().await.is_none());
-        let ledger = live.rounds.lock().await;
-        assert_eq!(
-            ledger.pending.len(),
-            1,
-            "failed durable intent remains retryable"
-        );
+        assert!(live.round_state.lock().await.active.is_none());
+        assert!(live.confirmed_round_records().await.unwrap().is_empty());
         assert_eq!(
             live.projection.revision(),
             0,
@@ -10918,72 +10444,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn round_ledger_confirms_an_append_reported_failed_after_sync() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = test_store(dir.path());
-        let meta = meta();
-        store.save_meta(&meta).unwrap();
-        let owner = meta.catalog_ref();
-        let live = Live::new(meta, store.clone());
-        let mut ledger = live.rounds.lock().await;
-        let record = RoundRecord {
-            schema_version: rounds::SCHEMA_VERSION,
-            round_id: "r1".into(),
-            ord: 0,
-            user_item_id: None,
-            started_at_ms: 1,
-            ended_at_ms: 2,
-            outcome: Some(RoundOutcome::Completed),
-            adapter_turn_ids: vec!["t1".into()],
-            blocked_ms: 0,
-            synthesized: false,
-            trunk_count: 0,
-            user_preview: None,
-        };
-        let path = store
-            .session_dir(&owner.workspace_id, &owner.id)
-            .unwrap()
-            .join("chat.jsonl");
-        let following = RoundRecord {
-            round_id: "r2".into(),
-            ord: 1,
-            adapter_turn_ids: vec!["t2".into()],
-            ..record.clone()
-        };
-        ledger.stage(RoundRecord {
-            outcome: None,
-            ended_at_ms: 0,
-            ..record.clone()
-        });
-        ledger.stage(following.clone());
-        ledger.stage(record.clone());
-        Store::fail_next_chat_append(&path, store::ChatAppendPoint::BeforeSync);
-        assert!(ledger.flush(&live, &owner).is_err());
-        assert_eq!(ledger.pending.len(), 2);
-        assert_eq!(live.projection.revision(), 0);
-        assert_eq!(live.round_records_source.revision(), 0);
-        assert!(live.confirmed_round_records().await.unwrap().is_empty());
-
-        Store::fail_next_chat_append_after_sync(&path);
-        ledger.flush(&live, &owner).unwrap();
-
-        assert!(ledger.pending.is_empty());
-        assert_eq!(live.projection.revision(), 1);
-        assert_eq!(live.round_records_source.revision(), 1);
-        assert_eq!(
-            live.confirmed_round_records().await.unwrap().as_slice(),
-            [record.clone(), following.clone()]
-        );
-        assert_eq!(
-            store
-                .load_chat(&owner.workspace_id, &owner.id)
-                .unwrap()
-                .rounds,
-            [record, following]
-        );
-    }
-
-    #[tokio::test]
     async fn list_rewrites_a_catalog_heading_to_the_first_user_line() {
         let dir = tempfile::tempdir().unwrap();
         let sessions = manager(dir.path());
@@ -11024,10 +10484,7 @@ mod tests {
             inbox: Default::default(),
             execution_retired: false,
             execution_cleanup: None,
-            activity: Default::default(),
-            message_preview: None,
-            latest_reply: None,
-            open_turn: None,
+            checkpoint: Default::default(),
             drafts: vec![],
             title: Some("生成三张风景画，简笔风".into()),
             ..meta()
@@ -11483,6 +10940,11 @@ mod tests {
             options: vec![],
             questions: None,
         };
+        live.edit_meta(None, |meta| {
+            meta.interaction = HumanInteraction::Waiting(request.clone())
+        })
+        .await
+        .unwrap();
         let _ = apply(
             &live,
             SessionEvent::PermissionRequested {
@@ -11509,125 +10971,26 @@ mod tests {
         assert_eq!(live.status().await, SessionStatus::Idle);
     }
 
-    /// Regression for the detached CLI: delivery is driven by the persisted
-    /// decision, independent of whether the previous adapter turn had ended.
-    #[tokio::test]
-    async fn a_plan_approval_queues_one_continuation_without_a_waiter() {
-        let workspace = tempfile::tempdir().unwrap();
-        let sessions = manager(workspace.path());
-        sessions.store.save_meta(&meta()).unwrap();
-        let live = sessions.live("s1").await.unwrap();
-        live.begin_round(None, "t-original", "u-original")
-            .await
-            .unwrap();
-        let request = interaction(PermissionRequestKind::PlanApproval);
-        stop_agent_for_interaction(&live, &request).await.unwrap();
-        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let events = LiveFeed::new(4);
-        *live.agent.lock().await = Some(Arc::new(RecordingSession {
-            events,
-            prompts: prompts.clone(),
-        }));
-        let outcome = PermissionOutcome::Selected {
-            option_id: "yes".into(),
-        };
-        sessions
-            .respond_permission("s1", &request.id, outcome.clone(), &ProviderMap::new())
-            .await
-            .unwrap();
-        assert!(
-            prompts.lock().unwrap().is_empty(),
-            "Human acknowledgement is independent of provider execution"
-        );
-        assert!(sessions
-            .store
-            .load_meta("w1", "s1")
-            .unwrap()
-            .human_continuation
-            .is_some());
-        sessions
-            .respond_permission("s1", &request.id, outcome, &ProviderMap::new())
-            .await
-            .unwrap();
-        sessions
-            .deliver_human_continuation(&live, &ProviderMap::new())
-            .await;
-        sessions
-            .deliver_human_continuation(&live, &ProviderMap::new())
-            .await;
-        assert_eq!(prompts.lock().unwrap().len(), 1);
-        let round = live.active_round.lock().await.as_ref().unwrap().clone();
-        assert_eq!(
-            round.record.adapter_turn_ids,
-            vec!["t-original", "t-resumed"]
-        );
-        assert!(round.record.outcome.is_none());
-    }
-
-    #[tokio::test]
-    async fn admitted_input_joins_the_decision_while_delivery_waits_for_execution() {
-        let workspace = tempfile::tempdir().unwrap();
-        let sessions = manager(workspace.path());
-        sessions.store.save_meta(&meta()).unwrap();
-        let live = sessions.live("s1").await.unwrap();
-        let request = interaction(PermissionRequestKind::PlanApproval);
-        stop_agent_for_interaction(&live, &request).await.unwrap();
-        let providers = ProviderMap::new();
-        sessions
-            .respond_permission(
-                "s1",
-                &request.id,
-                PermissionOutcome::Selected {
-                    option_id: "yes".into(),
-                },
-                &providers,
-            )
-            .await
-            .unwrap();
-
-        let execution = live.execution.lock().await;
-        let mut delivery = std::pin::pin!(sessions.deliver_human_continuation(&live, &providers));
-        assert!(futures_util::poll!(delivery.as_mut()).is_pending());
-        sessions
-            .accept_input(
-                "s1",
-                "arrived-during-delivery".into(),
-                "Continue with this input".into(),
-                Vec::new(),
-                None,
-                "user",
-                None,
-            )
-            .await
-            .unwrap();
-        drop(execution);
-        delivery.await;
-
-        assert!(!live.continuation_dispatched.load(Ordering::SeqCst));
-        let meta = live.meta.lock().await;
-        assert_eq!(meta.inbox.entries[0].state, "queued");
-        assert!(!meta.human_continuation.as_ref().unwrap().grant_recorded);
-    }
-
     #[tokio::test]
     async fn a_new_interaction_replaces_a_stale_one() {
         let (live, _store_dir) = live_session(meta());
         for id in ["p1", "p2"] {
-            let _ = apply(
-                &live,
-                SessionEvent::PermissionRequested {
-                    request: PermissionRequest {
-                        id: id.into(),
-                        kind: PermissionRequestKind::Permission,
-                        title: "Approval".into(),
-                        detail: None,
-                        tool_call_id: None,
-                        options: vec![],
-                        questions: None,
-                    },
-                },
-            )
-            .await;
+            let request = PermissionRequest {
+                id: id.into(),
+                kind: PermissionRequestKind::Permission,
+                title: "Approval".into(),
+                detail: None,
+                tool_call_id: None,
+                options: vec![],
+                questions: None,
+            };
+            live.edit_meta(None, |meta| {
+                meta.interaction = HumanInteraction::Waiting(request.clone())
+            })
+            .await
+            .unwrap();
+            live.apply_update(SessionEvent::PermissionRequested { request })
+                .await;
         }
 
         let _ = apply(
@@ -11674,11 +11037,6 @@ mod tests {
         closed: Arc<std::sync::atomic::AtomicBool>,
     }
 
-    struct RecordingSession {
-        events: LiveFeed,
-        prompts: Arc<std::sync::Mutex<Vec<PromptInput>>>,
-    }
-
     #[async_trait::async_trait]
     impl AgentSession for StoppingSession {
         fn events(&self) -> LiveReader {
@@ -11721,42 +11079,6 @@ mod tests {
                 agent_id: "fake".into(),
                 value: serde_json::json!({ "sessionId": "native-1" }),
             })
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl AgentSession for RecordingSession {
-        fn events(&self) -> LiveReader {
-            self.events.subscribe().1
-        }
-
-        async fn send(&self, input: PromptInput) -> Result<String> {
-            self.prompts.lock().unwrap().push(input);
-            Ok("t-resumed".into())
-        }
-
-        async fn interrupt(&self) -> Result<()> {
-            Ok(())
-        }
-
-        async fn close(&self) -> Result<()> {
-            Ok(())
-        }
-
-        async fn set_model(&self, _model_id: &str) -> Result<()> {
-            anyhow::bail!("not used")
-        }
-
-        async fn set_mode(&self, _mode_id: &str) -> Result<()> {
-            anyhow::bail!("not used")
-        }
-
-        async fn respond_permission(
-            &self,
-            _request_id: &str,
-            _outcome: PermissionOutcome,
-        ) -> Result<()> {
-            anyhow::bail!("CLI approval is resolved by its daemon waiter")
         }
     }
 
@@ -11898,9 +11220,9 @@ mod tests {
         assert!(interrupted.load(std::sync::atomic::Ordering::SeqCst));
         assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
         let restored = store.load_meta("w1", "s1").unwrap();
-        assert_eq!(restored.pending_permission.unwrap().id, "p1");
+        assert_eq!(restored.interaction.request().unwrap().id, "p1");
         assert_eq!(
-            restored.persist.unwrap().value["sessionId"],
+            restored.persist.as_ref().unwrap().value["sessionId"],
             serde_json::json!("native-1")
         );
     }
@@ -11908,36 +11230,39 @@ mod tests {
     #[test]
     fn permission_grants_resume_elevated_but_rejections_do_not_resume() {
         let request = interaction(PermissionRequestKind::Permission);
-        let grant = continuation_for(
+        let grant = human_response(
             &request,
             &PermissionOutcome::Selected {
                 option_id: "yes".into(),
             },
         )
         .unwrap()
+        .1
         .expect("an allow option resumes");
         assert!(grant.elevated);
         assert!(grant.prompt.contains("Yes"));
-        assert!(continuation_for(
+        assert!(human_response(
             &request,
             &PermissionOutcome::Selected {
                 option_id: "no".into(),
             },
         )
         .unwrap()
+        .1
         .is_none());
     }
 
     #[test]
     fn answers_resume_without_changing_the_permission_mode() {
         let request = interaction(PermissionRequestKind::Question);
-        let continuation = continuation_for(
+        let continuation = human_response(
             &request,
             &PermissionOutcome::Selected {
                 option_id: "no".into(),
             },
         )
         .unwrap()
+        .1
         .expect("a question answer resumes");
         assert!(!continuation.elevated);
         assert!(continuation.prompt.contains("No"));
@@ -11965,7 +11290,7 @@ mod tests {
                 options: vec![],
             },
         ]);
-        let continuation = continuation_for(
+        let continuation = human_response(
             &request,
             &PermissionOutcome::Answered {
                 answers: vec![
@@ -11983,6 +11308,7 @@ mod tests {
             },
         )
         .unwrap()
+        .1
         .expect("complete answers resume");
         assert!(!continuation.elevated);
         assert!(continuation.prompt.contains("Where should this ship?"));
@@ -12017,7 +11343,7 @@ mod tests {
             }],
         };
 
-        assert!(continuation_for(
+        assert!(human_response(
             &request,
             &outcome(vec!["beta".into(), "official".into()], None),
         )
@@ -12026,7 +11352,7 @@ mod tests {
         .to_string()
         .contains("only one option"));
         assert!(
-            continuation_for(&request, &outcome(vec![], Some("somewhere else".into())),)
+            human_response(&request, &outcome(vec![], Some("somewhere else".into())),)
                 .err()
                 .expect("free-form input must be rejected")
                 .to_string()
@@ -12037,23 +11363,25 @@ mod tests {
     #[test]
     fn a_plan_rejection_resumes_only_to_confirm_zero_mutation() {
         let request = interaction(PermissionRequestKind::PlanApproval);
-        let rejected = continuation_for(
+        let rejected = human_response(
             &request,
             &PermissionOutcome::Selected {
                 option_id: "no".into(),
             },
         )
         .unwrap()
+        .1
         .expect("a plan rejection resumes for a zero-change acknowledgement");
         assert!(!rejected.elevated);
         assert!(rejected.prompt.contains("Do not apply"));
-        let approved = continuation_for(
+        let approved = human_response(
             &request,
             &PermissionOutcome::Selected {
                 option_id: "yes".into(),
             },
         )
         .unwrap()
+        .1
         .expect("approval resumes");
         assert!(!approved.elevated);
         assert!(approved.prompt.contains("Continue?"));
@@ -12065,8 +11393,9 @@ mod tests {
         let expired = PermissionOutcome::TimedOut {
             applied_default: REFRESH_EXPIRED_PLAN.into(),
         };
-        let continuation = continuation_for(&request, &expired)
+        let continuation = human_response(&request, &expired)
             .unwrap()
+            .1
             .expect("an expired card resumes the plan to prepare a replacement");
 
         assert!(!continuation.elevated);
@@ -12088,11 +11417,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (sessions, _, _) = wired(dir.path()).await;
         let live = sessions.live("s1").await.unwrap();
-        live.execution_facts
-            .lock()
-            .await
-            .pending
-            .push(interaction(PermissionRequestKind::Question));
+        live.apply_update(SessionEvent::PermissionRequested {
+            request: interaction(PermissionRequestKind::Question),
+        })
+        .await;
 
         let error = sessions
             .configure_runtime(
@@ -12110,7 +11438,8 @@ mod tests {
     #[tokio::test]
     async fn a_persisted_interaction_rehydrates_as_waiting_without_an_agent() {
         let mut stored = meta();
-        stored.pending_permission = Some(interaction(PermissionRequestKind::Permission));
+        stored.interaction =
+            HumanInteraction::Waiting(interaction(PermissionRequestKind::Permission));
         let (live, _store_dir) = live_session(stored);
         let live = &*live;
         let snapshot = live.snapshot_fields().await;
@@ -12141,9 +11470,10 @@ mod tests {
         let (live, _store_dir) = live_session(meta());
         let store = &live.store;
         let mut initial = live.meta.lock().await;
-        initial.open_turn = Some(OpenTurnMarker {
+        let agent_id = initial.agent_id.clone();
+        initial.stage_execution().open_turn = Some(OpenTurnMarker {
             turn_id: "t".into(),
-            agent_id: initial.agent_id.clone(),
+            agent_id,
             model_id: None,
             started_at_ms: 1,
             first_event_at_ms: Some(2),
@@ -12179,11 +11509,7 @@ mod tests {
             .unwrap()
             .iter()
             .any(|row| row.id() == "a"));
-        assert!(
-            live.turn_items.lock().await.is_empty(),
-            "durable chat was already appended"
-        );
-        let before_retry = std::fs::read(path.join("chat.jsonl")).unwrap();
+        let before_retry = store.load_chat("w1", "s1").unwrap().items;
         crate::config::tests::file_replace_test_hooks::fail_next_file_replace_at(
             &path.join("meta.json"),
             crate::config::tests::file_replace_test_hooks::Step::Replaced,
@@ -12191,10 +11517,7 @@ mod tests {
         flush_turn(&live, true).await.unwrap();
         assert!(store.load_meta("w1", "s1").unwrap().open_turn.is_none());
         assert!(store.load_open_turn("w1", "s1").unwrap().is_empty());
-        assert_eq!(
-            std::fs::read(path.join("chat.jsonl")).unwrap(),
-            before_retry
-        );
+        assert_eq!(store.load_chat("w1", "s1").unwrap().items, before_retry);
 
         let written = store.load_chat("w1", "s1").unwrap().items;
         assert_eq!(written.len(), 1, "the prompt was persisted on arrival");
@@ -12234,7 +11557,7 @@ mod tests {
         let path = store
             .session_dir("w1", "s1")
             .unwrap()
-            .join("rounds/r-000/t-0000.jsonl");
+            .join("history/r-000/t-0000.jsonl");
         crate::config::fail_next_private_save(&path);
         {
             let mut owner = live.execution.lock().await;
@@ -12310,7 +11633,7 @@ mod tests {
         let path = store
             .session_dir("w1", "s1")
             .unwrap()
-            .join("rounds/r-000/t-0000.jsonl");
+            .join("history/r-000/t-0000.jsonl");
         crate::config::fail_next_private_save(&path);
         for item in [
             tool_call("before", "test"),
@@ -12383,15 +11706,13 @@ mod tests {
         let path = store
             .session_dir("w1", "s1")
             .unwrap()
-            .join("rounds/r-000/t-0000.jsonl");
+            .join("history/r-000/t-0000.jsonl");
         crate::config::fail_next_private_save(&path);
         assert!(flush_turn(&live, true).await.is_err());
-        assert!(!live.turn_items.lock().await.is_empty());
         assert!(store.load_chat("w1", "s1").unwrap().items.is_empty());
         assert!(store.load_trunk_index("w1", "s1", 0).unwrap().is_empty());
 
         flush_turn(&live, true).await.unwrap();
-        assert!(live.turn_items.lock().await.is_empty());
         assert_eq!(store.load_chat("w1", "s1").unwrap().items[0].id(), "a");
         let summaries = store.load_trunk_index("w1", "s1", 0).unwrap();
         assert_eq!(summaries.len(), 1);
@@ -12423,6 +11744,7 @@ mod tests {
             .session_dir("w1", "s1")
             .unwrap()
             .join("meta.json");
+        live.store.release_session("w1", "s1").unwrap();
         let mut previous: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         previous["format"] = serde_json::json!(SESSION_FORMAT - 1);
@@ -12468,13 +11790,12 @@ mod tests {
 
     #[tokio::test]
     async fn reopening_after_an_open_trunk_failure_sees_an_unsettled_round() {
-        use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
-
-        let (live, root) = live_session(meta());
-        live.store.save_meta(&meta()).unwrap();
+        let mut record = meta();
+        record.agent_id = "unregistered-recovery-agent".into();
+        let (live, root) = live_session(record.clone());
+        live.store.save_meta(&record).unwrap();
         live.begin_round(None, "t", "u0").await.unwrap();
         for item in [tool_call("call", "test"), item("answer", "hello")] {
-            let work = store::is_work_item(&item);
             let _ = apply(
                 &live,
                 SessionEvent::Item {
@@ -12483,28 +11804,7 @@ mod tests {
                 },
             )
             .await;
-            if work {
-                assert_eq!(
-                    live.open_turn_written_ms.load(Ordering::SeqCst),
-                    0,
-                    "trunk-only activity must not delay the first narrative checkpoint"
-                );
-            }
         }
-        // The live stream normally checkpoints at most once a second. Force
-        // that existing checkpoint path here so this test covers a restart
-        // after the open-turn copy has become durable, independent of test
-        // execution speed.
-        live.open_turn_written_ms.store(0, Ordering::SeqCst);
-        live.open_turn_dirty.store(true, Ordering::SeqCst);
-        let checkpoint = live
-            .store
-            .session_dir("w1", "s1")
-            .unwrap()
-            .join("open-turn.jsonl");
-        fail_next_file_replace_at(&checkpoint, Step::Replaced);
-        live.persist_open_turn_if_due().await;
-        assert!(!live.open_turn_dirty.load(Ordering::SeqCst));
         assert_eq!(
             live.store
                 .load_open_turn("w1", "s1")
@@ -12518,7 +11818,7 @@ mod tests {
             .store
             .session_dir("w1", "s1")
             .unwrap()
-            .join("rounds/r-000/t-0000.jsonl");
+            .join("history/r-000/t-0000.jsonl");
         crate::config::fail_next_private_save(&trunk_path);
         assert!(flush_turn(&live, false).await.is_err());
         drop(live);
@@ -12543,12 +11843,38 @@ mod tests {
         );
 
         let sessions = manager(root.path());
-        let mut recovered = sessions.store.load_chat("w1", "s1").unwrap();
-        assert!(sessions
-            .recover_interrupted_turn(&meta(), &mut recovered)
+        let visible = sessions
+            .read_timeline("s1", None, Some(10), None)
             .await
+            .unwrap();
+        assert_eq!(
+            visible
+                .items
+                .iter()
+                .map(TimelineItem::id)
+                .collect::<Vec<_>>(),
+            ["answer"]
+        );
+        assert!(sessions
+            .store
+            .load_chat("w1", "s1")
             .unwrap()
+            .items
             .is_empty());
+        // Admission confirms the interrupted answer before reaching the adapter.
+        let error = sessions
+            .send(
+                "s1",
+                "next".into(),
+                Vec::new(),
+                &ProviderMap::new(),
+                None,
+                None,
+                None
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(&record.agent_id));
         assert_eq!(
             sessions
                 .store
@@ -12588,12 +11914,8 @@ mod tests {
             .unwrap()
             .unwrap();
         live.record_round(round).await.unwrap();
-        let chat_path = live
-            .store
-            .session_dir("w1", "s1")
-            .unwrap()
-            .join("chat.jsonl");
-        Store::fail_next_chat_append_after_sync(&chat_path);
+        let path = live.store.session_dir("w1", "s1").unwrap();
+        fail_next_file_replace_at(&history_frame(&path, 2), Step::Replaced);
 
         flush_turn(&live, true).await.unwrap();
         drop(live);
@@ -12949,159 +12271,6 @@ mod tests {
     // fake dropped in ahead of time keeps `send` and `respond_permission`
     // running their real logic without spawning anything.
 
-    #[tokio::test]
-    async fn a_round_opens_on_the_first_adapter_turn() {
-        let (live, _store_dir) = live_session(meta());
-        let superseded = live.begin_round(None, "t0", "u0").await.unwrap();
-        assert!(superseded.is_none(), "nothing was open to cut short");
-
-        let round = live
-            .active_round
-            .lock()
-            .await
-            .clone()
-            .expect("a round was opened");
-        assert_eq!(round.record.adapter_turn_ids, vec!["t0".to_string()]);
-        assert!(round.record.outcome.is_none());
-    }
-
-    #[tokio::test]
-    async fn a_send_without_continues_round_supersedes_the_dangling_round_it_replaces() {
-        let (live, _store_dir) = live_session(meta());
-        live.begin_round(None, "t0", "u0").await.unwrap();
-        let first_round_id = live
-            .active_round
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .record
-            .round_id
-            .clone();
-
-        let superseded = live
-            .begin_round(None, "t1", "u1")
-            .await
-            .unwrap()
-            .expect("the dangling round was cut short");
-        assert_eq!(superseded.round_id, first_round_id);
-        assert_eq!(superseded.outcome, Some(RoundOutcome::Superseded));
-        assert_eq!(superseded.adapter_turn_ids, vec!["t0".to_string()]);
-        assert_eq!(
-            superseded.user_item_id.as_deref(),
-            Some("u0"),
-            "the superseded round keeps the message that opened it"
-        );
-
-        let current = live.active_round.lock().await.as_ref().unwrap().clone();
-        assert_ne!(
-            current.record.round_id, first_round_id,
-            "a fresh round must replace the superseded one"
-        );
-        assert_eq!(current.record.adapter_turn_ids, vec!["t1".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn a_send_with_a_matching_continues_round_folds_into_the_same_round() {
-        let (live, _store_dir) = live_session(meta());
-        live.begin_round(None, "t0", "u0").await.unwrap();
-        let round_id = live
-            .active_round
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .record
-            .round_id
-            .clone();
-
-        let superseded = live.begin_round(Some(&round_id), "t1", "u1").await.unwrap();
-        assert!(
-            superseded.is_none(),
-            "a matching continuesRound must not cut the round short"
-        );
-
-        let round = live.active_round.lock().await.as_ref().unwrap().clone();
-        assert_eq!(
-            round.record.round_id, round_id,
-            "the round id must not change"
-        );
-        assert_eq!(
-            round.record.adapter_turn_ids,
-            vec!["t0".to_string(), "t1".to_string()],
-            "the new adapter turn must fold into the same round"
-        );
-        assert_eq!(
-            round.record.user_item_id.as_deref(),
-            Some("u0"),
-            "the round is still the one the first message opened"
-        );
-        assert!(
-            live.open_trunk.lock().await.items.is_empty(),
-            "a user message is narrative, not work: it never enters a trunk"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_continues_round_naming_an_unknown_round_starts_a_fresh_one() {
-        let (live, _store_dir) = live_session(meta());
-        live.begin_round(None, "t0", "u0").await.unwrap();
-        let real_round_id = live
-            .active_round
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .record
-            .round_id
-            .clone();
-
-        let superseded = live
-            .begin_round(Some("r_does_not_exist"), "t1", "u1")
-            .await
-            .unwrap()
-            .expect("the real dangling round is still cut short");
-        assert_eq!(superseded.round_id, real_round_id);
-        assert_eq!(superseded.user_item_id.as_deref(), Some("u0"));
-
-        let current = live.active_round.lock().await.as_ref().unwrap().clone();
-        assert_ne!(
-            current.record.round_id, real_round_id,
-            "an unrecognized continuesRound must not be trusted"
-        );
-        assert_eq!(current.record.adapter_turn_ids, vec!["t1".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn a_settled_round_is_replaced_quietly_not_marked_superseded_again() {
-        let (live, _store_dir) = live_session(meta());
-        live.begin_round(None, "t0", "u0").await.unwrap();
-        let round_id = live
-            .active_round
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .record
-            .round_id
-            .clone();
-        assert!(live
-            .settle_round(Settling::Kernel, RoundOutcome::Completed)
-            .await
-            .unwrap()
-            .is_some());
-
-        // A stale continuesRound for a round that already finished on its own
-        // must not reopen it, and must not be reported as "cut short" —
-        // nothing was taken from it, it had already ended.
-        let superseded = live.begin_round(Some(&round_id), "t1", "u1").await.unwrap();
-        assert!(superseded.is_none());
-
-        let current = live.active_round.lock().await.as_ref().unwrap().clone();
-        assert_ne!(current.record.round_id, round_id);
-        assert!(current.record.outcome.is_none());
-    }
-
     #[test]
     fn concurrent_publishers_preserve_live_update_order() {
         // Debug builds of `publish` use more stack than a Windows tokio
@@ -13168,9 +12337,10 @@ mod tests {
             "a terminal naming the superseded turn settled the round"
         );
         assert!(
-            live.active_round
+            live.round_state
                 .lock()
                 .await
+                .active
                 .as_ref()
                 .expect("the round is still there")
                 .record
@@ -13208,32 +12378,19 @@ mod tests {
             "a round cannot be settled twice"
         );
 
-        let round = live.active_round.lock().await.as_ref().unwrap().clone();
+        let round = live
+            .round_state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .clone();
         assert_eq!(
             round.record.outcome,
             Some(RoundOutcome::Completed),
             "the first outcome wins"
         );
-    }
-
-    #[test]
-    fn llm_rounds_fold_each_adapter_turn_into_the_round_base() {
-        let mut rounds = LlmRounds::default();
-        rounds.observe("t1", 1);
-        rounds.observe("t1", 3);
-        assert_eq!(rounds.cumulative(), 3);
-        // A new adapter turn of the same round restarts its counter at zero.
-        rounds.observe("t2", 1);
-        assert_eq!(rounds.cumulative(), 4);
-        rounds.observe("t2", 2);
-        assert_eq!(rounds.cumulative(), 5);
-        // A late frame from the finished turn cannot fold the base twice.
-        rounds.observe("t1", 9);
-        assert_eq!(rounds.cumulative(), 5);
-        // A fresh round starts from zero.
-        rounds.clear();
-        rounds.observe("t3", 1);
-        assert_eq!(rounds.cumulative(), 1);
     }
 
     #[tokio::test]
@@ -13244,7 +12401,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         live.continue_round("t1").await;
 
-        let round = live.active_round.lock().await.as_ref().unwrap().clone();
+        let round = live
+            .round_state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .clone();
         assert!(round.blocked_since_ms.is_none(), "the pause is over");
         assert!(
             round.record.blocked_ms >= 15,
@@ -13261,7 +12425,14 @@ mod tests {
         live.settle_round(Settling::Kernel, RoundOutcome::Canceled)
             .await
             .unwrap();
-        let round = live.active_round.lock().await.as_ref().unwrap().clone();
+        let round = live
+            .round_state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .clone();
         assert!(
             round.record.blocked_ms >= 30,
             "a second pause must add to the running total, got {}ms",
@@ -13539,18 +12710,20 @@ mod tests {
             .unwrap();
         let live = sessions.live("s1").await.unwrap();
         eventually("settled the round", async || {
-            live.active_round
+            live.round_state
                 .lock()
                 .await
+                .active
                 .as_ref()
                 .is_some_and(|round| round.record.outcome.is_some())
         })
         .await;
 
         let round = live
-            .active_round
+            .round_state
             .lock()
             .await
+            .active
             .clone()
             .expect("a round was opened");
         assert_eq!(round.record.adapter_turn_ids, vec![turn_id.clone()]);
@@ -13853,15 +13026,13 @@ mod tests {
             live.status().await == genehub_proto::SessionStatus::Idle
         })
         .await;
-        let round_id = live
-            .active_round
-            .lock()
+        let round_id = sessions
+            .read_round_layer("s1", None, None, None, None)
             .await
-            .as_ref()
-            .expect("the interrupted round is left dangling")
-            .record
-            .round_id
-            .clone();
+            .unwrap()
+            .expect("the interrupted round is still visible")
+            .round
+            .round_id;
         // The cancel retired the agent together with its pump — the interrupt
         // teardown owns both now. A continued round would start a fresh agent
         // through ensure_started; with an empty registry the test stands in
@@ -13893,6 +13064,15 @@ mod tests {
             .send(SessionEvent::TurnStarted {
                 turn_id: turn2.clone(),
                 started_at_ms: 2,
+            })
+            .unwrap();
+        events
+            .send(SessionEvent::TurnProgress {
+                turn_id: turn1,
+                usage: Usage {
+                    llm_rounds: 99,
+                    ..Usage::default()
+                },
             })
             .unwrap();
         // The resumed adapter turn counts its own LLM rounds from 1 again.
@@ -14021,7 +13201,7 @@ mod tests {
         .await;
 
         let snapshot = sessions
-            .history_snapshot("s1", Some(10), None)
+            .read_timeline("s1", None, Some(10), None)
             .await
             .unwrap();
         assert!(snapshot.items.iter().all(|item| !matches!(
@@ -14164,7 +13344,7 @@ mod tests {
             .unwrap();
 
         let current = sessions
-            .build_round_trunk(&views[0], &old_summary, None)
+            .build_round_trunk(&views[0], &old_summary, None, None)
             .unwrap();
         assert_eq!(current.summary.title, "new");
     }
@@ -14458,7 +13638,7 @@ mod tests {
         .await;
 
         let round_id_before = {
-            let round = live.active_round.lock().await;
+            let round = &live.round_state.lock().await.active;
             let round = round.as_ref().expect("a round is open, just blocked");
             assert_eq!(round.record.adapter_turn_ids, vec![first_turn.clone()]);
             assert!(round.record.outcome.is_none(), "blocked is not settled");
@@ -14495,7 +13675,7 @@ mod tests {
             .expect("an allow option resumes");
 
         let second_turn = {
-            let round = live.active_round.lock().await;
+            let round = &live.round_state.lock().await.active;
             let round = round.as_ref().unwrap();
             assert_eq!(
                 round.record.round_id, round_id_before,
@@ -14525,15 +13705,18 @@ mod tests {
             })
             .unwrap();
         eventually("settled the resumed round", async || {
-            live.active_round
-                .lock()
-                .await
-                .as_ref()
-                .is_some_and(|round| round.record.outcome.is_some())
+            live.status().await == SessionStatus::Idle
         })
         .await;
 
-        let round = live.active_round.lock().await.as_ref().unwrap().clone();
+        let round = live
+            .round_state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .clone();
         assert_eq!(round.record.round_id, round_id_before);
         assert_eq!(round.record.outcome, Some(RoundOutcome::Completed));
         assert!(
@@ -14550,6 +13733,36 @@ mod tests {
         assert_eq!(rounds[0].round_id, round_id_before);
         assert_eq!(rounds[0].adapter_turn_ids.len(), 2);
         assert_eq!(rounds[0].outcome, Some(RoundOutcome::Completed));
+
+        // The archive may survive a crash before the terminal metadata write.
+        let mut interrupted = sessions.store.load_meta("w1", "s1").unwrap();
+        let HumanInteraction::Decided(decision) = &mut interrupted.interaction else {
+            panic!("the response has no durable receipt");
+        };
+        assert!(decision.completed);
+        decision.completed = false;
+        sessions.store.save_meta(&interrupted).unwrap();
+        live.stop_pump().await.unwrap();
+        sessions.store.release_session("w1", "s1").unwrap();
+
+        let reopened = manager(dir.path());
+        reopened.recover_deliveries().await.unwrap();
+        let cut = reopened
+            .read_timeline("s1", None, Some(10), None)
+            .await
+            .unwrap();
+        assert_eq!(cut.summary.status, SessionStatus::Idle);
+        assert_eq!(
+            cut.rounds.as_ref().unwrap()[0].outcome,
+            RoundLayerOutcome::Completed
+        );
+        assert_eq!(
+            cut.items
+                .iter()
+                .filter(|item| item.id() == human_response_id(&request.id))
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -14610,14 +13823,29 @@ mod tests {
             .join("meta.json");
         crate::config::fail_next_private_save(&meta_path);
         assert!(respond().await.is_err());
-        assert_eq!(live.execution_facts.lock().await.pending[0].id, request.id);
+        assert_eq!(
+            sessions
+                .read_timeline("s1", None, Some(0), None)
+                .await
+                .unwrap()
+                .pending_permissions[0]
+                .id,
+            request.id
+        );
         let previous = sessions.store.load_meta("w1", "s1").unwrap();
         assert_eq!(previous.title, renamed.title);
-        assert_eq!(previous.pending_permission.unwrap().id, request.id);
+        assert_eq!(previous.interaction.request().unwrap().id, request.id);
 
         respond().await.expect("a reject resolves without resuming");
 
-        let round = live.active_round.lock().await.as_ref().unwrap().clone();
+        let round = live
+            .round_state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .clone();
         assert_eq!(
             round.record.outcome,
             Some(RoundOutcome::Canceled),
@@ -14627,7 +13855,7 @@ mod tests {
         let settled = sessions.store.load_meta("w1", "s1").unwrap();
         assert_eq!(settled.title, renamed.title);
         assert!(settled.title_locked);
-        assert!(settled.pending_permission.is_none());
+        assert!(settled.interaction.request().is_none());
         assert!(!live.has_pending_permission().await);
 
         let rounds = sessions.store.load_chat("w1", "s1").unwrap().rounds;
@@ -14679,9 +13907,10 @@ mod tests {
             "interrupted, so usable again"
         );
         let dangling_round_id = live
-            .active_round
+            .round_state
             .lock()
             .await
+            .active
             .as_ref()
             .expect("the round from the interrupted turn is left dangling")
             .record
@@ -14704,7 +13933,14 @@ mod tests {
             .await
             .expect("accepted");
 
-        let round = live.active_round.lock().await.as_ref().unwrap().clone();
+        let round = live
+            .round_state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .clone();
         assert_eq!(
             round.record.round_id, dangling_round_id,
             "the same round continues"
@@ -14763,9 +13999,10 @@ mod tests {
         .await;
 
         let dangling_round_id = live
-            .active_round
+            .round_state
             .lock()
             .await
+            .active
             .as_ref()
             .unwrap()
             .record
@@ -14788,7 +14025,14 @@ mod tests {
             .await
             .expect("accepted");
 
-        let round = live.active_round.lock().await.as_ref().unwrap().clone();
+        let round = live
+            .round_state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .clone();
         assert_ne!(
             round.record.round_id, dangling_round_id,
             "no continuesRound means a fresh round, not a guess"
@@ -14830,7 +14074,7 @@ mod tests {
             .expect("accepted");
         events
             .send(SessionEvent::Item {
-                turn_id,
+                turn_id: turn_id.clone(),
                 item: item("a", "partial answer"),
             })
             .unwrap();
@@ -14841,34 +14085,19 @@ mod tests {
         live.agent.lock().await.take();
         drop(events);
         eventually("noticed the adapter was gone", async || {
-            live.active_round
-                .lock()
-                .await
-                .as_ref()
-                .is_some_and(|round| round.record.outcome.is_some())
+            sessions.metadata_summary("s1", None).await.unwrap().status == SessionStatus::Failed
         })
         .await;
 
-        let round = live
-            .active_round
-            .lock()
-            .await
-            .clone()
-            .expect("the round from `send` is still there");
-        assert_eq!(round.record.outcome, Some(RoundOutcome::Failed));
-        assert_eq!(
-            live.status().await,
-            genehub_proto::SessionStatus::Failed,
-            "a session must not stay stuck on Running with no process left"
-        );
-
-        let on_disk = sessions.store.load_chat("w1", "s1").unwrap().items;
+        let ChatLog { items, rounds } = sessions.store.load_chat("w1", "s1").unwrap();
         assert!(
-            on_disk.iter().any(|stored| stored.id() == "a"),
+            items.iter().any(|stored| stored.id() == "a"),
             "the item produced before the crash must still reach disk"
         );
-
-        let rounds = sessions.store.load_chat("w1", "s1").unwrap().rounds;
+        assert!(items.iter().any(
+            |stored| matches!(stored, TimelineItem::TurnSummary { stats, .. }
+            if stats.turn_id == turn_id && stats.outcome == TurnOutcome::Failed)
+        ));
         assert_eq!(
             rounds.len(),
             1,
@@ -14944,7 +14173,7 @@ mod tests {
         let home = workspace.path().join(".genethub");
         let session = home.join("sessions").join("s1");
         assert!(
-            session.join("chat.jsonl").exists(),
+            session.join("history").is_dir(),
             "the conversation is kept with the project it is about"
         );
         assert_eq!(
@@ -15014,7 +14243,7 @@ mod tests {
         );
         assert_eq!(
             release
-                .history_snapshot("s1", None, None)
+                .read_timeline("s1", None, Some(10), None)
                 .await
                 .unwrap()
                 .items
@@ -15056,7 +14285,7 @@ mod tests {
         );
 
         let refused = sessions
-            .history_snapshot("s1", None, None)
+            .read_timeline("s1", None, Some(10), None)
             .await
             .unwrap_err()
             .to_string();
@@ -15381,11 +14610,10 @@ mod tests {
             }
         }
 
-        // While turn is running, model changes to model-b in live meta
-        {
-            let mut meta = live.meta.lock().await;
-            meta.model_id = Some("model-b".into());
-        }
+        live.apply_update(SessionEvent::ModelChanged {
+            model_id: "model-b".into(),
+        })
+        .await;
 
         // Turn completes
         agent_events
@@ -15460,9 +14688,9 @@ mod tests {
             .replace_all(timeline_rows(completed_turn(None)));
         {
             let live = sessions.live(&created.id).await.unwrap();
-            let mut meta = live.meta.lock().await;
-            meta.inbox.has_delivered = true;
-            sessions.store.save_meta(&meta).unwrap();
+            live.edit_meta(None, |meta| meta.inbox.has_delivered = true)
+                .await
+                .unwrap();
         }
 
         let migrated = sessions
@@ -15555,9 +14783,9 @@ mod tests {
         let live = sessions.live(&created.id).await.unwrap();
         live.items.replace_all(timeline_rows(completed_turn(None)));
         {
-            let mut meta = live.meta.lock().await;
-            meta.inbox.has_delivered = true;
-            sessions.store.save_meta(&meta).unwrap();
+            live.edit_meta(None, |meta| meta.inbox.has_delivered = true)
+                .await
+                .unwrap();
         }
 
         let migrated = sessions

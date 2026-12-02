@@ -14,6 +14,7 @@ export {
   WEB_PROTOCOL_VERSION,
   ProtocolError_,
   readBlobs,
+  waitForReady,
   exportFork,
 } from "./protocol/client";
 export type {

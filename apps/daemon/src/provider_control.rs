@@ -2,7 +2,7 @@
 //! Session records contain plans and receipts only. Credentials stay in config.
 use std::path::Path;
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use genehub_proto::{
     PermissionOption, PermissionOptionKind, PermissionOutcome, PermissionRequest,
     PermissionRequestKind, ProviderDraft, ProviderOperationCommand, ProviderOperationReceipt,
@@ -44,41 +44,14 @@ fn operation_lock(state: &Shared, path: &Path) -> Result<std::sync::Arc<tokio::s
         path.to_path_buf(),
     ))
 }
-fn file_lock(path: &Path) -> Result<crate::locked_file::LockedFile> {
-    let path = path.with_extension("lock");
-    std::fs::create_dir_all(path.parent().expect("operation directory"))?;
-    let file = crate::locked_file::open_for_lock(&path)?;
-    crate::config::restrict_to_owner(&path)?;
-    crate::locked_file::LockedFile::take(file, path, crate::fs_lock::try_lock_exclusive).map_err(
-        |_| {
-            anyhow!(
-            "provider operation is active on another daemon; inspect its receipt before retrying"
-        )
-        },
-    )
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
 fn digest(value: &Option<ProviderConfig>) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 fn save(path: &Path, record: &Record) -> Result<()> {
-    crate::config::save_private_confirmed(path, &serde_json::to_vec(record)?)
+    crate::dataplane::file_table::FileTableAdapter(path).replace(record, false)
 }
 fn load(path: &Path) -> Result<Option<Record>> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            ensure!(bytes.len() <= 64 * 1024, "provider operation is too large");
-            Ok(Some(serde_json::from_slice(&bytes)?))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    crate::dataplane::file_table::FileTableAdapter(path).read_bounded(64 * 1024)
 }
 fn action_id(command: &ProviderOperationCommand) -> &str {
     match command {
@@ -240,18 +213,6 @@ async fn configured_provider(state: &Shared, provider: &str) -> Option<ProviderC
         .cloned()
 }
 
-async fn has_pending_request(state: &Shared, session: &str, request: &str) -> Result<bool> {
-    Ok(state
-        .sessions
-        .pending_questions(session)
-        .await?
-        .iter()
-        .any(|candidate| {
-            candidate.id == request
-                && candidate.kind == PermissionRequestKind::ProviderConfiguration
-        }))
-}
-
 async fn reconcile(state: &Shared, path: &Path, record: &mut Record) -> Result<()> {
     if record.receipt.validation.status == "verifying" {
         record.receipt.validation.status = "interrupted".into();
@@ -266,7 +227,7 @@ async fn reconcile(state: &Shared, path: &Path, record: &mut Record) -> Result<(
             "unknown"
         }
         .into();
-        record.receipt.updated_at_ms = now();
+        record.receipt.updated_at_ms = crate::session::store::now_ms();
         save(path, record)?;
     }
     Ok(())
@@ -277,7 +238,11 @@ async fn continue_session(state: &Shared, record: &Record) -> Result<()> {
     }
     let id = format!("provider-{}", record.receipt.action_id);
     // Active stop/close removes the card: it must not recreate the obligation.
-    if !has_pending_request(state, &record.receipt.session_id, &id).await? {
+    if !state
+        .sessions
+        .has_provider_request(&record.receipt.session_id, &id)
+        .await?
+    {
         return Ok(());
     }
     state
@@ -322,7 +287,7 @@ async fn verify_record(state: &Shared, path: &Path, record: &mut Record) -> Resu
             model: None,
         };
     }
-    record.receipt.updated_at_ms = now();
+    record.receipt.updated_at_ms = crate::session::store::now_ms();
     save(path, record)?;
     Ok(())
 }
@@ -342,20 +307,43 @@ pub(crate) async fn execute(
         summary.history_only != Some(true),
         "retired execution history cannot configure providers; fork to continue"
     );
+    advance(state, session_id, &id, Some(command))
+        .await?
+        .context("provider operation not found")
+}
+
+// A read, an explicit command and restart reconciliation all follow the
+// same receipt. Only a command that carries Human input can apply settings.
+async fn advance(
+    state: &Shared,
+    session_id: &str,
+    id: &str,
+    command: Option<ProviderOperationCommand>,
+) -> Result<Option<ProviderOperationReceipt>> {
     let path = state
         .sessions
-        .provider_operation_path(session_id, &id)
+        .provider_operation_path(session_id, id)
         .await?;
     let lock = operation_lock(state, &path)?;
-    let _guard = lock.lock().await;
-    let _file_guard = file_lock(&path)?;
+    let _operation = if command.is_some() {
+        lock.lock().await
+    } else if let Ok(guard) = lock.try_lock() {
+        guard
+    } else {
+        return Ok(None);
+    };
+    let lock_path = path.with_extension("lock");
+    let _writer = crate::locked_file::LockedFile::try_exclusive(&lock_path)?.context(
+        "provider operation is active on another daemon; inspect its receipt before retrying",
+    )?;
+    crate::config::restrict_to_owner(&lock_path)?;
     let mut record = load(&path)?;
     if let Some(record) = &mut record {
-        check_owner(state, record, session_id, &id)?;
+        check_owner(state, record, session_id, id)?;
         reconcile(state, &path, record).await?;
     }
     match command {
-        ProviderOperationCommand::Prepare { draft, .. } => {
+        Some(ProviderOperationCommand::Prepare { draft, .. }) => {
             validate(&draft)?;
             if let Some(existing) = &record {
                 ensure!(
@@ -387,7 +375,7 @@ pub(crate) async fn execute(
                         || resolved.dialect.as_str() != draft.dialect);
                 record = Some(Record {
                     receipt: ProviderOperationReceipt {
-                        action_id: id.clone(),
+                        action_id: id.into(),
                         session_id: session_id.into(),
                         draft,
                         state: "pending".into(),
@@ -399,7 +387,7 @@ pub(crate) async fn execute(
                             detail: "尚未验证".into(),
                             model: None,
                         },
-                        updated_at_ms: now(),
+                        updated_at_ms: crate::session::store::now_ms(),
                     },
                     machine: state.machine.fingerprint(),
                     baseline: digest(&original)?,
@@ -412,8 +400,10 @@ pub(crate) async fn execute(
             }
             let record = record.as_mut().expect("created");
             if record.receipt.state == "pending" {
-                let pending =
-                    has_pending_request(state, session_id, &format!("provider-{id}")).await?;
+                let pending = state
+                    .sessions
+                    .has_provider_request(session_id, &format!("provider-{id}"))
+                    .await?;
                 if record.presented && !pending {
                     record.receipt.state = "rejected".into();
                     record.decision = Some(false);
@@ -428,9 +418,9 @@ pub(crate) async fn execute(
                 }
             }
         }
-        ProviderOperationCommand::Submit {
+        Some(ProviderOperationCommand::Submit {
             approved, api_key, ..
-        } => {
+        }) => {
             ensure!(
                 api_key
                     .as_ref()
@@ -517,7 +507,7 @@ pub(crate) async fn execute(
                         .insert(draft.provider_id.clone(), entry);
                     state.commit_settings(&mut config, next)?;
                     record.receipt.state = "saved".into();
-                    record.receipt.updated_at_ms = now();
+                    record.receipt.updated_at_ms = crate::session::store::now_ms();
                     save(&path, record)?;
                     drop(config);
                 }
@@ -528,7 +518,7 @@ pub(crate) async fn execute(
                 }
             }
         }
-        ProviderOperationCommand::Verify { .. } => {
+        Some(ProviderOperationCommand::Verify { .. }) => {
             let record = record
                 .as_mut()
                 .ok_or_else(|| anyhow!("provider operation not found"))?;
@@ -538,33 +528,19 @@ pub(crate) async fn execute(
             );
             verify_record(state, &path, record).await?;
         }
-        ProviderOperationCommand::Get { .. } => {}
+        Some(ProviderOperationCommand::Get { .. }) | None => {}
     }
-    let record = record.ok_or_else(|| anyhow!("provider operation not found"))?;
-    continue_session(state, &record).await?;
-    Ok(record.receipt)
+    if let Some(record) = record {
+        continue_session(state, &record).await?;
+        return Ok(Some(record.receipt));
+    }
+    Ok(None)
 }
 
-/// Reconcile only a pending card in its original Session; no scan of credentials
-/// or replay of secret input is necessary after a crash between save and resume.
 pub(crate) async fn recover(state: &Shared, session_id: &str, request_id: &str) -> Result<()> {
     let Some(id) = request_id.strip_prefix("provider-") else {
         return Ok(());
     };
     ensure!(valid_id(id), "invalid provider request identity");
-    let path = state
-        .sessions
-        .provider_operation_path(session_id, id)
-        .await?;
-    let lock = operation_lock(state, &path)?;
-    let Ok(_guard) = lock.try_lock() else {
-        return Ok(());
-    };
-    let _file_guard = file_lock(&path)?;
-    if let Some(mut record) = load(&path)? {
-        check_owner(state, &record, session_id, id)?;
-        reconcile(state, &path, &mut record).await?;
-        continue_session(state, &record).await?;
-    }
-    Ok(())
+    advance(state, session_id, id, None).await.map(drop)
 }

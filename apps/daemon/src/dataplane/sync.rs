@@ -659,6 +659,7 @@ impl Projection {
     /// Cache a projection against its source invalidation and durable version.
     /// A matching caller version avoids a read; otherwise the version is
     /// rechecked after IO before the snapshot can be returned.
+    #[cfg(test)]
     pub(crate) async fn snapshot_versioned<T, E, Tag, F, Fut, V, Vut>(
         &self,
         scope: &str,

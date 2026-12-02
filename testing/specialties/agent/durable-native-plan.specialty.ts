@@ -5,7 +5,7 @@ defineSpecialty({
   id: "specialty.agent-space.durable-native-plan",
   title: "A script Agent's native plan releases its session and resumes without a project grant",
   oracle: "a planApproval the Agent raises stops the turn (interrupt answered) and closes its script session, Human acceptance survives as a new turn on a session started again with the same native resume value, and no project grant is required for an ordinary Agent plan",
-  catches: ["native plans are rejected as missing PM challenges", "the in-flight turn is not stopped at the Human pause", "Human wait retains the Agent session", "acceptance resumes a fresh native session"],
+  catches: ["native plans are rejected as missing PM challenges", "the in-flight turn is not stopped at the Human pause", "Human wait retains the Agent session", "acceptance resumes a fresh native session", "retry duplicates a durable decision"],
   tags: ["core", "durable-approval", "agent", "native-plan"],
   // The three protocol waits allow up to 40 seconds in a healthy slow
   // environment (15s + 10s + 15s), so the unit timeout must exceed that
@@ -31,8 +31,20 @@ defineSpecialty({
     await t.tools.waitUntil(() => flow.journal().some(e => e.event === "session-closed" && e.sessionId === native), 10_000)
       .catch(() => { throw new Error("the Human pause kept the Agent session open"); });
     t.assertions.assert(flow.journal().some(e => e.event === "plan-cancellation" && (e.result as { outcome?: { outcome?: string } })?.outcome?.outcome === "cancelled"), "the in-flight plan turn was not interrupted");
-    await act(flow.client, "session.respondPermission", { sessionId: flow.sessionId, requestId, outcome: { outcome: "selected", optionId: "accept" } });
-    await t.tools.waitUntil(() => flow.journal().some(e => e.event === "approved-continuation"), 15_000);
+    const approve = () => act(flow.client, "session.respondPermission", {
+      sessionId: flow.sessionId, requestId, outcome: { outcome: "selected", optionId: "accept" },
+    });
+    await Promise.all([approve(), approve()]);
+    await t.tools.waitUntil(async () => flow.journal().some(e => e.event === "approved-continuation") &&
+      await flow.daemonStatus() === "idle", 15_000);
+    await approve();
+    const history = await flow.client.readScope<import("@genehub/proto").SessionSnapshot>(
+      "session.history", { sessionId: flow.sessionId });
+    t.assertions.assert(history.items.filter(item =>
+      item.type === "userMessage" && item.text.includes("回答「Native Agent plan」")).length === 1,
+    "retry recorded multiple answers");
+    t.assertions.assert(flow.journal().filter(e => e.event === "approved-continuation").length === 1,
+      "retry started multiple continuations");
     const resume = flow.journal().find(e => e.event === "resumed");
     const continued = flow.journal().find(e => e.event === "approved-continuation");
     t.assertions.assert(Boolean(resume) && resume?.sessionId === native && continued?.sessionId === native, "native session identity changed");

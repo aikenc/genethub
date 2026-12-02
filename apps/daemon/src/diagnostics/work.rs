@@ -96,21 +96,19 @@ pub(crate) enum FileWork {
     CatalogEntry,
     SessionMetaCommit,
     SessionChatSync,
-    SessionChatDirectorySync,
     ToolBlobSync,
     HookLeaseSync,
     HookStatusCommit,
 }
 
 impl FileWork {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 9] = [
         Self::SpaceDescriptor,
         Self::UpdateContinuation,
         Self::CatalogDirectory,
         Self::CatalogEntry,
         Self::SessionMetaCommit,
         Self::SessionChatSync,
-        Self::SessionChatDirectorySync,
         Self::ToolBlobSync,
         Self::HookLeaseSync,
         Self::HookStatusCommit,
@@ -124,7 +122,6 @@ impl FileWork {
             Self::CatalogEntry => "catalog_entry",
             Self::SessionMetaCommit => "session_meta_commit",
             Self::SessionChatSync => "session_chat_sync",
-            Self::SessionChatDirectorySync => "session_chat_directory_sync",
             Self::ToolBlobSync => "tool_blob_sync",
             Self::HookLeaseSync => "hook_lease_sync",
             Self::HookStatusCommit => "hook_status_commit",

@@ -35,7 +35,9 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::dataplane::file_table::FileTableAdapter;
 use crate::diagnostics::work::{observe_write, FileWork};
+use crate::locked_file::LockedFile;
 use crate::{fs_observe::FileObservation, state::Shared};
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -409,7 +411,7 @@ impl Hooks {
             return;
         }
         let mut recovered_completion = false;
-        let ownership = lock_file(&path).and_then(|guard| {
+        let ownership = LockedFile::try_exclusive(&path).and_then(|guard| {
             let Some(mut guard) = guard else {
                 return Ok(None);
             };
@@ -481,11 +483,13 @@ impl Hooks {
                 write_status_file(&key.0, &project_root, &runs);
             }
         }
-        let Ok(Some(mut ownership)) = ownership else {
+        let Ok(Some(guard)) = ownership else {
             return;
         };
-        ownership.local = Some(self.active_paths.clone());
-        let _ownership = ownership;
+        let _owner = HookExecution {
+            guard: Some(guard),
+            local: &self.active_paths,
+        };
         // A stop remains recorded even if it arrives before the task is polled.
         // Dropping execution also drops its process group.
         let outcome = tokio::select! {
@@ -726,10 +730,10 @@ fn hooks_dir(project_root: &Path) -> PathBuf {
 }
 
 fn read_status_file(directory: &Path) -> HashMap<String, RunStatus> {
-    let path = directory.join(".status.json");
-    std::fs::read(&path)
+    FileTableAdapter(&directory.join(".status.json"))
+        .read()
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .flatten()
         .unwrap_or_default()
 }
 
@@ -738,29 +742,20 @@ fn write_status_file(workspace_id: &str, project_root: &Path, runs: &HashMap<Key
     if !directory.is_dir() {
         return;
     }
-    // Merge under the same cross-process primitive. Another channel may own
-    // different hooks; neither a stale snapshot nor a fixed temp name may erase it.
-    let result = (|| -> std::io::Result<()> {
-        let Some(_guard) = lock_file(&directory.join(".locks").join(".status.lock"))? else {
-            return Ok(());
-        };
-        let persisted = read_status_file(&directory);
-        let map: HashMap<_, _> = file::present(&directory)?
-            .filter_map(|id| {
-                let key = (workspace_id.to_owned(), id);
-                let status = Run::published(runs.get(&key), persisted.get(&key.1))?;
-                Some((key.1, status))
-            })
-            .collect();
-        let bytes = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
-        observe_write(
-            FileWork::HookStatusCommit,
-            workspace_id,
-            bytes.len(),
-            || crate::config::save_private_confirmed(&directory.join(".status.json"), &bytes),
-        )
-        .map_err(std::io::Error::other)
-    })();
+    let result = FileTableAdapter(&directory.join(".status.json")).try_merge(
+        &directory.join(".locks/.status.lock"),
+        |prior: anyhow::Result<Option<HashMap<String, RunStatus>>>| {
+            let persisted = prior.ok().flatten().unwrap_or_default();
+            Ok(file::present(&directory)?
+                .filter_map(|id| {
+                    let key = (workspace_id.to_owned(), id);
+                    let status = Run::published(runs.get(&key), persisted.get(&key.1))?;
+                    Some((key.1, status))
+                })
+                .collect())
+        },
+        |len, commit| observe_write(FileWork::HookStatusCommit, workspace_id, len, commit),
+    );
     if let Err(error) = result {
         tracing::warn!(%error, "could not persist hook status");
     }
@@ -799,41 +794,22 @@ fn write_timestamps(
     )
 }
 
-struct FileGuard {
-    file: std::fs::File,
-    path: PathBuf,
-    local: Option<Arc<Mutex<HashSet<PathBuf>>>>,
+struct HookExecution<'a> {
+    guard: Option<LockedFile>,
+    local: &'a Mutex<HashSet<PathBuf>>,
 }
-impl Drop for FileGuard {
+
+impl Drop for HookExecution<'_> {
     fn drop(&mut self) {
-        if self.local.is_some() {
-            if let Err(error) = write_timestamps(&mut self.file, &self.path, 8, &[now_ms()]) {
-                tracing::warn!(%error, "could not persist hook finish time");
-            }
+        let Some(mut guard) = self.guard.take() else {
+            return;
+        };
+        let path = guard.path.clone();
+        if let Err(error) = write_timestamps(&mut guard.file, &path, 8, &[now_ms()]) {
+            tracing::warn!(%error, "could not persist hook finish time");
         }
-        let _ = crate::fs_lock::unlock(&self.file, &self.path);
-        if let Some(local) = &self.local {
-            local.lock().expect("never poisoned").remove(&self.path);
-        }
-    }
-}
-fn lock_file(path: &Path) -> std::io::Result<Option<FileGuard>> {
-    let parent = path.parent().expect("hook lock directory");
-    if parent.is_symlink() || path.is_symlink() {
-        return Err(std::io::Error::other(
-            "hook locks must not be symbolic links",
-        ));
-    }
-    std::fs::create_dir_all(parent)?;
-    let file = crate::locked_file::open_for_lock(path)?;
-    match crate::fs_lock::try_lock_exclusive(&file, path) {
-        Ok(()) => Ok(Some(FileGuard {
-            file,
-            path: path.to_path_buf(),
-            local: None,
-        })),
-        Err(error) if crate::lifecycle::lock_contended(&error) => Ok(None),
-        Err(error) => Err(error),
+        drop(guard);
+        self.local.lock().expect("never poisoned").remove(&path);
     }
 }
 

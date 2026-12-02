@@ -356,11 +356,13 @@ impl Devices {
 }
 
 fn save_devices(path: &std::path::Path, devices: &[Device]) -> Result<()> {
-    let body = serde_json::to_vec_pretty(&Persisted {
-        authority_version: 1,
-        devices,
-    })?;
-    crate::config::save_private_confirmed(path, &body)
+    crate::dataplane::file_table::FileTableAdapter(path).replace(
+        &Persisted {
+            authority_version: 1,
+            devices,
+        },
+        true,
+    )
 }
 
 /// Only the old on-disk reader knows grant names. Restricted or unknown old

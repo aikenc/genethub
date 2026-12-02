@@ -15,10 +15,26 @@ pub(crate) fn open_for_lock(path: &Path) -> io::Result<File> {
 /// Owns the file and the path-addressed Host lock for the same lifetime.
 pub(crate) struct LockedFile {
     pub(crate) file: File,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 impl LockedFile {
+    pub(crate) fn try_exclusive(path: &Path) -> io::Result<Option<Self>> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("lock has no parent"))?;
+        if parent.is_symlink() || path.is_symlink() {
+            return Err(io::Error::other("locks must not be symbolic links"));
+        }
+        std::fs::create_dir_all(parent)?;
+        let file = open_for_lock(path)?;
+        match Self::take(file, path.to_path_buf(), crate::fs_lock::try_lock_exclusive) {
+            Ok(guard) => Ok(Some(guard)),
+            Err(error) if crate::lifecycle::lock_contended(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn take(
         file: File,
         path: PathBuf,

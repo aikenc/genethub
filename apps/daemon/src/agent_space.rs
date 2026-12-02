@@ -28,6 +28,8 @@ pub const COMPONENT_REVIEWER: &str = "reviewer";
 /// read-only evidence boundary — stays in `workflow::supervision`.
 pub const COMPONENT_DIAGNOSTIC: &str = "diagnostic";
 
+const WORKER_EXTENSIONS: [&str; 2] = [COMPONENT_REVIEWER, COMPONENT_DIAGNOSTIC];
+
 /// Every component the first batch defines a contract for. Unknown ids are
 /// refused rather than stored, so a typo cannot become a durable relationship
 /// that nothing will ever schedule.
@@ -83,6 +85,12 @@ pub fn has_enabled_component(entry: &AgentSpaceEntry, component_id: &str) -> boo
     enabled_component(entry, component_id).is_some()
 }
 
+fn worker_extension(entry: &AgentSpaceEntry) -> Option<&'static str> {
+    WORKER_EXTENSIONS
+        .into_iter()
+        .find(|id| has_enabled_component(entry, id))
+}
+
 /// Applies one operation to the registration a caller just read.
 ///
 /// Pure: it validates the component contract and produces the next entry
@@ -121,29 +129,16 @@ pub fn apply(
             } else if role.is_some() {
                 bail!("only the worker component carries a role");
             }
-            if component_id == COMPONENT_REVIEWER
-                && *enabled
+            if *enabled
+                && WORKER_EXTENSIONS.contains(&component_id)
                 && !has_enabled_component(&next, COMPONENT_WORKER)
             {
-                bail!("the reviewer component extends worker; mount an enabled worker first");
+                bail!("the {component_id} component extends worker; mount an enabled worker first");
             }
-            if component_id == COMPONENT_DIAGNOSTIC
-                && *enabled
-                && !has_enabled_component(&next, COMPONENT_WORKER)
-            {
-                bail!("the diagnostic component extends worker; mount an enabled worker first");
-            }
-            if component_id == COMPONENT_WORKER
-                && !*enabled
-                && has_enabled_component(&next, COMPONENT_REVIEWER)
-            {
-                bail!("disable the reviewer component before disabling worker");
-            }
-            if component_id == COMPONENT_WORKER
-                && !*enabled
-                && has_enabled_component(&next, COMPONENT_DIAGNOSTIC)
-            {
-                bail!("disable the diagnostic component before disabling worker");
+            if component_id == COMPONENT_WORKER && !*enabled {
+                if let Some(extension) = worker_extension(&next) {
+                    bail!("disable the {extension} component before disabling worker");
+                }
             }
             let replacement = AgentComponentEntry {
                 component_id: component_id.to_string(),
@@ -169,14 +164,10 @@ pub fn apply(
             {
                 bail!("this AgentSpace does not have a {component_id} component");
             }
-            if component_id == COMPONENT_WORKER && has_enabled_component(&next, COMPONENT_REVIEWER)
-            {
-                bail!("remove the reviewer component before removing worker");
-            }
-            if component_id == COMPONENT_WORKER
-                && has_enabled_component(&next, COMPONENT_DIAGNOSTIC)
-            {
-                bail!("remove the diagnostic component before removing worker");
+            if component_id == COMPONENT_WORKER {
+                if let Some(extension) = worker_extension(&next) {
+                    bail!("remove the {extension} component before removing worker");
+                }
             }
             next.components
                 .retain(|component| component.component_id != component_id);

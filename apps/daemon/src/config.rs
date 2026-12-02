@@ -396,18 +396,17 @@ impl Config {
 
     fn persist(&self, path: &Path, workspace: Option<(&Path, &str, &str)>) -> Result<()> {
         recover_workspace_bundle(path)?;
-        let saved = serde_json::to_vec_pretty(self)?;
         if let Some((workspace_path, expected_workspace, next_workspace)) = workspace {
             WorkspaceBundle {
                 workspace_path: workspace_path.to_path_buf(),
                 expected_workspace: expected_workspace.to_owned(),
                 next_workspace: next_workspace.to_owned(),
                 expected_config: read_optional(path)?,
-                next_config: saved,
+                next_config: serde_json::to_vec_pretty(self)?,
             }
             .commit(path)
         } else {
-            save_private_confirmed(path, &saved)
+            crate::dataplane::file_table::FileTableAdapter(path).replace(self, true)
         }
     }
 
@@ -432,25 +431,27 @@ impl Config {
             {
                 continue;
             }
-            let mut components = Vec::new();
-            match legacy.worker_role.as_deref() {
-                None => {}
-                Some(crate::agent_space::LEGACY_EXECUTOR_ROLE) => {
-                    components.push(AgentComponentEntry {
-                        component_id: crate::agent_space::COMPONENT_EXECUTOR.to_string(),
-                        schema_version: crate::agent_space::COMPONENT_SCHEMA_VERSION,
+            use crate::agent_space::{
+                COMPONENT_EXECUTOR, COMPONENT_SCHEMA_VERSION, COMPONENT_WORKER,
+                LEGACY_EXECUTOR_ROLE,
+            };
+            let components = legacy
+                .worker_role
+                .map(|role| {
+                    let (component_id, role) = if role == LEGACY_EXECUTOR_ROLE {
+                        (COMPONENT_EXECUTOR, None)
+                    } else {
+                        (COMPONENT_WORKER, Some(role))
+                    };
+                    AgentComponentEntry {
+                        component_id: component_id.into(),
+                        schema_version: COMPONENT_SCHEMA_VERSION,
                         enabled: true,
-                        role: None,
-                    });
-                }
-                Some(role) => components.push(AgentComponentEntry {
-                    component_id: crate::agent_space::COMPONENT_WORKER.to_string(),
-                    schema_version: crate::agent_space::COMPONENT_SCHEMA_VERSION,
-                    enabled: true,
-                    role: Some(role.to_string()),
-                }),
-            }
-            components.sort_by(|left, right| left.component_id.cmp(&right.component_id));
+                        role,
+                    }
+                })
+                .into_iter()
+                .collect();
             self.agent_spaces.push(AgentSpaceEntry {
                 workspace_id: legacy.workspace_id,
                 parent_workspace_id: legacy.parent_workspace_id,
@@ -699,7 +700,7 @@ impl MachineState {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        save_private_confirmed(path, &serde_json::to_vec_pretty(self)?)
+        crate::dataplane::file_table::FileTableAdapter(path).replace(self, true)
     }
 
     /// Short, readable form of the machine identity for out-of-band comparison
@@ -820,11 +821,7 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 pub(crate) fn read_optional_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    read_optional(path)?
-        .map(|bytes| {
-            serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
-        })
-        .transpose()
+    crate::dataplane::file_table::FileTableAdapter(path).read()
 }
 
 fn apply_workspace_bundle(config_path: &Path, record: &WorkspaceBundle) -> Result<()> {

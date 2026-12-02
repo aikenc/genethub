@@ -5,6 +5,8 @@ import {
   Client,
   ProtocolError_,
   readBlobs,
+  readPages,
+  waitForReady,
   exportFork,
   type ActionArgs,
   type ClientDiagnosticEvent,
@@ -123,22 +125,16 @@ export async function readSessionPage(client: Client, query: { requests: Session
 /** Read bounded catalog pages through one authenticated test client. */
 export async function readAllSessions(client: Client, workspaceId: string | null, includeArchived: boolean): Promise<SessionSummary[]> {
   const rows: SessionSummary[] = [];
-  const seen = new Set<string>();
-  let cursor: string | null = null;
-  do {
-    const pages = await readSessionPage(client, {
+  for await (const page of readPages(async cursor => {
+    const [page] = await readSessionPage(client, {
       requests: [{ workspaceId, cursor, limit: 100 }],
       includeArchived,
     });
-    const page = pages[0];
     if (!page || page.workspaceId !== workspaceId || page.error) {
       throw new Error(page?.error ?? "the daemon did not return the requested history page");
     }
-    rows.push(...page.sessions);
-    cursor = page.nextCursor;
-    if (cursor && seen.has(cursor)) throw new Error("session cursor did not advance");
-    if (cursor) seen.add(cursor);
-  } while (cursor);
+    return page;
+  })) rows.push(...page.sessions);
   return rows;
 }
 
@@ -211,39 +207,22 @@ export async function connectProductClient(input: ProtocolDial & {
       if (diagnostics.length > 12) diagnostics.shift();
       input.onDiagnostic?.(event);
     },
-    redial: input.redial
-      ? async () => {
-          const next = await input.redial!();
-          return {
-            url: next.url,
-            localServerProof: next.localServerProof,
-            credential: next.credential,
-            inviteCredential: next.inviteCredential,
-          };
-        }
-      : undefined,
+    redial: input.redial,
     socketFactory:
       input.socketFactory ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike),
     clientName: input.name ?? "testctl",
   });
-  let lastError = "";
-  client.connect();
-  const deadline = Date.now() + 45_000;
-  while (Date.now() < deadline) {
-    if (client.connectionState === "ready") return client;
-    if (client.failure) lastError = JSON.stringify(client.failure);
-    if (client.connectionState === "closed") {
-      throw new Error(
-        `canonical Client closed: ${JSON.stringify(client.lastCloseReason ?? {})} ${lastError}; diagnostics=${JSON.stringify(diagnostics)}`,
-      );
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  const close = client.lastCloseReason;
-  client.close();
-  throw new Error(
-    `canonical Client did not become ready (${client.connectionState}): ${JSON.stringify(close ?? {})} ${client.failure?.message ?? ""}; diagnostics=${JSON.stringify(diagnostics)}`,
+  const failure = () => new Error(
+    `canonical Client was ${client.connectionState}: ${JSON.stringify(client.lastCloseReason ?? {})} ${client.failure?.message ?? ""}; diagnostics=${JSON.stringify(diagnostics)}`,
   );
+  client.connect();
+  try {
+    await waitForReady(client, 45_000, failure, failure);
+    return client;
+  } catch (error) {
+    client.close();
+    throw error;
+  }
 }
 
 export { fetchPreview, openTerminal } from "@genehub/workbench/client";

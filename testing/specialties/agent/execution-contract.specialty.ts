@@ -2,7 +2,7 @@ import { openTimeline, closeTimeline } from "../../framework/drivers/client.ts";
 import { rejectLiveResumeCursor } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { readTrunk } from "../../framework/public.ts";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync } from "node:fs";
 import path from "node:path";
 import {
   readBlob,
@@ -107,12 +107,11 @@ contractCase(
   ["failed flush discards pending item ids", "a new execution overwrites the only checkpoint of the previous answer"],
   { profile: "burst-then-silent" },
   async (t, session) => {
-    const directory = path.join(session.workspaceRoot, ".genethub", "sessions", session.sessionId);
-    const chat = path.join(directory, "chat.jsonl");
-    const saved = path.join(directory, "chat.saved");
-    const checkpoint = path.join(directory, "open-turn.jsonl");
+    const directory = path.join(session.workspaceRoot, ".genethub", "sessions", session.sessionId, "history");
+    const frames = () => readdirSync(directory).filter(name => /^n-[0-9]{20}\.jsonl$/.test(name)).sort();
+    const checkpoint = path.join(directory, "working", "open.jsonl");
     const reopenings: Awaited<ReturnType<CaseContext["flows"]["main"]["openWorkspace"]>>[] = [];
-    let obstructed = false;
+    let obstructed: string | undefined;
     const containsSavedAnswer = (file: string, id: string) => existsSync(file) && readFileSync(file, "utf8").trim().split("\n").filter(Boolean).some(line => {
       const row = JSON.parse(line) as { item?: { id?: string; text?: string } };
       return row.item?.id === id && row.item.text?.includes("checkpoint-prefix") && row.item.text.includes("checkpoint-tail");
@@ -123,20 +122,21 @@ contractCase(
       const firstId = (await snapshot(session)).items.filter(item => item.type === "assistantMessage" && item.text.includes("checkpoint-tail")).at(-1)!.id;
       await t.tools.waitUntil(() => containsSavedAnswer(checkpoint, firstId), 15_000);
       t.assertions.assert(existsSync(checkpoint), "no recovery copy exists before the fault");
-      renameSync(chat, saved);
-      mkdirSync(chat); // A real filesystem error, including when tests run as root.
-      obstructed = true;
+      const latest = frames().at(-1);
+      const next = latest ? BigInt(latest.slice(2, -6)) + 1n : 0n;
+      obstructed = path.join(directory, `n-${String(next).padStart(20, "0")}.jsonl`);
+      mkdirSync(obstructed); // Real filesystem refusal, including as root.
       await act(session.client, "session.interrupt", { sessionId: session.sessionId });
       await t.tools.waitUntil(async () => (await session.daemonStatus()) === "failed", 15_000);
       t.assertions.assert(existsSync(checkpoint), "a failed append deleted the recovery copy");
-      rmdirSync(chat); renameSync(saved, chat); obstructed = false;
+      rmdirSync(obstructed); obstructed = undefined;
       await t.flows.main.sendPrompt(session.client, session.sessionId, "Preserve the second execution too.");
       await t.tools.waitUntil(async () => (await snapshot(session)).items.filter((item) => item.type === "assistantMessage"
         && item.text.includes("checkpoint-tail")).length === 2, 15_000);
       const secondId = (await snapshot(session)).items.filter(item => item.type === "assistantMessage" && item.text.includes("checkpoint-tail")).at(-1)!.id;
       // The stream is visible before the periodic checkpoint is durable.
       // Stop at independently witnessed disk state, never a scheduling sleep.
-      await t.tools.waitUntil(() => containsSavedAnswer(chat, firstId) && containsSavedAnswer(checkpoint, secondId), 15_000);
+      await t.tools.waitUntil(() => frames().some(name => containsSavedAnswer(path.join(directory, name), firstId)) && containsSavedAnswer(checkpoint, secondId), 15_000);
       session.client.close(); session.daemon.stop();
       for (let i = 0; i < 2; i += 1) {
         const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
@@ -149,7 +149,7 @@ contractCase(
         opened.client.close(); opened.daemon.stop();
       }
     } finally {
-      if (obstructed) { rmdirSync(chat); renameSync(saved, chat); }
+      if (obstructed) rmdirSync(obstructed);
       for (const opened of reopenings) { opened.client.close(); opened.daemon.stop(); await opened.mock.stop(); }
     }
   },

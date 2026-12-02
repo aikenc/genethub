@@ -1,7 +1,7 @@
 //! Only admitted adapter output and changing usage/tool facts count as work.
 use super::*;
 
-pub(super) async fn observe(live: &Live, event: &SessionEvent) {
+pub(super) async fn observe(live: &Live, event: &SessionEvent) -> u32 {
     let mut work = live.items.read(|items| match event {
         SessionEvent::ItemDelta {
             delta: ItemDelta::Text { delta },
@@ -86,11 +86,11 @@ pub(super) async fn observe(live: &Live, event: &SessionEvent) {
             | SessionEvent::TurnCanceled { .. }
     );
     if !work && usage.is_none() && !terminal {
-        return;
+        return 0;
     }
     let mut meta = live.meta.lock().await;
-    let before_rounds = meta.activity.llm_rounds;
-    let activity = &mut meta.activity;
+    let activity = &mut meta.stage_execution().activity;
+    let before_rounds = activity.llm_rounds;
     if let Some((turn_id, usage)) = usage {
         if activity.turn_id.as_deref() != Some(turn_id) {
             activity.turn_id = Some(turn_id.clone());
@@ -113,9 +113,11 @@ pub(super) async fn observe(live: &Live, event: &SessionEvent) {
     }
     // Streamed text updates memory; the existing checkpoint persists at most
     // once a second. Counters and terminal boundaries always reach disk.
-    if before_rounds != activity.llm_rounds || terminal {
+    let added = activity.llm_rounds.saturating_sub(before_rounds);
+    if added != 0 || terminal {
         if let Err(error) = live.checkpoint_meta(&mut meta) {
             tracing::error!(%error, "persisting execution activity");
         }
     }
+    u32::try_from(added).unwrap_or(u32::MAX)
 }

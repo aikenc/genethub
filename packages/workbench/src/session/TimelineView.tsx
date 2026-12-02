@@ -6,7 +6,6 @@ import type {
   RoundBatchSummary,
   RoundLayer,
   RoundSummary,
-  RoundTrunk,
   RoundTrunkSummary,
   SessionAgentTarget,
   SessionSummary,
@@ -53,7 +52,6 @@ import {
   isSelectableItem,
   toSelectable,
   MAX_FORWARD_SELECTION,
-  type SelectableMessage,
   type SelectionState,
 } from "./selection";
 import {
@@ -242,7 +240,6 @@ export function TimelineView({
     finally { setHistoryLoading(false); }
   };
   const content = useRef<HTMLDivElement>(null);
-  const bottom = useRef<HTMLDivElement>(null);
   const scrollRun = useRef(idleTimelineScroll());
   const [savedReading] = useState(() => readingKey ? localValue<ReadingPosition>(`position:${readingKey}`) : null);
   const restorePending = useRef(Boolean(savedReading && !savedReading.bottom));
@@ -292,7 +289,6 @@ export function TimelineView({
   // state machine itself is pure and lives in `selection.ts`.
   const [selection, setSelection] = useState<SelectionState | null>(null);
   const [selectionNotice, setSelectionNotice] = useState<string | null>(null);
-  const [forwardOpen, setForwardOpen] = useState(false);
   // The dialog builds from the selection as it was when opened. Freezing that
   // input here keeps every later render (store polls, streaming ticks) from
   // handing the dialog fresh identities that would restart the build.
@@ -324,53 +320,14 @@ export function TimelineView({
   const agentLabel = agents.find(agent => agent.id === activeSession?.agentId)?.label ?? null;
   const items = state.items;
   const roundIndex = useMemo(() => indexRounds(items, rounds), [items, rounds]);
-  const { turns, prompts, latestPromptAt } = useMemo(() => turnBlocks(items), [items]);
-  const hasLaterPrompt = (round: RoundSummary) => {
-    const opens = round.userItemId ? roundIndex.positions.get(round.userItemId) : undefined;
-    return opens !== undefined && opens < latestPromptAt;
-  };
-  // Compactions any loaded round layer carries as marker batches render
-  // inside the batch flow; the flat narrative must not hoist a second copy
-  // above the trunk cards. Markers no loaded layer owns (legacy sessions,
-  // imports) keep their flat rendering.
-  const absorbedCompactions = new Set(
-    Object.values(roundLayers).flatMap((layer) =>
-      layer.trunks.flatMap((trunk) =>
-        trunk.batches.filter((batch) => batch.marker).map((batch) => batch.firstItemId),
-      ),
-    ),
+  const excerpts = useMemo(() => new Set(state.historyExcerptIds), [state.historyExcerptIds]);
+  const { turns, looseRounds, latestPromptAt } = useMemo(
+    () => projectTurns(items, rounds, roundIndex, roundLayers, excerpts, Boolean(state.activeTurn)),
+    [items, rounds, roundIndex, roundLayers, excerpts, state.activeTurn],
   );
-
-  // Visibility also defines what the user can select and forward.
-  const excerpts = new Set(state.historyExcerptIds ?? []);
-  const visibleTurns = contextualizeTurns(turns, roundIndex.starts, items).map((view, index) => {
-    const { turn, round, startedRounds } = view;
-    const layerReady = Boolean(round && roundLayers[round.roundId]);
-    const liveTurn = index === turns.length - 1 && Boolean(state.activeTurn) && !turn.stats;
-    const processItems = turn.items.filter(isProcessItem);
-    // The provisional card owns process items until the daemon confirms a layer.
-    const requestTurn = isRequestTurn(turn);
-    const provisional = startedRounds.length === 0 && !layerReady &&
-      requestTurn && (liveTurn || processItems.length > 0);
-    // The final answer has its own position below the process cards.
-    const narrative = turn.items.filter(item =>
-      item.id !== view.finalAssistant?.id &&
-      (!requestTurn && !layerReady || !isProcessItem(item)) &&
-      (item.type !== "assistantMessage" || !layerReady) &&
-      (item.type !== "compaction" || !provisional && (!layerReady || !absorbedCompactions.has(item.id))));
-    return { ...view, key: turnSectionKey(turn, index), liveTurn, processItems, provisional, narrative };
-  });
-  const selectableByTurn = visibleTurns.map(({ narrative, finalAssistant }) => {
-    const seen = new Set<string>();
-    const selectable: SelectableMessage[] = [];
-    for (const item of [...narrative, ...(finalAssistant ? [finalAssistant] : [])]) {
-      if (!isSelectableItem(item) || seen.has(item.id) || excerpts.has(item.id)) continue;
-      seen.add(item.id);
-      selectable.push(toSelectable(item));
-    }
-    return selectable;
-  });
-  const selectableOrder = selectableByTurn.flat().map((message) => message.id);
+  const hasLaterPrompt = (round: RoundSummary) =>
+    (roundIndex.positions.get(round.userItemId ?? "") ?? latestPromptAt) < latestPromptAt;
+  const selectableOrder = turns.flatMap(turn => turn.selectable);
   const selectableSet = new Set(selectableOrder);
 
   const toggleSelectable = (id: string) => {
@@ -432,7 +389,7 @@ export function TimelineView({
     const { messages } = selectedCapsuleInput();
     const messagesWithGallery = messages.map((message) => {
       if (message.role !== "assistant") return message;
-      const turn = visibleTurns.find((block) => block.finalAssistant?.id === message.id);
+      const turn = turns.find((block) => block.finalAssistant?.id === message.id);
       if (!turn?.round) return message;
       const layer = roundLayers[turn.round.roundId];
       if (!layer) return message;
@@ -498,14 +455,14 @@ export function TimelineView({
   useEffect(() => {
     if (!selection) return;
     const dismiss = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || forwardOpen) return;
+      if (event.key !== "Escape" || forwardInput) return;
       event.preventDefault();
       setSelection(null);
       setSelectionNotice(null);
     };
     document.addEventListener("keydown", dismiss);
     return () => document.removeEventListener("keydown", dismiss);
-  }, [selection, forwardOpen]);
+  }, [selection, forwardInput]);
 
   const returnToBottom = () => {
     const element = scroller.current;
@@ -548,12 +505,8 @@ export function TimelineView({
         {before && <button type="button" disabled={historyLoading} className="mx-auto block min-h-11 rounded-lg px-4 text-sm text-accent" onClick={() => void loadHistory()}>{historyLoading ? "正在加载历史…" : "加载更早的 10 轮"}</button>}
         {restorePending.current && <p className="text-xs text-muted">原阅读位置尚未加载，可加载更早历史恢复，或返回最新消息。</p>}
         {historyError && <p role="alert" className="text-sm text-danger">{historyError}</p>}
-        {visibleTurns.map(
-          ({ key, turn, startedRounds, finalAssistant, roundFinalText, liveTurn, processItems, provisional, narrative }, index) => {
-            // A turn still in flight is not selectable: its items are still
-            // being written, and a capsule built from them would go stale
-            // before it was ever reviewed.
-            const turnSelectable = selectableByTurn[index] ?? [];
+        {turns.map(
+          ({ key, turn, startedRounds, finalAssistant, roundFinalText, liveTurn, processItems, provisional, narrative, selectable }) => {
             const displayed = startedRounds.map(round =>
               roundDisplay(round, roundLayers, trunkBody, hasLaterPrompt(round), roundFinalText));
             const completedRuntimeLabels = turn.stats
@@ -614,7 +567,7 @@ export function TimelineView({
             };
             return (
               <section key={key} data-reading-anchor={key} className="space-y-4">
-                {selection && turnSelectable.length > 0 ? (
+                {selection && selectable.length > 0 ? (
                   <div className="flex justify-end">
                     <button
                       type="button"
@@ -623,13 +576,13 @@ export function TimelineView({
                       onClick={() => {
                         const step = applySelectionAddMany(
                           selection,
-                          turnSelectable.map((message) => message.id),
+                          selectable,
                         );
                         setSelection(step.next);
                         setSelectionNotice(step.notice);
                       }}
                     >
-                      选择整个 Turn（{turnSelectable.length} 条）
+                      选择整个 Turn（{selectable.length} 条）
                     </button>
                   </div>
                 ) : null}
@@ -638,8 +591,6 @@ export function TimelineView({
                   <RoundProgress
                     key={display.round.roundId}
                     display={display}
-                    trunkBody={trunkBody}
-                    finalSummaryText={roundFinalText}
                     processItems={processItems}
                     live={liveTurn}
                     liveUsage={state.usage ?? undefined}
@@ -662,65 +613,37 @@ export function TimelineView({
                 {displayed.map(({ round, gallery, showGallery }) => showGallery && (
                   <TurnBodyGallery key={round.roundId} gallery={gallery} markdown={finalAssistant?.text} />
                 ))}
-                {turn.stats ? (
+                {(turn.stats || liveTurn) && (
                   <TurnFooter
-                    stats={turn.stats}
+                    stats={turn.stats ?? undefined}
+                    liveStartedAtMs={state.activeTurnStartedAtMs ?? undefined}
+                    liveUsage={state.usage}
+                    liveItems={liveTurn ? turn.items : undefined}
+                    hideElapsed={liveTurn && provisional}
                     agentLabel={completedRuntimeLabels.agent}
                     modelLabel={completedRuntimeLabels.model}
                     canFork={canFork}
-                    onFork={() =>
-                      setForkRequest({
-                        turnId: turn.stats!.turnId,
-                        hasNativeCheckpoint: Boolean(turn.stats!.forkCheckpoint),
-                      })
-                    }
-                    onSelect={
-                      !selection && turnSelectable.length > 0
-                        ? () => {
-                            const ids = turnSelectable.map((message) => message.id);
-                            const step = applySelectionAddMany(emptySelection(), ids);
-                            // Anchor on the bubble the footer belongs to, so the
-                            // next click above or below range-selects from here.
-                            setSelection({
-                              ...step.next,
-                              anchor: ids[ids.length - 1] ?? null,
-                            });
-                            setSelectionNotice(step.notice);
-                          }
-                        : undefined
-                    }
+                    onFork={() => setForkRequest({
+                      turnId: turn.stats?.turnId ?? state.activeTurn!,
+                      hasNativeCheckpoint: Boolean(turn.stats?.forkCheckpoint),
+                    })}
+                    onSelect={turn.stats && !selection && selectable.length > 0 ? () => {
+                      const step = applySelectionAddMany(emptySelection(), selectable);
+                      setSelection({ ...step.next, anchor: selectable.at(-1) ?? null });
+                      setSelectionNotice(step.notice);
+                    } : undefined}
                   />
-                ) : index === turns.length - 1 && state.activeTurn ? (
-                  <TurnFooter
-                    liveStartedAtMs={state.activeTurnStartedAtMs ?? Date.now()}
-                    liveUsage={state.usage ?? undefined}
-                    liveTools={countTools(turn.items)}
-                    liveItems={turn.items}
-                    hideElapsed={provisional}
-                    agentLabel={liveTurnRuntimeLabels.agent}
-                    modelLabel={liveTurnRuntimeLabels.model}
-                    canFork={canFork}
-                    onFork={() =>
-                      setForkRequest({
-                        turnId: state.activeTurn!,
-                        hasNativeCheckpoint: false,
-                      })
-                    }
-                  />
-                ) : null}
+                )}
               </section>
             );
           },
         )}
 
 
-        {rounds
-          .filter(round => !round.userItemId || !prompts.has(round.userItemId))
-          .map((round) => (
+        {looseRounds.map((round) => (
             <RoundProgress
               key={round.roundId}
               display={roundDisplay(round, roundLayers, trunkBody, hasLaterPrompt(round))}
-              trunkBody={trunkBody}
               liveUsage={state.usage ?? undefined}
               turnStartedAtMs={state.activeTurnStartedAtMs ?? undefined}
             />
@@ -731,16 +654,8 @@ export function TimelineView({
           <PendingBubble pending={state.pending} agentLabel={agentLabel} />
         ) : null}
 
-        {state.lastError ? (
-          <div
-            className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-danger"
-            role="alert"
-          >
-            <p>{state.lastError.message}</p>
-            <LogLink />
-          </div>
-        ) : null}
-        <div ref={bottom} />
+        {state.lastError && <TimelineError message={state.lastError.message} announce />}
+        <div aria-hidden="true" />
         </div>
       </div>
       <div
@@ -784,9 +699,7 @@ export function TimelineView({
               <span className="text-xs text-muted">
                 约 {formatTokenEstimate(
                   estimateSelectionTokens(
-                    selectableByTurn.flat().filter((message) =>
-                      selection.selected.has(message.id),
-                    ),
+                    selectedCapsuleInput().messages,
                   ),
                 )}{" "}
                 tokens
@@ -811,7 +724,6 @@ export function TimelineView({
                     messages: input.messages,
                     rounds: input.involvedRounds,
                   });
-                  setForwardOpen(true);
                 }}
               >
                 转发…
@@ -836,19 +748,15 @@ export function TimelineView({
         </div>
       ) : null}
 
-      {forwardOpen && forwardInput && activeSession ? (
+      {forwardInput && activeSession ? (
         <ForwardDialog
           source={forwardInput.source}
           messages={forwardInput.messages}
           rounds={forwardInput.rounds}
           controller={forwardController}
           onNewSession={onForwardToNewSession}
-          onClose={() => {
-            setForwardOpen(false);
-            setForwardInput(null);
-          }}
+          onClose={() => setForwardInput(null)}
           onConfirmed={() => {
-            setForwardOpen(false);
             setForwardInput(null);
             setSelection(null);
             setSelectionNotice(null);
@@ -917,40 +825,8 @@ function PendingBubble({
 
   return (
     <div className="flex flex-col items-end gap-1.5" data-testid="pending-message">
-      {pending.attachments.length > 0 || (pending.videoFiles?.length ?? 0) > 0 || (pending.files?.length ?? 0) > 0 ? (
-        <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
-          {pending.attachments.map((attachment, index) => {
-            const url = attachmentPreviewUrl(attachment);
-            return url ? (
-              <img
-                key={index}
-                src={url}
-                alt={attachment.name}
-                className="h-28 w-28 rounded-xl border border-line object-cover opacity-70"
-              />
-            ) : (
-              <span key={index} className="rounded border border-line px-2 py-1 text-xs">{attachment.name}</span>
-            );
-          })}
-          {pending.videoFiles?.map((file, index) => (
-            <span key={`video-${index}`} className="rounded border border-line px-2 py-1 text-xs">视频 · {file.name}</span>
-          ))}
-          {pending.files?.map((file, index) => (
-            <span key={`file-${index}`} className="rounded border border-line px-2 py-1 text-xs">
-              文件 · {file.name}{attachmentSizeLabel(file.size) ? ` · ${attachmentSizeLabel(file.size)}` : ""}
-            </span>
-          ))}
-        </div>
-      ) : null}
-      {pending.text ? (
-        <p
-          className={`max-w-[80%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-white ${
-            pending.error ? "bg-accent/50" : "bg-accent/70"
-          }`}
-        >
-          {pending.text}
-        </p>
-      ) : null}
+      <MessageAttachments attachments={pending.attachments} pending={pending} />
+      <MessageText text={pending.text} tone={pending.error ? "bg-accent/50" : "bg-accent/70"} />
       {pending.error ? (
         <div
           className="flex max-w-[80%] flex-wrap items-baseline justify-end gap-x-2 text-xs text-danger"
@@ -969,6 +845,46 @@ function PendingBubble({
           {pending.messageId ? "正在确认消息接收…" : agentLabel ? `正在启动 ${agentLabel}…` : "正在启动 Agent…"}
         </p>
       ) : null}
+    </div>
+  );
+}
+
+function MessageAttachments({ attachments, pending }: { attachments: Attachment[]; pending?: PendingMessage }) {
+  if (!attachments.length && !pending?.videoFiles?.length && !pending?.files?.length) return null;
+  return (
+    <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
+      {attachments.map((attachment, index) => {
+        const url = attachmentPreviewUrl(attachment);
+        return url ? (
+          <img key={index} src={url} alt={attachment.name}
+            className={`h-28 w-28 rounded-xl border border-line object-cover ${pending ? "opacity-70" : ""}`} />
+        ) : pending ? <AttachmentLabel key={index} label={attachment.name} />
+          : <FileAttachmentChip key={index} attachment={attachment} />;
+      })}
+      {pending?.videoFiles?.map((file, index) => <AttachmentLabel key={`video-${index}`} label={`视频 · ${file.name}`} />)}
+      {pending?.files?.map((file, index) => <AttachmentLabel key={`file-${index}`} label={fileLabel("文件", file.name, file.size)} />)}
+    </div>
+  );
+}
+
+function fileLabel(kind: string, name: string, bytes?: number | null): string {
+  const size = attachmentSizeLabel(bytes);
+  return `${kind} · ${name}${size ? ` · ${size}` : ""}`;
+}
+
+function AttachmentLabel({ label }: { label: string }) {
+  return <span className="rounded border border-line px-2 py-1 text-xs">{label}</span>;
+}
+
+function MessageText({ text, tone = "bg-accent" }: { text: string; tone?: string }) {
+  return text ? <p className={`max-w-[80%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-white ${tone}`}>{text}</p> : null;
+}
+
+function TimelineError({ message, announce = false }: { message: string; announce?: boolean }) {
+  return (
+    <div className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-danger" role={announce ? "alert" : undefined}>
+      <p>{message}</p>
+      <LogLink />
     </div>
   );
 }
@@ -1057,11 +973,10 @@ function HistoryDisclosure({ kind, text, children }: {
 function FileAttachmentChip({ attachment }: { attachment: Attachment }) {
   const artifact = useSessionArtifact();
   const openPreviewFloat = useWorkbench((state) => state.openPreviewFloat);
-  const size = attachmentSizeLabel(attachment.bytes);
-  const label = `${attachment.mime.startsWith("video/") ? "视频 · " : "文件 · "}${attachment.name}${size ? ` · ${size}` : ""}`;
+  const label = fileLabel(attachment.mime.startsWith("video/") ? "视频" : "文件", attachment.name, attachment.bytes);
   const target = sessionPreviewTarget(attachment.path, artifact);
   if (!target) {
-    return <span className="rounded border border-line px-2 py-1 text-xs">{label}</span>;
+    return <AttachmentLabel label={label} />;
   }
   return (
     <button
@@ -1078,58 +993,24 @@ function FileAttachmentChip({ attachment }: { attachment: Attachment }) {
 function Item({ item }: { item: TimelineItem }) {
   switch (item.type) {
     case "userMessage": {
-      if (item.origin?.sessionId === "system") {
-        return (
-          <div className="flex flex-col items-start">
-            <SystemNotice text={item.text} />
-          </div>
-        );
+      const { origin, attachments, text } = item;
+      if (origin?.sessionId === "system") {
+        return <div className="flex flex-col items-start"><SystemNotice text={text} /></div>;
       }
-      const forwardedParts = splitForwardMessage(item.text);
-      const forwarded = forwardedParts.some((part) => part.kind === "forward");
+      const parts = splitForwardMessage(text);
       return (
         <div className="flex flex-col items-end gap-1.5">
-          {item.origin ? (
-            <span
-              data-testid="user-message-origin"
-              className="max-w-[80%] truncate text-xs text-muted"
-              title={`${item.origin.machineName ?? item.origin.machineId} · ${item.origin.sessionId}`}
-            >
-              来自 Agent · {item.origin.machineName || item.origin.machineId} · {item.origin.sessionId}
+          {origin && (
+            <span data-testid="user-message-origin" className="max-w-[80%] truncate text-xs text-muted"
+              title={`${origin.machineName ?? origin.machineId} · ${origin.sessionId}`}>
+              来自 Agent · {origin.machineName || origin.machineId} · {origin.sessionId}
             </span>
-          ) : null}
-          {item.attachments.length > 0 ? (
-            <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
-              {item.attachments.map((attachment, index) => {
-                const url = attachmentPreviewUrl(attachment);
-                return url ? (
-                  <img
-                    key={index}
-                    src={url}
-                    alt={attachment.name}
-                    className="h-28 w-28 rounded-xl border border-line object-cover"
-                  />
-                ) : (
-                  <FileAttachmentChip key={index} attachment={attachment} />
-                );
-              })}
-            </div>
-          ) : null}
-          {forwarded
-            ? forwardedParts.map((part, index) =>
-                part.kind === "forward" ? (
-                  <ForwardedHistoryCard key={index} text={part.capsule} info={part.info} />
-                ) : (
-                  <p key={index} className="max-w-[80%] whitespace-pre-wrap rounded-2xl bg-accent px-3 py-2 text-white">
-                    {part.text}
-                  </p>
-                ),
-              )
-            : item.text ? (
-            <p className="max-w-[80%] whitespace-pre-wrap rounded-2xl bg-accent px-3 py-2 text-white">
-              {item.text}
-            </p>
-          ) : null}
+          )}
+          <MessageAttachments attachments={attachments} />
+          {parts.some(part => part.kind === "forward") ? parts.map((part, index) => part.kind === "forward"
+            ? <ForwardedHistoryCard key={index} text={part.capsule} info={part.info} />
+            : <MessageText key={index} text={part.text} />
+          ) : <MessageText text={text} />}
         </div>
       );
     }
@@ -1169,27 +1050,11 @@ function Item({ item }: { item: TimelineItem }) {
       return <CompactionMarker reason={item.reason} />;
 
     case "error":
-      return (
-        <div className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-danger">
-          <p>{item.message}</p>
-          <LogLink />
-        </div>
-      );
+      return <TimelineError message={item.message} />;
 
     case "turnSummary":
       return null;
   }
-}
-
-interface TurnBlock {
-  items: TimelineItem[];
-  stats: TurnStats | null;
-}
-
-function turnSectionKey(turn: TurnBlock, index: number): string {
-  if (turn.stats?.turnId) return turn.stats.turnId;
-  const user = turn.items.find((item) => item.type === "userMessage");
-  return user?.id ?? turn.items[0]?.id ?? `loose-${index}`;
 }
 
 /** How many one-line blobs the live window keeps in view. */
@@ -1222,10 +1087,6 @@ function isProcessItem(
   item: TimelineItem,
 ): item is Extract<TimelineItem, { type: "reasoning" | "toolCall" }> {
   return item.type === "reasoning" || item.type === "toolCall";
-}
-
-function isRequestTurn(turn: TurnBlock): boolean {
-  return turn.items.some((item) => item.type === "userMessage");
 }
 
 function processRowOverview(
@@ -1309,100 +1170,82 @@ function provisionalProcessTitle(items: TimelineItem[], live: boolean): string {
   return live ? "进行中" : "工作过程";
 }
 
-function turnBlocks(items: TimelineItem[]) {
-  const turns: TurnBlock[] = [], prompts = new Set<string>();
-  let current: TimelineItem[] = [];
-  let hasPrompt = false, latestPromptAt = -1;
-  for (const [position, item] of items.entries()) {
-    if (item.type === "userMessage") {
-      if (hasPrompt) {
-        turns.push({ items: current, stats: null });
-        current = [];
-      }
-      hasPrompt = true;
-      latestPromptAt = position;
-      prompts.add(item.id);
-    }
-    if (item.type === "turnSummary") {
-      turns.push({ items: current, stats: item.stats });
-      current = [];
-      hasPrompt = false;
-    } else {
-      current.push(item);
-    }
-  }
-  if (current.length > 0 || turns.length === 0) turns.push({ items: current, stats: null });
-  return { turns, prompts, latestPromptAt };
-}
-
 function forkTurnEnd(items: TimelineItem[], turnId: string): number {
   const summary = items.findIndex(
-    (item) => item.type === "turnSummary" && item.stats.turnId === turnId,
+    item => item.type === "turnSummary" && item.stats.turnId === turnId,
   );
   return summary < 0 ? items.length : summary + 1;
 }
 
-interface ContextualTurn {
-  turn: TurnBlock;
-  startedRounds: RoundSummary[];
-  round?: RoundSummary;
-  finalAssistant?: Extract<TimelineItem, { type: "assistantMessage" }>;
-  roundFinalText?: string;
-}
-
-function contextualizeTurns(
-  turns: TurnBlock[],
-  positionedRounds: ReturnType<typeof indexRounds>["starts"],
+function projectTurns(
   items: TimelineItem[],
-): ContextualTurn[] {
-  const openingRounds = new Map<string, typeof positionedRounds>();
-  for (const entry of positionedRounds) {
-    const id = items[entry.position]!.id;
-    const entries = openingRounds.get(id) ?? [];
-    entries.push(entry);
-    openingRounds.set(id, entries);
-  }
-  const finals = new Map<string, Extract<TimelineItem, { type: "assistantMessage" }>>();
-  positionedRounds.forEach(({ round, position }, index) => {
-    if (round.outcome === "running") return;
-    const end = positionedRounds[index + 1]?.position ?? items.length;
-    const final = lastAssistantMessage(items, position, end, true);
-    if (final) finals.set(round.roundId, final);
-  });
+  rounds: readonly RoundSummary[],
+  { starts }: ReturnType<typeof indexRounds>,
+  layers: Record<string, Pick<RoundLayer, "trunks">>,
+  excerpts: ReadonlySet<string>,
+  active: boolean,
+) {
+  const anchoredRounds = new Set<string>();
+  const markers = new Set(Object.values(layers).flatMap(layer =>
+    layer.trunks.flatMap(trunk => trunk.batches.filter(batch => batch.marker).map(batch => batch.firstItemId)),
+  ));
+  let from = 0, promptAt = -1, latestPromptAt = -1, roundAt = 0;
+  let round: RoundSummary | undefined;
+  let final: Extract<TimelineItem, { type: "assistantMessage" }> | undefined;
 
-  let currentRound: RoundSummary | undefined;
-  return turns.map((turn) => {
-    const itemIds = new Set(turn.items.map((item) => item.id));
-    const startedRounds = [...itemIds].flatMap(id => openingRounds.get(id) ?? [])
-      .sort((a, b) => a.order - b.order).map(({ round }) => round);
-    const opensNewRequest = turn.items.some((item) => item.type === "userMessage");
-    if (startedRounds.length > 0) {
-      currentRound = startedRounds[startedRounds.length - 1];
-    } else if (opensNewRequest) {
-      // A new user bubble is a new request. Inheriting the previous round
-      // would hide this turn's streaming reply until the next layer refresh
-      // names it.
-      currentRound = undefined;
+  const take = (end: number, stats: TurnStats | null, liveTurn = false) => {
+    const block = items.slice(from, end);
+    const request = promptAt >= 0;
+    const openings = [];
+    while (roundAt < starts.length && starts[roundAt]!.position < end) {
+      const opening = starts[roundAt++]!;
+      const next = starts[roundAt]?.position ?? items.length;
+      round = opening.round;
+      final = round.outcome === "running" ? undefined : lastAssistantMessage(items, opening.position, next, true);
+      if (items[opening.position]?.type === "userMessage") anchoredRounds.add(round.roundId);
+      openings.push(opening);
     }
-    const roundFinal = currentRound ? finals.get(currentRound.roundId) : undefined;
-    // The turn summary and the round layer arrive over different paths. A fast
-    // completion can therefore leave this turn completed while the last round
-    // layer still says `running` (or its refresh can be lost during a reconnect).
-    // Never let that projection lag hide an answer we already have: the turn's
-    // own completed summary is authoritative for its final assistant message.
-    const completedTurnFinal =
-      currentRound && turn.stats?.outcome === "completed"
-        ? lastAssistantMessage(turn.items)
-        : undefined;
+    if (request && openings.length === 0) round = final = undefined;
+    const layer = round && layers[round.roundId];
+    const processItems = block.filter(isProcessItem);
+    const provisional = openings.length === 0 && !layer && request && (liveTurn || processItems.length > 0);
+    const finalAssistant = final && block.includes(final) ? final :
+      round && stats?.outcome === "completed" ? lastAssistantMessage(block) : undefined;
+    const narrative = block.filter(item =>
+      item !== finalAssistant &&
+      (!request && !layer || !isProcessItem(item)) &&
+      (item.type !== "assistantMessage" || !layer) &&
+      (item.type !== "compaction" || !provisional && (!layer || !markers.has(item.id))),
+    );
+    const selectable = new Set<string>();
+    for (const item of finalAssistant ? [...narrative, finalAssistant] : narrative) {
+      if (isSelectableItem(item) && !excerpts.has(item.id)) selectable.add(item.id);
+    }
+    const key = stats?.turnId || (items[promptAt]?.id ?? block[0]?.id);
+    promptAt = -1;
+    from = end + Number(stats !== null);
     return {
-      turn,
-      startedRounds,
-      round: currentRound,
-      finalAssistant:
-        roundFinal && itemIds.has(roundFinal.id) ? roundFinal : completedTurnFinal,
-      roundFinalText: roundFinal?.text,
+      key, turn: { items: block, stats }, liveTurn, processItems, provisional, finalAssistant, narrative,
+      startedRounds: openings.sort((a, b) => a.order - b.order).map(entry => entry.round),
+      round, roundFinalText: final?.text, selectable: [...selectable],
     };
-  });
+  };
+
+  const turns: ReturnType<typeof take>[] = [];
+  for (const [position, item] of items.entries()) {
+    if (item.type === "userMessage") {
+      if (promptAt >= 0) turns.push(take(position, null));
+      latestPromptAt = promptAt = position;
+    } else if (item.type === "turnSummary") {
+      turns.push(take(position, item.stats));
+    }
+  }
+  if (from < items.length || turns.length === 0) turns.push(take(items.length, null, active));
+  return {
+    turns: turns.map((turn, index) => ({ ...turn, key: turn.key ?? `loose-${index}` })),
+    looseRounds: rounds.filter(round => !anchoredRounds.has(round.roundId)),
+    latestPromptAt,
+  };
 }
 
 function roundTrunkBodies(roundId: string, layer: Pick<RoundLayer, "trunks">, trunkBody: HistoryObjects["trunk"]) {
@@ -1410,35 +1253,45 @@ function roundTrunkBodies(roundId: string, layer: Pick<RoundLayer, "trunks">, tr
 }
 
 function roundDisplay(
-  round: RoundSummary, layers: Record<string, Pick<RoundLayer, "trunks" | "nextCursor">>, trunkBody: HistoryObjects["trunk"],
+  round: RoundSummary, layers: HistoryObjects["layers"], trunkBody: HistoryObjects["trunk"],
   olderRequest: boolean, finalText?: string,
 ) {
+  const layer = layers[round.roundId];
   const settled: RoundSummary = round.outcome === "running" && olderRequest
     ? { ...round, outcome: "completed", endedAtMs: round.endedAtMs || round.startedAtMs }
     : round;
-  const layer = layers[round.roundId];
-  const trunks = layer ? roundTrunkBodies(round.roundId, layer, trunkBody) : [];
-  return { round: settled, layer, gallery: finalGalleryFromTrunks(trunks, settled.outcome, finalText),
-    showGallery: round.outcome !== "running" };
+  const bodies = layer?.trunks.map(summary => ({
+    summary, detail: trunkBody(`${round.roundId}:${summary.index}`),
+  })) ?? [];
+  const gallery = finalGalleryFromTrunks(
+    bodies.map(({ summary, detail }) => detail ?? { summary, batches: [] }), settled.outcome, finalText,
+  );
+  const hoisted = hoistedImageIds(gallery);
+  const rows = bodies.flatMap(({ summary, detail }) => {
+    if (finalText && summary.batches.length && summary.batches.every(batch => isFinalSummaryBatch(batch, finalText))) {
+      return [];
+    }
+    const batches = detail && visibleProcessBatches(detail.batches, finalText, hoisted);
+    return batches?.length === 0 && hoisted.size ? [] : [{ summary, batches }];
+  });
+  return { round: settled, layer, rows, last: bodies.at(-1), gallery, showGallery: round.outcome !== "running" };
 }
 
-function TurnBodyGallery({ gallery: images, markdown }: { gallery: BlobOverview[]; markdown?: string }) {
-  const gallery = galleryNotInMarkdown(images, markdown);
-  if (gallery.length === 0) return null;
-  return (
-    <div data-testid="turn-body-gallery">
-      <ImageThumbStrip
-        size="document"
-        images={gallery.map((blob) => ({
-          id: blob.itemId,
-          alt: blob.overview,
-          thumb: blob.thumb,
-          path: blob.path,
-          blob: blob.blob,
-        }))}
-      />
-    </div>
+function TurnBodyGallery({ gallery, markdown }: { gallery: BlobOverview[]; markdown?: string }) {
+  const images = galleryNotInMarkdown(gallery, markdown);
+  return images.length > 0 && (
+    <div data-testid="turn-body-gallery"><HistoryImages blobs={images} documentSize /></div>
   );
+}
+
+function HistoryImages({ blobs, documentSize = false }: { blobs: BlobOverview[]; documentSize?: boolean }) {
+  return <ImageThumbStrip size={documentSize ? "document" : undefined} images={blobs.map(blob => ({
+    id: blob.itemId,
+    alt: blob.overview,
+    thumb: blob.thumb,
+    path: blob.path,
+    blob: blob.blob,
+  }))} />;
 }
 
 function useDisplayClock(intervalMs?: number, startedAtMs?: number) {
@@ -1451,23 +1304,25 @@ function useDisplayClock(intervalMs?: number, startedAtMs?: number) {
   return now;
 }
 
-function ProcessCard({ title, open, toggle, metrics, children }: {
+function ProcessCard({ title, open, toggle, metrics, children, batch = false }: {
   title: string;
   open: boolean;
   toggle(): void;
   metrics: ReactNode;
   children?: ReactNode;
+  batch?: boolean;
 }) {
   return (
-    <div className="overflow-hidden rounded-lg border border-line bg-bg" data-testid="round-trunk">
+    <div className={`overflow-hidden rounded-lg border border-line ${batch ? "bg-surface" : "bg-bg"}`}
+      data-testid={batch ? "round-batch" : "round-trunk"}>
       <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left"
         aria-expanded={open} onClick={toggle}>
-        <span className="shrink-0" aria-hidden="true">🧭</span>
-        <span className={`${HEADER_TITLE_CLASS} text-sm font-medium`} title={title}>{title}</span>
+        <span className="shrink-0" aria-hidden="true">{batch ? "💭" : "🧭"}</span>
+        <span className={`${HEADER_TITLE_CLASS} ${batch ? "text-xs" : "text-sm font-medium"}`} title={title}>{title}</span>
         {metrics}
         <span className="shrink-0 text-xs text-accent" aria-hidden="true">{open ? "▴" : "▾"}</span>
       </button>
-      {open && <div className="space-y-2 px-2 pb-2">{children}</div>}
+      {open && (batch ? children : <div className="space-y-2 px-2 pb-2">{children}</div>)}
     </div>
   );
 }
@@ -1548,33 +1403,28 @@ function liveProcessSummary(
 
 function RoundProgress({
   display,
-  trunkBody,
-  finalSummaryText,
   processItems = [],
   live = false,
   liveUsage,
   turnStartedAtMs,
 }: {
   display: ReturnType<typeof roundDisplay>;
-  trunkBody: HistoryObjects["trunk"];
-  finalSummaryText?: string;
   processItems?: TimelineItem[];
   live?: boolean;
   liveUsage?: Usage;
   turnStartedAtMs?: number;
 }) {
-  const { round, layer, gallery } = display;
+  const { round, layer, rows, last } = display;
   const loadRound = useWorkbench(state => state.loadRound);
   const loadTrunk = useWorkbench(state => state.loadTrunk);
-  const lastIndex = layer?.trunks.at(-1)?.index;
-  const lastDetail = lastIndex === undefined ? undefined : trunkBody(`${round.roundId}:${lastIndex}`);
-  const hoisted = hoistedImageIds(gallery);
+  const index = last?.summary.index;
+  const detail = last?.detail;
   useEffect(() => {
     if (!layer) void loadRound(round.roundId);
-    else if (round.outcome !== "running" && lastIndex !== undefined && !lastDetail) {
-      void loadTrunk(round.roundId, lastIndex).catch(() => undefined);
+    else if (round.outcome !== "running" && index !== undefined && !detail) {
+      void loadTrunk(round.roundId, index).catch(() => undefined);
     }
-  }, [layer, lastIndex, lastDetail, loadRound, loadTrunk, round.outcome, round.roundId]);
+  }, [layer, index, detail, loadRound, loadTrunk, round.outcome, round.roundId]);
 
   if (!layer) {
     const occupy = live || round.outcome === "running" || processItems.length > 0;
@@ -1589,19 +1439,6 @@ function RoundProgress({
     );
   }
 
-  const trunks = layer.trunks.filter((trunk) => {
-    if (
-      finalSummaryText &&
-      trunk.batches.length > 0 &&
-      trunk.batches.every((batch) => isFinalSummaryBatch(batch, finalSummaryText))
-    ) {
-      return false;
-    }
-    const detail = trunkBody(`${round.roundId}:${trunk.index}`);
-    if (!detail || hoisted.size === 0) return true;
-    return visibleProcessBatches(detail.batches, finalSummaryText, hoisted).length > 0;
-  });
-
   return (
     <div className="space-y-2" data-testid="round-progress">
       {layer.nextCursor ? (
@@ -1613,16 +1450,10 @@ function RoundProgress({
           加载更早过程
         </button>
       ) : null}
-      {trunks.map((trunk, index) => (
-        <TrunkCard
-          key={trunk.index}
-          round={round}
-          summary={trunk}
-          detail={trunkBody(`${round.roundId}:${trunk.index}`)}
-          finalSummaryText={finalSummaryText}
-          hoisted={hoisted}
-          active={round.outcome === "running" && index === trunks.length - 1}
-        />
+      {rows.map((row, index) => (
+        <TrunkCard key={row.summary.index} roundId={round.roundId} {...row}
+          live={round.outcome === "running"}
+          active={round.outcome === "running" && index === rows.length - 1} />
       ))}
     </div>
   );
@@ -1663,36 +1494,22 @@ function SummaryMetrics({
   );
 }
 
-function TrunkCard({
-  round,
-  summary,
-  detail,
-  finalSummaryText,
-  hoisted,
-  active,
-}: {
-  round: RoundSummary;
+function TrunkCard({ roundId, summary, batches, live, active }: {
+  roundId: string;
   summary: RoundTrunkSummary;
-  detail?: RoundTrunk;
-  finalSummaryText?: string;
-  hoisted: ReadonlySet<string>;
+  batches?: RoundBatch[];
+  live: boolean;
   active: boolean;
 }) {
   const loadTrunk = useWorkbench((state) => state.loadTrunk);
-  const live = round.outcome === "running";
   const { open, toggle } = useCardOpen(active);
-
   useEffect(() => {
-    if (open && !detail) void loadTrunk(round.roundId, summary.index).catch(() => undefined);
-  }, [detail, loadTrunk, open, round.roundId, summary.index]);
-
-  const batches = detail
-    ? visibleProcessBatches(detail.batches, finalSummaryText, hoisted)
-    : undefined;
+    if (open && !batches) void loadTrunk(roundId, summary.index).catch(() => undefined);
+  }, [batches, loadTrunk, open, roundId, summary.index]);
   const firstBatch = batches?.[0];
   const flattenCompleted =
     !live && batches?.length === 1 && !firstBatch?.summary.marker ? firstBatch : undefined;
-  const singleBatchTitle = splitMonologue((firstBatch ?? flattenCompleted)?.monologue ?? "").first;
+  const singleBatchTitle = splitMonologue(firstBatch?.monologue ?? "").first;
   const trunkTitle = singleBatchTitle || progressTitle(summary.title);
   const liveBlobs = live ? (batches?.flatMap((batch) => batch.blobs) ?? []) : [];
 
@@ -1700,7 +1517,7 @@ function TrunkCard({
     <ProcessCard title={trunkTitle} open={open} toggle={toggle}
       metrics={<SummaryMetrics summary={summary} live={live && active} />}>
       {open && <>
-        {!detail && <p className="px-2 py-1 text-xs text-muted">正在加载…</p>}
+        {!batches && <p className="px-2 py-1 text-xs text-muted">正在加载…</p>}
         {flattenCompleted ? (
           <BatchContent batch={flattenCompleted}
             monologue={monologueAfterTitle(flattenCompleted.monologue ?? "", trunkTitle)} />
@@ -1727,61 +1544,19 @@ function ImageBatchCard({ batch }: { batch: RoundBatch }) {
       className="overflow-hidden rounded-lg border border-line bg-surface px-2 py-2"
       data-testid="round-image-batch"
     >
-      <ImageThumbStrip
-        images={images.map((blob) => ({
-          id: blob.itemId,
-          alt: blob.overview,
-          thumb: blob.thumb,
-          path: blob.path,
-          blob: blob.blob,
-        }))}
-      />
+      <HistoryImages blobs={images} />
     </div>
   );
 }
 
-function BatchCard({
-  batch,
-}: {
-  batch: RoundBatch;
-}) {
+function BatchCard({ batch }: { batch: RoundBatch }) {
   const { open, toggle } = useCardOpen(false);
-  const monologue = splitMonologue(batch.monologue ?? "");
+  const monologue = batch.monologue ?? "";
+  const title = splitMonologue(monologue).first || batch.summary.text;
   return (
-    <div
-      className="overflow-hidden rounded-lg border border-line bg-surface"
-      data-testid="round-batch"
-    >
-      <button
-        type="button"
-        className="flex w-full items-center gap-2 px-3 py-2 text-left"
-        aria-expanded={open}
-        onClick={toggle}
-      >
-        <span className="shrink-0" aria-hidden="true">
-          💭
-        </span>
-        <span
-          className={`${HEADER_TITLE_CLASS} text-xs`}
-          title={monologue.first || batch.summary.text}
-        >
-          {monologue.first || batch.summary.text}
-        </span>
-        <SummaryMetrics summary={batch.summary} />
-        <span className="shrink-0 text-xs text-accent" aria-hidden="true">
-          {open ? "▴" : "▾"}
-        </span>
-      </button>
-      {open ? (
-        <BatchContent
-          batch={batch}
-          monologue={monologueAfterTitle(
-            batch.monologue ?? "",
-            monologue.first || batch.summary.text,
-          )}
-        />
-      ) : null}
-    </div>
+    <ProcessCard batch title={title} open={open} toggle={toggle} metrics={<SummaryMetrics summary={batch.summary} />}>
+      {open && <BatchContent batch={batch} monologue={monologueAfterTitle(monologue, title)} />}
+    </ProcessCard>
   );
 }
 
@@ -1802,15 +1577,7 @@ function BatchContent({
         </div>
       ) : null}
       {images.length > 0 ? (
-        <ImageThumbStrip
-          images={images.map((blob) => ({
-            id: blob.itemId,
-            alt: blob.overview,
-            thumb: blob.thumb,
-            path: blob.path,
-            blob: blob.blob,
-          }))}
-        />
+        <HistoryImages blobs={images} />
       ) : null}
       {rows.map((blob) => <BlobRow key={blob.itemId} blob={blob} />)}
     </div>
@@ -2120,7 +1887,6 @@ function TurnFooter({
   stats,
   liveUsage,
   liveStartedAtMs,
-  liveTools = 0,
   liveItems,
   hideElapsed = false,
   agentLabel,
@@ -2132,7 +1898,6 @@ function TurnFooter({
   stats?: TurnStats;
   liveUsage?: Usage | null;
   liveStartedAtMs?: number;
-  liveTools?: number;
   liveItems?: TimelineItem[];
   /** The process card already shows elapsed time, so the footer does not repeat it. */
   hideElapsed?: boolean;
@@ -2148,8 +1913,8 @@ function TurnFooter({
   const [details, setDetails] = useState(false);
 
   const duration = stats?.durationMs ?? Math.max(0, now - (liveStartedAtMs ?? now));
-  const usage = stats?.usage ?? liveUsage ?? (live ? EMPTY_USAGE : undefined);
-  const tools = stats?.toolCalls ?? liveTools;
+  const usage = stats?.usage ?? (live ? (liveUsage ?? EMPTY_USAGE) : undefined);
+  const tools = stats?.toolCalls ?? (liveItems && countTools(liveItems));
   const toolOut =
     usage?.toolOutputTokens ||
     (liveItems ? estimateToolOutputTokens(liveItems) : 0);

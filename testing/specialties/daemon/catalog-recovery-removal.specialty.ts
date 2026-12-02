@@ -2,7 +2,7 @@ import { readSessionPage } from "../../framework/drivers/client.ts";
 import { act } from "../../framework/drivers/client.ts";
 import { knownScopeObjects, observeScope } from "../../framework/drivers/client.ts";
 import type { CatalogScopeError } from "@genehub/proto";
-import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import {join} from "node:path";
 import {MachineSummaryDirectory,type WebSocketLike} from "@genehub/workbench/client";
 import {WebSocket} from "ws";
@@ -32,8 +32,8 @@ defineSpecialty({...base,id:"specialty.catalog.first-sync-recovers",title:"An in
 });
 
 defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache",title:"Cold unreadable metadata is unknown rather than a directory deletion",
-  oracle:"After a real daemon restart, a corrupted scope reports an error and preserves cached references while a separately deleted healthy reference is removed; repairing disk clears the error",
-  catches:["cold unknown scope deletes browser cache","bad scope prevents healthy pages","error protection hides real deletions"],expectedDurationMs:15000,timeoutMs:90000,
+  oracle:"After a real daemon restart, a corrupted scope reports an error and preserves cached references while a separately deleted healthy reference is removed. A directory observation also reports its failure until its directory returns.",
+  catches:["cold unknown scope deletes browser cache","bad scope prevents healthy pages","error protection hides real deletions","an unreadable directory is reported empty"],expectedDurationMs:23000,timeoutMs:90000,
 },async t=>{
   let o=await t.flows.main.openWorkspace({openRoot:t.openRoot,lease:t.env});let stop=()=>{};
   try{
@@ -67,7 +67,30 @@ defineSpecialty({...base,id:"specialty.catalog.cold-scope-error-preserves-cache"
     t.assertions.assert(Array.isArray(good)&&!good[0]?.error&&good[0]?.sessions.some(s=>s.id===healthy),"healthy project became unreadable");
     writeFileSync(badPath,original);
     await t.tools.waitUntil(()=>scopes.some(errors=>errors.length===0),15000);
-    t.note("cold scope remained unknown; genuine removal and independent healthy history stayed correct; repaired scope recovered");
+    const sessions = join(o.workspaceRoot, ".genethub", "sessions");
+    const saved = `${sessions}.temporarily-unavailable`;
+    const scopedPage = async () => {
+      const result = await readSessionPage(o.client, {
+        requests: [{ workspaceId: o.workspaceId, cursor: null, limit: 10 }], includeArchived: true,
+      });
+      if (!Array.isArray(result) || !result[0]) throw Error("scope response missing");
+      return result[0];
+    };
+    renameSync(sessions, saved);
+    try {
+      writeFileSync(sessions, "not a directory");
+      await t.tools.waitUntil(async () => Boolean((await scopedPage()).error), 15000);
+      t.assertions.assert(Boolean((await scopedPage()).error), "the next page hid the directory read error");
+      t.assertions.assert(!removedKey(bad), "unknown directory was published as a removal");
+    } finally {
+      rmSync(sessions, { force: true });
+      renameSync(saved, sessions);
+    }
+    await t.tools.waitUntil(async () => {
+      const page = await scopedPage();
+      return !page.error && page.sessions.some(session => session.id === bad);
+    }, 15000);
+    t.note("both metadata and directory failures kept known sessions and cleared after repair");
   }finally{stop();o.client.close();o.daemon.stop();await o.mock.stop();}
 });
 

@@ -5,6 +5,7 @@ pub mod client;
 pub mod endpoint;
 pub mod exec;
 pub mod file_read;
+pub(crate) mod file_table;
 pub mod frame;
 pub mod handshake;
 pub(crate) mod live;

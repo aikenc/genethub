@@ -1,7 +1,5 @@
 import { act } from "../../framework/drivers/client.ts";
 import { readAllSessions } from "../../framework/public.ts";
-import { readFileSync } from "node:fs";
-import path from "node:path";
 
 import {
   defineSpecialty,
@@ -184,8 +182,8 @@ persistenceCase(
     await t.tools.waitUntil(() => terminalCount(events) === 2, 45_000);
     t.assertions.assert(events.some((event) => event.type === "turnCompleted"), "second round did not complete");
     opened = await harness.restart(opened);
-    const chat = path.join(opened.workspaceRoot, ".genethub", "sessions", sessionId, "chat.jsonl");
-    const outcomes = roundOutcomes(readFileSync(chat, "utf8"));
+    const { rounds } = await opened.client.readScope<import("@genehub/proto").SessionRoundPage>("session.history", { sessionId, layer: "rounds", limit: 10 });
+    const outcomes = rounds.map(round => round.outcome);
     t.assertions.assert(outcomes.includes("failed"), `failed outcome absent: ${JSON.stringify(outcomes)}`);
     t.assertions.assert(outcomes.includes("completed"), `completed outcome absent: ${JSON.stringify(outcomes)}`);
     t.assertions.assert(itemCount(await snapshot(opened, sessionId)) > 0, "restored snapshot was empty");
@@ -401,16 +399,3 @@ midTurnDurabilityCase(
     );
   },
 );
-
-function roundOutcomes(contents: string): string[] {
-  const outcomes: string[] = [];
-  for (const line of contents.split("\n").filter((item) => item.trim())) {
-    try {
-      const row = JSON.parse(line) as { t?: string; round?: { outcome?: string } };
-      if (row.t === "round" && typeof row.round?.outcome === "string") outcomes.push(row.round.outcome);
-    } catch {
-      // Malformed rows remain observable through the missing expected outcomes.
-    }
-  }
-  return outcomes;
-}

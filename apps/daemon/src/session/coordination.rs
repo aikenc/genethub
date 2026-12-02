@@ -5,7 +5,6 @@ use crate::dataplane::sync::Projection;
 use crate::fs_stamp::{settled, Stamp};
 use genehub_proto::SessionCoordinationSummary;
 use serde::Deserialize;
-use std::io::Read;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -124,12 +123,11 @@ fn with_entry<T>(
             {
                 return Ok(true);
             }
-            let mut bytes = Vec::new();
-            std::fs::File::open(&path)?
-                .take(524289)
-                .read_to_end(&mut bytes)?;
-            anyhow::ensure!(bytes.len() <= 524288, "oversized coordination projection");
-            let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+            let Some(snapshot): Option<Snapshot> =
+                crate::dataplane::file_table::FileTableAdapter(&path).read_bounded(524288)?
+            else {
+                return Ok(false);
+            };
             anyhow::ensure!(
                 snapshot.version == 1
                     && snapshot.sessions.len() <= 4096

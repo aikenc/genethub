@@ -8,7 +8,9 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, Weak};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result};
 
@@ -46,13 +48,19 @@ pub async fn breathe() {
 /// A single filesystem operation still has to return before we can yield.
 pub(crate) struct WorkBudget {
     since: std::time::Instant,
+    waited: std::time::Duration,
 }
 
 impl WorkBudget {
     pub(crate) fn new() -> Self {
         Self {
             since: std::time::Instant::now(),
+            waited: std::time::Duration::ZERO,
         }
+    }
+
+    pub(crate) fn waited(&self) -> std::time::Duration {
+        self.waited
     }
 
     pub(crate) async fn checkpoint(&mut self) -> std::time::Duration {
@@ -63,6 +71,7 @@ impl WorkBudget {
         breathe().await;
         let waited = yielding.elapsed();
         self.since = std::time::Instant::now();
+        self.waited += waited;
         waited
     }
 }

@@ -48,7 +48,7 @@ macro_rules! native_sync_views {
             "session.creationReceipt" => (SessionCreateArgs, session_creation_receipt, "receipt", false);
             "workspace-list" => ((), (read workspaces.confirmed_list), "workspaces", false; &[("", &["/id"])]);
             "session.summary" => (SessionQuery, (observed (session metadata_summary)) => SessionSummary, "summary", false, SessionWatch: session);
-            "session.history" => (SessionHistoryQuery, (with_observation session_read), "snapshot", true; &[("items", &["/id"]), ("rounds", &["/roundId"])]);
+            "session.history" => (HistoryQuery, (with_observation session_read), "snapshot", true; &[("items", &["/id"]), ("rounds", &["/roundId"])]);
             "session.components" => (SessionQuery, (query super::session_components, session_id.as_str), "components", true);
             "round.trunk.read" => (TrunksQuery, (sessions round_trunks, session_id.as_str, refs.as_slice), "trunks", true; &[("", &["/summary/index"])]);
             "session.importList" => (ImportQuery, session_import_candidates, "listing", true; &[("sources", &["/agentId"])]);
