@@ -22,13 +22,11 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from genehub_agent import events
+from genehub_agent.stream import TextBlock, TurnStream
 from genehub_agent.usage import (
     Usage,
     finalize_output_rate,
-    record_first_token,
     record_round_start,
-    record_visible_output,
-    with_live_output_rate,
 )
 
 Emit = Callable[[dict], None]
@@ -256,15 +254,11 @@ def mcp_result_images(item: dict, name: str) -> List[dict]:
 # Turn state and notification translation
 
 
-class TurnState:
-    def __init__(self) -> None:
-        # Our (the daemon's) id for the turn in flight.
-        self.id: Optional[str] = None
+class TurnState(TurnStream):
+    def __init__(self, turn_id: Optional[str] = None) -> None:
+        super().__init__(turn_id)
         # The CLI's id for the same turn; needed to interrupt and to filter.
         self.codex_turn: Optional[str] = None
-        # Items the timeline has already been told about.
-        self.open: set = set()
-        self.usage = Usage()
         # Last thread total, kept only to deduplicate usage notifications.
         self.thread_usage: Optional[Usage] = None
         self.interrupt_requested = False
@@ -283,8 +277,7 @@ class Translator:
 
     def begin_turn(self, turn_id: str) -> None:
         thread_usage = self.state.thread_usage
-        self.state = TurnState()
-        self.state.id = turn_id
+        self.state = TurnState(turn_id)
         self.state.thread_usage = thread_usage
         record_round_start(self.state.usage)
 
@@ -325,10 +318,6 @@ class Translator:
     def _accepts_token_usage(self, params: dict) -> bool:
         state = self.state
         return state.id is None or state.codex_turn is None or self.is_current_turn(params)
-
-    def _progress(self) -> None:
-        if self.state.id:
-            self.emit(events.turn_progress(self.state.id, with_live_output_rate(self.state.usage).to_wire()))
 
     # -- notifications ----------------------------------------------------
 
@@ -406,7 +395,7 @@ class Translator:
         state.usage.cache_read_tokens += increment.cache_read_tokens
         state.usage.token_usage_status = increment.token_usage_status
         state.usage.llm_rounds += 1
-        self._progress()
+        state.progress(self.emit)
 
     def finish(self, params: dict) -> None:
         state = self.state
@@ -430,7 +419,7 @@ class Translator:
             event = events.turn_completed(turn_id, usage.to_wire(), fork_checkpoint=state.codex_turn)
         state.codex_turn = None
         state.interrupt_requested = False
-        state.open.clear()
+        state.blocks.clear()
         self.emit(event)
 
     def stream(self, params: dict, kind: str) -> None:
@@ -440,14 +429,9 @@ class Translator:
         delta = _str(params.get("delta")) or ""
         if turn_id is None or item_id is None or not delta:
             return
-        record_first_token(state.usage)
-        record_visible_output(state.usage, delta)
-        if item_id in state.open:
-            self.emit(events.text_delta(turn_id, item_id, delta))
-            return
-        state.open.add(item_id)
-        builder = events.assistant_message if kind == "assistant" else events.reasoning
-        self.emit(events.item(turn_id, builder(item_id, delta)))
+        state.observe(delta)
+        block = state.blocks.setdefault(item_id, TextBlock("thinking" if kind == "reasoning" else "text"))
+        state.append(self.emit, block, delta, upstream_id=item_id)
 
     def plan(self, params: dict) -> None:
         turn_id = self.state.id
@@ -495,15 +479,12 @@ class Translator:
         if kind == "userMessage":
             # Our own copy of what the user said is already on the timeline.
             return
-        if kind == "agentMessage":
-            state.open.add(item_id)
-            if settled:
+        if kind in ("agentMessage", "reasoning"):
+            if settled and kind == "agentMessage":
                 record_round_start(state.usage)
-                self._progress()
-            emit(events.assistant_message(item_id, text_of("text")))
-        elif kind == "reasoning":
-            state.open.add(item_id)
-            emit(events.reasoning(item_id, reasoning_text(item)))
+                state.progress(self.emit)
+            block = state.blocks[item_id] = TextBlock("thinking" if kind == "reasoning" else "text", item_id)
+            state.snapshot(self.emit, block, reasoning_text(item) if kind == "reasoning" else text_of("text"))
         elif kind == "commandExecution":
             tool(
                 "Shell",

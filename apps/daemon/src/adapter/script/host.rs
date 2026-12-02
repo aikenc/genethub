@@ -10,30 +10,31 @@
 //! - an in-memory snapshot of what the script last said (state, job,
 //!   requests) that every screen and the router read without waiting.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::adapter::registry::RegistryProjection;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::dataplane::live::LiveFeed;
 use anyhow::{anyhow, Result};
 use genehub_proto::{
     AgentActionInfo, AgentInfo, AgentJobInfo, AgentRequestOutcome, AgentRequestSummary,
-    AgentSource, AgentUserRequest, Capabilities, Catalog, ProbeState, SessionEvent, TurnError,
-    TurnErrorCode,
+    AgentSource, AgentUserRequest, Capabilities, Catalog, ProbeState, SessionEvent, SyncBatch,
+    SyncOp, TurnError, TurnErrorCode,
 };
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 
 use super::layout::{self, Layout, Manifest, Resolved};
-use super::pending::{self, PendingAction, PendingActions};
-use super::rpc::{CallError, Inbound, LogRing, Peer};
 use super::runtime::Runtime;
+use super::{ScriptSession, SessionBinding};
+use crate::adapter::stdio::{CallError, Inbound, LogRing, Peer, Wire};
 use crate::adapter::SessionConfig;
+use crate::dataplane::file_table::FileTableAdapter;
 use crate::os_process::Command;
 
 const INITIALIZE: Duration = Duration::from_secs(30);
@@ -68,33 +69,49 @@ const EVENT_CAPACITY: usize = 1024;
 pub struct HostEnv {
     pub channel: String,
     pub front_door_cli: Option<std::path::PathBuf>,
-    /// The providers a person configured, for the scripts that ask by id.
-    pub providers: super::providers::ProviderSource,
+    pub state: Arc<OnceLock<Weak<crate::state::AppState>>>,
 }
 
-/// The last `state` notification, with defaults for what it left out.
-#[derive(Clone, Default)]
-struct ScriptState {
-    ready: bool,
-    message: Option<String>,
-    status_label: Option<String>,
-    version: Option<String>,
-    actions: Vec<AgentActionInfo>,
-    capabilities: Capabilities,
-    catalog: Catalog,
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PendingAction {
+    request: AgentUserRequest,
+    job: String,
+    action: String,
+    step: String,
+    /// Preparation is committed before the script unwinds. Only a confirmed
+    /// stop may become a Human card. Older post-stop records default to true.
+    #[serde(default = "already_stopped")]
+    stopped: bool,
+    /// Bound to the loaded adapter and SDK, never supplied by the script.
+    #[serde(default)]
+    revision: Option<String>,
+    /// Saved before dispatch. On recovery an uncertain operation must be
+    /// inspected, never automatically replayed (in particular secret answers
+    /// cannot be recovered from this record).
+    #[serde(default)]
+    claimed: bool,
+    /// Ordinary answers survive an uncertain dispatch. Secret fields are
+    /// removed before writing; they must be entered again for a new action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision: Option<AgentRequestOutcome>,
 }
 
-#[derive(Default)]
-struct Snapshot {
-    resolved: Option<Resolved>,
-    manifest: Option<Manifest>,
-    icon: Option<String>,
-    state: Option<ScriptState>,
+type PendingActions = BTreeMap<String, PendingAction>;
+fn already_stopped() -> bool {
+    true
+}
+
+// The daemon owns lifecycle and jobs; the last child report fills the
+// presentation fields of the same agent row.
+struct HostState {
+    agent: AgentInfo,
+    reported: bool,
+    report_version: Option<String>,
     running_revision: Option<String>,
     /// Why the script is not running, in the daemon's words.
     problem: Option<String>,
     starting: bool,
-    job: Option<AgentJobInfo>,
     pending_actions: PendingActions,
     pending_load_failed: bool,
     crashes: VecDeque<Instant>,
@@ -104,7 +121,6 @@ struct Snapshot {
     /// No implicit start before this moment (crash backoff).
     retry_after: Option<Instant>,
     override_disabled: bool,
-    override_stale: bool,
     /// A `reload` that found an invalid directory. Shown, but the process
     /// that was already running keeps serving and stays ready.
     reload_error: Option<String>,
@@ -115,57 +131,13 @@ struct Snapshot {
     foreground_job: Option<String>,
 }
 
-/// One live session as the daemon sees it.
-pub struct SessionLink {
-    pub id: String,
-    /// The `session.start` config, with `resume` kept current.
-    config: std::sync::Mutex<Value>,
-    pub(crate) events: LiveFeed,
-    persist: std::sync::Mutex<Option<Value>>,
-    pid: std::sync::Mutex<Option<u32>>,
-    active_turn: std::sync::Mutex<Option<String>>,
-    /// Set once the script accepted `session.start`. Only such sessions are
-    /// started again after a restart; one still opening is started by its
-    /// own pending call.
-    started: AtomicBool,
-}
-
-impl SessionLink {
-    pub fn persist(&self) -> Option<Value> {
-        self.persist.lock().expect("never poisoned").clone()
-    }
-
-    pub fn pid(&self) -> Option<u32> {
-        *self.pid.lock().expect("never poisoned")
-    }
-
-    pub fn begin_turn(&self, turn_id: &str) {
-        *self.active_turn.lock().expect("never poisoned") = Some(turn_id.to_string());
-    }
-
-    pub fn end_turn(&self, turn_id: &str) {
-        let mut active = self.active_turn.lock().expect("never poisoned");
-        if active.as_deref() == Some(turn_id) {
-            *active = None;
-        }
-    }
-
-    fn take_turn(&self) -> Option<String> {
-        self.active_turn.lock().expect("never poisoned").take()
-    }
-
-    fn busy(&self) -> bool {
-        self.active_turn.lock().expect("never poisoned").is_some()
-    }
-}
-
 pub struct AgentHost {
     pub id: String,
     layout: Layout,
     runtime: Arc<Runtime>,
     env: HostEnv,
     projection: Arc<RegistryProjection>,
-    snapshot: std::sync::Mutex<Snapshot>,
+    state: std::sync::Mutex<HostState>,
     peer: std::sync::Mutex<Option<(u64, Arc<Peer>)>>,
     control: Mutex<()>,
     actions: Mutex<()>,
@@ -175,7 +147,7 @@ pub struct AgentHost {
     stopping: AtomicBool,
     /// Set once the daemon is going away: nothing starts again.
     closed: AtomicBool,
-    sessions: std::sync::Mutex<HashMap<String, Weak<SessionLink>>>,
+    sessions: std::sync::Mutex<HashMap<String, Weak<ScriptSession>>>,
     logs: Arc<LogRing>,
     me: Weak<AgentHost>,
 }
@@ -189,12 +161,12 @@ impl AgentHost {
         projection: Arc<RegistryProjection>,
     ) -> Arc<Self> {
         let host = Arc::new_cyclic(|me| AgentHost {
+            state: std::sync::Mutex::new(HostState::new(&id)),
             id,
             layout,
             runtime,
             env,
             projection,
-            snapshot: std::sync::Mutex::new(Snapshot::default()),
             peer: std::sync::Mutex::new(None),
             control: Mutex::new(()),
             actions: Mutex::new(()),
@@ -206,7 +178,7 @@ impl AgentHost {
             me: me.clone(),
         });
         host.rescan();
-        host.restore_pending(&mut host.snapshot.lock().expect("never poisoned"));
+        host.restore_pending(&mut host.state.lock().expect("never poisoned"));
         host
     }
 
@@ -221,23 +193,27 @@ impl AgentHost {
             .join(format!("{}.json", self.id))
     }
 
-    fn restore_pending(&self, snapshot: &mut Snapshot) {
-        let loaded = pending::load(&self.pending_path()).and_then(|actions| {
-            anyhow::ensure!(
-                actions.iter().all(|(id, saved)| {
-                    id == &saved.request.id
-                        && saved.request.agent_id == self.id
-                        && request_within_bounds(&saved.request).is_ok()
-                        && saved.request.display.is_empty()
-                        && [&saved.job, &saved.action, &saved.step]
-                            .iter()
-                            .all(|s| !s.trim().is_empty() && s.chars().count() <= LABEL_LIMIT)
-                        && (saved.claimed || saved.decision.is_none())
-                }),
-                "invalid saved continuation"
-            );
-            Ok(actions)
-        });
+    fn restore_pending(&self, snapshot: &mut HostState) {
+        let loaded = FileTableAdapter(&self.pending_path())
+            .read_bounded::<PendingActions>(2 * 1024 * 1024)
+            .and_then(|actions| {
+                let actions = actions.unwrap_or_default();
+                anyhow::ensure!(
+                    actions.len() <= 64
+                        && actions.iter().all(|(id, saved)| {
+                            id == &saved.request.id
+                                && saved.request.agent_id == self.id
+                                && request_within_bounds(&saved.request).is_ok()
+                                && saved.request.display.is_empty()
+                                && [&saved.job, &saved.action, &saved.step].iter().all(|s| {
+                                    !s.trim().is_empty() && s.chars().count() <= LABEL_LIMIT
+                                })
+                                && (saved.claimed || saved.decision.is_none())
+                        }),
+                    "invalid saved continuation"
+                );
+                Ok(actions)
+            });
         match loaded {
             Ok(actions) => {
                 snapshot.pending_load_failed = false;
@@ -246,7 +222,7 @@ impl AgentHost {
                         self.put_request(saved.request.clone());
                     }
                     snapshot.foreground_job = Some(saved.job.clone());
-                    snapshot.job = Some(AgentJobInfo {
+                    snapshot.agent.job = Some(AgentJobInfo {
                         id: saved.job.clone(),
                         action: Some(saved.action.clone()),
                         phase: Some(
@@ -287,19 +263,26 @@ impl AgentHost {
     /// Reads which directory wins and its manifest, without starting
     /// anything. A broken manifest becomes the problem shown on screen.
     fn rescan(&self) -> Option<(Resolved, Manifest)> {
-        let mut snapshot = self.snapshot.lock().expect("never poisoned");
+        let mut snapshot = self.state.lock().expect("never poisoned");
         let resolved = self.layout.resolve(&self.id, snapshot.override_disabled);
-        snapshot.resolved = resolved.clone();
+        snapshot.agent.source = resolved.as_ref().map(|resolved| resolved.source);
+        snapshot.agent.dir = resolved.as_ref().map(|resolved| {
+            crate::guest_paths::host_path(&resolved.dir)
+                .to_string_lossy()
+                .into_owned()
+        });
         let Some(resolved) = resolved else {
             snapshot.problem = Some("这个 Agent 的目录不存在".into());
             return None;
         };
-        snapshot.override_stale =
-            resolved.source == AgentSource::Override && self.layout.override_stale(&self.id);
+        snapshot.agent.override_stale = (resolved.source == AgentSource::Override
+            && self.layout.override_stale(&self.id))
+        .then_some(true);
         match layout::read_manifest(&resolved.dir) {
             Ok(manifest) => {
-                snapshot.icon = layout::icon_data_url(&resolved.dir, &manifest);
-                snapshot.manifest = Some(manifest.clone());
+                snapshot.agent.label = manifest.label.clone();
+                snapshot.agent.icon = layout::icon_data_url(&resolved.dir, &manifest);
+                snapshot.agent.description = manifest.description.clone();
                 Some((resolved, manifest))
             }
             Err(error) => {
@@ -312,93 +295,59 @@ impl AgentHost {
     // -- what screens read ---------------------------------------------------
 
     pub fn label(&self) -> String {
-        let snapshot = self.snapshot.lock().expect("never poisoned");
-        snapshot
-            .manifest
-            .as_ref()
-            .map(|manifest| manifest.label.clone())
-            .unwrap_or_else(|| self.id.clone())
+        self.state
+            .lock()
+            .expect("never poisoned")
+            .agent
+            .label
+            .clone()
     }
 
     pub fn capabilities(&self) -> Capabilities {
-        let snapshot = self.snapshot.lock().expect("never poisoned");
-        snapshot
-            .state
-            .as_ref()
-            .map(|state| state.capabilities.clone())
-            .unwrap_or_default()
+        self.state
+            .lock()
+            .expect("never poisoned")
+            .agent
+            .capabilities
+            .clone()
     }
 
     pub fn ready(&self) -> bool {
-        let snapshot = self.snapshot.lock().expect("never poisoned");
-        snapshot.problem.is_none() && snapshot.state.as_ref().is_some_and(|state| state.ready)
+        let state = self.state.lock().expect("never poisoned");
+        state.problem.is_none() && matches!(state.agent.probe, ProbeState::Ready)
     }
 
     pub fn catalog(&self) -> Catalog {
-        let snapshot = self.snapshot.lock().expect("never poisoned");
-        snapshot
-            .state
-            .as_ref()
-            .map(|state| state.catalog.clone())
-            .unwrap_or_default()
+        self.state
+            .lock()
+            .expect("never poisoned")
+            .agent
+            .catalog
+            .clone()
     }
 
     pub fn info(&self, requests: Vec<AgentRequestSummary>) -> AgentInfo {
-        let snapshot = self.snapshot.lock().expect("never poisoned");
-        let state = snapshot.state.clone().unwrap_or_default();
-        let ready = !snapshot.pending_load_failed
-            && snapshot.problem.is_none()
-            && snapshot.state.as_ref().is_some_and(|s| s.ready);
-        let message = snapshot
+        let state = self.state.lock().expect("never poisoned");
+        let mut agent = state.agent.clone();
+        let reported_ready = matches!(agent.probe, ProbeState::Ready);
+        agent.message = state
             .pending_load_failed
             .then(|| "无法读取待答事项；原记录已保留，修复后重新加载".into())
-            .or_else(|| snapshot.problem.clone())
-            .or(snapshot.reload_error.clone())
+            .or_else(|| state.problem.clone())
+            .or_else(|| state.reload_error.clone())
             .or_else(|| {
-                (snapshot.override_disabled && snapshot.state.as_ref().is_some_and(|s| s.ready))
-                    .then(|| "本地修改版本连续启动失败，正在使用内置版本".to_string())
+                (state.override_disabled && reported_ready)
+                    .then(|| "本地修改版本连续启动失败，正在使用内置版本".into())
             })
-            .or(state.message.clone())
-            .or_else(|| {
-                (snapshot.starting || snapshot.state.is_none()).then(|| "正在启动".to_string())
-            });
-        AgentInfo {
-            id: self.id.clone(),
-            label: snapshot
-                .manifest
-                .as_ref()
-                .map(|manifest| manifest.label.clone())
-                .unwrap_or_else(|| self.id.clone()),
-            probe: if ready {
-                ProbeState::Ready
-            } else {
-                ProbeState::Unavailable {
-                    reason: message.clone().unwrap_or_default(),
-                }
-            },
-            capabilities: state.capabilities,
-            catalog: state.catalog,
-            builtin: false,
-            routes: None,
-            source: snapshot.resolved.as_ref().map(|resolved| resolved.source),
-            version: state.version,
-            description: snapshot
-                .manifest
-                .as_ref()
-                .and_then(|manifest| manifest.description.clone()),
-            message,
-            status_label: state.status_label,
-            actions: Some(state.actions),
-            job: snapshot.job.clone(),
-            pending_requests: Some(requests),
-            icon: snapshot.icon.clone(),
-            dir: snapshot.resolved.as_ref().map(|resolved| {
-                crate::guest_paths::host_path(&resolved.dir)
-                    .to_string_lossy()
-                    .into_owned()
-            }),
-            override_stale: snapshot.override_stale.then_some(true),
+            .or(agent.message)
+            .or_else(|| (state.starting || !state.reported).then(|| "正在启动".into()));
+        if !reported_ready || state.pending_load_failed || state.problem.is_some() {
+            agent.probe = ProbeState::Unavailable {
+                reason: agent.message.clone().unwrap_or_default(),
+            };
         }
+        agent.pending_requests = Some(requests);
+        agent
     }
 
     fn with_requests<R>(
@@ -461,13 +410,13 @@ impl AgentHost {
     }
 
     fn settled(&self) -> bool {
-        let snapshot = self.snapshot.lock().expect("never poisoned");
-        snapshot.state.is_some() || snapshot.problem.is_some()
+        let snapshot = self.state.lock().expect("never poisoned");
+        snapshot.reported || snapshot.problem.is_some()
     }
 
     /// Starts the process if it is not running. Concurrent callers wait for
     /// the same start.
-    pub async fn ensure_running(&self) -> Result<Arc<Peer>> {
+    async fn ensure_running(&self) -> Result<Arc<Peer>> {
         if let Some(peer) = self.current_peer() {
             return Ok(peer);
         }
@@ -479,7 +428,7 @@ impl AgentHost {
             // Inside the backoff window every caller gets the last failure
             // instead of another start: a broken script must not be started
             // once per list refresh, send and warm-up.
-            let snapshot = self.snapshot.lock().expect("never poisoned");
+            let snapshot = self.state.lock().expect("never poisoned");
             if snapshot.retry_after.is_some_and(|at| Instant::now() < at) {
                 anyhow::bail!(snapshot
                     .problem
@@ -501,11 +450,11 @@ impl AgentHost {
         // that never got as far as a new process must not mute the crash
         // handling of this one.
         self.stopping.store(false, Ordering::SeqCst);
-        self.snapshot.lock().expect("never poisoned").starting = true;
+        self.state.lock().expect("never poisoned").starting = true;
         self.projection.view.invalidate();
         let result = self.spawn_and_initialize(&host).await;
         {
-            let mut snapshot = self.snapshot.lock().expect("never poisoned");
+            let mut snapshot = self.state.lock().expect("never poisoned");
             snapshot.starting = false;
             match &result {
                 Ok(_) => {
@@ -533,7 +482,7 @@ impl AgentHost {
             Ok(python) => python,
             Err(error) => {
                 self.logs.push(format!("[daemon] {error:#}"));
-                self.snapshot.lock().expect("never poisoned").runtime_failed = true;
+                self.state.lock().expect("never poisoned").runtime_failed = true;
                 return Err(error);
             }
         };
@@ -542,10 +491,10 @@ impl AgentHost {
         std::fs::create_dir_all(&state_dir)?;
         let _ = crate::config::restrict_to_owner(&state_dir);
         let revision = layout::script_revision(&resolved.dir, &self.layout.sdk_dir()).ok();
-        self.snapshot
-            .lock()
-            .expect("never poisoned")
-            .running_revision = revision;
+        {
+            let mut state = self.state.lock().expect("never poisoned");
+            state.running_revision = revision;
+        }
         let mut command = self.agent_command(&python, &resolved.dir, &state_dir, "serve");
         command.stdin(Stdio::piped());
         crate::adapter::apply_process_identity(&mut command);
@@ -558,27 +507,38 @@ impl AgentHost {
             .map_err(|error| anyhow!("无法启动 Agent 脚本：{error}"))?;
 
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.state.lock().expect("never poisoned").report_version = None;
         // Whether this process ever became the live one. An exit of a process
         // that never did was already handled as a failed start.
         let became_live = Arc::new(AtomicBool::new(false));
-        let (inbound, mut received) = mpsc::unbounded_channel();
-        let peer = Peer::attach(
+        let (peer, mut received) = Peer::attach(
             child,
+            Wire::Script,
             format!("agent:{}", self.id),
             self.logs.clone(),
-            inbound,
         );
         let pump = Arc::downgrade(host);
+        let origin = Arc::downgrade(&peer);
         let live = became_live.clone();
         tokio::spawn(async move {
             while let Some(message) = received.recv().await {
                 let Some(host) = pump.upgrade() else { break };
                 match message {
-                    Inbound::Notification { method, params } => {
-                        if host.generation.load(Ordering::SeqCst) == generation {
-                            host.on_notification(&method, params)
+                    Inbound::Frame(serde_json::Value::Object(mut frame)) => {
+                        if host.generation.load(Ordering::SeqCst) == generation
+                            && frame.get("id").and_then(Value::as_u64).is_none()
+                        {
+                            let method = frame.remove("method");
+                            if let Some(method) = method.as_ref().and_then(Value::as_str) {
+                                host.on_notification(
+                                    method,
+                                    frame.remove("params").unwrap_or_default(),
+                                    &origin,
+                                );
+                            }
                         }
                     }
+                    Inbound::Frame(_) => {}
                     Inbound::Exited => {
                         if live.load(Ordering::SeqCst) {
                             host.on_exit(generation).await;
@@ -590,6 +550,7 @@ impl AgentHost {
 
         let initialize = json!({
             "protocol": layout::PROTOCOL,
+            "syncState": true,
             "agentId": self.id,
             "channel": self.env.channel,
             "os": host_os(),
@@ -628,13 +589,11 @@ impl AgentHost {
             self.layout.note_override_base(&self.id);
         }
 
-        for link in self
-            .live_sessions()
-            .into_iter()
-            .filter(|link| link.started.load(Ordering::SeqCst))
-        {
+        for link in self.live_sessions() {
+            let Some(config) = link.resume_config() else {
+                continue;
+            };
             let peer = peer.clone();
-            let config = link.config.lock().expect("never poisoned").clone();
             let logs = self.logs.clone();
             tokio::spawn(async move {
                 let params = json!({ "sessionId": link.id, "config": config });
@@ -650,7 +609,7 @@ impl AgentHost {
     }
 
     fn problem_or(&self, fallback: &str) -> String {
-        self.snapshot
+        self.state
             .lock()
             .expect("never poisoned")
             .problem
@@ -669,7 +628,7 @@ impl AgentHost {
 
     fn record_crash(&self) {
         let fall_back = {
-            let mut snapshot = self.snapshot.lock().expect("never poisoned");
+            let mut snapshot = self.state.lock().expect("never poisoned");
             let now = Instant::now();
             if !std::mem::take(&mut snapshot.runtime_failed) {
                 snapshot.crashes.push_back(now);
@@ -682,10 +641,7 @@ impl AgentHost {
             {
                 snapshot.crashes.pop_front();
             }
-            let overriding = snapshot
-                .resolved
-                .as_ref()
-                .is_some_and(|resolved| resolved.source == AgentSource::Override);
+            let overriding = snapshot.agent.source == Some(AgentSource::Override);
             if overriding
                 && !snapshot.override_disabled
                 && snapshot.crashes.len() >= CRASHES_BEFORE_FALLBACK
@@ -708,7 +664,7 @@ impl AgentHost {
     fn schedule_restart(&self) {
         let Some(host) = self.arc() else { return };
         let (delay, give_up) = {
-            let mut snapshot = self.snapshot.lock().expect("never poisoned");
+            let mut snapshot = self.state.lock().expect("never poisoned");
             let attempts = snapshot.failures.min(6);
             let delay = Duration::from_secs(1u64 << attempts).min(Duration::from_secs(60));
             snapshot.retry_after = Some(Instant::now() + delay);
@@ -770,7 +726,7 @@ impl AgentHost {
             self.projection.view.invalidate();
             return;
         }
-        self.snapshot.lock().expect("never poisoned").problem = Some(why);
+        self.state.lock().expect("never poisoned").problem = Some(why);
         self.projection.view.invalidate();
         self.record_crash();
     }
@@ -779,7 +735,7 @@ impl AgentHost {
     /// fail, its requests close, a job it was running ends.
     fn process_gone(&self, why: &str) {
         for link in self.live_sessions() {
-            if let Some(turn_id) = link.take_turn() {
+            if let Some(turn_id) = link.update(|binding| binding.turn.take()) {
                 let _ = link.events.send(SessionEvent::TurnFailed {
                     turn_id,
                     error: TurnError {
@@ -789,13 +745,14 @@ impl AgentHost {
                 });
             }
         }
-        let mut snapshot = self.snapshot.lock().expect("never poisoned");
+        let mut snapshot = self.state.lock().expect("never poisoned");
         self.projection.view.confirm_observation(|| {
             let unconfirmed_stop = snapshot
                 .pending_actions
                 .values()
                 .any(|saved| !saved.stopped && !saved.claimed);
             if let Some(job) = snapshot
+                .agent
                 .job
                 .as_mut()
                 .filter(|job| !job.done && job.phase.as_deref() != Some("waiting"))
@@ -823,19 +780,24 @@ impl AgentHost {
     async fn restart(&self) -> Result<()> {
         let _guard = self.control.lock().await;
         let deadline = Instant::now() + IDLE_WAIT;
-        while self.live_sessions().iter().any(|link| link.busy()) && Instant::now() < deadline {
+        while self
+            .live_sessions()
+            .iter()
+            .any(|link| link.update(|binding| binding.turn.is_some()))
+            && Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         self.stop_locked().await;
         {
-            let mut snapshot = self.snapshot.lock().expect("never poisoned");
+            let mut snapshot = self.state.lock().expect("never poisoned");
             snapshot.crashes.clear();
             snapshot.failures = 0;
             snapshot.retry_after = None;
             snapshot.override_disabled = false;
             snapshot.problem = None;
             snapshot.reload_error = None;
-            snapshot.state = None;
+            snapshot.announce(None);
         }
         self.start_locked().await.map(|_| ())
     }
@@ -871,22 +833,23 @@ impl AgentHost {
             let _guard = self.control.lock().await;
             self.stop_locked().await;
             {
-                let mut snapshot = self.snapshot.lock().expect("never poisoned");
+                let mut snapshot = self.state.lock().expect("never poisoned");
                 snapshot.problem = Some("这个 Agent 的目录已删除，已停用".into());
-                snapshot.state = None;
-                snapshot.resolved = None;
+                snapshot.announce(None);
+                snapshot.agent.source = None;
+                snapshot.agent.dir = None;
             }
             self.projection.view.invalidate();
             return Ok(());
         };
         if let Err(error) = layout::read_manifest(&resolved.dir) {
             let message = format!("修改没有生效：{error:#}");
-            self.snapshot.lock().expect("never poisoned").reload_error = Some(message.clone());
+            self.state.lock().expect("never poisoned").reload_error = Some(message.clone());
             self.projection.view.invalidate();
             anyhow::bail!(message);
         }
         {
-            let mut snapshot = self.snapshot.lock().expect("never poisoned");
+            let mut snapshot = self.state.lock().expect("never poisoned");
             if snapshot.pending_load_failed {
                 self.projection.view.confirm_observation(|| {
                     self.restore_pending(&mut snapshot);
@@ -934,7 +897,7 @@ impl AgentHost {
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("恢复执行缺少适配器修订"))?;
             {
-                let snapshot = self.snapshot.lock().expect("never poisoned");
+                let snapshot = self.state.lock().expect("never poisoned");
                 let resolved = self
                     .layout
                     .resolve(&self.id, snapshot.override_disabled)
@@ -1003,7 +966,7 @@ impl AgentHost {
     pub async fn run_action(&self, action: &str) -> Result<String> {
         let _one_action = self.actions.lock().await;
         {
-            let snapshot = self.snapshot.lock().expect("never poisoned");
+            let snapshot = self.state.lock().expect("never poisoned");
             anyhow::ensure!(
                 !snapshot.pending_load_failed,
                 "无法读取原待答记录；修复前不会覆盖它"
@@ -1018,10 +981,10 @@ impl AgentHost {
                 }
                 anyhow::bail!("请先回答或取消现有的待答事项");
             }
-            if let Some(job) = snapshot
-                .job
-                .as_ref()
-                .filter(|j| !j.done && snapshot.foreground_job.as_deref() == Some(j.id.as_str()))
+            if let Some(job) =
+                snapshot.agent.job.as_ref().filter(|j| {
+                    !j.done && snapshot.foreground_job.as_deref() == Some(j.id.as_str())
+                })
             {
                 if job.action.as_deref() == Some(action) {
                     return Ok(job.id.clone());
@@ -1030,11 +993,12 @@ impl AgentHost {
             }
         }
         let declared = {
-            let snapshot = self.snapshot.lock().expect("never poisoned");
+            let snapshot = self.state.lock().expect("never poisoned");
             snapshot
-                .state
+                .agent
+                .actions
                 .as_ref()
-                .is_some_and(|state| state.actions.iter().any(|known| known.id == action))
+                .is_some_and(|actions| actions.iter().any(|known| known.id == action))
         };
         if !declared {
             anyhow::bail!("{} 现在没有名为 {action} 的动作", self.id);
@@ -1047,7 +1011,7 @@ impl AgentHost {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        self.snapshot.lock().expect("never poisoned").foreground_job = Some(job.clone());
+        self.state.lock().expect("never poisoned").foreground_job = Some(job.clone());
         if !job.is_empty() {
             // On screen from the moment it is accepted, not from its first
             // progress line: an install waiting for its confirmation is
@@ -1066,7 +1030,7 @@ impl AgentHost {
             Live(AgentUserRequest),
         }
         let target = {
-            let mut snapshot = self.snapshot.lock().expect("never poisoned");
+            let mut snapshot = self.state.lock().expect("never poisoned");
             self.projection.view.confirm_change(|| {
                 let Some(saved) = snapshot.pending_actions.get(request_id) else {
                     let request = self.remove_request(request_id)
@@ -1089,7 +1053,7 @@ impl AgentHost {
                     }
                     let job = saved.job.clone();
                     actions.remove(request_id);
-                    pending::save(&self.pending_path(), &actions)?;
+                    FileTableAdapter(&self.pending_path()).replace(&actions, false)?;
                     snapshot.pending_actions = actions;
                     self.install_job(&json!({ "job": job, "done": true, "phase": "canceled",
                         "message": "已取消旧版本待答事项；未恢复执行，已有外部结果不会撤回" }), &mut snapshot);
@@ -1110,7 +1074,7 @@ impl AgentHost {
                     let saved = saved.clone();
                     // Secret answers are never stored. A claimed operation is
                     // never replayed after an uncertain dispatch.
-                    pending::save(&self.pending_path(), &actions)?;
+                    FileTableAdapter(&self.pending_path()).replace(&actions, false)?;
                     snapshot.pending_actions = actions;
                     self.install_job(&json!({ "job": saved.job, "phase": "resume", "message": "已受理，正在恢复执行" }), &mut snapshot);
                     AnswerTarget::Resume(saved)
@@ -1143,7 +1107,7 @@ impl AgentHost {
                     )
                     .await;
                 if delivered.is_err() && self.current_peer().is_some() {
-                    let snapshot = self.snapshot.lock().expect("never poisoned");
+                    let snapshot = self.state.lock().expect("never poisoned");
                     self.projection.view.confirm_observation(|| {
                         if snapshot.pending_actions.contains_key(request_id) {
                             return false;
@@ -1220,13 +1184,13 @@ impl AgentHost {
 
     // -- sessions ----------------------------------------------------------------
 
-    fn live_sessions(&self) -> Vec<Arc<SessionLink>> {
+    fn live_sessions(&self) -> Vec<Arc<ScriptSession>> {
         let mut sessions = self.sessions.lock().expect("never poisoned");
         sessions.retain(|_, link| link.strong_count() > 0);
         sessions.values().filter_map(Weak::upgrade).collect()
     }
 
-    fn session(&self, id: &str) -> Option<Arc<SessionLink>> {
+    fn session(&self, id: &str) -> Option<Arc<ScriptSession>> {
         self.sessions
             .lock()
             .expect("never poisoned")
@@ -1234,7 +1198,10 @@ impl AgentHost {
             .and_then(Weak::upgrade)
     }
 
-    pub async fn open_session(&self, config: &SessionConfig) -> Result<Arc<SessionLink>> {
+    pub(super) async fn open_session(
+        self: &Arc<Self>,
+        config: &SessionConfig,
+    ) -> Result<Arc<ScriptSession>> {
         let wire = json!({
             "cwd": crate::guest_paths::host_path(&config.cwd),
             "scratchDir": crate::guest_paths::host_path(&config.scratch_dir),
@@ -1250,33 +1217,36 @@ impl AgentHost {
             "controllerToken": config.controller_token,
             "resume": config.resume.as_ref().map(|handle| handle.value.clone()),
         });
-        let events = LiveFeed::adapter(EVENT_CAPACITY);
-        let link = Arc::new(SessionLink {
+        let mut resume = wire.clone();
+        if config.resume.is_none() {
+            resume
+                .as_object_mut()
+                .expect("session configuration")
+                .remove("resume");
+        }
+        let link = Arc::new(ScriptSession {
             id: config.session_id.clone(),
-            config: std::sync::Mutex::new(wire.clone()),
-            events,
-            persist: std::sync::Mutex::new(
-                config.resume.as_ref().map(|handle| handle.value.clone()),
-            ),
-            pid: std::sync::Mutex::new(None),
-            active_turn: std::sync::Mutex::new(None),
-            started: AtomicBool::new(false),
+            host: self.clone(),
+            events: LiveFeed::adapter(EVENT_CAPACITY),
+            binding: std::sync::Mutex::new(SessionBinding {
+                config: resume,
+                pid: None,
+                turn: None,
+                started: false,
+            }),
         });
         self.sessions
             .lock()
             .expect("never poisoned")
             .insert(link.id.clone(), Arc::downgrade(&link));
         let params = json!({ "sessionId": link.id, "config": wire });
-        let host = self
-            .arc()
-            .ok_or_else(|| anyhow!("the registry is shutting down"))?;
+        let host = self.clone();
         // Running before the start is sent, so a `session.close` for a start
         // the caller gave up on can never overtake it on the pipe.
         if let Err(error) = self.ensure_running().await {
-            self.forget_session(&link.id);
+            self.forget_session(&link);
             return Err(error);
         }
-        let session_id = link.id.clone();
         let opened = link.clone();
         let (answer, answered) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
@@ -1291,7 +1261,7 @@ impl AgentHost {
                     // CLI was starting). Tell the script now, so it can end
                     // what it already started, instead of after the start
                     // deadline.
-                    host.abandon_session(&session_id);
+                    host.abandon_session(&opened);
                     let _ = start.await;
                     return;
                 }
@@ -1299,21 +1269,18 @@ impl AgentHost {
             if result.is_ok() {
                 // Set here, not by the caller: a restart that follows must
                 // start this session again even if nobody is waiting.
-                opened.started.store(true, Ordering::SeqCst);
+                opened.update(|binding| binding.started = true);
             }
             if let Err(result) = answer.send(result) {
                 if result.is_ok() {
-                    host.abandon_session(&session_id);
+                    host.abandon_session(&opened);
                 }
             }
         });
         match answered.await {
             Ok(Ok(_)) => Ok(link),
             Ok(Err(error)) => {
-                self.sessions
-                    .lock()
-                    .expect("never poisoned")
-                    .remove(&link.id);
+                self.forget_session(&link);
                 Err(error)
             }
             Err(_) => Err(anyhow!("Agent 会话启动意外中止")),
@@ -1324,10 +1291,12 @@ impl AgentHost {
     /// process it started for that session on `session.close`; if the script
     /// stopped reading, the close misses its deadline and the restart that
     /// follows ends the script, whose SIGTERM handler ends them instead.
-    fn abandon_session(&self, id: &str) {
-        self.forget_session(id);
+    fn abandon_session(&self, session: &ScriptSession) {
+        if !self.forget_session(session) {
+            return;
+        }
         let Some(host) = self.arc() else { return };
-        let id = id.to_string();
+        let id = session.id.clone();
         tokio::spawn(async move {
             let _ = host
                 .call_owned("session.close", json!({ "sessionId": id }), CLOSE)
@@ -1335,8 +1304,16 @@ impl AgentHost {
         });
     }
 
-    pub fn forget_session(&self, id: &str) {
-        self.sessions.lock().expect("never poisoned").remove(id);
+    pub(super) fn forget_session(&self, session: &ScriptSession) -> bool {
+        let mut sessions = self.sessions.lock().expect("never poisoned");
+        if sessions
+            .get(&session.id)
+            .is_some_and(|link| std::ptr::eq(link.as_ptr(), session))
+        {
+            sessions.remove(&session.id);
+            return true;
+        }
+        false
     }
 
     // -- notifications -------------------------------------------------------------
@@ -1344,7 +1321,7 @@ impl AgentHost {
     /// A script asks for the providers a person configured. The answer goes
     /// back on the same private pipe; neither the question nor the answer
     /// (which may carry a key) is logged.
-    fn on_provider_request(&self, params: Value) {
+    fn on_provider_request(&self, params: Value, origin: &Weak<Peer>) {
         let Some(host) = self.arc() else {
             return;
         };
@@ -1367,30 +1344,42 @@ impl AgentHost {
             .get("provider")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let Some(peer) = origin.upgrade() else {
+            return;
+        };
         tokio::spawn(async move {
-            let answer = match host.env.providers.all().await {
-                Some(all) => super::providers::answer(&op, provider.as_deref(), &all),
-                None => Err("模型 provider 暂时不可用，请稍后再试".to_string()),
+            let answer = match host.env.state.get().and_then(Weak::upgrade) {
+                Some(state) => provider_answer(&op, provider.as_deref(), &state.providers().await),
+                None => Err("模型 provider 暂时不可用，请稍后再试".into()),
             };
-            let _ = host
-                .call(
-                    "provider.reply",
-                    super::providers::reply(&id, answer),
-                    SHORT,
-                )
-                .await;
+            let reply = match answer {
+                Ok(result) => json!({ "id": id, "result": result }),
+                Err(error) => json!({ "id": id, "error": error }),
+            };
+            let _ = peer.call("provider.reply", reply, SHORT).await;
         });
     }
 
-    fn on_notification(&self, method: &str, params: Value) {
+    fn on_notification(&self, method: &str, params: Value, origin: &Weak<Peer>) {
         match method {
             "state" => {
-                let state = parse_state(&params);
-                self.snapshot.lock().expect("never poisoned").state = Some(state);
+                self.state
+                    .lock()
+                    .expect("never poisoned")
+                    .announce(Some(params));
                 self.projection.view.invalidate();
             }
+            "sync" => {
+                let Ok(batch) = serde_json::from_value::<SyncBatch>(params) else {
+                    return;
+                };
+                let mut state = self.state.lock().expect("never poisoned");
+                if state.confirm_report(batch) {
+                    self.projection.view.invalidate();
+                }
+            }
             "job.progress" => self.on_job(&params),
-            "provider.request" => self.on_provider_request(params),
+            "provider.request" => self.on_provider_request(params, origin),
             "request.open" => self.on_request_open(params),
             "request.prepare" => {
                 let id = params
@@ -1430,28 +1419,29 @@ impl AgentHost {
                     return;
                 };
                 // Check for a durable obligation in the same cut as removing the row.
-                let snapshot = self.snapshot.lock().expect("never poisoned");
+                let snapshot = self.state.lock().expect("never poisoned");
                 self.projection.view.confirm_observation(|| {
                     !snapshot.pending_actions.contains_key(id) && self.remove_request(id).is_some()
                 });
             }
-            "session.event" => self.on_session_event(params),
+            "live" | "session.event" => self.on_session_event(params),
             "session.persist" => {
                 let Some(link) = session_of(self, &params) else {
                     return;
                 };
                 let value = params.get("value").cloned().unwrap_or(Value::Null);
-                *link.persist.lock().expect("never poisoned") = Some(value.clone());
-                link.config.lock().expect("never poisoned")["resume"] = value;
+                link.update(|binding| binding.config["resume"] = value);
             }
             "session.pid" => {
                 let Some(link) = session_of(self, &params) else {
                     return;
                 };
-                *link.pid.lock().expect("never poisoned") = params
-                    .get("pid")
-                    .and_then(Value::as_u64)
-                    .map(|pid| pid as u32);
+                link.update(|binding| {
+                    binding.pid = params
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .map(|pid| pid as u32);
+                });
             }
             other => {
                 self.logs.push(format!("[daemon] 未知通知 {other}，已忽略"));
@@ -1460,19 +1450,19 @@ impl AgentHost {
     }
 
     fn on_job(&self, params: &Value) {
-        let mut snapshot = self.snapshot.lock().expect("never poisoned");
+        let mut snapshot = self.state.lock().expect("never poisoned");
         self.projection
             .view
             .confirm_observation(|| self.install_job(params, &mut snapshot));
     }
 
-    fn install_job(&self, params: &Value, snapshot: &mut Snapshot) -> bool {
+    fn install_job(&self, params: &Value, snapshot: &mut HostState) -> bool {
         let Some(id) = params.get("job").and_then(Value::as_str) else {
             return false;
         };
-        let fresh = snapshot.job.as_ref().map(|job| job.id.as_str()) != Some(id);
+        let fresh = snapshot.agent.job.as_ref().map(|job| job.id.as_str()) != Some(id);
         let asked_for = snapshot.foreground_job.as_deref() == Some(id);
-        if fresh && !asked_for && snapshot.job.as_ref().is_some_and(|job| !job.done) {
+        if fresh && !asked_for && snapshot.agent.job.as_ref().is_some_and(|job| !job.done) {
             // One job on screen at a time: background work must not
             // overwrite what a person is watching; the action a person
             // started always takes the slot. Its lines still reach the log.
@@ -1482,7 +1472,7 @@ impl AgentHost {
             return false;
         }
         if fresh {
-            snapshot.job = Some(AgentJobInfo {
+            snapshot.agent.job = Some(AgentJobInfo {
                 id: id.to_string(),
                 action: params
                     .get("action")
@@ -1496,7 +1486,7 @@ impl AgentHost {
                 error: None,
             });
         }
-        let job = snapshot.job.as_mut().expect("just set");
+        let job = snapshot.agent.job.as_mut().expect("just set");
         if let Some(phase) = params.get("phase").and_then(Value::as_str) {
             job.phase = Some(bounded(phase, LABEL_LIMIT));
         }
@@ -1524,7 +1514,9 @@ impl AgentHost {
             let mut actions = snapshot.pending_actions.clone();
             actions.retain(|_, saved| saved.job != id || !saved.claimed);
             if actions.len() != snapshot.pending_actions.len()
-                && pending::save(&self.pending_path(), &actions).is_ok()
+                && FileTableAdapter(&self.pending_path())
+                    .replace(&actions, false)
+                    .is_ok()
             {
                 snapshot.pending_actions = actions;
             }
@@ -1548,7 +1540,7 @@ impl AgentHost {
                 .push(format!("[daemon] 用户请求不合规，已忽略：{why}"));
             return;
         }
-        let snapshot = self.snapshot.lock().expect("never poisoned");
+        let snapshot = self.state.lock().expect("never poisoned");
         let full = self.with_requests(|rows| {
             let mut count = 0;
             for row in rows {
@@ -1592,7 +1584,7 @@ impl AgentHost {
                 && safe_id(&saved.step),
             "持久请求不合规；不可保存临时授权展示材料"
         );
-        let mut snapshot = self.snapshot.lock().expect("never poisoned");
+        let mut snapshot = self.state.lock().expect("never poisoned");
         anyhow::ensure!(!snapshot.pending_load_failed, "原待答记录不可读，未覆盖");
         let resolved = self
             .layout
@@ -1646,7 +1638,7 @@ impl AgentHost {
         }
         actions.insert(saved.request.id.clone(), saved.clone());
         self.projection.view.confirm_change(|| {
-            pending::save(&self.pending_path(), &actions)
+            FileTableAdapter(&self.pending_path()).replace(&actions, false)
                 .map_err(|_| anyhow!("无法保存待答事项，未展示请求"))?;
             snapshot.pending_actions = actions;
             if stopped {
@@ -1685,67 +1677,176 @@ impl AgentHost {
     }
 }
 
-fn session_of(host: &AgentHost, params: &Value) -> Option<Arc<SessionLink>> {
+/// Answers `op` (`list` or `get`) over `all`, which is already resolved:
+/// addresses filled in, models known, a provider without a usable address
+/// carrying none.
+fn provider_answer(
+    op: &str,
+    provider: Option<&str>,
+    all: &crate::adapter::ProviderMap,
+) -> Result<Value, String> {
+    match op {
+        "list" => Ok(json!({
+            "providers": all.iter().map(|(id, config)| describe(id, config, false)).collect::<Vec<_>>()
+        })),
+        "get" => {
+            let id = provider
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "没有指定 provider".to_string())?;
+            let config = all
+                .get(id)
+                .ok_or_else(|| format!("没有名为 {id} 的 provider"))?;
+            let label = config.label.clone().unwrap_or_else(|| id.to_string());
+            if config.api_key.as_deref().unwrap_or("").is_empty() {
+                return Err(format!("{label} 还没有保存 API Key"));
+            }
+            if config.base_url.as_deref().unwrap_or("").is_empty() {
+                return Err(match config.problem.as_deref() {
+                    Some(problem) if !problem.is_empty() => {
+                        format!("{label} 的地址不可用：{problem}")
+                    }
+                    _ => format!("{label} 没有可用的接口地址"),
+                });
+            }
+            Ok(json!({ "provider": describe(id, config, true) }))
+        }
+        other => Err(format!("不认识的 provider 操作：{other}")),
+    }
+}
+
+fn describe(id: &str, config: &crate::config::ProviderConfig, with_key: bool) -> Value {
+    let has_key = !config.api_key.as_deref().unwrap_or("").is_empty();
+    let has_address = !config.base_url.as_deref().unwrap_or("").is_empty();
+    let mut value = json!({
+        "id": id,
+        "label": config.label.clone().unwrap_or_else(|| id.to_string()),
+        "dialect": config.dialect.clone().unwrap_or_else(|| "openai".into()),
+        "baseUrl": config.base_url,
+        "models": config.models,
+        "hasApiKey": has_key,
+        "usable": has_key && has_address,
+        "problem": config.problem,
+    });
+    if with_key {
+        value["apiKey"] = json!(config.api_key);
+    }
+    value
+}
+
+fn session_of(host: &AgentHost, params: &Value) -> Option<Arc<ScriptSession>> {
     params
         .get("sessionId")
         .and_then(Value::as_str)
         .and_then(|id| host.session(id))
 }
 
-/// A partial state is completed with the defaults of each type, so a script
-/// that leaves a field out is not refused for it.
-fn parse_state(params: &Value) -> ScriptState {
-    fn merged<T: serde::de::DeserializeOwned + serde::Serialize + Default>(
-        raw: Option<&Value>,
-    ) -> T {
-        let mut base = serde_json::to_value(T::default()).unwrap_or(Value::Null);
-        if let (Some(Value::Object(overlay)), Value::Object(target)) = (raw, &mut base) {
-            for (key, value) in overlay {
-                target.insert(key.clone(), value.clone());
-            }
+impl HostState {
+    fn new(id: &str) -> Self {
+        Self {
+            agent: AgentInfo {
+                id: id.to_owned(),
+                label: id.to_owned(),
+                probe: ProbeState::NotInstalled,
+                capabilities: Capabilities::default(),
+                catalog: Catalog::default(),
+                builtin: false,
+                routes: None,
+                source: None,
+                version: None,
+                description: None,
+                message: None,
+                status_label: None,
+                actions: Some(Vec::new()),
+                job: None,
+                pending_requests: None,
+                icon: None,
+                dir: None,
+                override_stale: None,
+            },
+            reported: false,
+            report_version: None,
+            running_revision: None,
+            problem: None,
+            starting: false,
+            pending_actions: PendingActions::new(),
+            pending_load_failed: false,
+            crashes: VecDeque::new(),
+            failures: 0,
+            retry_after: None,
+            override_disabled: false,
+            reload_error: None,
+            runtime_failed: false,
+            foreground_job: None,
         }
-        serde_json::from_value(base).unwrap_or_default()
     }
-    ScriptState {
-        ready: params
-            .get("ready")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        message: params
-            .get("message")
-            .and_then(Value::as_str)
-            .map(|message| bounded(message, TEXT_LIMIT)),
-        status_label: params
-            .get("statusLabel")
-            .and_then(Value::as_str)
-            .map(|label| bounded(label, LABEL_LIMIT))
-            .filter(|label| !label.is_empty()),
-        version: params
-            .get("version")
-            .and_then(Value::as_str)
-            .map(|version| bounded(version, LABEL_LIMIT)),
-        actions: params
-            .get("actions")
-            .cloned()
-            .and_then(|actions| serde_json::from_value::<Vec<AgentActionInfo>>(actions).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .take(ACTIONS_LIMIT)
-            .map(|mut action| {
-                action.label = bounded(&action.label, LABEL_LIMIT);
-                action.group = action
-                    .group
-                    .map(|group| bounded(&group, LABEL_LIMIT))
-                    .filter(|group| !group.is_empty());
-                action.confirm = action
-                    .confirm
-                    .map(|question| bounded(&question, LABEL_LIMIT))
-                    .filter(|question| !question.is_empty());
-                action
-            })
-            .collect(),
-        capabilities: merged(params.get("capabilities")),
-        catalog: merged(params.get("catalog")),
+
+    fn confirm_report(&mut self, batch: SyncBatch) -> bool {
+        let Ok([SyncOp::Put { key, value }]) = <[SyncOp; 1]>::try_from(batch.ops) else {
+            return false;
+        };
+        let prior = self.report_version.as_deref();
+        if !batch.complete
+            || batch.reset != prior.is_none()
+            || batch.base_version.as_deref() != prior
+            || batch.version.is_empty()
+            || batch.version.len() > 32
+            || prior == Some(&batch.version)
+            || key != "agent"
+        {
+            return false;
+        }
+        self.announce(Some(value));
+        self.report_version = Some(batch.version);
+        true
+    }
+
+    fn announce(&mut self, reported: Option<Value>) {
+        self.reported = reported.is_some();
+        let mut params = reported.unwrap_or_default();
+        fn merged<T: serde::de::DeserializeOwned + serde::Serialize + Default>(
+            raw: Option<&Value>,
+        ) -> T {
+            let mut base = serde_json::to_value(T::default()).unwrap_or_default();
+            if let (Some(Value::Object(overlay)), Value::Object(target)) = (raw, &mut base) {
+                target.extend(overlay.clone());
+            }
+            serde_json::from_value(base).unwrap_or_default()
+        }
+        let text = |key, limit| params[key].as_str().map(|s| bounded(s, limit));
+        let agent = &mut self.agent;
+        agent.probe = if params["ready"] == true {
+            ProbeState::Ready
+        } else {
+            ProbeState::Unavailable {
+                reason: String::new(),
+            }
+        };
+        agent.message = text("message", TEXT_LIMIT);
+        agent.status_label = text("statusLabel", LABEL_LIMIT).filter(|label| !label.is_empty());
+        agent.version = text("version", LABEL_LIMIT);
+        agent.capabilities = merged(params.get("capabilities"));
+        agent.catalog = merged(params.get("catalog"));
+        let actions = params
+            .get_mut("actions")
+            .map(Value::take)
+            .unwrap_or_default();
+        agent.actions = Some(
+            serde_json::from_value::<Vec<AgentActionInfo>>(actions)
+                .unwrap_or_default()
+                .into_iter()
+                .take(ACTIONS_LIMIT)
+                .map(|mut action| {
+                    action.label = bounded(&action.label, LABEL_LIMIT);
+                    for field in [&mut action.group, &mut action.confirm] {
+                        *field = field
+                            .as_deref()
+                            .map(|s| bounded(s, LABEL_LIMIT))
+                            .filter(|s| !s.is_empty());
+                    }
+                    action
+                })
+                .collect(),
+        );
     }
 }
 
@@ -1867,9 +1968,15 @@ fn request_within_bounds(request: &AgentUserRequest) -> std::result::Result<(), 
 mod state_tests {
     use super::*;
 
+    fn announced(value: Value) -> AgentInfo {
+        let mut state = HostState::new("test");
+        state.announce(Some(value));
+        state.agent
+    }
+
     #[test]
     fn an_action_names_its_own_group_and_an_agent_names_its_ready_state() {
-        let state = parse_state(&json!({
+        let state = announced(json!({
             "ready": true,
             "statusLabel": "可用（Key 未核对）",
             "actions": [
@@ -1881,6 +1988,8 @@ mod state_tests {
         assert_eq!(state.status_label.as_deref(), Some("可用（Key 未核对）"));
         let groups: Vec<_> = state
             .actions
+            .as_ref()
+            .unwrap()
             .iter()
             .map(|action| action.group.as_deref())
             .collect();
@@ -1889,7 +1998,7 @@ mod state_tests {
 
     #[test]
     fn an_action_says_for_itself_that_it_needs_confirming() {
-        let state = parse_state(&json!({
+        let state = announced(json!({
             "ready": true,
             "actions": [
                 {"id": "logout", "label": "退出登录", "confirm": "确认退出登录？"},
@@ -1899,35 +2008,132 @@ mod state_tests {
         }));
         let asked: Vec<_> = state
             .actions
+            .as_ref()
+            .unwrap()
             .iter()
             .map(|action| action.confirm.as_deref())
             .collect();
         assert_eq!(asked, vec![Some("确认退出登录？"), None, None]);
-        let flood = parse_state(&json!({
+        let flood = announced(json!({
             "ready": true,
             "actions": [{"id": "a", "label": "a", "confirm": "长".repeat(10_000)}],
         }));
-        assert!(flood.actions[0].confirm.as_ref().unwrap().chars().count() <= LABEL_LIMIT + 1);
+        assert!(
+            flood.actions.as_ref().unwrap()[0]
+                .confirm
+                .as_ref()
+                .unwrap()
+                .chars()
+                .count()
+                <= LABEL_LIMIT + 1
+        );
     }
 
     #[test]
     fn a_label_or_group_cannot_be_used_to_flood_a_screen() {
         let long = "长".repeat(10_000);
-        let state = parse_state(&json!({
+        let state = announced(json!({
             "ready": true,
             "statusLabel": long,
             "actions": [{"id": "a", "label": "a", "group": long}],
         }));
         assert!(state.status_label.unwrap().chars().count() <= LABEL_LIMIT + 1);
-        assert!(state.actions[0].group.as_ref().unwrap().chars().count() <= LABEL_LIMIT + 1);
+        assert!(
+            state.actions.as_ref().unwrap()[0]
+                .group
+                .as_ref()
+                .unwrap()
+                .chars()
+                .count()
+                <= LABEL_LIMIT + 1
+        );
     }
 
     #[test]
     fn no_label_means_the_plain_ready_state() {
-        assert_eq!(parse_state(&json!({"ready": true})).status_label, None);
+        assert_eq!(announced(json!({"ready": true})).status_label, None);
         assert_eq!(
-            parse_state(&json!({"ready": true, "statusLabel": ""})).status_label,
+            announced(json!({"ready": true, "statusLabel": ""})).status_label,
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+    use crate::adapter::ProviderMap;
+    use crate::config::ProviderConfig;
+
+    fn config(key: Option<&str>, url: Option<&str>) -> ProviderConfig {
+        ProviderConfig {
+            api_key: key.map(str::to_string),
+            base_url: url.map(str::to_string),
+            label: Some("DeepSeek".into()),
+            dialect: Some("openai".into()),
+            models: vec!["deepseek-chat".into()],
+            ..ProviderConfig::default()
+        }
+    }
+
+    fn all() -> ProviderMap {
+        let mut all = ProviderMap::new();
+        all.insert(
+            "deepseek".into(),
+            config(Some("sk-secret"), Some("https://api.deepseek.com/v1")),
+        );
+        all.insert("nokey".into(), config(None, Some("https://example.com/v1")));
+        all.insert("noaddress".into(), config(Some("sk-x"), None));
+        all
+    }
+
+    #[test]
+    fn a_listing_never_carries_a_key() {
+        let listed = provider_answer("list", None, &all()).expect("list works");
+        assert!(!listed.to_string().contains("sk-secret"));
+        let first = &listed["providers"][0];
+        assert_eq!(first["id"], "deepseek");
+        assert_eq!(first["usable"], true);
+        assert_eq!(
+            listed["providers"][1]["usable"], false,
+            "no key, not usable"
+        );
+        assert_eq!(
+            listed["providers"][2]["usable"], false,
+            "no address, not usable"
+        );
+    }
+
+    #[test]
+    fn getting_one_returns_its_whole_configuration() {
+        let got = provider_answer("get", Some("deepseek"), &all()).expect("get works");
+        assert_eq!(got["provider"]["apiKey"], "sk-secret");
+        assert_eq!(got["provider"]["baseUrl"], "https://api.deepseek.com/v1");
+        assert_eq!(got["provider"]["models"][0], "deepseek-chat");
+        assert_eq!(got["provider"]["dialect"], "openai");
+    }
+
+    #[test]
+    fn what_cannot_be_used_is_refused_with_a_reason() {
+        let providers = all();
+        assert!(provider_answer("get", Some("missing"), &providers)
+            .unwrap_err()
+            .contains("没有名为 missing"));
+        assert!(provider_answer("get", Some("nokey"), &providers)
+            .unwrap_err()
+            .contains("API Key"));
+        assert!(provider_answer("get", Some("noaddress"), &providers)
+            .unwrap_err()
+            .contains("地址"));
+        assert!(provider_answer("get", None, &providers).is_err());
+        assert!(provider_answer("rotate", None, &providers).is_err());
+    }
+
+    #[test]
+    fn an_address_the_daemon_refused_says_why() {
+        let mut providers = all();
+        providers.get_mut("noaddress").unwrap().problem = Some("只能通过 https 发送密钥".into());
+        let error = provider_answer("get", Some("noaddress"), &providers).unwrap_err();
+        assert!(error.contains("只能通过 https"), "{error}");
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -9,6 +9,7 @@ use genehub_proto::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::dataplane::file_table::FileTableAdapter;
 use crate::state::Shared;
 
 use super::{FeedbackEvidence, FeedbackSubmission};
@@ -477,106 +478,54 @@ fn store(root: &Path, record: &PreferenceRecord, learned_terms: &[String]) -> Re
     let speech = genethub.join("speech");
     ensure_plain_directory(&genethub)?;
     ensure_plain_directory(&speech)?;
+    let _writer = crate::locked_file::LockedFile::try_exclusive(&speech.join(".feedback.lock"))?
+        .context("speech feedback is being saved by another daemon")?;
     ensure_private_gitignore(root)?;
 
-    let preferences = root.join(PREFERENCES_PATH);
-    reject_link_or_non_file(&preferences)?;
-    let mut output = open_private_append(&preferences)
-        .with_context(|| format!("opening {}", preferences.display()))?;
-    if !contains_feedback_id(&mut output, &record.feedback_id)? {
-        if needs_line_separator(&mut output)? {
-            output.write_all(b"\n")?;
+    FileTableAdapter(&root.join(PREFERENCES_PATH)).append_lines(true, |file| {
+        if contains_feedback_id(file, &record.feedback_id)? {
+            return Ok(Vec::new());
         }
-        let mut line = serde_json::to_vec(record)?;
-        line.push(b'\n');
-        output.write_all(&line)?;
-    }
+        Ok(vec![serde_json::to_string(record)?])
+    })?;
 
     if !learned_terms.is_empty() {
-        let path = root.join(LEARNED_TERMS_PATH);
-        reject_link_or_non_file(&path)?;
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut seen = existing
-            .lines()
-            .map(|term| term.trim().to_lowercase())
-            .filter(|term| !term.is_empty())
-            .collect::<HashSet<_>>();
-        let mut output =
-            open_private_append(&path).with_context(|| format!("opening {}", path.display()))?;
-        if needs_line_separator(&mut output)? {
-            output.write_all(b"\n")?;
-        }
-        for term in learned_terms {
-            if seen.insert(term.to_lowercase()) {
-                writeln!(output, "{term}")?;
-            }
-        }
+        FileTableAdapter(&root.join(LEARNED_TERMS_PATH)).append_lines(true, |file| {
+            let mut existing = String::new();
+            file.read_to_string(&mut existing)?;
+            let mut seen = existing
+                .lines()
+                .map(|term| term.trim().to_lowercase())
+                .collect::<HashSet<_>>();
+            Ok(learned_terms
+                .iter()
+                .filter(|term| seen.insert(term.to_lowercase()))
+                .cloned()
+                .collect())
+        })?;
     }
     Ok(())
 }
 
-fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
-    let file = crate::config::open_append(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // `mode` only applies at creation. Harden older or manually-created
-        // files too before writing dictated text into them.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(file)
-}
-
-/// Correction pairs may contain project vocabulary or dictated text. Keep the
-/// generated files out of source control by default while leaving context.md
-/// and terms.txt shareable. Existing ignore rules are preserved verbatim.
+/// Keep dictated text out of source control while preserving existing rules.
 fn ensure_private_gitignore(root: &Path) -> Result<()> {
-    let path = root.join(PRIVATE_GITIGNORE_PATH);
-    reject_link_or_non_file(&path)?;
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(value) => value,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-    };
-    if existing.len() > 64 * 1024 {
-        anyhow::bail!("Qwen3 preference .gitignore exceeds its safety limit");
-    }
-    let rules = ["/preferences.jsonl", "/learned-terms.txt"];
-    let missing = rules
+    FileTableAdapter(&root.join(PRIVATE_GITIGNORE_PATH)).append_lines(false, |file| {
+        let mut existing = String::new();
+        file.take(64 * 1024 + 1).read_to_string(&mut existing)?;
+        anyhow::ensure!(
+            existing.len() <= 64 * 1024,
+            "Qwen3 preference .gitignore exceeds its safety limit"
+        );
+        Ok([
+            "/preferences.jsonl",
+            "/learned-terms.txt",
+            "/.feedback.lock",
+        ]
         .into_iter()
         .filter(|rule| !existing.lines().any(|line| line.trim() == *rule))
-        .collect::<Vec<_>>();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    // Not config::open_append: this file is meant to stay shareable, so no
-    // owner-only mode at creation. The wasm branch still avoids append(true),
-    // which wasip2 silently drops (see config::open_append).
-    #[cfg(not(target_family = "wasm"))]
-    let mut output = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    #[cfg(target_family = "wasm")]
-    let mut output = {
-        use std::io::Seek;
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        file.seek(std::io::SeekFrom::End(0))?;
-        file
-    };
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        output.write_all(b"\n")?;
-    }
-    for rule in missing {
-        writeln!(output, "{rule}")?;
-    }
-    Ok(())
+        .map(str::to_owned)
+        .collect())
+    })
 }
 
 fn feedback_id(
@@ -601,44 +550,24 @@ fn feedback_id(
 }
 
 fn contains_feedback_id(file: &mut std::fs::File, feedback_id: &str) -> Result<bool> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut reader = std::io::BufReader::new(file.try_clone()?);
+    let mut reader = BufReader::new(file);
     let mut line = String::new();
     loop {
         line.clear();
-        let bytes = std::io::BufRead::read_line(&mut reader, &mut line)?;
-        if bytes == 0 {
+        if reader.by_ref().take(256 * 1024 + 1).read_line(&mut line)? == 0 {
             return Ok(false);
         }
-        if line.len() > 256 * 1024 {
-            anyhow::bail!("Qwen3 preference line exceeds its safety limit");
-        }
+        anyhow::ensure!(
+            line.len() <= 256 * 1024,
+            "Qwen3 preference line exceeds its safety limit"
+        );
         if serde_json::from_str::<serde_json::Value>(&line)
             .ok()
-            .and_then(|value| {
-                value
-                    .get("feedbackId")
-                    .and_then(|id| id.as_str())
-                    .map(str::to_string)
-            })
-            .as_deref()
-            == Some(feedback_id)
+            .is_some_and(|value| value["feedbackId"].as_str() == Some(feedback_id))
         {
             return Ok(true);
         }
     }
-}
-
-fn needs_line_separator(file: &mut std::fs::File) -> Result<bool> {
-    let length = file.metadata()?.len();
-    if length == 0 {
-        return Ok(false);
-    }
-    file.seek(SeekFrom::End(-1))?;
-    let mut last = [0u8; 1];
-    file.read_exact(&mut last)?;
-    file.seek(SeekFrom::End(0))?;
-    Ok(last[0] != b'\n')
 }
 
 fn ensure_plain_directory(path: &Path) -> Result<()> {
@@ -650,17 +579,6 @@ fn ensure_plain_directory(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir(path).with_context(|| format!("creating {}", path.display()))
         }
-        Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
-    }
-}
-
-fn reject_link_or_non_file(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            anyhow::bail!("Qwen3 preference target is not a plain file")
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
     }
 }

@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from genehub_agent import Session, SessionContext, events
 from genehub_agent import usage as usage_mod
 from genehub_agent.process import WINDOWS, child_environment, kill_tree, spawn
+from genehub_agent.stream import TextBlock, TurnStream
 
 import models as cursor_models
 
@@ -172,44 +173,20 @@ def attachment_paths(attachments: List[dict], scratch: str) -> List[Tuple[str, s
 # stream-json translation
 
 
-class TurnState:
+class TurnState(TurnStream):
     def __init__(self, turn_id: Optional[str] = None, prompt: str = "") -> None:
-        self.id = turn_id
-        self.counter = 0
-        self.text_item: Optional[str] = None
-        self.reasoning_item: Optional[str] = None
-        # Text already stored on the open assistant item. Print mode then sends
-        # that same segment again, still with `timestamp_ms`, before a tool,
-        # retry, or question. The end-of-run copy omits `timestamp_ms`.
-        self.text_segment = ""
-        self.usage = usage_mod.Usage()
-        # The user's words for this turn and what Cursor had answered so far,
-        # kept for the next prompt if this run is canceled.
+        super().__init__(turn_id)
+        # Retain the interrupted exchange for the next prompt.
         self.prompt = prompt
         self.partial = ""
-        # None, ("success", usage-or-None) or ("error", message).
         self.outcome: Optional[Tuple[str, Any]] = None
-
-    def next_item_id(self) -> str:
-        self.counter += 1
-        return f"{self.id or 't0'}-{self.counter}"
 
 
 Emit = Callable[[dict], None]
 
 
-def _emit_progress(emit: Emit, turn_id: str, usage: usage_mod.Usage) -> None:
-    if turn_id:
-        emit(events.turn_progress(turn_id, usage_mod.with_live_output_rate(usage).to_wire()))
-
-
-def _close_text_segment(state: TurnState) -> None:
-    state.text_item = None
-    state.text_segment = ""
-
-
 def _open_round(state: TurnState) -> None:
-    if state.text_item is None and state.reasoning_item is None:
+    if not state.blocks:
         state.usage.llm_rounds += 1
         usage_mod.record_round_start(state.usage)
 
@@ -250,42 +227,28 @@ def translate_event(event: dict, state: TurnState, emit: Emit) -> Optional[str]:
         if not delta:
             return chat_id
         _open_round(state)
-        usage_mod.record_first_token(state.usage)
-        usage_mod.record_visible_output(state.usage, delta)
-        _emit_progress(emit, turn_id, state.usage)
-        if state.reasoning_item is not None:
-            emit(events.text_delta(turn_id, state.reasoning_item, delta))
-        else:
-            item_id = state.next_item_id()
-            state.reasoning_item = item_id
-            _close_text_segment(state)
-            emit(events.item(turn_id, {"type": "reasoning", "id": item_id, "text": delta}))
+        state.observe(delta)
+        state.progress(emit)
+        if "thinking" not in state.blocks:
+            state.blocks.pop("text", None)
+            state.blocks["thinking"] = TextBlock("thinking")
+        state.append(emit, state.blocks["thinking"], delta)
     elif kind == "assistant":
-        # Deltas carry `timestamp_ms`. The same segment is written again
-        # before a tool, retry, or question, and that copy is timestamped
-        # too. The end-of-run copy is not. Both repeat text already stored.
+        # Timestamp-less result frames and flush copies repeat text.
         delta = message_text(event)
-        if not delta:
-            return chat_id
-        repeats_segment = bool(state.text_segment) and delta == state.text_segment
-        if "timestamp_ms" not in event or event.get("timestamp_ms") is None or repeats_segment:
+        block = state.blocks.get("text")
+        if not delta or event.get("timestamp_ms") is None or (block and delta == block.text):
             return chat_id
         _open_round(state)
-        usage_mod.record_first_token(state.usage)
-        usage_mod.record_visible_output(state.usage, delta)
-        _emit_progress(emit, turn_id, state.usage)
+        state.observe(delta)
+        state.progress(emit)
         state.partial += delta
-        state.text_segment += delta
-        if state.text_item is not None:
-            emit(events.text_delta(turn_id, state.text_item, delta))
-        else:
-            item_id = state.next_item_id()
-            state.text_item = item_id
-            state.reasoning_item = None
-            emit(events.item(turn_id, {"type": "assistantMessage", "id": item_id, "text": delta}))
+        if block is None:
+            state.blocks.pop("thinking", None)
+            block = state.blocks["text"] = TextBlock("text")
+        state.append(emit, block, delta, retain=True)
     elif kind == "tool_call" and subtype in ("started", "completed"):
-        _close_text_segment(state)
-        state.reasoning_item = None
+        state.blocks.clear()
         item = tool_item(event, subtype == "completed", state)
         if item is not None:
             emit(events.item(turn_id, item))

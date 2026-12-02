@@ -86,7 +86,7 @@ impl Registry {
             env: HostEnv {
                 channel: crate::channel::CHANNEL.to_string(),
                 front_door_cli,
-                providers: Default::default(),
+                state: Default::default(),
             },
             projection: Default::default(),
             warmed: Default::default(),
@@ -97,9 +97,8 @@ impl Registry {
         registry
     }
 
-    /// Where script Agents get the configured model providers from.
-    pub fn set_provider_lookup(&self, lookup: super::script::providers::Lookup) {
-        self.env.providers.set(lookup);
+    pub(crate) fn bind_state(&self, state: &crate::state::Shared) {
+        let _ = self.env.state.set(Arc::downgrade(state));
     }
 
     /// Exactly these native adapters and no script Agents, for tests that
@@ -114,7 +113,7 @@ impl Registry {
             env: HostEnv {
                 channel: "test".into(),
                 front_door_cli: None,
-                providers: Default::default(),
+                state: Default::default(),
             },
             projection: Default::default(),
             warmed: Default::default(),

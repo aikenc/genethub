@@ -290,94 +290,6 @@ impl Drop for SessionTasks {
     }
 }
 
-/// The last thing a child process said, kept for whoever has to read the failure.
-///
-/// Every adapter here starts a program somebody else wrote, and when one of those
-/// exits, its own account of why is on its stderr. That used to go to
-/// `tracing::debug!` — below the default filter — so the message a user saw was
-/// "Claude Code stopped unexpectedly." and the sentence that said why was
-/// discarded by us before anyone could read it.
-///
-/// Two destinations, because they answer different questions: the log file keeps
-/// everything for afterwards, and the last few lines go into the failure itself,
-/// where the person is already looking.
-#[derive(Default)]
-pub struct Chatter {
-    lines: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
-    /// Held so a failure can wait for the readers to finish. A process that dies
-    /// on its first line dies faster than we can read that line, and the line is
-    /// the whole reason anyone opened the error.
-    readers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-}
-
-impl Chatter {
-    /// Enough lines to hold a stack trace, few enough that a chatty server does
-    /// not become the memory of this process.
-    const LINES: usize = 20;
-
-    /// Reads a pipe, keeping the last lines and logging every one of them.
-    ///
-    /// `target` names the program in the log, so a file with three agents in it
-    /// can still be read.
-    pub async fn watch<R>(&self, target: &'static str, from: Option<R>)
-    where
-        R: tokio::io::AsyncRead + Unpin + Send + 'static,
-    {
-        let Some(from) = from else { return };
-        let lines = self.lines.clone();
-        let reader = tokio::spawn(async move {
-            use tokio::io::AsyncBufReadExt;
-            let mut reader = tokio::io::BufReader::new(from).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                // At info, not debug. The default filter is info, and a
-                // diagnostic nobody can see without setting an environment
-                // variable first is not a diagnostic.
-                tracing::info!(target: "agent", "{target}: {line}");
-                let mut held = lines.lock().expect("the log is never poisoned");
-                if held.len() == Self::LINES {
-                    held.pop_front();
-                }
-                held.push_back(line);
-            }
-        });
-        self.readers.lock().await.push(reader);
-    }
-
-    /// Waits for the readers to reach the end of a closed pipe, which is the only
-    /// thing left to read once the child is gone. Bounded, because a child that
-    /// left its pipes to a grandchild would otherwise hold this open forever.
-    pub async fn settle(&self) {
-        let mut readers = std::mem::take(&mut *self.readers.lock().await);
-        let _ = tokio::time::timeout(Duration::from_secs(1), async {
-            for reader in &mut readers {
-                let _ = reader.await;
-            }
-        })
-        .await;
-        for reader in &readers {
-            reader.abort();
-        }
-    }
-
-    /// Formatted to sit at the end of a sentence, and to disappear when there is
-    /// nothing to say rather than leave a trailing colon.
-    pub fn tail(&self) -> String {
-        let held = self.lines.lock().expect("the log is never poisoned");
-        if held.is_empty() {
-            return String::new();
-        }
-        format!(": {}", Vec::from_iter(held.iter().cloned()).join(" / "))
-    }
-}
-
-impl Drop for Chatter {
-    fn drop(&mut self) {
-        for reader in self.readers.get_mut() {
-            reader.abort();
-        }
-    }
-}
-
 /// How a child process ended, as far as the operating system will say.
 ///
 /// A signal is kept apart from an exit code because the two call for different
@@ -425,37 +337,6 @@ impl Ending {
             Ending::SomeSignal => format!("{label} 被信号终止了（不是平台发起的停止）"),
         }
     }
-}
-
-/// How a child process that stopped on its own should be described.
-///
-/// "Claude Code stopped unexpectedly." was the whole message, on every cause:
-/// a missing credential, a CLI too old for the flags we pass, a shim that could
-/// not find node. All three look identical to the person reading it, and none of
-/// them can be acted on. How it ended and the last lines it wrote are what
-/// separate them, and both are already in hand here.
-pub async fn stopped(
-    label: &str,
-    child: &Mutex<Option<crate::os_process::Child>>,
-    said: &Chatter,
-) -> String {
-    stopped_with(label, ending(child).await, said).await
-}
-
-/// [`stopped`], for a caller that already asked how the child ended.
-pub async fn stopped_with(label: &str, ending: Option<Ending>, said: &Chatter) -> String {
-    said.settle().await;
-    let mut message = match ending {
-        Some(ending) => ending.describe(label),
-        None => format!("{label} 意外退出了"),
-    };
-    message.push_str(&said.tail());
-    if said.tail().is_empty() {
-        // Nothing said, and the reason has to be findable anyway. The log holds
-        // more than the last twenty lines, including everything before this turn.
-        message.push_str("，而且它什么都没说。日志里有它这一趟的全部输出。");
-    }
-    message
 }
 
 /// How a child that has already stopped writing ended.
@@ -668,6 +549,21 @@ pub fn find_executable_in(name: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf>
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn watch_child(
+        child: crate::os_process::Child,
+    ) -> (
+        Arc<stdio::Peer>,
+        tokio::sync::mpsc::Receiver<stdio::Inbound>,
+    ) {
+        stdio::Peer::attach(
+            child,
+            stdio::Wire::Builtin,
+            "test-agent".into(),
+            Arc::new(stdio::LogRing::default()),
+        )
+    }
+
     /// The failure a user actually saw was "Claude Code stopped unexpectedly." and
     /// nothing else — on a missing credential, on a flag the CLI did not know, on a
     /// shim that could not find node. This is the fix for that: the exit code and
@@ -675,17 +571,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_child_that_stops_is_described_with_its_code_and_its_last_words() {
-        let mut child = crate::os_process::Command::new("sh")
+        let child = crate::os_process::Command::new("sh")
             .arg("-c")
             .arg("echo 'Invalid API key · Please run /login' >&2; exit 1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("sh runs");
-        let said = Chatter::default();
-        said.watch("claude", child.stderr.take()).await;
-        let child = Mutex::new(Some(child));
-
-        let message = stopped("Claude Code", &child, &said).await;
+        let (peer, _received) = watch_child(child);
+        let message = peer.diagnose("Claude Code", peer.ending().await).await;
         assert!(
             message.contains("Invalid API key"),
             "the reason it left is missing from: {message}"
@@ -701,17 +596,18 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_child_that_says_nothing_still_points_at_the_log() {
-        let mut child = crate::os_process::Command::new("sh")
+        let child = crate::os_process::Command::new("sh")
             .arg("-c")
             .arg("exit 7")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("sh runs");
-        let said = Chatter::default();
-        said.watch("genet-agent", child.stderr.take()).await;
-        let child = Mutex::new(Some(child));
-
-        let message = stopped(crate::channel::AGENT_LABEL, &child, &said).await;
+        let (peer, _received) = watch_child(child);
+        let message = peer
+            .diagnose(crate::channel::AGENT_LABEL, peer.ending().await)
+            .await;
         assert!(message.contains("退出码 7"), "{message}");
         assert!(message.contains("日志"), "nowhere to look next: {message}");
     }
@@ -721,18 +617,18 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_child_killed_by_a_signal_is_described_by_it() {
-        let mut child = crate::os_process::Command::new("sh")
+        let child = crate::os_process::Command::new("sh")
             .arg("-c")
             .arg("kill -9 $$")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("sh runs");
-        let said = Chatter::default();
-        said.watch("genet-agent", child.stderr.take()).await;
-        let child = Mutex::new(Some(child));
-
-        assert_eq!(ending(&child).await, Some(Ending::Signal(9)));
-        let message = stopped(crate::channel::AGENT_LABEL, &child, &said).await;
+        let (peer, _received) = watch_child(child);
+        let ending = peer.ending().await;
+        assert_eq!(ending, Some(Ending::Signal(9)));
+        let message = peer.diagnose(crate::channel::AGENT_LABEL, ending).await;
         assert!(message.contains("SIGKILL"), "{message}");
         assert!(message.contains("不是平台发起"), "{message}");
         assert!(!message.contains("-1"), "{message}");

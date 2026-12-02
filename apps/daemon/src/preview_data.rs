@@ -16,6 +16,7 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 #[cfg(not(target_family = "wasm"))]
 use cap_std::fs::{Dir, OpenOptions};
 use futures_util::{StreamExt, TryStreamExt};
+use genehub_proto::{SyncBatch, SyncOp};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty, Limited, StreamBody};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper::header::{self, HeaderValue};
@@ -30,7 +31,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::AsyncReadExt;
 #[cfg(not(target_family = "wasm"))]
-use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader};
+use tokio::io::AsyncSeekExt;
 #[cfg(not(target_family = "wasm"))]
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, RwLock, Semaphore};
@@ -138,27 +139,33 @@ impl FileScope {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    workspace: PathBuf,
+    root: String,
+    entry: String,
+    document_suffix: Option<String>,
+    workbench_origin: String,
+    bootstrap_digest: String,
+    scope: Scope,
+    service: Option<Box<service::Run>>,
+    https_port: Option<u16>,
+    #[serde(default)]
+    review: bool,
+    ttl_seconds: u64,
+    expires_at_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkerFrame {
+    Grants(SyncBatch),
+    Transport(Control),
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Control {
-    Open {
-        host: String,
-        workspace: PathBuf,
-        root: String,
-        entry: String,
-        document_suffix: Option<String>,
-        workbench_origin: String,
-        bootstrap_digest: String,
-        scope: Scope,
-        service: Option<Box<service::Run>>,
-        https_port: Option<u16>,
-        #[serde(default)]
-        review: bool,
-        ttl_seconds: u64,
-        expires_at_ms: Option<u64>,
-    },
-    Close {
-        host: String,
-    },
     #[cfg(target_family = "wasm")]
     Route {
         host: String,
@@ -196,7 +203,7 @@ pub fn run(cert: &str, key: &str, suffix: &str) -> Result<()> {
 async fn serve(suffix: &str, tls: TlsAcceptor) -> Result<()> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
-    reply(serde_json::json!({ "port": address.port() }))?;
+    reply(serde_json::json!({ "port": address.port() })).await?;
     let views = Views::default();
     tokio::select! {
         result = control_loop(suffix, &views, address) => result,
@@ -222,21 +229,17 @@ async fn accept_loop(listener: TcpListener, tls: TlsAcceptor, views: &Views) -> 
 
 #[cfg(not(target_family = "wasm"))]
 async fn control_loop(suffix: &str, views: &Views, address: std::net::SocketAddr) -> Result<()> {
-    let mut control = BufReader::new(tokio::io::stdin());
-    let mut command = Vec::new();
-    let mut uplink: Option<tokio::task::JoinHandle<()>> = None;
-    loop {
-        let mut bounded = (&mut control).take(MAX_COMMAND_BYTES);
-        if bounded.read_until(b'\n', &mut command).await? == 0 {
-            return Ok(());
-        }
-        if !command.ends_with(b"\n") {
-            bail!("incomplete or oversized worker command");
-        }
-        let result = handle_command(&command, suffix, views, address, &mut uplink).await;
-        command.clear();
-        reply(reply_value(result))?;
+    let mut control =
+        crate::stdio_sync::StdioSyncBridge::new(tokio::io::stdin(), MAX_COMMAND_BYTES);
+    let mut uplink = None;
+    while let Some(command) = control.read(true).await? {
+        let result = match serde_json::from_slice(command) {
+            Ok(frame) => handle_command(frame, suffix, views, address, &mut uplink).await,
+            Err(_) => Err(anyhow::anyhow!("invalid command")),
+        };
+        reply(reply_value(result)).await?;
     }
+    Ok(())
 }
 
 fn reply_value(result: Result<()>) -> serde_json::Value {
@@ -247,14 +250,14 @@ fn reply_value(result: Result<()>) -> serde_json::Value {
 }
 
 async fn handle_command(
-    command: &[u8],
+    frame: WorkerFrame,
     suffix: &str,
     views: &Views,
     address: std::net::SocketAddr,
     uplink: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> Result<()> {
-    match serde_json::from_slice::<Control>(command) {
-        Ok(Control::JoinRelay { url, ticket }) => {
+    match frame {
+        WorkerFrame::Transport(Control::JoinRelay { url, ticket }) => {
             if let Some(old) = uplink.take() {
                 old.abort();
                 let _ = old.await;
@@ -262,7 +265,7 @@ async fn handle_command(
             *uplink = Some(relay::connect(url, ticket, address).await?);
             Ok(())
         }
-        Ok(Control::RelayStatus) => {
+        WorkerFrame::Transport(Control::RelayStatus) => {
             if uplink
                 .as_ref()
                 .is_some_and(|connection| !connection.is_finished())
@@ -273,19 +276,16 @@ async fn handle_command(
             }
         }
         #[cfg(target_family = "wasm")]
-        Ok(Control::Route { .. }) => Err(anyhow::anyhow!("invalid worker routing command")),
-        Ok(command) => apply(command, views, suffix).await,
-        Err(_) => Err(anyhow::anyhow!("invalid command")),
+        WorkerFrame::Transport(Control::Route { .. }) => {
+            Err(anyhow::anyhow!("invalid worker routing command"))
+        }
+        WorkerFrame::Grants(batch) => apply_grant_batch(batch, views, suffix).await.map(drop),
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn reply(value: serde_json::Value) -> Result<()> {
-    use std::io::Write;
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{value}")?;
-    stdout.flush()?;
-    Ok(())
+async fn reply(value: serde_json::Value) -> Result<()> {
+    crate::stdio_sync::write_frame(&mut tokio::io::stdout(), &value).await
 }
 
 #[cfg(target_family = "wasm")]
@@ -390,8 +390,10 @@ pub(crate) async fn run_guest(
         let mut uplink = UplinkTask(None);
         loop {
             let message = port.receive().await?;
-            let result = match serde_json::from_slice::<Control>(&message) {
-                Ok(Control::Route { host, target }) if accepts_inline && target != 0 => {
+            let result = match serde_json::from_slice::<WorkerFrame>(&message) {
+                Ok(WorkerFrame::Transport(Control::Route { host, target }))
+                    if accepts_inline && target != 0 =>
+                {
                     if !host
                         .strip_suffix(suffix)
                         .is_some_and(|prefix| prefix.ends_with('.'))
@@ -402,14 +404,22 @@ pub(crate) async fn run_guest(
                         Ok(())
                     }
                 }
-                Ok(Control::Close { host }) => {
-                    routes.write().await.remove(&host);
-                    apply(Control::Close { host }, &views, suffix).await
+                Ok(WorkerFrame::Grants(batch)) => {
+                    match apply_grant_batch(batch, &views, suffix).await {
+                        Ok(removed) => {
+                            if let Some(host) = removed {
+                                routes.write().await.remove(&host);
+                            }
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
-                Ok(Control::JoinRelay { .. }) if !accepts_inline => {
+                Ok(WorkerFrame::Transport(Control::JoinRelay { .. })) if !accepts_inline => {
                     Err(anyhow::anyhow!("executor has no uplink"))
                 }
-                _ => handle_command(&message, suffix, &views, address, &mut uplink.0).await,
+                Ok(frame) => handle_command(frame, suffix, &views, address, &mut uplink.0).await,
+                Err(_) => Err(anyhow::anyhow!("invalid command")),
             };
             port.reply(reply_value(result))?;
         }
@@ -446,161 +456,177 @@ fn valid_label(label: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-async fn apply(command: Control, views: &Views, suffix: &str) -> Result<()> {
-    match command {
-        Control::Open {
-            host,
-            workspace,
-            root,
-            entry,
-            document_suffix,
-            workbench_origin,
-            bootstrap_digest,
-            scope,
-            service,
-            https_port,
-            review,
-            ttl_seconds,
-            expires_at_ms,
-        } => {
-            if let Some(run) = &service {
-                run.validate()?;
-                if !matches!(&scope, Scope::Site) {
-                    bail!("file grants cannot open a preview service");
-                }
-            }
-            // The first label is a fresh 128-bit view identifier chosen by the
-            // supervisor. Only the configured wildcard suffix is admissible.
-            let view = host
-                .strip_suffix(suffix)
-                .and_then(|prefix| prefix.strip_suffix('.'))
-                .context("invalid view hostname")?;
-            if view.len() != 32
-                || !view
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            {
-                bail!("invalid view hostname");
-            }
-            let ttl = Duration::from_secs(ttl_seconds);
-            if ttl.is_zero() || ttl > MAX_LEASE || !workspace.is_absolute() {
-                bail!("invalid workspace or lease");
-            }
-            let ttl = if let Some(expires_at_ms) = expires_at_ms {
-                let deadline = std::time::UNIX_EPOCH
-                    .checked_add(Duration::from_millis(expires_at_ms))
-                    .context("invalid preview deadline")?;
-                ttl.min(
-                    deadline
-                        .duration_since(std::time::SystemTime::now())
-                        .context("preview lease expired")?,
-                )
-            } else {
-                ttl
-            };
-            let deadline = Instant::now() + ttl;
-            let origin: hyper::Uri = workbench_origin
-                .parse()
-                .context("invalid Workbench origin")?;
-            if origin.scheme_str() != Some("https")
-                || origin.authority().is_none_or(|authority| {
-                    !authority.host().split('.').all(valid_label)
-                        || authority.host() == host
-                        || authority
-                            .as_str()
-                            .strip_prefix(authority.host())
-                            .is_none_or(|port| !port.is_empty() && authority.port_u16().is_none())
-                })
-                || origin
-                    .path_and_query()
-                    .is_some_and(|path| path.as_str() != "/")
-            {
-                bail!("invalid Workbench origin");
-            }
-            let workbench_origin = HeaderValue::from_str(workbench_origin.trim_end_matches('/'))?;
-            let frame_policy = if review {
-                HeaderValue::from_str(&format!(
-                    "frame-ancestors 'self' {}; frame-src 'self'",
-                    workbench_origin.to_str()?
-                ))?
-            } else {
-                FRAME_POLICY
-            };
-            let bootstrap_digest =
-                decode_digest(&bootstrap_digest).context("invalid bootstrap digest")?;
-            let location = entry_location(&entry, document_suffix.as_deref())?;
-            let root = local_path(&root, true).context("invalid preview root")?;
-            let entry = local_path(&entry, false).context("invalid preview entry")?;
-            let scope = FileScope::from_command(scope, &entry)?;
-            let path = workspace.join(&root);
-            #[cfg(not(target_family = "wasm"))]
-            let (directory, entry) = tokio::task::spawn_blocking(move || {
-                let directory = open_site(&workspace, &root).context("opening preview root")?;
-                open_file(&directory, &entry).context("opening preview entry")?;
-                Ok::<_, anyhow::Error>((directory, entry))
-            })
-            .await??;
-            #[cfg(target_family = "wasm")]
-            let directory = {
-                let directory = open_site(&workspace, &root).context("opening preview root")?;
-                open_file(&directory, &entry).context("opening preview entry")?;
-                directory
-            };
-            let mut views = views.write().await;
-            views.retain(|_, view| view.deadline > Instant::now());
-            if views.contains_key(&host) || views.len() >= MAX_VIEWS {
-                bail!("view already exists or view budget exhausted");
-            }
-            let budget = views
-                .values()
-                .find(|view| view.root == path)
-                .map(|view| view.budget.clone())
-                .unwrap_or_else(|| {
-                    Arc::new(SiteBudget {
-                        reads: Arc::new(Semaphore::new(MAX_READS_PER_SITE)),
-                        pending: Semaphore::new(MAX_PENDING_PER_SITE),
-                        service: Arc::new(Semaphore::new(16)),
-                    })
-                });
-            let origin = match https_port {
-                None | Some(443) => format!("https://{host}"),
-                Some(port) => format!("https://{host}:{port}"),
-            }
-            .parse()?;
-            views.insert(
-                host,
-                Arc::new(View {
-                    root: path,
-                    directory,
-                    budget,
-                    entry,
-                    location,
-                    workbench_origin,
-                    origin,
-                    service: service.map(|run| *run),
-                    review,
-                    frame_policy,
-                    bootstrap_digest,
-                    bootstrap_deadline: deadline.min(Instant::now() + BOOTSTRAP_LIFETIME),
-                    bootstrap_redeemed: AtomicBool::new(false),
-                    cookie: uuid::Uuid::new_v4().simple().to_string(),
-                    scope,
-                    deadline,
-                    revoked: watch::channel(false).0,
-                }),
-            );
+/// A pipe carries one complete batch per scoped lease. The opaque scope key is
+/// never reused; the remove must name the version installed by the original put.
+async fn apply_grant_batch(
+    batch: SyncBatch,
+    views: &Views,
+    suffix: &str,
+) -> Result<Option<String>> {
+    let [operation] = <[SyncOp; 1]>::try_from(batch.ops)
+        .map_err(|_| anyhow::anyhow!("expected one preview grant operation"))?;
+    anyhow::ensure!(batch.complete, "incomplete preview grant");
+    match operation {
+        SyncOp::Put { key, value }
+            if batch.reset && batch.base_version.is_none() && batch.version == key =>
+        {
+            install_view(key, serde_json::from_value(value)?, views, suffix).await?;
+            Ok(None)
         }
-        Control::Close { host } => {
-            if let Some(view) = views.write().await.remove(&host) {
+        SyncOp::Remove { key }
+            if !batch.reset
+                && batch.base_version.as_deref() == Some(&key)
+                && batch.version == format!("{key}:closed") =>
+        {
+            if let Some(view) = views.write().await.remove(&key) {
                 view.revoked.send_replace(true);
             }
+            Ok(Some(key))
         }
-        #[cfg(target_family = "wasm")]
-        Control::Route { .. } => unreachable!("handled by control loop"),
-        Control::JoinRelay { .. } | Control::RelayStatus => {
-            unreachable!("handled by control loop")
+        _ => bail!("invalid preview grant version"),
+    }
+}
+
+async fn install_view(host: String, grant: Grant, views: &Views, suffix: &str) -> Result<()> {
+    let Grant {
+        workspace,
+        root,
+        entry,
+        document_suffix,
+        workbench_origin,
+        bootstrap_digest,
+        scope,
+        service,
+        https_port,
+        review,
+        ttl_seconds,
+        expires_at_ms,
+    } = grant;
+    if let Some(run) = &service {
+        run.validate()?;
+        if !matches!(&scope, Scope::Site) {
+            bail!("file grants cannot open a preview service");
         }
     }
+    // The first label is a fresh 128-bit view identifier chosen by the
+    // supervisor. Only the configured wildcard suffix is admissible.
+    let view = host
+        .strip_suffix(suffix)
+        .and_then(|prefix| prefix.strip_suffix('.'))
+        .context("invalid view hostname")?;
+    if view.len() != 32
+        || !view
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        bail!("invalid view hostname");
+    }
+    let ttl = Duration::from_secs(ttl_seconds);
+    if ttl.is_zero() || ttl > MAX_LEASE || !workspace.is_absolute() {
+        bail!("invalid workspace or lease");
+    }
+    let ttl = if let Some(expires_at_ms) = expires_at_ms {
+        let deadline = std::time::UNIX_EPOCH
+            .checked_add(Duration::from_millis(expires_at_ms))
+            .context("invalid preview deadline")?;
+        ttl.min(
+            deadline
+                .duration_since(std::time::SystemTime::now())
+                .context("preview lease expired")?,
+        )
+    } else {
+        ttl
+    };
+    let deadline = Instant::now() + ttl;
+    let origin: hyper::Uri = workbench_origin
+        .parse()
+        .context("invalid Workbench origin")?;
+    if origin.scheme_str() != Some("https")
+        || origin.authority().is_none_or(|authority| {
+            !authority.host().split('.').all(valid_label)
+                || authority.host() == host
+                || authority
+                    .as_str()
+                    .strip_prefix(authority.host())
+                    .is_none_or(|port| !port.is_empty() && authority.port_u16().is_none())
+        })
+        || origin
+            .path_and_query()
+            .is_some_and(|path| path.as_str() != "/")
+    {
+        bail!("invalid Workbench origin");
+    }
+    let workbench_origin = HeaderValue::from_str(workbench_origin.trim_end_matches('/'))?;
+    let frame_policy = if review {
+        HeaderValue::from_str(&format!(
+            "frame-ancestors 'self' {}; frame-src 'self'",
+            workbench_origin.to_str()?
+        ))?
+    } else {
+        FRAME_POLICY
+    };
+    let bootstrap_digest = decode_digest(&bootstrap_digest).context("invalid bootstrap digest")?;
+    let location = entry_location(&entry, document_suffix.as_deref())?;
+    let root = local_path(&root, true).context("invalid preview root")?;
+    let entry = local_path(&entry, false).context("invalid preview entry")?;
+    let scope = FileScope::from_command(scope, &entry)?;
+    let path = workspace.join(&root);
+    #[cfg(not(target_family = "wasm"))]
+    let (directory, entry) = tokio::task::spawn_blocking(move || {
+        let directory = open_site(&workspace, &root).context("opening preview root")?;
+        open_file(&directory, &entry).context("opening preview entry")?;
+        Ok::<_, anyhow::Error>((directory, entry))
+    })
+    .await??;
+    #[cfg(target_family = "wasm")]
+    let directory = {
+        let directory = open_site(&workspace, &root).context("opening preview root")?;
+        open_file(&directory, &entry).context("opening preview entry")?;
+        directory
+    };
+    let mut views = views.write().await;
+    views.retain(|_, view| view.deadline > Instant::now());
+    if views.contains_key(&host) || views.len() >= MAX_VIEWS {
+        bail!("view already exists or view budget exhausted");
+    }
+    let budget = views
+        .values()
+        .find(|view| view.root == path)
+        .map(|view| view.budget.clone())
+        .unwrap_or_else(|| {
+            Arc::new(SiteBudget {
+                reads: Arc::new(Semaphore::new(MAX_READS_PER_SITE)),
+                pending: Semaphore::new(MAX_PENDING_PER_SITE),
+                service: Arc::new(Semaphore::new(16)),
+            })
+        });
+    let origin = match https_port {
+        None | Some(443) => format!("https://{host}"),
+        Some(port) => format!("https://{host}:{port}"),
+    }
+    .parse()?;
+    views.insert(
+        host,
+        Arc::new(View {
+            root: path,
+            directory,
+            budget,
+            entry,
+            location,
+            workbench_origin,
+            origin,
+            service: service.map(|run| *run),
+            review,
+            frame_policy,
+            bootstrap_digest,
+            bootstrap_deadline: deadline.min(Instant::now() + BOOTSTRAP_LIFETIME),
+            bootstrap_redeemed: AtomicBool::new(false),
+            cookie: uuid::Uuid::new_v4().simple().to_string(),
+            scope,
+            deadline,
+            revoked: watch::channel(false).0,
+        }),
+    );
     Ok(())
 }
 

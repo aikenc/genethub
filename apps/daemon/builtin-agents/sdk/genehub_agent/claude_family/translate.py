@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import events
 from .. import usage as usage_mod
+from ..stream import TextBlock, TurnStream
 
 Emit = Callable[[dict], None]
 
@@ -33,24 +34,19 @@ ALLOW_ALWAYS = "allow_always"
 DENY = "deny"
 
 
-class TurnState:
+class TurnState(TurnStream):
     """Everything that changes over the life of one turn."""
 
     def __init__(self, turn_id: str) -> None:
-        self.id = turn_id
-        self.counter = 0
+        super().__init__(turn_id)
         # We asked the CLI to stop this turn; the next error result is
         # therefore a cancellation, however the CLI labels it.
         self.interrupt_requested = False
-        # content_block index -> [item id, kind, text so far]. The text lets
-        # content_block_stop settle the item with its full text.
-        self.open_blocks: Dict[int, List[Any]] = {}
         # tool_use_id -> (item id, tool name, input)
         self.tool_items: Dict[str, Tuple[str, str, Any]] = {}
         # A dispatched sub-agent's own steps, by the tool_use_id of the call
         # that dispatched them.
         self.subs: Dict[str, "Sub"] = {}
-        self.usage = usage_mod.Usage()
         self.seen_assistant: set = set()
         # Message ids whose text arrived as deltas, so the snapshot's text is
         # not shown twice.
@@ -63,9 +59,6 @@ class TurnState:
         self.first_frame_logged: bool = False
         self.partial = ""
 
-    def next_item_id(self) -> str:
-        self.counter += 1
-        return f"{self.id}-{self.counter}"
 
 
 class Sub:
@@ -74,10 +67,6 @@ class Sub:
         # child tool_use_id -> (index in items, input)
         self.at: Dict[str, Tuple[int, Any]] = {}
         self.counter = 0
-
-
-def _progress(emit: Emit, state: TurnState) -> None:
-    emit(events.turn_progress(state.id, usage_mod.with_live_output_rate(state.usage).to_wire()))
 
 
 # -- system -------------------------------------------------------------------------------
@@ -119,34 +108,22 @@ def translate_stream_event(frame: dict, state: TurnState, emit: Emit) -> None:
         if block_kind in ("text", "thinking"):
             # The item opens with its first text: a thinking block the CLI
             # redacts (only a signature arrives) leaves no empty card behind.
-            state.open_blocks[index] = [None, block_kind, ""]
+            state.blocks[index] = TextBlock(block_kind)
     elif kind == "content_block_delta":
         delta = event.get("delta")
         delta = delta if isinstance(delta, dict) else {}
         text = delta.get("text") if delta.get("type") == "text_delta" else delta.get("thinking") if delta.get("type") == "thinking_delta" else None
         if not isinstance(text, str) or not text:
             return
-        usage_mod.record_first_token(state.usage)
-        usage_mod.record_visible_output(state.usage, text)
-        _progress(emit, state)
-        open_block = state.open_blocks.get(index)
-        if open_block is None:
-            return
-        if open_block[0] is None:
-            open_block[0] = state.next_item_id()
-            emit(events.item(state.id, _text_item(open_block[1], open_block[0], "")))
-        open_block[2] += text
-        if open_block[1] == "text":
-            state.partial += text
-        emit(events.text_delta(state.id, open_block[0], text))
+        state.observe(text)
+        state.progress(emit)
+        if (block := state.blocks.get(index)) is not None:
+            state.append(emit, block, text, announce_empty=True, retain=True)
+            if block.kind == "text":
+                state.partial += text
     elif kind == "content_block_stop":
-        open_block = state.open_blocks.pop(index, None)
-        if open_block is not None and open_block[0] is not None:
-            emit(events.item(state.id, _text_item(open_block[1], open_block[0], open_block[2])))
-
-
-def _text_item(kind: str, item_id: str, text: str) -> dict:
-    return events.reasoning(item_id, text) if kind == "thinking" else events.assistant_message(item_id, text)
+        if (block := state.blocks.pop(index, None)) is not None:
+            state.snapshot(emit, block, block.text)
 
 
 # -- tool calls -----------------------------------------------------------------------------
@@ -343,7 +320,7 @@ def translate_assistant(frame: dict, state: TurnState, emit: Emit) -> None:
         reported = message.get("usage") if message.get("usage") is not None else frame.get("usage")
         if reported is not None:
             usage_mod.add_usage(state.usage, reported)
-        _progress(emit, state)
+        state.progress(emit)
     for block in blocks:
         kind = block.get("type")
         if kind in ("text", "thinking") and (message_id is None or message_id not in state.streamed):
@@ -352,11 +329,10 @@ def translate_assistant(frame: dict, state: TurnState, emit: Emit) -> None:
                 marker = (key, kind, text)
                 if marker not in state.snapshot_text:
                     state.snapshot_text.add(marker)
-                    usage_mod.record_first_token(state.usage)
-                    usage_mod.record_visible_output(state.usage, text)
+                    state.observe(text)
                     if kind == "text":
                         state.partial += text
-                    emit(events.item(state.id, _text_item(kind, state.next_item_id(), text)))
+                    state.snapshot(emit, TextBlock(kind, state.next_item_id()), text)
             continue
         if kind != "tool_use" or not isinstance(block.get("id"), str) or block["id"] in state.tool_items:
             continue

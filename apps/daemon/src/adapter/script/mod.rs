@@ -9,9 +9,6 @@
 
 pub mod host;
 pub mod layout;
-mod pending;
-pub mod providers;
-pub mod rpc;
 pub mod runtime;
 
 use std::path::Path;
@@ -27,7 +24,7 @@ use genehub_proto::{
 };
 use serde_json::{json, Value};
 
-use self::host::{AgentHost, SessionLink};
+use self::host::AgentHost;
 use super::{
     AgentAdapter, AgentSession, ImportCandidate, ImportedHistory, PersistHandle, PromptInput,
     ProviderMap, SessionConfig,
@@ -102,12 +99,7 @@ impl AgentAdapter for ScriptAdapter {
     }
 
     async fn start(&self, config: SessionConfig) -> Result<Box<dyn AgentSession>> {
-        let link = self.host.open_session(&config).await?;
-        Ok(Box::new(ScriptSession {
-            agent_id: self.id.clone(),
-            host: self.host.clone(),
-            link,
-        }))
+        Ok(Box::new(self.host.open_session(&config).await?))
     }
 
     /// A handle the script marked `"resumable": false` (one it imported but
@@ -221,43 +213,77 @@ fn continuation(value: &Value) -> ImportContinuation {
     }
 }
 
+struct SessionBinding {
+    config: Value,
+    pid: Option<u32>,
+    turn: Option<String>,
+    started: bool,
+}
+
 struct ScriptSession {
-    agent_id: String,
+    id: String,
     host: Arc<AgentHost>,
-    link: Arc<SessionLink>,
+    events: crate::dataplane::live::LiveFeed,
+    binding: std::sync::Mutex<SessionBinding>,
 }
 
 impl ScriptSession {
+    fn update<R>(&self, edit: impl FnOnce(&mut SessionBinding) -> R) -> R {
+        edit(&mut self.binding.lock().expect("script session binding"))
+    }
+
+    fn end_turn(&self, turn_id: &str) {
+        self.update(|binding| {
+            if binding.turn.as_deref() == Some(turn_id) {
+                binding.turn = None;
+            }
+        });
+    }
+
+    fn resume_config(&self) -> Option<Value> {
+        self.update(|binding| {
+            if !binding.started {
+                return None;
+            }
+            let mut config = binding.config.clone();
+            config
+                .as_object_mut()?
+                .entry("resume")
+                .or_insert(Value::Null);
+            Some(config)
+        })
+    }
+
     async fn control(&self, method: &str, mut params: Value) -> Result<Value> {
-        params["sessionId"] = json!(self.link.id);
+        params["sessionId"] = json!(self.id);
         self.host.call(method, params, CONTROL).await
     }
 }
 
 #[async_trait]
-impl AgentSession for ScriptSession {
+impl AgentSession for Arc<ScriptSession> {
     fn events(&self) -> LiveReader {
-        self.link.events.subscribe().1
+        self.events.subscribe().1
     }
 
     /// The daemon announces the turn before the script hears of it, so
     /// nothing the script emits for it can arrive first.
     async fn send(&self, input: PromptInput) -> Result<String> {
         let turn_id = format!("turn_{}", uuid::Uuid::new_v4().simple());
-        self.link.begin_turn(&turn_id);
-        let _ = self.link.events.send(SessionEvent::TurnStarted {
+        self.update(|binding| binding.turn = Some(turn_id.clone()));
+        let _ = self.events.send(SessionEvent::TurnStarted {
             turn_id: turn_id.clone(),
             started_at_ms: 0,
         });
         let params = json!({
-            "sessionId": self.link.id,
+            "sessionId": self.id,
             "turnId": turn_id,
             "text": input.text,
             "attachments": input.attachments,
         });
         if let Err(error) = self.host.call("session.send", params, SEND).await {
-            self.link.end_turn(&turn_id);
-            let _ = self.link.events.send(SessionEvent::TurnFailed {
+            self.end_turn(&turn_id);
+            let _ = self.events.send(SessionEvent::TurnFailed {
                 turn_id,
                 error: TurnError {
                     // A crash mid-send is reported by the host as the process
@@ -281,23 +307,23 @@ impl AgentSession for ScriptSession {
     /// running (it crashed, or is backing off), nothing of this session is
     /// left in it, and the restart path no longer starts this session again.
     async fn close(&self) -> Result<()> {
-        self.host.forget_session(&self.link.id);
-        self.link.events.close();
-        if !self.host.running() {
+        let was_bound = self.host.forget_session(self);
+        self.events.close();
+        if !was_bound || !self.host.running() {
             return Ok(());
         }
         if let Err(error) = self
             .host
             .call(
                 "session.close",
-                json!({ "sessionId": self.link.id }),
+                json!({ "sessionId": self.id }),
                 host::CLOSE,
             )
             .await
         {
             // The session is forgotten either way; a script that cannot say
             // so is restarted by the missed deadline, which ends its CLIs.
-            tracing::warn!(session = %self.link.id, %error, "script Agent did not confirm session close");
+            tracing::warn!(session = %self.id, %error, "script Agent did not confirm session close");
         }
         Ok(())
     }
@@ -345,7 +371,7 @@ impl AgentSession for ScriptSession {
     }
 
     async fn pid(&self) -> Option<u32> {
-        self.link.pid()
+        self.update(|binding| binding.pid)
     }
 
     async fn fork(&self, checkpoint: &str) -> Result<PersistHandle> {
@@ -353,7 +379,7 @@ impl AgentSession for ScriptSession {
             .host
             .call(
                 "session.fork",
-                json!({ "sessionId": self.link.id, "checkpoint": checkpoint }),
+                json!({ "sessionId": self.id, "checkpoint": checkpoint }),
                 FORK,
             )
             .await?;
@@ -363,22 +389,23 @@ impl AgentSession for ScriptSession {
             .filter(|value| !value.is_null())
             .ok_or_else(|| anyhow!("Agent 脚本没有返回分叉后的会话句柄"))?;
         Ok(PersistHandle {
-            agent_id: self.agent_id.clone(),
+            agent_id: self.host.id.clone(),
             value,
         })
     }
 
     fn persistence(&self) -> Option<PersistHandle> {
-        self.link.persist().map(|value| PersistHandle {
-            agent_id: self.agent_id.clone(),
-            value,
-        })
+        self.update(|binding| binding.config.get("resume").cloned())
+            .map(|value| PersistHandle {
+                agent_id: self.host.id.clone(),
+                value,
+            })
     }
 }
 
 impl Drop for ScriptSession {
     fn drop(&mut self) {
-        self.host.forget_session(&self.link.id);
-        self.link.events.close();
+        self.host.forget_session(self);
+        self.events.close();
     }
 }

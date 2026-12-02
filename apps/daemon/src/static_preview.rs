@@ -7,13 +7,13 @@ use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+#[cfg(not(target_family = "wasm"))]
+use crate::dataplane::stdio_sync::{write_frame, StdioSyncBridge};
 use anyhow::{bail, Context, Result};
 use genehub_proto::StaticPreviewGrant;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-#[cfg(not(target_family = "wasm"))]
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -178,7 +178,7 @@ struct Worker {
     #[cfg(not(target_family = "wasm"))]
     input: ChildStdin,
     #[cfg(not(target_family = "wasm"))]
-    output: BufReader<ChildStdout>,
+    output: StdioSyncBridge<ChildStdout>,
     suffix: String,
     workbench_origin: String,
     port: u16,
@@ -301,6 +301,31 @@ fn revoked(peer: &PeerAccess, state: &Shared) -> bool {
             .is_some_and(|deadline| deadline <= std::time::Instant::now())
 }
 
+// Each hostname owns a single grant for its entire lifetime.
+fn grant_batch(host: &str, grant: Option<Value>) -> Value {
+    let reset = grant.is_some();
+    let key = host.to_owned();
+    let (version, base_version, op) = match grant {
+        Some(value) => (
+            host.to_owned(),
+            None,
+            genehub_proto::SyncOp::Put { key, value },
+        ),
+        None => (
+            format!("{host}:closed"),
+            Some(host.to_owned()),
+            genehub_proto::SyncOp::Remove { key },
+        ),
+    };
+    json!(genehub_proto::SyncBatch {
+        version,
+        base_version,
+        reset,
+        complete: true,
+        ops: vec![op]
+    })
+}
+
 impl Worker {
     async fn start(config: &LocalConfig, enrollment: Enrollment, uplink: &Uplink) -> Result<Self> {
         #[cfg(target_family = "wasm")]
@@ -319,11 +344,12 @@ impl Worker {
                 .kill_on_drop(true);
             let mut child = command.spawn().context("启动独立预览服务失败")?;
             let input = child.stdin.take().context("missing preview worker input")?;
-            let output = BufReader::new(
+            let output = StdioSyncBridge::new(
                 child
                     .stdout
                     .take()
                     .context("missing preview worker output")?,
+                64 * 1024,
             );
             (child, input, output)
         };
@@ -366,11 +392,10 @@ impl Worker {
 
     #[cfg(not(target_family = "wasm"))]
     async fn read(&mut self) -> Result<Value> {
-        let mut line = String::new();
-        if tokio::time::timeout(START_TIMEOUT, self.output.read_line(&mut line)).await?? == 0 {
-            bail!("独立预览服务已退出");
-        }
-        Ok(serde_json::from_str(&line)?)
+        let line = tokio::time::timeout(START_TIMEOUT, self.output.read(true))
+            .await??
+            .context("独立预览服务已退出")?;
+        Ok(serde_json::from_slice(line)?)
     }
 
     #[cfg(target_family = "wasm")]
@@ -392,11 +417,7 @@ impl Worker {
         let ok = self.instance.command(&command).await?;
         #[cfg(not(target_family = "wasm"))]
         let ok = {
-            tokio::time::timeout(
-                START_TIMEOUT,
-                crate::adapter::stdio::write_json_line(&mut self.input, &command),
-            )
-            .await??;
+            tokio::time::timeout(START_TIMEOUT, write_frame(&mut self.input, &command)).await??;
             self.read()
                 .await?
                 .get("ok")
@@ -463,7 +484,7 @@ impl Worker {
             .await?
         {
             if let Some(target) = self.extra_workers.get_mut(executor) {
-                let _ = target.command(&json!({"op":"close","host":host})).await;
+                let _ = target.command(&grant_batch(host, None)).await;
             }
             bail!("独立预览无法路由到工作线程");
         }
@@ -521,7 +542,7 @@ impl Worker {
     }
 
     async fn close_view(&mut self, host: &str) -> Result<()> {
-        let command = json!({"op":"close","host":host});
+        let command = grant_batch(host, None);
         #[cfg(target_family = "wasm")]
         if let Some((executor, id)) = self
             .views
@@ -788,12 +809,15 @@ impl Manager {
         let workspace = crate::guest_paths::host_path(&site.workspace);
         #[cfg(target_family = "wasm")]
         let executor = worker.executor_for(&site, service.as_ref());
-        let command = json!({
-            "op":"open","host":host,"workspace":workspace,
-            "root":site.root,"entry":site.entry,"workbench_origin":worker.workbench_origin,
-            "ttl_seconds":ttl,"expires_at_ms":expires_at,"scope":scope,"bootstrap_digest":digest,
-            "https_port":worker.port,"service":service,"review":review,"document_suffix":document_suffix,
-        });
+        let command = grant_batch(
+            &host,
+            Some(json!({
+                "workspace":workspace,
+                "root":site.root,"entry":site.entry,"workbench_origin":worker.workbench_origin,
+                "ttl_seconds":ttl,"expires_at_ms":expires_at,"scope":scope,"bootstrap_digest":digest,
+                "https_port":worker.port,"service":service,"review":review,"document_suffix":document_suffix,
+            })),
+        );
         #[cfg(target_family = "wasm")]
         let executor = if let Some(executor) = executor {
             let id = worker.open_routed(&executor, &host, &command).await?;

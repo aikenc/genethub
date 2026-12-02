@@ -281,6 +281,8 @@ class AgentContext:
         self.sdk_dir: str = init.get("sdkDir") or (_boot.SDK_DIR or "")
         self.front_door_cli: Optional[str] = init.get("frontDoorCli")
         self._last_state: Optional[dict] = None
+        self._sync_state = init.get("syncState") is True
+        self._state_version = 0
         self._background: Set[asyncio.Task] = set()
         self._provider_calls: Dict[str, asyncio.Future] = {}
 
@@ -319,7 +321,18 @@ class AgentContext:
         }
         if state != self._last_state:
             self._last_state = state
-            self._channel.notify("state", state)
+            if self._sync_state:
+                base = str(self._state_version) if self._state_version else None
+                self._state_version += 1
+                self._channel.notify("sync", {
+                    "baseVersion": base,
+                    "version": str(self._state_version),
+                    "reset": base is None,
+                    "complete": True,
+                    "ops": [{"op": "put", "key": "agent", "value": state}],
+                })
+            else:
+                self._channel.notify("state", state)
 
     def add_secret(self, value: str) -> None:
         """Masks ``value`` in every log from now on (a key the Agent loaded
@@ -482,7 +495,8 @@ class SessionContext:
 
     def emit(self, event: dict) -> None:
         """Sends one already-normalized ``SessionEvent`` (see ``events``)."""
-        self.agent._channel.notify("session.event", {"sessionId": self.session_id, "event": event})
+        method = "live" if self.agent._sync_state else "session.event"
+        self.agent._channel.notify(method, {"sessionId": self.session_id, "event": event})
 
     def set_persist(self, value: Any) -> None:
         """What to hand back as ``config.resume`` after a restart."""

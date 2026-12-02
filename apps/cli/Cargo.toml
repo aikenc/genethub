@@ -17,6 +17,7 @@ path = "src/main.rs"
 # `genet-frontdoor`; the verbs live in the component and arrive over `POST /cli`
 # (`docs/cli-thin-forwarder.md`). Linking the daemon for five modules is what
 # made every session-kernel edit look like a change to the installed App.
+genehub-proto = { path = "../../packages/proto" }
 genet-frontdoor = { path = "../../packages/frontdoor" }
 genet-http = { path = "../../packages/http" }
 genet-native = { path = "../../packages/native" }

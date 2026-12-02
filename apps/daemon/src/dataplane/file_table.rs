@@ -1,7 +1,11 @@
 //! Confirmed JSON files backing small tables. The caller chooses the scope and
 //! prepares any format migrations before publishing its replacement.
 
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    path::Path,
+};
 
 use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
@@ -44,6 +48,59 @@ impl FileTableAdapter<'_> {
             serde_json::to_vec(value)?
         };
         crate::config::save_private_confirmed(self.0, &bytes)
+    }
+
+    /// Append complete records under the caller's write lease. Retain existing
+    /// bytes, including an older last line without a newline.
+    pub(crate) fn append_lines(
+        &self,
+        private: bool,
+        update: impl FnOnce(&mut File) -> Result<Vec<String>>,
+    ) -> Result<()> {
+        if let Some(metadata) = crate::config::ignore_not_found(std::fs::symlink_metadata(self.0))?
+        {
+            crate::config::reject_link_or_reparse(self.0, &metadata)?;
+            anyhow::ensure!(
+                metadata.is_file(),
+                "expected a plain file at {}",
+                self.0.display()
+            );
+        }
+        let mut file = if private {
+            let file = crate::config::open_append(self.0)?;
+            crate::config::restrict_to_owner(self.0)?;
+            file
+        } else {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).create(true);
+            #[cfg(not(target_family = "wasm"))]
+            options.append(true);
+            #[cfg(target_family = "wasm")]
+            options.write(true).truncate(false);
+            options.open(self.0)?
+        };
+        file.seek(SeekFrom::Start(0))?;
+        let lines = update(&mut file)?;
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let length = file.seek(SeekFrom::End(0))?;
+        let mut bytes = Vec::new();
+        if length != 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                bytes.push(b'\n');
+            }
+        }
+        for line in lines {
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+        file.write_all(&bytes)?;
+        file.sync_data()?;
+        Ok(())
     }
 
     /// A busy owner has the current write. It must not be overwritten from

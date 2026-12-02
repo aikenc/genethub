@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::dataplane::live::{LiveFeed, LiveReader};
-use crate::os_process::{Child, ChildStdin, Command};
+use crate::os_process::Command;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use genehub_proto::{
@@ -20,14 +20,11 @@ use genehub_proto::{
     SessionEvent, TimelineItem, ToolCallDetail, ToolStatus, TurnError, TurnErrorCode, Usage,
 };
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
 
-use super::stdio::write_json_line;
+use super::stdio::{CallError, Inbound, LogRing, Peer, Wire};
 use super::usage;
-use super::{
-    find_executable, AgentAdapter, AgentSession, Chatter, PromptInput, ProviderMap, SessionConfig,
-};
+use super::{find_executable, AgentAdapter, AgentSession, PromptInput, ProviderMap, SessionConfig};
 use crate::config::ProviderConfig;
 
 const BINARY: &str = crate::channel::AGENT_BINARY;
@@ -309,47 +306,36 @@ impl AgentAdapter for GenetAdapter {
         }
         let configure = configure_command(&session_arg, &config);
 
-        let mut child = command
+        let child = command
             .spawn()
             .with_context(|| format!("spawning {describe}"))?;
-        let stdout = child.stdout.take().expect("stdout was piped");
-        let stderr = child.stderr.take().expect("stderr was piped");
-        let mut stdin = child.stdin.take().expect("stdin was piped");
-        write_json_line(&mut stdin, &configure)
+        let (peer, received) = Peer::attach(
+            child,
+            Wire::Builtin,
+            "genet-agent".into(),
+            Arc::new(LogRing::default()),
+        );
+        peer.send(&configure)
             .await
             .with_context(|| format!("configuring {describe}"))?;
-
-        let child = Arc::new(Mutex::new(Some(child)));
         let events = LiveFeed::adapter(EVENT_CAPACITY);
         let turn = Arc::new(Mutex::new(TurnState::default()));
-
-        // stderr is kept as well as drained: a full pipe would block the process,
-        // and what it wrote on the way out is the only account of why it left.
-        let said = Arc::new(Chatter::default());
-        said.watch("genet-agent", Some(stderr)).await;
-
         let closing = Arc::new(AtomicBool::new(false));
-        let replies = Replies::default();
         let session = GenetSession {
             tasks: super::SessionTasks::default(),
-            stdin: Mutex::new(stdin),
+            peer: peer.clone(),
             events: events.clone(),
             turn: turn.clone(),
-            child: child.clone(),
-            said: said.clone(),
             session_file,
             closing: closing.clone(),
             exit_note: Mutex::new(exit_note),
-            replies: replies.clone(),
         };
 
         session.tasks.spawn(translate_stream(
-            stdout,
+            received,
             events,
             turn,
-            replies,
-            child,
-            said,
+            peer,
             Exit {
                 closing,
                 note_file: exit_note_file,
@@ -403,24 +389,16 @@ fn configure_command(session: &Path, config: &SessionConfig) -> Value {
 
 struct GenetSession {
     tasks: super::SessionTasks,
-    stdin: Mutex<ChildStdin>,
+    peer: Arc<Peer>,
     events: LiveFeed,
     turn: Arc<Mutex<TurnState>>,
-    /// Shared with the stream reader, which needs the exit code to explain a crash.
-    child: Arc<Mutex<Option<Child>>>,
-    /// What the agent said, for a prompt that cannot be written because it is gone.
-    said: Arc<Chatter>,
     session_file: PathBuf,
     /// Set before the platform itself stops the process, so the exit that
     /// follows is read as the stop it is and not as a crash.
     closing: Arc<AtomicBool>,
     /// Left by the process before this one, for the next prompt to carry.
     exit_note: Mutex<Option<String>>,
-    /// Control commands awaiting their `response` frame, by request id.
-    replies: Replies,
 }
-
-type Replies = Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>>;
 
 /// How long a steer waits for the agent to say whether it took the message.
 /// The agent answers from its command loop, never from inside a model call.
@@ -445,13 +423,6 @@ fn exit_note(why: &str) -> String {
 如果当时在执行 kill/pkill/killall，很可能误杀了 Agent 自己：结束进程前先排除 $GENEHUB_AGENT_PID、$GENEHUB_HOST_PID 及其祖先进程，按 PID 文件或端口定位目标，不要用宽泛的 grep | kill。\
 继续之前，先确认上一轮未完成的操作做到了哪一步。</genehub_notice>\n\n"
     )
-}
-
-impl GenetSession {
-    async fn command(&self, value: Value) -> Result<()> {
-        let mut stdin = self.stdin.lock().await;
-        write_json_line(&mut stdin, &value).await
-    }
 }
 
 #[async_trait]
@@ -491,8 +462,11 @@ impl AgentSession for GenetSession {
                 "attachments": input.attachments,
             })
         };
-        if let Err(broken) = self.command(command).await {
-            let why = super::stopped(crate::channel::AGENT_LABEL, &self.child, &self.said).await;
+        if let Err(broken) = self.peer.send(&command).await {
+            let why = self
+                .peer
+                .diagnose(crate::channel::AGENT_LABEL, self.peer.ending().await)
+                .await;
             tracing::warn!("{why} (writing the prompt failed: {broken})");
             self.turn.lock().await.id = None;
             anyhow::bail!(why);
@@ -505,7 +479,7 @@ impl AgentSession for GenetSession {
             let mut turn = self.turn.lock().await;
             turn.canceled = true;
         }
-        self.command(json!({ "type": "abort" })).await
+        self.peer.send(&json!({ "type": "abort" })).await
     }
 
     async fn steer(&self, text: &str, attachments: &[Attachment]) -> Result<bool> {
@@ -516,38 +490,21 @@ impl AgentSession for GenetSession {
             }
         }
         let id = format!("steer_{}", uuid::Uuid::new_v4().simple());
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        // Registered before the write: the reply can beat this task back.
-        self.replies
-            .lock()
-            .expect("replies poisoned")
-            .insert(id.clone(), tx);
-        let written = self
-            .command(json!({
-                "id": id,
-                "type": "steer",
-                "message": text,
-                "attachments": attachments,
-            }))
-            .await;
-        if let Err(error) = written {
-            self.replies.lock().expect("replies poisoned").remove(&id);
-            return Err(error);
-        }
-        let reply = tokio::time::timeout(STEER_REPLY_BUDGET, rx).await;
-        self.replies.lock().expect("replies poisoned").remove(&id);
-        match reply {
+        let frame = json!({
+            "id": id,
+            "type": "steer",
+            "message": text,
+            "attachments": attachments,
+        });
+        match self.peer.builtin_call(id, &frame, STEER_REPLY_BUDGET).await {
             // A refusal is the ordinary race with the turn's own end.
-            Ok(Ok(frame)) => Ok(frame.get("success").and_then(Value::as_bool) == Some(true)),
-            Ok(Err(_)) => Err(anyhow!(
-                "{} exited before answering",
-                crate::channel::AGENT_LABEL
-            )),
-            Err(_) => Err(anyhow!(
+            Ok(frame) => Ok(frame["success"].as_bool() == Some(true)),
+            Err(CallError::Timeout) => Err(anyhow!(
                 "{} did not answer the steer within {}s",
                 crate::channel::AGENT_LABEL,
                 STEER_REPLY_BUDGET.as_secs()
             )),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -571,29 +528,26 @@ impl AgentSession for GenetSession {
         }
         // Recorded before any signal goes out: the exit it causes is ours.
         self.closing.store(true, Ordering::SeqCst);
-        super::close_child(&self.child).await?;
+        self.peer.close().await?;
         self.tasks.stop().await;
         Ok(())
     }
 
     async fn pid(&self) -> Option<u32> {
-        self.child
-            .lock()
-            .await
-            .as_ref()
-            .and_then(|child| child.id())
+        self.peer.active_pid().await
     }
 
     async fn set_model(&self, model_id: &str) -> Result<()> {
         let (provider, id) = model_id
             .split_once('/')
             .ok_or_else(|| anyhow!("model id must be 'provider/id', got '{model_id}'"))?;
-        self.command(json!({
-            "type": "set_model",
-            "provider": provider,
-            "modelId": id,
-        }))
-        .await?;
+        self.peer
+            .send(&json!({
+                "type": "set_model",
+                "provider": provider,
+                "modelId": id,
+            }))
+            .await?;
         Ok(())
     }
 
@@ -607,7 +561,8 @@ impl AgentSession for GenetSession {
         if !THINKING_LEVELS.contains(&effort_id) {
             return Err(anyhow!("unknown thinking level '{effort_id}'"));
         }
-        self.command(json!({ "type": "set_thinking_level", "level": effort_id }))
+        self.peer
+            .send(&json!({ "type": "set_thinking_level", "level": effort_id }))
             .await?;
         Ok(())
     }
@@ -627,50 +582,21 @@ impl AgentSession for GenetSession {
 }
 
 async fn translate_stream(
-    stdout: crate::os_process::ChildStdout,
+    mut received: tokio::sync::mpsc::Receiver<Inbound>,
     events: LiveFeed,
     turn: Arc<Mutex<TurnState>>,
-    replies: Replies,
-    child: Arc<Mutex<Option<Child>>>,
-    said: Arc<Chatter>,
+    peer: Arc<Peer>,
     exit: Exit,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
-    loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<Value>(&line) {
-                    Ok(frame) => {
-                        if let Some(waiting) = reply_waiter(&frame, &replies) {
-                            let _ = waiting.send(frame);
-                            continue;
-                        }
-                        let mut state = turn.lock().await;
-                        translate_frame(&frame, &mut state, &events);
-                    }
-                    Err(error) => {
-                        tracing::warn!("undecodable frame from the agent: {error}");
-                    }
-                }
-            }
-            Ok(None) => break,
-            Err(error) => {
-                tracing::warn!("agent stdout closed: {error}");
-                break;
-            }
-        }
+    while let Some(Inbound::Frame(frame)) = received.recv().await {
+        let mut state = turn.lock().await;
+        translate_frame(&frame, &mut state, &events);
     }
-
-    // Whoever waits on a reply learns the agent is gone.
-    replies.lock().expect("replies poisoned").clear();
 
     // The process died. If a turn was in flight the client is still waiting for
     // it, so fail it explicitly rather than leaving a spinner forever — and say
     // what the process said, which is the part that can be acted on.
-    let ending = super::ending(&child).await;
+    let ending = peer.ending().await;
     if exit.closing.load(Ordering::SeqCst) {
         // The platform stopped it; there is nothing to explain.
         tracing::info!(?ending, "agent stopped by the platform");
@@ -686,7 +612,7 @@ async fn translate_stream(
         events.close();
         return;
     }
-    let why = super::stopped_with(crate::channel::AGENT_LABEL, ending, &said).await;
+    let why = peer.diagnose(crate::channel::AGENT_LABEL, ending).await;
     tracing::warn!("{why}");
     if ending.is_some_and(|ending| ending.by_signal()) {
         // The next process resumes this conversation without knowing how
@@ -709,14 +635,6 @@ async fn translate_stream(
         });
     }
     events.close();
-}
-
-fn reply_waiter(frame: &Value, replies: &Replies) -> Option<tokio::sync::oneshot::Sender<Value>> {
-    if frame.get("type").and_then(Value::as_str) != Some("response") {
-        return None;
-    }
-    let id = frame.get("id")?.as_str()?;
-    replies.lock().expect("replies poisoned").remove(id)
 }
 
 fn builtin_questions(frame: &Value) -> Option<Vec<InteractionQuestion>> {

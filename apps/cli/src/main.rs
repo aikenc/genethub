@@ -9,6 +9,8 @@ mod control;
 mod invoke;
 #[path = "../../daemon/src/preview_data.rs"]
 mod static_preview;
+#[path = "../../daemon/src/dataplane/stdio_sync.rs"]
+mod stdio_sync;
 mod update;
 mod wasm;
 
