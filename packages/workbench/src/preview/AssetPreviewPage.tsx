@@ -47,7 +47,8 @@ import {
   type RuntimeArtifactSubmit,
 } from "./PreviewRuntimeControls";
 import { FrameCaptureRequests, PREVIEW_RUNTIME_SOURCE, type PixelSnapshot } from "./runtimeCapture";
-import { assetPreviewUrl, isAbsoluteFilePath, type AssetPreviewLocation } from "./url";
+import { assetPreviewUrl, independentPreviewUrl, isAbsoluteFilePath, type AssetPreviewLocation } from "./url";
+import { supportsIndependentPreview } from "./independentPreviewTab";
 import { uploadSessionArtifact } from "./sessionArtifactUpload";
 import { PreviewNavigation, PreviewShareAction, PreviewShell, PreviewToolbarContext, PreviewToolbarPortal } from "./PreviewToolbar";
 
@@ -87,6 +88,7 @@ export function AssetPreviewPage({
   annotationWrite = false,
   toolbarTarget = null,
   shareAccess = false,
+  preferIndependent = false,
   feedbackAccessScope = "owner",
   navigation,
   timeline,
@@ -115,6 +117,7 @@ export function AssetPreviewPage({
   annotationWrite?: boolean;
   toolbarTarget?: HTMLElement | null;
   shareAccess?: boolean;
+  preferIndependent?: boolean;
   feedbackAccessScope?: string;
   navigation?: React.ReactNode;
   timeline?: ReturnType<typeof usePreviewTimeline>;
@@ -181,6 +184,9 @@ export function AssetPreviewPage({
   }, [mark, onRuntimeReady]);
   const connections = useContext(MachineConnectionsContext);
   const [independentClient, setIndependentClient] = useState<Client | null>(null);
+  const independentEntry = preferIndependent && !shareAccess && location.protocol === "https:"
+    && /\.html?$/i.test(source.path) && (!source.siteEntryPath || source.siteEntryPath === source.path)
+    ? independentPreviewUrl(source) : null;
   useEffect(() => {
     let cancelled = false;
     const abort = new AbortController();
@@ -231,6 +237,12 @@ export function AssetPreviewPage({
         }
         if (cancelled) return;
         mark("connected");
+        if (independentEntry && supportsIndependentPreview(active.identity?.features)) {
+          const url = new URL(independentEntry);
+          url.searchParams.set("review", "1");
+          location.replace(url.href);
+          return;
+        }
         if (!shareAccess && active.identity?.features?.includes("asset.preview.independent.v1")) {
           setIndependentClient(active);
         }
@@ -304,7 +316,7 @@ export function AssetPreviewPage({
       unregisterDiagnosticClient?.();
       owned?.close(); borrowed?.release();
     };
-  }, [attempt, mark, host, sharedClient, source.deviceHandle, source.path, source.workspaceHandle, connections, shareAccess]);
+  }, [attempt, mark, host, sharedClient, source.deviceHandle, source.path, source.workspaceHandle, connections, shareAccess, independentEntry]);
 
   const submitStandaloneArtifact = useCallback<RuntimeArtifactSubmit>(
     async (artifact, onProgress) => {
@@ -1191,7 +1203,7 @@ export function HtmlDocument({
         const infoLines = [
           "模式：多文件站点（内联 CSS/JS/module，媒体按需加载）",
           "运行时 fetch / import 已转发到工作区",
-          "WASM / Worker：已开启",
+          "支持普通 WASM 和经典 Blob Worker",
           "网络：已开启（https / wss）",
           ...(storageSnapshot ? ["本地存储：沙箱 shim（持久化到本浏览器，同目录页面共享）"] : []),
           `源文件大小：${metadata.sourceBytes} bytes`,

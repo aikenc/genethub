@@ -141,6 +141,9 @@ action_arguments! {
     SessionSwitchAgentArgs {
         pub session_id: String,
         pub target: SessionAgentTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub next_turn: Option<bool>,
     }
     SessionRouteArgs {
         pub session_id: String,

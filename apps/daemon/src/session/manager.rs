@@ -843,8 +843,9 @@ impl SessionManager {
             ..SessionMeta::initial(id, workspace_id.to_string(), target, cwd, now)
         };
         let cwd = meta.cwd.to_string_lossy().into_owned();
+        self.store.save_new_meta(&meta).await?;
         let summary =
-            self.commit_new_session(&mut *self.sessions.write().await, meta, Vec::new())?;
+            self.install_new_session(&mut *self.sessions.write().await, meta, Vec::new());
         let host = crate::guest_paths::host_form(&cwd);
         // Windows callers sometimes need both spellings to diagnose adapter paths.
         tracing::info!(
@@ -1316,7 +1317,8 @@ impl SessionManager {
                 self.store
                     .save_fork_appendix(&owner.workspace_id, &owner.id, blob_appendix)?;
             }
-            self.commit_new_session(&mut sessions, meta, items)
+            self.store.save_meta(&meta)?;
+            Ok(self.install_new_session(&mut sessions, meta, items))
         })();
         if result.is_err() {
             let _ = self.store.delete(&owner.workspace_id, &owner.id);
@@ -1324,22 +1326,22 @@ impl SessionManager {
         result
     }
 
-    /// Hold the session map guard through publication to fence concurrent opens.
-    fn commit_new_session(
+    /// Reuse a live session if a reader rehydrated the confirmed record first.
+    fn install_new_session(
         &self,
         sessions: &mut HashMap<String, Arc<Live>>,
         meta: SessionMeta,
         items: Vec<TimelineItem>,
-    ) -> Result<SessionSummary> {
-        self.store.save_meta(&meta)?;
+    ) -> SessionSummary {
         let summary = meta.summary(SessionStatus::Idle);
         let chat = ChatLog {
             items,
             rounds: Vec::new(),
         };
-        let live = Live::new_with_history(meta, self.store.clone(), chat, None);
-        sessions.insert(summary.id.clone(), Arc::new(live));
-        Ok(summary)
+        sessions.entry(summary.id.clone()).or_insert_with(|| {
+            Arc::new(Live::new_with_history(meta, self.store.clone(), chat, None))
+        });
+        summary
     }
 
     async fn live(&self, session_id: &str) -> Result<Arc<Live>> {
@@ -1490,17 +1492,16 @@ impl SessionManager {
     pub(crate) async fn routing_requirements(
         &self,
         session_id: &str,
-    ) -> Result<(bool, Vec<String>, Vec<String>)> {
+    ) -> Result<(bool, Vec<String>, Vec<String>, Option<SessionAgentTarget>)> {
         let live = self.live(session_id).await?;
         let meta = live.meta.lock().await.clone();
         let historical = live.items.read(|items| {
             crate::agent_routing::media_tags_for_timeline(items.ordered().map(Arc::as_ref))
         });
-        let enabled =
-            meta.tag_routing || !meta.routing_tags.is_empty() || !meta.media_tags.is_empty();
+        let enabled = meta.tag_routing || !meta.routing_tags.is_empty();
         let media_tags =
             crate::agent_routing::normalize_tags(meta.media_tags.into_iter().chain(historical));
-        Ok((enabled, meta.routing_tags, media_tags))
+        Ok((enabled, meta.routing_tags, media_tags, meta.pending_agent_target.clone()))
     }
 
     /// A route switch deliberately clears the old Agent's native handle. It
@@ -3101,12 +3102,50 @@ impl SessionManager {
             .await
     }
 
+    pub(crate) async fn schedule_agent_target(
+        &self,
+        session_id: &str,
+        target: SessionAgentTarget,
+    ) -> Result<SessionSummary> {
+        let live = self.live(session_id).await?;
+        let _interaction = live.interaction_lock.lock().await;
+        let _retirement = live.retirement.lock().await;
+        let status = live.status().await;
+        let next = live.edit_user_meta(|| Some(now_ms()), |known, next| {
+            known.require_resumable("this imported conversation is read-only and cannot switch Agent")?;
+            next.pending_agent_target = Some(target);
+            Ok(known.pending_agent_target != next.pending_agent_target)
+        }).await?;
+        Ok(next.summary(status))
+    }
+
+    pub(crate) async fn apply_scheduled_agent_target(
+        &self,
+        session_id: &str,
+        target: SessionAgentTarget,
+        providers: &ProviderMap,
+    ) -> Result<SessionSummary> {
+        self.switch_agent_binding(session_id, target, providers, None, true)
+            .await
+    }
+
     pub(crate) async fn switch_agent_with_routing(
         &self,
         session_id: &str,
         target: SessionAgentTarget,
         providers: &ProviderMap,
         routing: Option<(Vec<String>, Vec<String>)>,
+    ) -> Result<SessionSummary> {
+        self.switch_agent_binding(session_id, target, providers, routing, false).await
+    }
+
+    async fn switch_agent_binding(
+        &self,
+        session_id: &str,
+        target: SessionAgentTarget,
+        providers: &ProviderMap,
+        routing: Option<(Vec<String>, Vec<String>)>,
+        apply_scheduled: bool,
     ) -> Result<SessionSummary> {
         let live = self.live(session_id).await?;
         let _interaction = live.interaction_lock.lock().await;
@@ -3126,12 +3165,19 @@ impl SessionManager {
 
         let source_meta = live.meta.lock().await.clone();
         source_meta.require_resumable("this imported conversation is read-only and cannot switch Agent")?;
+        if apply_scheduled {
+            ensure!(
+                source_meta.pending_agent_target.as_ref() == Some(&target),
+                "the scheduled model changed; retry to use the latest selection"
+            );
+        }
         let (tag_routing, routing_tags, media_tags) = match routing {
             Some((routing_tags, media_tags)) => (true, routing_tags, media_tags),
             None => (false, Vec::new(), source_meta.media_tags.clone()),
         };
         let same_runtime = source_meta.agent_target() == target;
         if same_runtime
+            && !apply_scheduled
             && source_meta.tag_routing == tag_routing
             && source_meta.routing_tags == routing_tags
             && source_meta.media_tags == media_tags
@@ -3142,6 +3188,9 @@ impl SessionManager {
         next.tag_routing = tag_routing;
         next.routing_tags = routing_tags;
         next.media_tags = media_tags;
+        if apply_scheduled {
+            next.pending_agent_target = None;
+        }
         // Keep the Agent-native context when only the routing intent changed.
         if same_runtime {
             return live.commit_agent_binding(next, status, None, None).await;
@@ -3155,19 +3204,21 @@ impl SessionManager {
             bail!("the selected Agent runtime is no longer available; refresh the Agent list");
         }
 
+        // Close the old process before admitting the history cut. Input
+        // accepted while the runtime was resolving stays in the durable inbox.
+        live.stop_pump().await?;
+        close_current_agent(&live).await?;
+        let _admission = live.inbox_lock.lock().await;
+        let current = live.meta.lock().await.clone();
         let window = runtime_window(&catalog, target.model_id.as_deref());
         let (target_seed, _) = live
             .binding_seed(
-                &source_meta,
+                &current,
                 &target.agent_id,
                 target.model_id.as_deref(),
                 window,
             )
             .await?;
-
-        // Stop the pump before intentional process closure to avoid a false failure.
-        live.stop_pump().await?;
-        close_current_agent(&live).await?;
 
         live.commit_agent_binding(next, status, Some(target), target_seed)
             .await
@@ -4210,6 +4261,7 @@ impl Live {
         // discovery or native Agent shutdown. Replace only binding facts.
         self.edit_meta(seed, |next| {
             next.tag_routing = proposed.tag_routing;
+            next.pending_agent_target = proposed.pending_agent_target;
             next.routing_tags = proposed.routing_tags;
             next.media_tags = proposed.media_tags;
             if let Some(target) = target {
@@ -6678,6 +6730,7 @@ mod tests {
             format: SESSION_FORMAT,
             agent_id: "genet".into(),
             tag_routing: false,
+            pending_agent_target: None,
             routing_tags: Vec::new(),
             media_tags: Vec::new(),
             title: None,

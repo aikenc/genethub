@@ -190,7 +190,7 @@
     {
       "id": "S-simplicity",
       "reference": "sync-full-stack-landing-plan-20261201.md §三",
-      "description": "以 Open 主干 28e79c0e 为基准，核对手写代码及五类代码族的里程碑上限与终态结构。",
+      "description": "以 Open 主干 045b7823 为基准，核对手写代码及五类代码族的里程碑上限与终态结构。",
       "check": "simplicity"
     },
     {

@@ -492,11 +492,35 @@ impl Client {
     pub(crate) async fn preview_uplink(
         &self,
         enrollment: &Enrollment,
+        suffix: Option<&str>,
     ) -> Result<crate::static_preview::Uplink> {
+        let request = self.node_request(enrollment, "/preview-relay/uplink", |http, url| http.post(url))?;
+        let request = match suffix {
+            Some(suffix) => request.json(&serde_json::json!({"suffix":suffix})),
+            None => request,
+        };
         control_reply!(
-            self.node_request(enrollment, "/preview-relay/uplink", |http, url| http.post(url))?;
+            request;
             limit 4096, "Hub refused preview uplink", "preview uplink reply"
         )
+    }
+
+    pub(crate) async fn preview_certificate(
+        &self,
+        enrollment: &Enrollment,
+    ) -> Result<Option<Option<crate::preview_certificate::Envelope>>> {
+        let response = self
+            .node_request(enrollment, "/preview-relay/certificate", |http, url| http.post(url))?
+            .send()
+            .await?;
+        match response.status().as_u16() {
+            200 => Ok(Some(Some(
+                read_json(response, 112 * 1024, "preview certificate reply").await?,
+            ))),
+            404 => Ok(None),
+            503 => Ok(Some(None)),
+            status => anyhow::bail!("Hub could not prepare preview certificate: {status}"),
+        }
     }
 
     pub(crate) async fn register_preview_view(
@@ -504,10 +528,15 @@ impl Client {
         enrollment: &Enrollment,
         host: &str,
         expires_at_ms: i64,
+        renew: bool,
     ) -> Result<()> {
+        let mut body = serde_json::json!({"hostname": host, "expiresAtMs": expires_at_ms});
+        if renew {
+            body["renew"] = true.into();
+        }
         let response = self
             .node_request(enrollment, "/preview-relay/views", |http, url| http.post(url))?
-            .json(&serde_json::json!({"hostname": host, "expiresAtMs": expires_at_ms}))
+            .json(&body)
             .send()
             .await?;
         require_success(response, "Hub refused preview route").map(drop)

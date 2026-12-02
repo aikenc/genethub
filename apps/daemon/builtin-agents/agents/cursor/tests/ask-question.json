@@ -1,0 +1,161 @@
+{
+  "kind": "translate",
+  "description": "Cursor print questions appear as narrative items, with a single item updated when the CLI auto-skips",
+  "lines": [
+    {
+      "type": "tool_call",
+      "subtype": "started",
+      "call_id": "ask-1",
+      "tool_call": {
+        "askQuestionToolCall": {
+          "args": {
+            "title": "选择验收范围",
+            "questions": [
+              {
+                "id": "scope",
+                "prompt": "要检查哪些关卡？",
+                "options": [
+                  {
+                    "id": "startup",
+                    "label": "启动关卡"
+                  },
+                  {
+                    "id": "all",
+                    "label": "全部关卡"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "interaction_query",
+      "query_type": "askQuestionInteractionQuery",
+      "response": {
+        "askQuestionInteractionResponse": {
+          "result": {
+            "rejected": {
+              "reason": "headless"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "tool_call",
+      "subtype": "completed",
+      "call_id": "ask-1",
+      "tool_call": {
+        "askQuestionToolCall": {
+          "args": null,
+          "result": {
+            "rejected": {
+              "reason": "headless"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "tool_call",
+      "subtype": "started",
+      "call_id": "ask-2",
+      "tool_call": {
+        "askQuestionToolCall": {
+          "args": {
+            "questions": [
+              {
+                "id": "focus",
+                "prompt": "先检查哪个项目？",
+                "options": [
+                  {
+                    "id": "a",
+                    "label": "项目 A"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "interaction_query",
+      "query_type": "askQuestionInteractionQuery",
+      "response": {
+        "askQuestionInteractionResponse": {
+          "result": {
+            "rejected": {
+              "reason": "headless"
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false
+    }
+  ],
+  "expect": {
+    "events": [
+      {
+        "type": "item",
+        "item": {
+          "type": "toolCall",
+          "id": "ask-1",
+          "name": "askQuestion",
+          "status": "running"
+        }
+      },
+      {
+        "type": "item",
+        "item": {
+          "type": "error",
+          "id": "turn_1-1",
+          "message": "Cursor 原生提问\n\n选择验收范围\n要检查哪些关卡？\n• 启动关卡\n• 全部关卡\n\n可以在下一条消息中补答。"
+        }
+      },
+      {
+        "type": "item",
+        "item": {
+          "type": "error",
+          "id": "turn_1-1",
+          "message": "Cursor 原生提问\n\n选择验收范围\n要检查哪些关卡？\n• 启动关卡\n• 全部关卡\n\nCursor 自动跳过了这次提问。可以在下一条消息中补答。"
+        }
+      },
+      {
+        "type": "item",
+        "item": {
+          "type": "toolCall",
+          "id": "ask-1",
+          "name": "askQuestion",
+          "status": "error"
+        }
+      },
+      {
+        "type": "item",
+        "item": {
+          "type": "toolCall",
+          "id": "ask-2",
+          "name": "askQuestion",
+          "status": "running"
+        }
+      },
+      {
+        "type": "item",
+        "item": {
+          "type": "error",
+          "id": "turn_1-2",
+          "message": "Cursor 原生提问\n\n先检查哪个项目？\n• 项目 A\n\n可以在下一条消息中补答。"
+        }
+      }
+    ],
+    "final": {
+      "type": "turnCompleted"
+    }
+  }
+}

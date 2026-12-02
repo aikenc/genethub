@@ -40,6 +40,7 @@ watchViewport();
 
 const independent = parseIndependentPreviewPath(window.location.pathname);
 const preview = independent ?? parseAssetPreviewPath(window.location.pathname);
+const directoryShare = preview?.directoryShare === true;
 if (preview) {
   document.documentElement.dataset.previewPage = "";
   watchPreviewConnectionFragment();
@@ -56,9 +57,9 @@ createRoot(root).render(
     {preview ? (
       <PreviewPopoutPage
         source={preview}
-        context={previewPopout}
-        portableTicket={previewTicket}
-        independent={!!independent}
+        context={directoryShare ? null : previewPopout}
+        portableTicket={directoryShare ? null : previewTicket}
+        independent={directoryShare || !!independent}
         shareCredential={parsePreviewShare(window.location.hash)}
       />
     ) : (

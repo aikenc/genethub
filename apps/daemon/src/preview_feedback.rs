@@ -2,8 +2,10 @@
 use crate::{
     authz::Principal,
     file_access::{resolve_preview_source, resolve_source},
+    preview_directories::{self as directories, DirectoryShare},
     session::{artifacts::ArtifactStorage, preview_review},
     state::Shared,
+    static_preview::ShareScope,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use genehub_proto::*;
@@ -31,6 +33,8 @@ struct Share {
     independent: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     view_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directories: Option<DirectoryShare>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -257,17 +261,64 @@ async fn source(
 }
 async fn grant(state: &Shared, workspace: &str, id: &str) -> Result<Share> {
     valid_id(id, "ps_")?;
-    let record: Share = read(
+    let ordinary = read::<Share>(
         &home(state, workspace)
             .await?
             .join("shares")
             .join(format!("{id}.json")),
-    )?;
+    );
+    let record = match ordinary {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            let record = directory_grant(state, id).await?;
+            if record
+                .directories
+                .as_ref()
+                .is_none_or(|share| share.workspace != workspace)
+            {
+                bail!("preview share belongs to another workspace");
+            }
+            record
+        }
+        other => other?,
+    };
     if record.id != id || record.revoked || record.expires_at_ms <= now() {
         bail!("preview share has expired or was revoked");
     }
     Ok(record)
 }
+
+async fn directory_share_path(state: &Shared, id: &str) -> Result<PathBuf> {
+    valid_id(id, "ps_")?;
+    Ok(home(state, "")
+        .await?
+        .join("directory-shares")
+        .join(format!("{id}.json")))
+}
+
+async fn directory_grant(state: &Shared, id: &str) -> Result<Share> {
+    let record: Share = read(&directory_share_path(state, id).await?)?;
+    if record.id != id
+        || record.revoked
+        || record.expires_at_ms <= now()
+        || record.directories.is_none()
+    {
+        bail!("preview directory share has expired or was revoked");
+    }
+    Ok(record)
+}
+
+async fn covers_directory(state: &Shared, scope: &DirectoryShare, path: &str) -> Result<()> {
+    let resolved = resolve_source(state, &scope.workspace, path).await?;
+    if !scope.covers(&resolved) {
+        bail!("preview share does not cover this resource");
+    }
+    Ok(())
+}
+
 pub async fn authorize_asset(
     state: &Shared,
     caller: &Principal,
@@ -276,6 +327,9 @@ pub async fn authorize_asset(
 ) -> Result<()> {
     if let Some(id) = share_id(caller) {
         let g = grant(state, workspace, id).await?;
+        if let Some(scope) = g.directories {
+            return covers_directory(state, &scope, path).await;
+        }
         let covered = g.allowed.contains(path)
             || if crate::file_access::absolute(path).is_ok() {
                 let requested = resolve_source(state, workspace, path).await?;
@@ -305,7 +359,11 @@ async fn authorize_entry(
     path: &str,
 ) -> Result<()> {
     if let Some(id) = share_id(caller) {
-        if !grant(state, workspace, id).await?.allowed.contains(path) {
+        let grant = grant(state, workspace, id).await?;
+        if let Some(scope) = grant.directories {
+            return covers_directory(state, &scope, path).await;
+        }
+        if !grant.allowed.contains(path) {
             bail!("preview share does not cover this feedback file");
         }
     }
@@ -413,9 +471,12 @@ async fn authorize_scope(
         Op::Share { path, .. }
         | Op::Open { path, .. }
         | Op::ShareStatic { path, .. }
+        | Op::SuggestShareDirectories { path, .. }
+        | Op::ShareDirectories { path, .. }
         | Op::OpenStatic { path, .. } => {
             crate::file_access::display(&resolve_source(state, workspace, path).await?.absolute)
         }
+        Op::DirectoryShareTarget | Op::RenewStatic { .. } => return Ok(()),
         Op::Revoke { share_id } => {
             let grant = grant(state, workspace, share_id).await?;
             crate::file_access::display(
@@ -661,10 +722,9 @@ async fn open_static(
         player_allow_turn,
         review,
     } = options;
-    if !crate::static_preview::enabled() {
+    if !crate::static_preview::enabled(state) {
         bail!("此设备未启用独立预览");
     }
-    let site = static_site(state, workspace, path, Some(caller)).await?;
     let enrollment = state
         .link
         .get()
@@ -685,7 +745,23 @@ async fn open_static(
         if !share.independent || share.path != path {
             bail!("分享没有授权这个独立预览入口");
         }
-        let files = static_files(state, workspace, &site, &share.allowed).await?;
+        let (site, scope) = if let Some(directory) = &share.directories {
+            let entry = resolve_source(state, workspace, &share.path).await?;
+            let site = crate::static_preview::Site::with_root(entry.clone(), &directory.site_root)?;
+            if !directory.covers(&entry) {
+                bail!("分享目录不包含预览入口");
+            }
+            let roots = directory
+                .directories
+                .iter()
+                .map(|root| site.resource(&entry.root.join(root)))
+                .collect::<Result<Vec<_>>>()?;
+            (site, ShareScope::Directories(roots))
+        } else {
+            let site = static_site(state, workspace, path, Some(caller)).await?;
+            let files = static_files(state, workspace, &site, &share.allowed).await?;
+            (site, ShareScope::Files(files))
+        };
         return state
             .static_preview
             .open(
@@ -693,8 +769,9 @@ async fn open_static(
                 enrollment,
                 site,
                 crate::static_preview::OpenOptions {
-                    share: Some((id, share.expires_at_ms, files)),
+                    share: Some((id, share.expires_at_ms, scope)),
                     peer,
+                    principal: caller.clone(),
                     service: None,
                     document_suffix,
                     review,
@@ -705,6 +782,7 @@ async fn open_static(
     if !caller.is_full() {
         bail!("此浏览器没有打开独立预览的权限");
     }
+    let site = static_site(state, workspace, path, Some(caller)).await?;
     let service = if let Some(run_id) = service_run_id {
         if !caller.permits_stream(crate::authz::StreamMethod::ServicePreview) {
             bail!("此连接不能通过独立中转访问服务");
@@ -730,6 +808,7 @@ async fn open_static(
             crate::static_preview::OpenOptions {
                 share: None,
                 peer,
+                principal: caller.clone(),
                 service,
                 document_suffix,
                 review,
@@ -918,12 +997,30 @@ pub(crate) async fn handle(
     };
     let visitor = visitor.as_deref();
     let workspace_scope = scoped_workspace(caller, workspace, peer)?;
+    if matches!(&request.operation, Op::DirectoryShareTarget) {
+        let id = share_id(caller).context("目录分享需要有效的访客凭证")?;
+        let record = directory_grant(state, id).await?;
+        let directory = record.directories.context("不是目录分享")?;
+        if workspace_scope.is_some_and(|scope| scope != directory.workspace) {
+            bail!("feedback workspace mismatch");
+        }
+        let site_prefix = format!(
+            "{}/{}",
+            directory.root_handle,
+            crate::static_preview::wire_path(&directory.site_root)?
+        );
+        return Ok(Out::DirectoryTarget(PreviewDirectoryTarget {
+            workspace_id: directory.workspace,
+            path: record.path,
+            site_prefix: site_prefix.trim_end_matches('/').to_owned(),
+        }));
+    }
     if let Some(scope) = workspace_scope {
         authorize_scope(state, caller, workspace, scope, &request.operation, visitor).await?;
     }
     let share = if let Some(id) = share_id(caller) {
         let share = grant(state, workspace, id).await?;
-        if share.view_only && !matches!(&request.operation, Op::OpenStatic { .. }) {
+        if share.view_only && !matches!(&request.operation, Op::OpenStatic { .. } | Op::RenewStatic { .. }) {
             bail!("preview share allows viewing only");
         }
         Some(share)
@@ -931,6 +1028,32 @@ pub(crate) async fn handle(
         None
     };
     match &request.operation {
+        Op::RenewStatic { hostname, code } => {
+            if hostname.len() > 253 || code.len() != 64 || !(caller.is_full() || share.is_some()) {
+                bail!("预览续期请求无效");
+            }
+            let expires_at_ms = state
+                .static_preview
+                .renew(
+                    state,
+                    caller,
+                    peer,
+                    hostname,
+                    code,
+                    share.as_ref().map(|share| share.expires_at_ms),
+                )
+                .await?;
+            return Ok(Out::StaticRenewed(PreviewStaticRenewal { expires_at_ms }));
+        }
+        Op::SuggestShareDirectories { path, resources } => {
+            if !caller.is_full() || !crate::static_preview::enabled(state) {
+                bail!("目录分享需要独立预览和源机访问权限");
+            }
+            let (workspace, entry) = directories::owner_entry(state, workspace, path).await?;
+            return Ok(Out::DirectorySuggestion(
+                directories::suggest(state, &workspace, &entry, resources).await?,
+            ));
+        }
         Op::OpenStatic {
             path,
             document_suffix,
@@ -993,6 +1116,46 @@ pub(crate) async fn handle(
     )?;
     let independent = matches!(&request.operation, Op::ShareStatic { .. });
     match request.operation {
+        Op::ShareDirectories {
+            path,
+            directories: selected,
+            ttl_seconds,
+            view_only,
+        } => {
+            if !caller.is_full() || !crate::static_preview::enabled(state) {
+                bail!("目录分享需要独立预览和源机访问权限");
+            }
+            if ![3600, 86400, 604800].contains(&ttl_seconds) {
+                bail!("preview sharing supports 1h, 1d or 7d");
+            }
+            let (workspace, entry) = directories::owner_entry(state, workspace, &path).await?;
+            let scope = DirectoryShare::validate(workspace, &entry, &selected)?;
+            let id = format!("ps_{}", uuid::Uuid::new_v4().simple());
+            let record = Share {
+                id: id.clone(),
+                path: format!(
+                    "{}/{}",
+                    entry.root_handle,
+                    crate::static_preview::wire_path(&entry.relative)?
+                ),
+                allowed: BTreeSet::new(),
+                expires_at_ms: now() + i64::from(ttl_seconds) * 1000,
+                revoked: false,
+                independent: true,
+                view_only: view_only.unwrap_or(false),
+                directories: Some(scope),
+            };
+            let link = state.link.get().context("Hub is not connected")?;
+            let storage = directory_share_path(state, &id).await?;
+            save(&storage, &record)?;
+            match link.preview_share(&id, record.expires_at_ms).await {
+                Ok(link) => Ok(Out::Share(link)),
+                Err(error) => {
+                    let _ = fs::remove_file(storage);
+                    Err(error)
+                }
+            }
+        }
         Op::Share {
             path,
             ttl_seconds,
@@ -1030,7 +1193,7 @@ pub(crate) async fn handle(
             }
             let id = format!("ps_{}", uuid::Uuid::new_v4().simple());
             let allowed = if independent {
-                if !crate::static_preview::enabled() || resources.len() > 512 {
+                if !crate::static_preview::enabled(state) || resources.len() > 512 {
                     bail!("独立预览未启用或资源超过 512 个");
                 }
                 let site = static_site(state, workspace, &path, None).await?;
@@ -1050,6 +1213,7 @@ pub(crate) async fn handle(
                 revoked: false,
                 independent,
                 view_only: view_only.unwrap_or(false),
+                directories: None,
             };
             save(
                 &home(state, workspace)
@@ -1070,15 +1234,18 @@ pub(crate) async fn handle(
             if share_id(caller).is_some() {
                 bail!("a shared preview cannot revoke shares");
             }
-            let mut record = grant(state, workspace, &id).await?;
+            let (mut record, storage) = match directory_grant(state, &id).await {
+                Ok(record) => (record, directory_share_path(state, &id).await?),
+                Err(_) => (
+                    grant(state, workspace, &id).await?,
+                    home(state, workspace)
+                        .await?
+                        .join("shares")
+                        .join(format!("{id}.json")),
+                ),
+            };
             record.revoked = true;
-            save(
-                &home(state, workspace)
-                    .await?
-                    .join("shares")
-                    .join(format!("{id}.json")),
-                &record,
-            )?;
+            save(&storage, &record)?;
             let static_preview = state.static_preview.clone();
             tokio::spawn(async move { static_preview.revoke_share(&id).await }).await?;
             Ok(Out::Ack)

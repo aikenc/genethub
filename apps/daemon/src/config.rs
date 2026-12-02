@@ -915,6 +915,20 @@ fn replace_file(
     Ok(())
 }
 
+#[cfg(target_family = "wasm")]
+pub(crate) fn commit_prepared_private(staged: &Path, path: &Path, expected: &[u8]) -> Result<()> {
+    validate_published_private_file(staged)?;
+    Projection::confirm_write(
+        || {
+            replace_private(staged, path)?;
+            restrict_to_owner(path)?;
+            sync_parent(path)?;
+            Ok(())
+        },
+        |_| confirm_private_save(path, expected),
+    )
+}
+
 /// Accepts an ambiguous write only when the private file contains the intended bytes.
 fn confirm_private_save(path: &Path, expected: &[u8]) -> Result<Option<()>> {
     if read_optional(path)?.as_deref() != Some(expected) {

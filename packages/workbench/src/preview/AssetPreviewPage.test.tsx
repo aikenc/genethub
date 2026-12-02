@@ -450,6 +450,37 @@ describe("image Preview", () => {
     ));
   });
 
+  it("opens a capable owner's standalone HTML directly in independent review", () => {
+    const replace = vi.fn();
+    vi.stubGlobal("location", Object.assign(new URL("https://workbench.test/assets/preview/v3/m_device"), { replace }));
+    const client = {
+      identity: { machineId: "m_device", features: [
+        "asset.preview.independent.storage.v1",
+        "asset.preview.independent.review.v1",
+      ] },
+      preview: vi.fn(),
+    };
+    try {
+      render(<AssetPreviewPage
+        source={{
+          deviceHandle: "m_device", workspaceHandle: "", path: "/project/index.html",
+          docQuery: "case=side-scroller", docFragment: "controls",
+        }}
+        client={client as unknown as Client}
+        preferIndependent
+      />);
+      expect(replace).toHaveBeenCalledTimes(1);
+      const url = new URL(replace.mock.calls[0]?.[0]);
+      expect(url.pathname).toBe("/assets/independent-preview/v3/m_device");
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        path: "/project/index.html", docQuery: "case=side-scroller", docFragment: "controls", review: "1",
+      });
+      expect(client.preview).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("asks before fetching an original from a daemon without image representations", async () => {
     Object.defineProperty(URL, "createObjectURL", { configurable: true, value: () => "blob:legacy" });
     Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: () => {} });

@@ -123,4 +123,4 @@ CLI 是协议的通用客户端，详见[提案](proposals/cli-generic-client-20
 4. **核对用户路径。** 覆盖落盘失败、两种并发编辑、持久回执的重复提交、重启和外部文件变化，随后转入轮次与工作台。时间线验证弱网和慢读后的交接，运行事件与持久状态各走第 8 节的入口。回执绑定同一双仓和制品。
 5. **核对减量。** 记录当前链的毛删除、必要新增、搬移和最终净变化。阶段阻塞时切到另一条可验证链并记录阻塞，恢复后回到原链。
 
-提交前运行门禁自测和 `check --rev INDEX --verify-adopted`。`complete` 自动核对重锚定主干 `28e79c0e` 的 `18,506` 行净减上限（`lines.product <= 175,927`、`lines.all <= 180,836`）、五个互斥代码族校准上限（`sync-simplicity-budget.json`）、14 项 `ZERO_TARGETS == 0` 及 7 项终态结构退出断言；整案完成度统一由 `node scripts/sync-kernel-completion.mjs` 结合同候选运行回执自动判定，无须额外维护手工逐函数台账。门禁切换、正反例和验收顺序见[落地方案 §9.5–9.7](proposals/sync-kernel-landing-20261115.md#95-整仓简化目标)与[全栈落地执行计划](proposals/sync-full-stack-landing-plan-20261201.md)。
+提交前运行门禁自测和 `check --rev INDEX --verify-adopted`。`complete` 自动核对重锚定主干 `045b7823` 的 `18,506` 行净减上限（`lines.product <= 177,726`、`lines.all <= 182,635`）、五个互斥代码族校准上限（`sync-simplicity-budget.json`）、14 项 `ZERO_TARGETS == 0` 及 7 项终态结构退出断言；整案完成度统一由 `node scripts/sync-kernel-completion.mjs` 结合同候选运行回执自动判定，无须额外维护手工逐函数台账。门禁切换、正反例和验收顺序见[落地方案 §9.5–9.7](proposals/sync-kernel-landing-20261115.md#95-整仓简化目标)与[全栈落地执行计划](proposals/sync-full-stack-landing-plan-20261201.md)。

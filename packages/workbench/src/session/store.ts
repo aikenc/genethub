@@ -807,7 +807,7 @@ return {
     if (sessionId) await asked(set, () => require_(client).act("session.interrupt", { sessionId }));
   },
 
-  async setAgentTarget(target: SessionAgentTarget, filterTags: string[]): Promise<void> {
+  async setAgentTarget(target: SessionAgentTarget, filterTags: string[]): Promise<boolean> {
     const state = get();
     const preferences = preferencesFor(state);
     const tags = normalizeGroupedTags(filterTags, preferences).slice(0, 4);
@@ -818,16 +818,24 @@ return {
       { effortId, fast, modeId, runtimeValues: runtime.runtimeValues });
     if (state.draft) {
       onDraft(get, set, { tags, agentId: target.agentId, ...runtime });
-      await get().setAgentPreferences(remembered);
-      return;
+      return get().setAgentPreferences(remembered);
     }
     const sessionId = state.activeSessionId;
-    if (!sessionId) return;
+    if (!sessionId) return false;
     const client = state.client;
-    if (!client) return reportError(set, "the workbench is not connected yet");
+    if (!client) {
+      reportError(set, "the workbench is not connected yet");
+      return false;
+    }
     const source = historySource(get, client);
     const session = catalogSession(state.client, sessionId);
-    if (session?.agentId === target.agentId && (target.modelId != null || session.modelId == null)) {
+    const timeline = timelineOf(state);
+    const busy = Boolean(timeline.pending || timeline.activeTurn)
+      || timeline.status === "running" || timeline.status === "waiting"
+      || session?.status === "running" || session?.status === "waiting";
+    const nextTurn = client.identity?.features?.includes("session.next-agent-target.v1")
+      && Boolean(busy || session?.pendingAgentTarget || session?.routingTags?.length);
+    if (!nextTurn && session?.agentId === target.agentId && (target.modelId != null || session.modelId == null)) {
       // Model changes can alter the controls offered by the running Agent.
       const current = () => source() && activeStore().getState().client === client &&
         get().activeSessionId === sessionId;
@@ -841,17 +849,16 @@ return {
         if (session.runtimeValues?.[axisId] !== value) choices.push({ axisId, value });
       }
       for (const choice of choices) {
-        if (!current() || !await configureRuntime(get, set, sessionId, choice)) return;
+        if (!current() || !await configureRuntime(get, set, sessionId, choice)) return false;
       }
-      if (current()) await get().setAgentPreferences(remembered);
-      return;
+      return current() && get().setAgentPreferences(remembered);
     }
-    if (!source()) return;
-    const summary = await client.act("session.switchAgent", { sessionId, target: exact }).catch(error => {
+    if (!source()) return false;
+    const summary = await client.act("session.switchAgent", { sessionId, target: exact, ...(nextTurn ? { nextTurn: true } : {}) }).catch(error => {
       if (source()) reportError(set, error);
     });
-    if (!summary || !source()) return;
-    await get().setAgentPreferences(remembered);
+    if (!summary || !source() || get().client !== client) return false;
+    return get().setAgentPreferences(remembered);
   },
 
   async setAgentPreferences(preferences: AgentSelectionPreferences): Promise<boolean> {
@@ -1430,7 +1437,7 @@ async function ensureWorkbenchTagRoute(
   const requiredMedia = mediaRequiredBy(pending);
   if (requiredMedia.length === 0) return;
   const session = catalogSession(get().client, sessionId);
-  if (!session) return;
+  if (!session || session.pendingAgentTarget) return;
   const preferences = preferencesFor(get());
   const support = configuredMediaInputSupport( preferences, session.agentId, session.modelId ?? null, );
   if (requiredMedia.every((medium) => support[medium])) return;

@@ -8,7 +8,7 @@ import modernScreenshotSource from "modern-screenshot/dist/index.js?raw";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PreviewSourceInfo, StaticPreviewGrant } from "@genehub/proto";
 import type { Client } from "../protocol/client";
-import { useFileFeedback } from "./fileFeedback";
+import { previewFeedback, useFileFeedback } from "./fileFeedback";
 import { HtmlAnnotationOverlay, PreviewReviewChrome } from "./PreviewAnnotation";
 import { PreviewFeedbackPanel } from "./PreviewFeedbackPanel";
 import {
@@ -26,14 +26,23 @@ import { FrameCaptureRequests, PREVIEW_RUNTIME_SOURCE, type PixelSnapshot } from
 import { PreviewShareButton, PreviewShareCopyButton } from "./PreviewShareButton";
 import { independentPreviewUrl, isAbsoluteFilePath, type AssetPreviewLocation } from "./url";
 
-function viewedPath(origin: string, start: string, value: unknown): string | null {
+const capabilityLabels = {
+  classicWorker: "经典 Blob Worker",
+  moduleWorker: "模块 Blob Worker",
+  wasm: "普通 WASM",
+  sharedMemory: "共享内存",
+  wasmThreads: "WASM 共享内存",
+  webgpu: "WebGPU 适配器",
+} as const;
+
+function viewedPath(origin: string, start: string, value: unknown, sitePrefix?: string): string | null {
   if (typeof value !== "string" || value.length > 4096) return null;
   try {
     const url = new URL(value);
     if (url.origin !== origin || !/\.html?$/i.test(decodeURIComponent(url.pathname))) return null;
     const parts = url.pathname.slice(1).split("/").map(decodeURIComponent);
     if (parts.some(part => !part || part.startsWith(".") || /[/\\\x00-\x1f]/.test(part))) return null;
-    return start.slice(0, start.lastIndexOf("/") + 1) + parts.join("/");
+    return (sitePrefix ? sitePrefix + "/" : start.slice(0, start.lastIndexOf("/") + 1)) + parts.join("/");
   } catch {
     return null;
   }
@@ -130,10 +139,14 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
   const [filePath, setFilePath] = useState(source.path);
   const [info, setInfo] = useState<PreviewSourceInfo>();
   const [resources, setResources] = useState<PreviewResourceSummary>();
+  const [capabilities, setCapabilities] = useState<Partial<Record<keyof typeof capabilityLabels, boolean>>>({});
   const [ready, setReady] = useState(false);
   const [bootstrapLoaded, setBootstrapLoaded] = useState(false);
+  const [frameVisible, setFrameVisible] = useState(false);
+  const [navigationFailed, setNavigationFailed] = useState(false);
   const [documentLoaded, setDocumentLoaded] = useState(false);
   const [problem, setProblem] = useState("");
+  const [leaseExpired, setLeaseExpired] = useState(false);
   const [feedbackProblem, setFeedbackProblem] = useState("");
   const [openShare, setOpenShare] = useState<(() => void) | null>(null);
   const bindShare = useCallback((open: (() => void) | null) => setOpenShare(() => open), []);
@@ -152,6 +165,62 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
   const feedback = useFileFeedback(client, workspaceId, filePath, version, feedbackScope);
 
   useEffect(() => {
+    if (!grant.expiresAtMs || !Number.isFinite(grant.expiresAtMs)) return;
+    let expiresAt = grant.expiresAtMs;
+    let timer: number;
+    let active = true;
+    let renewing = false;
+    const schedule = (delay: number) => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void renew(), Math.max(0, delay));
+    };
+    const renew = async () => {
+      if (!active || renewing) return;
+      const remaining = expiresAt - Date.now();
+      if (remaining <= 0) {
+        setLeaseExpired(true);
+        return;
+      }
+      if (remaining > 60_000) {
+        schedule(remaining - 60_000);
+        return;
+      }
+      renewing = true;
+      try {
+        const result = await previewFeedback(client, isAbsoluteFilePath(source.path) ? "" : source.workspaceHandle, {
+          kind: "renewStatic", hostname: new URL(grant.action).hostname, code: grant.code,
+        });
+        if (!active) return;
+        if (result.kind !== "staticRenewed" || !Number.isFinite(result.data.expiresAtMs)) {
+          throw new Error("源机没有确认续期");
+        }
+        const renewed = result.data.expiresAtMs;
+        if (renewed <= expiresAt) {
+          schedule(expiresAt - Date.now());
+        } else {
+          expiresAt = renewed;
+          const left = expiresAt - Date.now();
+          schedule(left > 60_000 ? left - 60_000 : left);
+        }
+      } catch {
+        if (active) schedule(Math.min(5_000, expiresAt - Date.now()));
+      } finally {
+        renewing = false;
+      }
+    };
+    const visible = () => {
+      if (document.visibilityState === "visible") void renew();
+    };
+    document.addEventListener("visibilitychange", visible);
+    void renew();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [client, grant.action, grant.code, grant.expiresAtMs, source.path, source.workspaceHandle]);
+
+  useEffect(() => {
     if (!bootstrapLoaded) return;
     const submit = () => {
       if (submitted.current === grant.code || !form.current) return;
@@ -161,6 +230,25 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
     };
     const receive = (event: MessageEvent) => {
       if (event.origin !== origin || event.source !== frame.current?.contentWindow) return;
+      if (event.data?.source === "genehub-preview-navigation" && submitted.current === grant.code) {
+        const status = event.data.status;
+        if (status === 200) {
+          setNavigationFailed(false);
+          setProblem("");
+          setDocumentLoaded(true);
+          markStage("document-loaded");
+        } else if (Number.isInteger(status) && status >= 400 && status <= 599) {
+          setNavigationFailed(true);
+          setDocumentLoaded(false);
+          setReady(false);
+          markStage("failed");
+          setProblem(status === 403 ? "预览访问被拒绝或已过期。"
+            : status === 404 ? "作品文件已不存在。"
+            : status === 503 ? "源机当前繁忙，请稍后重试。"
+            : `源机加载作品失败（HTTP ${status}）。`);
+        }
+        return;
+      }
       if (stopPlayerUrl && event.data?.source === "genehub-service-v1" && event.data.kind === "media-path") {
         setMediaPath(formatPreviewMediaPath(event.data.detail));
         return;
@@ -196,12 +284,14 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
         const sanitized = runtimeDetail(detail);
         const fresh = sanitized.topic === "html-preview-iframe" && sanitized.phase === "bridge-ready";
         if (fresh) {
-          const path = viewedPath(origin, source.path, sanitized.url);
+          const path = viewedPath(origin, source.path, sanitized.url, source.directorySitePrefix);
           if (!path) return;
           setResources(undefined);
           setFilePath(path);
+          markStage("document-loaded");
           markStage("tools-ready");
           setReady(true);
+          setNavigationFailed(false);
           setProblem("");
           setDocumentLoaded(true);
         }
@@ -209,6 +299,14 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
         return;
       }
       if (protocol !== PREVIEW_RUNTIME_SOURCE) return;
+      if (kind === "capability") {
+        const { name, result } = detail ?? {};
+        if (Object.prototype.hasOwnProperty.call(capabilityLabels, name) && typeof result === "boolean") {
+          setCapabilities(previous => previous[name as keyof typeof capabilityLabels] === result
+            ? previous : { ...previous, [name]: result });
+        }
+        return;
+      }
       if (kind === "resource-summary") {
         const { requests, transferredBytes, repeatedBytes, unmeasured, lastCompletedMs } = detail ?? {};
         const values = [requests, transferredBytes, repeatedBytes, unmeasured, lastCompletedMs];
@@ -228,8 +326,8 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
           setNewWindowLink({ url: target.href, label: `打开外部网站 ${target.host}` });
           return;
         }
-        if (!viewedPath(origin, source.path, target.href)) return;
-        const url = new URL(independentPreviewUrl(source));
+        if (!viewedPath(origin, source.path, target.href, source.directorySitePrefix)) return;
+        const url = new URL(source.directorySitePrefix ? window.location.href : independentPreviewUrl(source));
         url.searchParams.set("review", "1");
         url.searchParams.set("previewPath", target.pathname + target.search + target.hash);
         if (feedbackScope !== "owner") url.hash = window.location.hash;
@@ -247,7 +345,7 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
         if (initial?.startsWith("/") && initial.length <= 4096) {
           try {
             const related = new URL(initial, origin);
-            if (related.href !== url.href && viewedPath(origin, source.path, related.href)) {
+            if (related.href !== url.href && viewedPath(origin, source.path, related.href, source.directorySitePrefix)) {
               frame.current?.contentWindow?.postMessage({
                 source: "genehub-preview-runtime-command", command: "review-go", url: related.href,
               }, origin);
@@ -303,10 +401,12 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
   }, [documentLoaded, markStage, ready]);
 
   useEffect(() => {
-    if (documentLoaded) return;
-    const timer = window.setTimeout(() => setProblem("作品页面载入超时。可以继续等待或重试。"), 30_000);
+    if (documentLoaded || navigationFailed) return;
+    const timer = window.setTimeout(() => setProblem(frameVisible
+      ? "还未确认作品是否载入。若已有画面，可以继续操作。"
+      : "作品页面载入超时。可以继续等待或重试。"), 30_000);
     return () => clearTimeout(timer);
-  }, [documentLoaded]);
+  }, [documentLoaded, frameVisible, navigationFailed]);
 
   useEffect(() => {
     if (!ready) return;
@@ -380,6 +480,11 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
             {serviceName ? <div><dt className="text-muted">登记服务</dt><dd>{serviceName} · 已接入</dd></div> : null}
             {stopPlayerUrl ? <div><dt className="text-muted">媒体连接</dt><dd>{mediaPath || "等待媒体连接"}</dd></div> : null}
             <div><dt className="text-muted">访问权限</dt><dd>{feedbackScope === "owner" ? "已有权限" : info?.feedbackWritable === false ? "仅观看" : "限时分享"}</dd></div>
+            {Object.entries(capabilityLabels).map(([key, label]) => {
+              const result = capabilities[key as keyof typeof capabilityLabels];
+              return <div key={key}><dt className="text-muted">{label}</dt>
+                <dd>{result === undefined ? "未测" : result ? "探测通过" : "探测未通过"}</dd></div>;
+            })}
           </dl><PreviewTimeline previewId={previewId} events={timeline} resources={resources} /></>}>
           <PreviewNavigation back={navigation.at > 0 ? () => go(navigation.at - 1) : undefined}
             forward={navigation.at >= 0 && navigation.at + 1 < navigation.length ? () => go(navigation.at + 1) : undefined} />
@@ -397,6 +502,10 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
           {problem ? <p role="alert" className="px-3 py-1 text-xs text-danger">{problem}
             {!documentLoaded ? <button type="button" className="ml-2 underline" onClick={onRetry}>重试</button> : null}
             <a className="ml-2 underline" href={legacyUrl.href} onClick={onCompatibility}>使用兼容预览打开</a></p> : null}
+          {leaseExpired ? <p role="alert" className="px-3 py-1 text-xs text-danger">
+            本次预览连接已到期。
+            <button type="button" className="ml-2 underline" onClick={onRetry}>重新连接</button>
+          </p> : null}
           <form ref={form} hidden method="post" target={frameName} action={grant.action}>
             <input type="hidden" name="code" value={grant.code} />
           </form>
@@ -418,13 +527,11 @@ export function IndependentPreviewReview({ client, source, grant, previewId, tim
                     setBootstrapLoaded(true);
                     return;
                   }
-                  setDocumentLoaded(true);
-                  setProblem("");
-                  markStage("document-loaded");
+                  setFrameVisible(true);
                 }}
                 sandbox={`allow-scripts allow-same-origin${stopPlayerUrl ? " allow-pointer-lock" : ""}`}
                 allow={`cross-origin-isolated; camera 'none'; microphone 'none'; geolocation 'none'; display-capture 'none'; clipboard-read 'none'; clipboard-write 'none'${stopPlayerUrl ? "; autoplay 'src'" : ""}`}
-                referrerPolicy="no-referrer" className={`absolute inset-0 h-full w-full border-0 bg-white ${documentLoaded ? "" : "invisible"}`}
+                referrerPolicy="no-referrer" className={`absolute inset-0 h-full w-full border-0 bg-white ${frameVisible && !navigationFailed ? "" : "invisible"}`}
               />
               <HtmlAnnotationOverlay frameRef={frame} frameReady={ready} origin={origin} />
             </div>

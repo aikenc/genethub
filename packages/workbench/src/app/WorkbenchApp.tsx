@@ -806,6 +806,8 @@ export function App({
                         effortId={ timeline.effortId ?? session?.effortId ?? draft?.effortId ?? null }
                         fast={timeline.fast ?? draft?.fast ?? false}
                         runtimeValues={sessionId ? timeline.runtimeValues : draft?.runtimeValues ?? {}}
+                        canScheduleAgentTarget={workbench.client?.identity?.features?.includes("session.next-agent-target.v1")}
+                        pendingAgentTarget={session?.pendingAgentTarget}
                         commands={currentAgent?.catalog.commands} restoreDraft={workbench.restoreDraft}
                         insertDraft={workbench.composerDraftInserts.find(insert => insert.sessionId === sessionId) ?? null}
                         forwardDraft={workbench.forwardDraft?.sessionId === sessionId ? workbench.forwardDraft : null}

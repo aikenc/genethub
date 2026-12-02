@@ -9,6 +9,8 @@ export interface AssetPreviewLocation {
   docQuery?: string;
   docFragment?: string;
   siteEntryPath?: string;
+  directorySitePrefix?: string;
+  directoryShare?: boolean;
 }
 
 /** Stable locator shared by Files, Agent output and chat rendering. */
@@ -39,6 +41,10 @@ function independentPrefixes(basePath: string) {
   return { legacy, launch: legacy.replace(/preview\/$/, "independent-preview/") };
 }
 
+export function directoryPreviewSharePath(basePath = previewBasePath()): string {
+  return independentPrefixes(basePath).launch + "share";
+}
+
 export function independentPreviewUrl(
   source: AssetPreviewLocation,
   origin = location.origin,
@@ -56,6 +62,9 @@ export function parseIndependentPreviewPath(
   search = typeof location === "undefined" ? "" : location.search,
 ): AssetPreviewLocation | null {
   const { legacy, launch } = independentPrefixes(basePath);
+  if (pathname === launch + "share") {
+    return { deviceHandle: "", workspaceHandle: "", path: "", directoryShare: true };
+  }
   return pathname.startsWith(launch)
     ? parseAssetPreviewPath(legacy + pathname.slice(launch.length), basePath, search)
     : null;

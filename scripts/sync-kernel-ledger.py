@@ -8,7 +8,7 @@ import json
 import re
 import subprocess
 
-MAIN = "28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2"
+MAIN = "045b782336d19df0ba107e385f7156a058347c6c"
 START = "90f49821906df9567c10f467db8894c8a46d9c2b"
 PRODUCT_ROOTS = {"apps", "packages", "wit"}
 SOURCE = {

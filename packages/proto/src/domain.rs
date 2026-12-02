@@ -950,6 +950,10 @@ wire_types! {
         pub id: String,
         pub workspace_id: String,
         pub agent_id: String,
+        /// Exact runtime selected for the next dispatch while this turn runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pub pending_agent_target: Option<SessionAgentTarget>,
         /// Human-selected AND-match tags for this conversation. The concrete
         /// Agent/model may change whenever current machine costs change.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

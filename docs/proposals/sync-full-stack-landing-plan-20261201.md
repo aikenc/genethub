@@ -1,9 +1,9 @@
 # GeneHub 全栈状态同步统一简化落地执行计划
 
 - **状态**：终态集中验证与封印收官中（全栈四大战役代码重构与 2026-12-02 里程碑预算校准已全部达标，`MILESTONE_ALL_GREEN: True`）
-- **日期**：2026-12-01（2026-12-02 终态校准对齐）
+- **日期**：2026-12-01（2026-12-03 主干校准）
 - **执行槽位**：`spaces/dev-3`
-  - Open 仓：`worktrees/dev-3/genethub`（已合入最新主干 `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2` `lines.product = 194,433` 行；当前工作树实测 `lines.product = 175,379` 行，真实净减 `-19,054` 行，全部 14 项 `ZERO_TARGETS == 0` 与五族里程碑上限均已达标）
+  - Open 仓：`worktrees/dev-3/genethub`（2026-12-02 阶段已合入主干 `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2` `lines.product = 194,433` 行；当时工作树实测 `lines.product = 175,379` 行，真实净减 `-19,054` 行，全部 14 项 `ZERO_TARGETS == 0` 与五族里程碑上限均已达标）
   - Cloud 仓：`worktrees/dev-3/genethub-cloud`（分支 `cc6389f`，已完成 `SyncBatch` 增量名册改造并推送 `origin/dev-3`）
 - **配套技术提案**：[sync-full-stack-simplification-proposal-20261201.md](./sync-full-stack-simplification-proposal-20261201.md)
 
@@ -28,7 +28,7 @@
 
 全栈简化在大动代码前先完成**前置阶段 0（对齐最新 `origin/main`）**与**阶段 1（5 类门禁与测试工程全面改齐）**，随后压缩为 **2 个万行级大步里程碑**推进，彻底取消几十行的碎步提交：
 
-### 前置阶段 0：先对齐最新主干 `origin/main`（`28e79c0e`），解决冲突后再开工
+### 2026-12-01 前置阶段 0：先对齐当时的主干 `origin/main`（`28e79c0e`），解决冲突后再开工
 
 - **双仓主干差异核查结果**：
   - `genethub-cloud`：`dev-3`（`2b5ac519`）已包含最新 `origin/main`（`5b4b06a5`），`0` 落后，无须合并冲突。
@@ -43,13 +43,13 @@
 
 | 门禁 / 测试工程模块 | 旧约束对新提案的干扰点 | 具体改造方案 |
 |---|---|---|
-| **1. 同步简化门禁与账本**<br>`scripts/sync-kernel-ledger.py`<br>`scripts/sync-simplicity-gate.py`（+ `.test.py`）<br>`docs/proposals/sync-simplicity-budget.json` | ① `MAIN` 写死旧 `1fc916f7`（`193,475` 行），合入新主干 `28e79c0e`（`194,433` 行）后 `validate_budget`/`validate_ratchet` 立即报错；<br>② `protocol.entryPoints <= 91` / `callNames <= 54` 死上限逆向惩罚“把 `preview.feedback` 1,281 行单入口多动作隧道拆成诚实的声明式视图”；<br>③ `ownership_report`（`517–958` 行）硬编码 `history_snapshot`/`openLive`/`read_catalog`/`source.0.dependent` 等过渡函数名；<br>④ `FINAL_PHASE_DIGEST` 绑死已作废的 24h 计划 `sync-final-phase-budget.json`。 | ① 将 `MAIN` 重锚定至最新主干 `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2`，解除逐提交单族死棘轮，只在里程碑节点校验相对新主干大幅净减（同时保留 `--verify-adopted` 对历史 `ADOPTED` 节点的只读测量兼容）；<br>② 取消 `entryPoints`/`callNames` 僵化数字封顶，改为静态禁止隧道式 `Get/Open/List` 伪动作；<br>③ 删除 `ownership_report` 过渡函数名正则与 `FINAL_PHASE_DIGEST` 死锁；<br>④ 将纯测试桩 `fake-socket.ts`（`476` 行）归入测试辅助目录并等额扣减预算基线。 |
+| **1. 同步简化门禁与账本**<br>`scripts/sync-kernel-ledger.py`<br>`scripts/sync-simplicity-gate.py`（+ `.test.py`）<br>`docs/proposals/sync-simplicity-budget.json` | ① `MAIN` 写死旧 `1fc916f7`（`193,475` 行），合入新主干 `28e79c0e`（`194,433` 行）后 `validate_budget`/`validate_ratchet` 立即报错；<br>② `protocol.entryPoints <= 91` / `callNames <= 54` 死上限逆向惩罚“把 `preview.feedback` 1,281 行单入口多动作隧道拆成诚实的声明式视图”；<br>③ `ownership_report`（`517–958` 行）硬编码 `history_snapshot`/`openLive`/`read_catalog`/`source.0.dependent` 等过渡函数名；<br>④ `FINAL_PHASE_DIGEST` 绑死已作废的 24h 计划 `sync-final-phase-budget.json`。 | ① 当期将 `MAIN` 重锚定至主干 `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2`，解除逐提交单族死棘轮，只在里程碑节点校验相对新主干大幅净减（同时保留 `--verify-adopted` 对历史 `ADOPTED` 节点的只读测量兼容）；<br>② 取消 `entryPoints`/`callNames` 僵化数字封顶，改为静态禁止隧道式 `Get/Open/List` 伪动作；<br>③ 删除 `ownership_report` 过渡函数名正则与 `FINAL_PHASE_DIGEST` 死锁；<br>④ 将纯测试桩 `fake-socket.ts`（`476` 行）归入测试辅助目录并等额扣减预算基线。 |
 | **2. CI 协议契约门禁**<br>`scripts/ci-sync-contract.mjs`（+ `.test.mjs`） | 第 `96–98` 行用 `router.indexOf("features: Some(")` + `indexOf(".collect()")` 硬截取字符串，M01 化简 `router.rs` 时会直接抛异常炸断 GitHub CI `changes` 任务。 | 改为稳健语法提取或直接读取协议特性常量表；同时在大步一/二退役旧隧道动作（如 `preview.feedback` 旧隧道变体、`provider.operation` `Get`）时同步写入防回潮列表。 |
 | **3. 整案完成度门禁**<br>`scripts/sync-kernel-completion.mjs`（+ `.test.mjs`）<br>`docs/proposals/sync-kernel-acceptance.json` | 硬编码旧 v9 练习题的 14 文件白名单（`auditGuideFiles`）及测旧 `PageCatalog`/`activity-pages` 内部实现的 `requiredOwnershipCases`。 | 更新 `sync-kernel-acceptance.json` 与 `.test.mjs`，对齐本次全栈 7 大同步平面终态验收准则，移除旧内部白名单绑定。 |
 | **4. `testing/` 测试工程与律法门禁**<br>`testing/framework/drivers/client.ts`<br>`testing/{journeys,specialties}/**`<br>`testctl lint` / `testctl governance check` | ① `drivers/client.ts` 的 `openTimeline` 依赖旧双轨 `TimelineSnapshot`，`testing/{journeys,specialties}` 约 **30 个文件、220+ 处**直接调旧 `readScope("session.history", { recentRounds, beforeItemId })`、`layer: "narrative"` 与 `act("preview.feedback", { operation })`；<br>② `testctl governance check` 机械强检 `L03`（禁跨层互引）、`L04`（禁逆向引基建）、`L16`（禁引 `packages/workbench/src/**`）；`L11` 约束测试提交边界；`test_retention` 拦截无声明删单测。 | ① 大步一删双轨与预览隧道时，统一在 `testing/framework/drivers/client.ts`（仅通过公开 `@genehub/workbench/client` 与 `@genehub/proto`，严守 `L16`）封装单轨 `round.trunk.*` + `session.summary` + `live` 辅助，一次性批量更新 ~30 个 journey/specialty 用例；<br>② 收敛期用秒级 `npm --prefix testing run testctl -- lint` 与 `governance check` 校验零违规（注：`rust-parity.json` 中 86 条已 `retired`，无活跃 `deprecated/rust` Cargo 套件阻断 `L13`）；<br>③ 随旧内部模块退出的 `.rs`/`.test.ts` 就近单测在提交信息写明 `Test-Replaced: <old> -> <new>`；若按 `L11` 严格分提，将 `testing/` 适配紧随产品提交单独成提。 |
 | **5. 跨包与双仓隐性 CI 门禁**<br>`.github/workflows/ci.yml`（Open & Cloud） | ① Open CI `changes` 必跑 `scripts/script-agent-usage.test.py`；桌面端测试含 `apps/desktop/src-tauri/tests/{wiring,supervision}.rs`；<br>② Cloud CI 通过 `git ls-remote origin refs/heads/dev-3` 强制拉取同名 Open 远端分支联调构建。 | ① 大步二改 Python SDK 时保持 `genehub_agent.usage` 兼容并通过 `script-agent-usage.test.py`，改 `host`/`cli`/`desktop` 时同步编译 `--workspace` 含桌面测试目标；<br>② 任何跨仓变更坚持**先 push Open `dev-3`、再推/验 Cloud `dev-3`**。 |
 
-> **必须 100% 保留的真契约底线**：① 公开 CLI `schema` 基线（`d3ac1303` / `published_cli_schemas_preserve_baseline`）零破坏；② 已退役旧协议帧与禁用符号零回潮；③ `dataplane/` 内零业务特例词汇且外部模块 `daemon.stateBroadcasts == 0`、`daemon.cursorCodecs == 0`、`workbench.stateTimers == 0`；④ 各代码族与总行数相对新主干 `28e79c0e`（`194,433` 行）大幅净减。
+> **必须 100% 保留的真契约底线**：① 公开 CLI `schema` 基线（`d3ac1303` / `published_cli_schemas_preserve_baseline`）零破坏；② 已退役旧协议帧与禁用符号零回潮；③ `dataplane/` 内零业务特例词汇且外部模块 `daemon.stateBroadcasts == 0`、`daemon.cursorCodecs == 0`、`workbench.stateTimers == 0`；④ 各代码族与总行数相对当前主干 `045b7823`（`196,232` 行）大幅净减。
 
 ### 阶段 2：面向终态整块重构（重构期 —— 只跑秒级编译/类型检查，零重测、零微提交）
 
@@ -186,7 +186,7 @@
 ## 四、防失控硬护栏与终态里程碑收官准则（杜绝“等长换皮、抠字空转、来回漂移”）
 
 1. **权威里程碑上限统一以 `docs/proposals/sync-simplicity-budget.json` 为唯一真源（2026-12-02 校准）**：
-   - 对齐最新主干 `28e79c0e`（`194,433` 行）`>= 18,506` 行净减硬契约：`lines.product <= 175,927`、`lines.all <= 180,836`、`daemon-state <= 24,900`、`daemon-sync <= 4,500`、`workbench-state <= 12,500`、`cli-front <= 6,650`、`protocol <= 5,998`、`lines.generated <= 8,000`。
+   - 对齐最新主干 `045b7823`（`196,232` 行）`>= 18,506` 行净减硬契约：`lines.product <= 177,726`、`lines.all <= 182,635`、`daemon-state <= 25,204`、`daemon-sync <= 4,520`、`workbench-state <= 12,500`、`cli-front <= 6,650`、`protocol <= 6,061`、`lines.generated <= 8,000`。
    - **硬性禁令（严防 Goodhart 抠行退化）**：一旦 14 项 `ZERO_TARGETS == 0`、7 项 `finalPhase.exits`、3 条 `ownership` 归属链与上述里程碑上限全部达标（`MILESTONE_ALL_GREEN: True`），**绝对禁止继续做任何函数强行内联、压缩清晰局部变量或破坏存量磁盘兼容的 LOC 高尔夫！**
 2. **禁止新建搬家小文件与特例路由宏**：禁止拆出 `page.rs`、`pending-input.ts` 等新碎片文件；禁止向 `router/views.rs` 增加模块专属宏分支。
 3. **一次性终态集中验证与封印交付**：当前候选已全部满足里程碑上限（`lines.product = 175,379`，净减 `-19,054` 行），收官阶段只专注执行唯一一次终态回归（编译/单测/契约测试 + 同制品 `testctl` 86 项验收套件）、`sync-simplicity-gate.py check --rev INDEX --milestone --verify-adopted`、`reviewctl.py` 审查提交推送 `origin/dev-3`、`sync-kernel-completion.mjs` 核验及 `dev-3` 制品验收收尾。

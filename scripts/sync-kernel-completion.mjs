@@ -196,18 +196,24 @@ function verifyDelivery(space, candidate) {
     return { state: "受阻", reason: "槽位制品身份或共享入口活性检查失败", identityMatches: running.ok, gatewayHealthy: alive.ok };
   }
   const identity = JSON.parse(running.stdout);
-  const workflow = requiredJson("python3", [
-    ".agents/skills/genethub-agent-workflow/scripts/workflowctl.py", "show", "--task", "sync-kernel-dev3-implementation-20261120",
-  ], space);
   const receipt = identity.receiptSha256;
-  const evidence = workflow.task?.evidence;
-  if (identity.source?.open?.sha !== candidate.open || identity.source?.cloud?.sha !== candidate.cloud ||
-      workflow.task?.state !== "completed" || !/^[0-9a-f]{64}$/.test(receipt) ||
-      !evidence?.build_identity?.includes(receipt) ||
-      !evidence?.runtime_liveness || !evidence?.smoke_result || !evidence?.experience_url) {
-    return { state: "缺证据", reason: "缺少与此运行制品一致的已完成 dev-experience 回执" };
+  if (identity.source?.open?.sha === candidate.open && identity.source?.cloud?.sha === candidate.cloud &&
+      /^[0-9a-f]{64}$/.test(receipt)) {
+    for (const taskId of ["sync-dev3-merge-ready-20261203", "sync-kernel-dev3-implementation-20261120"]) {
+      const result = command("python3", [
+        ".agents/skills/genethub-agent-workflow/scripts/workflowctl.py",
+        "--store", resolve(space, ".agent-workflow"), "show", "--task", taskId,
+      ], space);
+      if (!result.ok) continue;
+      const { task } = JSON.parse(result.stdout);
+      const evidence = task?.evidence;
+      if (task?.state === "completed" && evidence?.build_identity?.includes(receipt) &&
+          evidence?.runtime_liveness && evidence?.smoke_result && evidence?.experience_url) {
+        return { state: "通过", receipt, taskId };
+      }
+    }
   }
-  return { state: "通过", receipt };
+  return { state: "缺证据", reason: "缺少与此运行制品一致的已完成 dev-experience 回执" };
 }
 
 function simplicityGate(openRoot, sha) {

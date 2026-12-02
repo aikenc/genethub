@@ -6,6 +6,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+pub const MAX_PREVIEW_SHARE_DIRECTORIES: usize = 5;
+
 wire_types! {
     pub struct PreviewSourceInfo {
         pub machine_name: String,
@@ -74,6 +76,24 @@ wire_types! {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             #[ts(optional)]
             view_only: Option<bool>,
+        },
+        SuggestShareDirectories {
+            path: String,
+            #[serde(default)]
+            resources: Vec<String>,
+        },
+        ShareDirectories {
+            path: String,
+            directories: Vec<String>,
+            ttl_seconds: u32,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            view_only: Option<bool>,
+        },
+        DirectoryShareTarget,
+        RenewStatic {
+            hostname: String,
+            code: String,
         },
         OpenStatic {
             path: String,
@@ -146,11 +166,30 @@ wire_types! {
         pub expires_at_ms: i64,
     }
 
+    pub struct PreviewDirectorySuggestion {
+        pub directories: Vec<String>,
+        pub incomplete: bool,
+    }
+
+    pub struct PreviewDirectoryTarget {
+        pub workspace_id: String,
+        pub path: String,
+        pub site_prefix: String,
+    }
+
+    pub struct PreviewStaticRenewal {
+        #[ts(type = "number")]
+        pub expires_at_ms: i64,
+    }
+
     pub struct StaticPreviewGrant {
         pub action: String,
         pub code: String,
         #[wire_optional]
         pub storage_scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        pub expires_at_ms: Option<i64>,
     }
 
     pub struct PreviewFeedbackDraft {
@@ -187,6 +226,9 @@ wire_types! {
 pub enum PreviewFeedbackResponse {
     Share(PreviewShareLink),
     StaticPreview(StaticPreviewGrant),
+    DirectorySuggestion(PreviewDirectorySuggestion),
+    DirectoryTarget(PreviewDirectoryTarget),
+    StaticRenewed(PreviewStaticRenewal),
     Draft(Box<PreviewFeedbackDraft>),
     Upload(SessionArtifactUpload),
     Artifact(SessionArtifactBundle),

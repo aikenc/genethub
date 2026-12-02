@@ -320,10 +320,8 @@ pub(super) async fn respond(
         let upgrade = hyper::upgrade::on(&mut request);
         tokio::spawn(async move {
             let _slot = slot;
-            let mut revoked = view.revoked.subscribe();
             tokio::select! {
-                _ = revoked.wait_for(|revoked| *revoked) => {}
-                _ = tokio::time::sleep_until(view.deadline) => {}
+                _ = view.wait_until_closed() => {}
                 _ = relay_websocket(upgrade, &mut runner) => {}
             }
             let _ = timeout(WAIT, send_control(&mut runner, json!({"kind":"close"}))).await;

@@ -883,7 +883,7 @@ function MessageText({ text, tone = "bg-accent" }: { text: string; tone?: string
 function TimelineError({ message, announce = false }: { message: string; announce?: boolean }) {
   return (
     <div className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-danger" role={announce ? "alert" : undefined}>
-      <p>{message}</p>
+      <p className="whitespace-pre-wrap break-words">{message}</p>
       <LogLink />
     </div>
   );

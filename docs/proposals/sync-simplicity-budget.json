@@ -1,7 +1,7 @@
 {
   "schema": "genehub.sync-simplicity-budget.v2",
   "baseline": {
-    "main": "28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2",
+    "main": "045b782336d19df0ba107e385f7156a058347c6c",
     "adopted": "00e1c613847caf52b69e7fb059682d2f8688a6bd"
   },
   "families": {
@@ -47,13 +47,13 @@
     ]
   },
   "milestoneLimits": {
-    "lines.product": 175927,
-    "lines.all": 180836,
+    "lines.product": 177726,
+    "lines.all": 182635,
     "lines.generated": 8000,
     "lines.cli-front": 6650,
-    "lines.protocol": 5998,
-    "lines.daemon-sync": 4500,
-    "lines.daemon-state": 24900,
+    "lines.protocol": 6061,
+    "lines.daemon-sync": 4520,
+    "lines.daemon-state": 25204,
     "lines.workbench-state": 12500
   }
 }

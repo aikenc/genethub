@@ -9,6 +9,7 @@ import { readRtcEnabled } from "../settings/rtc";
 import { redeemPreviewShare, type PreviewShareCredential } from "./PreviewShareButton";
 import { AssetPreviewPage } from "./AssetPreviewPage";
 import { IndependentPreviewLaunch } from "./IndependentPreviewLaunch";
+import { previewFeedback } from "./fileFeedback";
 import { PreviewReturn } from "./independentPreviewTab";
 import { PreviewTimeline, usePreviewTimeline } from "./PreviewTimeline";
 import { PreviewShell, PreviewProductFeedbackContext } from "./PreviewToolbar";
@@ -40,19 +41,20 @@ export function PreviewPopoutPage({
   onReportProduct?: (() => void) | null;
   independent?: boolean;
 }) {
+  const directoryShare = source.directoryShare === true;
   const timeline = usePreviewTimeline();
   const mark = timeline.mark;
   const channelRef = useRef<ReturnType<typeof createPreviewPopoutChannel> | null>(null);
   const [savedWorkspacePath, setSavedWorkspacePath] = useState<string | null>(null);
   const usesShare = independent && !!shareCredential;
   const inherited = useMemo(
-    () => (context && !usesShare ? takePreviewPopoutBridge(context, source) : null),
-    [context, source.deviceHandle, source.path, source.workspaceHandle, usesShare],
+    () => (context && !usesShare && !directoryShare ? takePreviewPopoutBridge(context, source) : null),
+    [context, source.deviceHandle, source.path, source.workspaceHandle, usesShare, directoryShare],
   );
   const effectiveContext = inherited?.context ?? context;
   const sharedClient = inherited?.client ?? null;
   const malformedShare = independent && !shareCredential
-    && new URLSearchParams(window.location.hash.slice(1)).has("genehubPreviewShare");
+    && (directoryShare || new URLSearchParams(window.location.hash.slice(1)).has("genehubPreviewShare"));
 
   // The feedback launcher is a sibling of this page in a standalone preview,
   // outside the normal workbench store. Publish the inherited client through
@@ -69,7 +71,7 @@ export function PreviewPopoutPage({
   // the page then says the link expired instead of silently retrying.
   const [portable, setPortable] = useState<
     | { kind: "connecting" }
-    | { kind: "ready"; client: Client }
+    | { kind: "ready"; client: Client; directorySource?: AssetPreviewLocation }
     | { kind: "failed"; message: string }
     | null
   >(null);
@@ -108,15 +110,27 @@ export function PreviewPopoutPage({
         unregisterDiagnosticClient = registerDiagnosticClient(owned);
         owned.connect();
         await waitForReady(owned, 15_000, "连接超时", "设备拒绝了连接");
-        if (owned.identity?.machineId !== source.deviceHandle) {
+        const deviceHandle = owned.identity?.machineId;
+        if (!deviceHandle || (!directoryShare && deviceHandle !== source.deviceHandle)) {
           throw new Error("链接指向的设备与当前连接不一致");
+        }
+        let directorySource: AssetPreviewLocation | undefined;
+        if (directoryShare) {
+          const result = await previewFeedback(owned, "", { kind: "directoryShareTarget" });
+          if (result.kind !== "directoryTarget") throw new Error("目录分享入口不可用");
+          const params = new URLSearchParams(window.location.search);
+          directorySource = {
+            deviceHandle, workspaceHandle: result.data.workspaceId, path: result.data.path,
+            directorySitePrefix: result.data.sitePrefix, docQuery: params.get("docQuery") ?? undefined,
+            docFragment: params.get("docFragment") ?? undefined,
+          };
         }
         if (cancelled) {
           owned.close();
           return;
         }
         mark("connected");
-        setPortable({ kind: "ready", client: owned });
+        setPortable({ kind: "ready", client: owned, directorySource });
       } catch (error) {
         unregisterDiagnosticClient?.();
         owned?.close();
@@ -142,6 +156,7 @@ export function PreviewPopoutPage({
     sharedClient,
     mark,
     source.deviceHandle,
+    directoryShare,
   ]);
 
   useEffect(() => {
@@ -188,7 +203,7 @@ export function PreviewPopoutPage({
   }
   if (independent) {
     return <IndependentPreviewLaunch
-      source={source}
+      source={portable?.kind === "ready" && portable.directorySource ? portable.directorySource : source}
       timeline={timeline}
       host={host}
       client={sharedClient ?? portableClient}
@@ -209,6 +224,8 @@ export function PreviewPopoutPage({
         runtimeSessionId={effectiveContext?.sessionId ?? null}
         annotationWrite={sharedClient != null || !!shareCredential}
         shareAccess={!!shareCredential}
+        preferIndependent={!context && !portableTicket && !shareCredential && !window.location.hash
+          && !new URLSearchParams(window.location.search).has("previewCompatibility")}
         feedbackAccessScope={shareCredential ? shareStorageScope(shareCredential.token) : "owner"}
         navigation={<PreviewReturn owner={!shareCredential} />}
         onRuntimeArtifactSaved={effectiveContext?.sessionId ? reportSaved : undefined}

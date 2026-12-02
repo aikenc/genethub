@@ -394,7 +394,7 @@ impl SessionManager {
         };
         let entries: Vec<_> = {
             let meta = live.meta.lock().await;
-            if meta.has_pending_interaction() {
+            if meta.pending_agent_target.is_some() || meta.has_pending_interaction() {
                 return Ok(false);
             }
             meta.inbox
@@ -450,7 +450,8 @@ impl SessionManager {
         }
         let execution = live.execution.lock().await.clone();
         if let Some(execution) = execution {
-            let user_waiting = meta.inbox.entries.iter().any(queued_conversation);
+            let user_waiting = meta.pending_agent_target.is_none()
+                && meta.inbox.entries.iter().any(queued_conversation);
             let capabilities = self.registry.require(&meta.agent_id)?.capabilities();
             let decision_waiting =
                 execution.consultation && meta.interaction.awaiting_delivery().is_some();
@@ -470,7 +471,8 @@ impl SessionManager {
         }
         // Only queued messages need routing. A recorded decision resumes
         // the binding on which its request was made.
-        let route = ready_inputs(&meta).next().is_some();
+        let retaining_binding = meta.pending_agent_target.is_some() && meta.has_pending_interaction();
+        let route = !retaining_binding && ready_inputs(&meta).next().is_some();
         if route {
             let media_tags = live.items.read(|items| {
                 let files = ready_inputs(&meta)
@@ -499,11 +501,11 @@ impl SessionManager {
             return Ok(());
         }
         let mut ready = ready_inputs(&meta).peekable();
-        if ready.peek().is_none() {
+        if ready.peek().is_none() || retaining_binding {
             let decision = meta
                 .interaction
                 .awaiting_delivery()
-                .filter(|_| dispatchable(&meta).next().is_none());
+                .filter(|_| retaining_binding || dispatchable(&meta).next().is_none());
             let Some(decision) = decision else {
                 return Ok(());
             };
@@ -519,7 +521,7 @@ impl SessionManager {
                 .context(ContinuationDelivery(decision.request.id.clone()));
         }
         // Intake may have added work while the lock was pending. Route it on the next pass.
-        if !route {
+        if !route || meta.pending_agent_target.is_some() {
             return Ok(());
         }
         let human_delivery = self.prepare_human_delivery(live).await?;

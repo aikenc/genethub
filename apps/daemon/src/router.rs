@@ -632,6 +632,7 @@ const PEER_FEATURES_BASE: &[&str] = &[
     "session.prepare.v1",
     "session.file-upload.v1",
     "agent-tag-routing.v1",
+    "session.next-agent-target.v1",
     SPEECH_FEATURE_TRANSCRIBE,
     SPEECH_FEATURE_PARTIAL,
     SPEECH_FEATURE_CONTEXT_PREVIEW,
@@ -642,17 +643,19 @@ const PEER_FEATURES_INDEPENDENT: &[&str] = &[
     "asset.preview.independent.service.v1",
     "asset.preview.independent.review.v1",
     "asset.preview.independent.storage.v1",
+    "preview.share.directories.v1",
 ];
 
-fn peer_features() -> Vec<String> {
+fn peer_features(state: &Shared) -> Vec<String> {
     let machine_files =
         crate::file_access::machine_files_supported().then_some("asset.preview.machine-file.v1");
-    let independent = crate::static_preview::enabled().then_some(PEER_FEATURES_INDEPENDENT);
+    let independent = crate::static_preview::enabled(state).then_some(PEER_FEATURES_INDEPENDENT);
     PEER_FEATURES_BASE
         .iter()
         .copied()
         .chain(machine_files)
         .chain(independent.into_iter().flatten().copied())
+        .chain(crate::static_preview::automatic(state).then_some("asset.preview.automatic.v1"))
         .map(str::to_owned)
         .collect()
 }
@@ -672,7 +675,7 @@ pub(crate) async fn peer_identity(state: &Shared, transport: TransportKind) -> H
         transport,
         machine_name: crate::link::default_display_name(),
         rtc_supported: crate::dataplane::rtc::SUPPORTED,
-        features: Some(peer_features()),
+        features: Some(peer_features(state)),
         isolation: Some(crate::isolation::report()),
     }
 }
@@ -906,7 +909,7 @@ async fn configure_session_runtime(
             crate::agent_routing::agent_offering_model(state, model_id, &summary.agent_id).await;
         if let Some(agent_id) = owner.filter(|owner| owner != &summary.agent_id) {
             let target = crate::agent_routing::target_with_model(agent_id, Some(model_id.clone()));
-            return switch_agent(state, &session_id, target).await;
+            return switch_agent(state, &session_id, target, None).await;
         }
         crate::agent_routing::ensure_concrete_route_allowed(
             state,
@@ -935,8 +938,12 @@ async fn switch_agent(
     state: &Shared,
     session_id: &str,
     target: SessionAgentTarget,
+    next_turn: Option<bool>,
 ) -> anyhow::Result<SessionSummary> {
     let target = allowed_target(state, target).await?;
+    if next_turn == Some(true) {
+        return state.sessions.schedule_agent_target(session_id, target).await;
+    }
     state
         .sessions
         .switch_agent(session_id, target, &state.providers().await)

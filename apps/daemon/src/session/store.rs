@@ -308,6 +308,8 @@ pub struct SessionMeta {
     /// their explicit Agent/model, even when they contain media.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tag_routing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_agent_target: Option<genehub_proto::SessionAgentTarget>,
     /// Human-selected routing tags. Concrete Agent/model identity is derived
     /// afresh from these tags before every ordinary dispatch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -595,6 +597,7 @@ impl SessionMeta {
             id: self.id.clone(),
             workspace_id: self.workspace_id.clone(),
             agent_id: self.agent_id.clone(),
+            pending_agent_target: self.pending_agent_target.clone(),
             routing_tags: self.routing_tags.clone(),
             media_tags: self.media_tags.clone(),
             history_only: self.history_only.then_some(true),
@@ -1967,6 +1970,8 @@ pub(super) type DirectoryCut = (
 #[derive(Clone)]
 pub struct Store {
     homes: WorkspaceHomes,
+    #[cfg(target_family = "wasm")]
+    new_meta_writer: super::meta_writer::Writer,
     page_catalog: Arc<std::sync::Mutex<PageCatalog>>,
     pub(super) summary_source: Projection,
 }
@@ -1976,6 +1981,8 @@ impl Store {
         let summary_source = Projection::default();
         Store {
             homes,
+            #[cfg(target_family = "wasm")]
+            new_meta_writer: Default::default(),
             page_catalog: Arc::new(std::sync::Mutex::new(PageCatalog::new(&summary_source))),
             summary_source,
         }
@@ -2243,6 +2250,35 @@ impl Store {
         self.commit_metadata(meta.clone(), None, None, None, |_| {})
     }
 
+    pub(super) async fn save_new_meta(&self, meta: &SessionMeta) -> Result<()> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let store = self.clone();
+            let meta = meta.clone();
+            crate::blocking::run(move || store.save_meta(&meta)).await?
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let (dir, _writer) = self.prepare_write(&meta.workspace_id, &meta.id, "")?;
+            let path = dir.join(super::meta_writer::STAGED_NAME);
+            let workspace = self.homes.workspace(&meta.workspace_id)?;
+            let body = Self::metadata_body(meta, &workspace.project_key)?;
+            self.new_meta_writer.save(path.clone(), body).await?;
+            let result = self.commit_metadata_with(
+                meta.clone(), None, None, None, |_| {},
+                |destination, body| {
+                    ensure!(
+                        destination.parent() == path.parent() && fs::read(&path)? == body,
+                        "prepared session metadata changed before commit"
+                    );
+                    config::commit_prepared_private(&path, destination, body)
+                },
+            );
+            let _ = fs::remove_file(path);
+            result
+        }
+    }
+
     pub(super) fn commit_live_metadata<T>(
         &self,
         current: &mut LiveMetadata,
@@ -2274,19 +2310,35 @@ impl Store {
 
     fn commit_metadata(
         &self,
-        mut candidate: SessionMeta,
+        candidate: SessionMeta,
         expected: Option<&SessionMeta>,
         additional_source: Option<&Projection>,
         authority: Option<&mut PageCatalog>,
         install: impl FnOnce(Arc<SessionMeta>),
     ) -> Result<()> {
+        self.commit_metadata_with(candidate, expected, additional_source, authority, install, config::save_private_confirmed)
+    }
+
+    fn metadata_body(meta: &SessionMeta, project_key: &str) -> Result<Vec<u8>> {
+        let mut value = serde_json::to_value(meta)?;
+        value["projectKey"] = Value::String(project_key.to_owned());
+        Ok(serde_json::to_vec_pretty(&value)?)
+    }
+
+    fn commit_metadata_with(
+        &self,
+        mut candidate: SessionMeta,
+        expected: Option<&SessionMeta>,
+        additional_source: Option<&Projection>,
+        authority: Option<&mut PageCatalog>,
+        install: impl FnOnce(Arc<SessionMeta>),
+        persist: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         candidate.format = SESSION_FORMAT;
         let meta = &candidate;
         let workspace = self.homes.workspace(&meta.workspace_id)?;
         let path = self.writable_session_file(&meta.workspace_id, &meta.id, "meta.json")?;
-        let mut value = serde_json::to_value(meta)?;
-        value["projectKey"] = Value::String(workspace.project_key.clone());
-        let body = serde_json::to_vec_pretty(&value)?;
+        let body = Self::metadata_body(meta, &workspace.project_key)?;
         let mut acquired = authority.is_none().then(|| self.catalog()).transpose()?;
         let cache = authority.unwrap_or_else(|| acquired.as_deref_mut().expect("catalog guard"));
         Self::verify_live(&workspace.root.join(HOME_DIR_NAME), &meta.id)?;
@@ -2324,7 +2376,7 @@ impl Store {
                     FileWork::SessionMetaCommit,
                     &candidate.id,
                     body.len(),
-                    || config::save_private_confirmed(&path, &body),
+                    || persist(&path, &body),
                 )?;
                 Ok((Arc::new(candidate), owner))
             },
@@ -4950,6 +5002,7 @@ mod project_home_tests {
             format: SESSION_FORMAT,
             agent_id: "genet".into(),
             tag_routing: false,
+            pending_agent_target: None,
             routing_tags: Vec::new(),
             media_tags: Vec::new(),
             title: Some(id.into()),

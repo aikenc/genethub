@@ -1207,6 +1207,10 @@ export type PreviewAnnotationSource = { root: PreviewAnnotationRoot, relativePat
  */
 export type PreviewAnnotationTarget = { "kind": "videoTime", timeMs: number, } | { "kind": "markdownLines", startLine: number, endLine: number, column?: number, excerpt: string, } | { "kind": "htmlElement", selector: string, tag: string, excerpt: string, domFingerprint: string, } | { "kind": "imageRect", x: number, y: number, width: number, height: number, naturalWidth: number, naturalHeight: number, };
 
+export type PreviewDirectorySuggestion = { directories: Array<string>, incomplete: boolean, };
+
+export type PreviewDirectoryTarget = { workspaceId: string, path: string, sitePrefix: string, };
+
 export type PreviewDraftQuery = { workspaceId: string, visitorKey?: string, id: string, source?: PreviewDraftSource, };
 
 export type PreviewDraftSource = { path: string, version: string, };
@@ -1230,13 +1234,13 @@ kind: string, };
 
 export type PreviewFeedbackDraft = { id: string, source: PreviewSourceInfo, review: PreviewReviewDraft, bundles: Array<SessionArtifactBundle>, receipt: PreviewFeedbackRecord | null, };
 
-export type PreviewFeedbackOperation = { "kind": "share", path: string, ttlSeconds: number, resources: Array<string>, viewOnly?: boolean, } | { "kind": "shareStatic", path: string, ttlSeconds: number, resources: Array<string>, viewOnly?: boolean, } | { "kind": "openStatic", path: string, documentSuffix?: string, serviceRunId?: string, playerAllowTurn?: boolean, review?: boolean, } | { "kind": "revoke", shareId: string, } | { "kind": "open", path: string, version: string, } | { "kind": "upsert", id: string, annotation: PreviewAnnotation, expectedRevision: number, } | { "kind": "remove", id: string, ids: Array<string>, expectedRevision: number, } | { "kind": "beginArtifact", id: string, files: Array<SessionArtifactFile>, metadata: JsonValue, } | { "kind": "chunk", id: string, uploadId: string, fileIndex: number, offset: number, dataBase64: string, } | { "kind": "finishArtifact", id: string, uploadId: string, } | { "kind": "abortArtifact", id: string, uploadId: string, } | { "kind": "submit", id: string, description: string, annotationIds: Array<string>, bundlePaths: Array<string>, };
+export type PreviewFeedbackOperation = { "kind": "share", path: string, ttlSeconds: number, resources: Array<string>, viewOnly?: boolean, } | { "kind": "shareStatic", path: string, ttlSeconds: number, resources: Array<string>, viewOnly?: boolean, } | { "kind": "suggestShareDirectories", path: string, resources: Array<string>, } | { "kind": "shareDirectories", path: string, directories: Array<string>, ttlSeconds: number, viewOnly?: boolean, } | { "kind": "directoryShareTarget" } | { "kind": "renewStatic", hostname: string, code: string, } | { "kind": "openStatic", path: string, documentSuffix?: string, serviceRunId?: string, playerAllowTurn?: boolean, review?: boolean, } | { "kind": "revoke", shareId: string, } | { "kind": "open", path: string, version: string, } | { "kind": "upsert", id: string, annotation: PreviewAnnotation, expectedRevision: number, } | { "kind": "remove", id: string, ids: Array<string>, expectedRevision: number, } | { "kind": "beginArtifact", id: string, files: Array<SessionArtifactFile>, metadata: JsonValue, } | { "kind": "chunk", id: string, uploadId: string, fileIndex: number, offset: number, dataBase64: string, } | { "kind": "finishArtifact", id: string, uploadId: string, } | { "kind": "abortArtifact", id: string, uploadId: string, } | { "kind": "submit", id: string, description: string, annotationIds: Array<string>, bundlePaths: Array<string>, };
 
 export type PreviewFeedbackRecord = { id: string, source: PreviewSourceInfo, description: string, annotations: Array<PreviewAnnotation>, bundles: Array<SessionArtifactBundle>, submittedAtMs: number, workspacePath: string, trust: string, };
 
 export type PreviewFeedbackRequest = { workspaceId: string, visitorKey?: string, operation: PreviewFeedbackOperation, };
 
-export type PreviewFeedbackResponse = { "kind": "share", "data": PreviewShareLink } | { "kind": "staticPreview", "data": StaticPreviewGrant } | { "kind": "draft", "data": PreviewFeedbackDraft } | { "kind": "upload", "data": SessionArtifactUpload } | { "kind": "artifact", "data": SessionArtifactBundle } | { "kind": "receipt", "data": PreviewFeedbackRecord } | { "kind": "ack" };
+export type PreviewFeedbackResponse = { "kind": "share", "data": PreviewShareLink } | { "kind": "staticPreview", "data": StaticPreviewGrant } | { "kind": "directorySuggestion", "data": PreviewDirectorySuggestion } | { "kind": "directoryTarget", "data": PreviewDirectoryTarget } | { "kind": "staticRenewed", "data": PreviewStaticRenewal } | { "kind": "draft", "data": PreviewFeedbackDraft } | { "kind": "upload", "data": SessionArtifactUpload } | { "kind": "artifact", "data": SessionArtifactBundle } | { "kind": "receipt", "data": PreviewFeedbackRecord } | { "kind": "ack" };
 
 export type PreviewFeedbackSummary = { id: string, description: string, version: string, submittedAtMs: number, };
 
@@ -1252,6 +1256,8 @@ export type PreviewShareLink = { shareId: string, token: string, redeemUrl: stri
 export type PreviewSourceInfo = { machineName: string, projectName: string, rootName: string, rootHandle: string, path: string, relativePath: string, displayPath: string, absolutePath: string, version: string, feedbackWritable?: boolean, };
 
 export type PreviewSourceQuery = { workspaceId: string, path: string, };
+
+export type PreviewStaticRenewal = { expiresAtMs: number, };
 
 export type ProbeState = { "state": "ready" } | { "state": "notInstalled" } | { "state": "unavailable", reason: string, };
 
@@ -1867,6 +1873,10 @@ messagePreview?: SessionMessagePreview,
  */
 draftCount?: number, id: string, workspaceId: string, agentId: string, 
 /**
+ * Exact runtime selected for the next dispatch while this turn runs.
+ */
+pendingAgentTarget?: SessionAgentTarget, 
+/**
  * Human-selected AND-match tags for this conversation. The concrete
  * Agent/model may change whenever current machine costs change.
  */
@@ -1924,7 +1934,7 @@ imported?: SessionImportOrigin,
  */
 lastActivityAtMs?: number, };
 
-export type SessionSwitchAgentArgs = { sessionId: string, target: SessionAgentTarget, };
+export type SessionSwitchAgentArgs = { sessionId: string, target: SessionAgentTarget, nextTurn?: boolean, };
 
 /**
  * The machine-level settings a client may see and change.
@@ -2176,7 +2186,7 @@ acceptPartial: boolean, };
  */
 export type SpeechUncertainSpan = { spanId: string, startChar: number, endChar: number, alternatives: Array<SpeechSpanAlternative>, defaultAlternativeId: string, };
 
-export type StaticPreviewGrant = { action: string, code: string, storageScope?: string, };
+export type StaticPreviewGrant = { action: string, code: string, storageScope?: string, expiresAtMs?: number, };
 
 /**
  * One daemon-owned diagnostic fact. Values are intentionally categorical.

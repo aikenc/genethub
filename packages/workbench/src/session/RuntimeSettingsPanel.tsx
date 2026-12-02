@@ -25,6 +25,8 @@ export function RuntimeSettingsPanel({
   mediaTags = [],
   disabled,
   busy,
+  canScheduleAgentTarget,
+  pendingAgentTarget,
   returnFocusRef,
   onClose,
   onPickTarget,
@@ -36,25 +38,23 @@ export function RuntimeSettingsPanel({
   tags: string[];
   mediaTags?: string[];
   disabled?: boolean;
-  /** A turn is in flight. Same-Agent runtime picks apply to the next turn; a cross-Agent rebind has to wait. */
   busy?: boolean;
+  canScheduleAgentTarget?: boolean;
+  pendingAgentTarget?: SessionAgentTarget;
   returnFocusRef: RefObject<HTMLButtonElement>;
   onClose(): void;
-  onPickTarget(target: SessionAgentTarget, filterTags: string[]): Promise<void> | void;
+  onPickTarget(target: SessionAgentTarget, filterTags: string[]): Promise<boolean | void> | boolean | void;
 }) {
   const close = useRef<HTMLButtonElement>(null);
   const [filters, setFilters] = useState(() => normalizeGroupedTags(tags, preferences));
-  const [target, setTarget] = useState<SessionAgentTarget | null>(() => targetFrom(selection));
+  const [target, setTarget] = useState<SessionAgentTarget | null>(() => pendingAgentTarget ?? targetFrom(selection));
   const { busy: saving, run } = usePendingAction();
+  const [saveFailed, setSaveFailed] = useState(false);
   // The composer's Agents are this window's own machine, so its client runs them.
   const runAgentAction = useWorkbenchAction("agent.action");
-  // While a turn runs, the daemon can retarget everything the current Agent
-  // already owns — model, mode, effort, runtime axes — and each lands on the
-  // next turn. Rebinding to a different Agent rebuilds the Agent-native
-  // context, so that one genuinely has to wait for the turn to end.
   const currentAgentId = selection.current?.id ?? null;
   const crossAgent = target ? target.agentId !== currentAgentId : false;
-  const runtimeLocked = Boolean(busy) && crossAgent;
+  const runtimeLocked = Boolean(busy && !canScheduleAgentTarget && crossAgent);
   const targetSelection = target
     ? resolveRuntimeSelection({
         agents,
@@ -128,7 +128,7 @@ export function RuntimeSettingsPanel({
                   modelId: target?.modelId ?? null,
                 }}
                 disabled={disabled || saving}
-                pinnedAgentId={busy && currentAgentId ? currentAgentId : null}
+                pinnedAgentId={busy && !canScheduleAgentTarget ? currentAgentId : null}
                 onFilterTags={setFilters}
                 onSelect={(route) => setTarget(routeTarget(route))}
                 onRunAgentAction={(agentId, actionId) => void runAgentAction({ agentId, actionId })}
@@ -152,13 +152,14 @@ export function RuntimeSettingsPanel({
                 </div>
               ) : null}
 
-              {busy ? (
+              {busy || pendingAgentTarget ? (
                 <p className="text-[11px] leading-4 text-faint" role="note">
-                  {crossAgent
+                  {runtimeLocked
                     ? "会话进行中：切换 Agent 需要重建对话上下文，本轮结束后可用"
-                    : "会话进行中：修改将在下一轮生效"}
+                    : pendingAgentTarget ? "已保存下一轮模型" : "会话进行中：修改将在下一轮生效"}
                 </p>
               ) : null}
+              {saveFailed ? <p role="alert" className="text-xs text-danger">模型未保存，请重试。</p> : null}
               <div className="flex items-center justify-between border-t border-line pt-2">
                 <AgentConfigEntry variant="link" />
                 <button
@@ -167,13 +168,14 @@ export function RuntimeSettingsPanel({
                   className="h-9 rounded-lg bg-accent px-4 text-xs font-medium text-on-accent disabled:opacity-50"
                   onClick={() => {
                     if (!target) return;
+                    setSaveFailed(false);
                     void run(async () => {
-                      await onPickTarget(target, filters);
-                      onClose();
-                    });
+                      if (await onPickTarget(target, filters) === false) setSaveFailed(true);
+                      else onClose();
+                    }).catch(() => setSaveFailed(true));
                   }}
                 >
-                  {saving ? "切换中…" : "使用此模型"}
+                  {saving ? "切换中…" : busy && canScheduleAgentTarget ? "下一轮使用" : "使用此模型"}
                 </button>
               </div>
           </div>
