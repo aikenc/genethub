@@ -168,6 +168,7 @@ export type ScriptAgentProfile =
   | "flood-events"
   /** The process exits before it can answer `initialize`. */
   | "crash-on-start"
+  | "exit-after-initialize"
   /** Not ready until the `login` action stores sha256(secret) in its state dir. */
   | "login"
   /** Ready; also offers actions that open Agent-level requests: one held at a

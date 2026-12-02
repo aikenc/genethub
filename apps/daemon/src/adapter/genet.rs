@@ -22,7 +22,7 @@ use genehub_proto::{
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
-use super::stdio::{CallError, Inbound, LogRing, Peer, Wire};
+use super::stdio::{CallError, LogRing, Peer, Wire};
 use super::usage;
 use super::{find_executable, AgentAdapter, AgentSession, PromptInput, ProviderMap, SessionConfig};
 use crate::config::ProviderConfig;
@@ -309,17 +309,24 @@ impl AgentAdapter for GenetAdapter {
         let child = command
             .spawn()
             .with_context(|| format!("spawning {describe}"))?;
-        let (peer, received) = Peer::attach(
+        let events = LiveFeed::adapter(EVENT_CAPACITY);
+        let turn = Arc::new(std::sync::Mutex::new(TurnState::default()));
+        let peer = Peer::attach(
             child,
             Wire::Builtin,
             "genet-agent".into(),
             Arc::new(LogRing::default()),
+            {
+                let events = events.clone();
+                let turn = turn.clone();
+                move |frame, _| {
+                    translate_frame(&frame, &mut turn.lock().expect("built-in turn"), &events)
+                }
+            },
         );
         peer.send(&configure)
             .await
             .with_context(|| format!("configuring {describe}"))?;
-        let events = LiveFeed::adapter(EVENT_CAPACITY);
-        let turn = Arc::new(Mutex::new(TurnState::default()));
         let closing = Arc::new(AtomicBool::new(false));
         let session = GenetSession {
             tasks: super::SessionTasks::default(),
@@ -331,16 +338,9 @@ impl AgentAdapter for GenetAdapter {
             exit_note: Mutex::new(exit_note),
         };
 
-        session.tasks.spawn(translate_stream(
-            received,
-            events,
-            turn,
-            peer,
-            Exit {
-                closing,
-                note_file: exit_note_file,
-            },
-        ));
+        session
+            .tasks
+            .spawn(finish_process(events, turn, peer, closing, exit_note_file));
 
         Ok(Box::new(session))
     }
@@ -391,7 +391,7 @@ struct GenetSession {
     tasks: super::SessionTasks,
     peer: Arc<Peer>,
     events: LiveFeed,
-    turn: Arc<Mutex<TurnState>>,
+    turn: Arc<std::sync::Mutex<TurnState>>,
     session_file: PathBuf,
     /// Set before the platform itself stops the process, so the exit that
     /// follows is read as the stop it is and not as a crash.
@@ -406,13 +406,6 @@ const STEER_REPLY_BUDGET: std::time::Duration = std::time::Duration::from_secs(5
 
 /// Beside `session.jsonl`, so it follows the conversation across processes.
 const EXIT_NOTE_FILE: &str = "exit-note.txt";
-
-/// What the stream reader needs to tell a crash from a stop, and where to
-/// leave word of a crash.
-struct Exit {
-    closing: Arc<AtomicBool>,
-    note_file: PathBuf,
-}
 
 /// The note the next process reads first, after one was killed by a signal it
 /// was not sent by us. Plain facts and the rule that would have prevented
@@ -434,7 +427,7 @@ impl AgentSession for GenetSession {
     async fn send(&self, input: PromptInput) -> Result<String> {
         let turn_id = format!("turn_{}", uuid::Uuid::new_v4().simple());
         {
-            let mut turn = self.turn.lock().await;
+            let mut turn = self.turn.lock().expect("built-in turn");
             *turn = TurnState {
                 id: Some(turn_id.clone()),
                 ..TurnState::default()
@@ -468,7 +461,7 @@ impl AgentSession for GenetSession {
                 .diagnose(crate::channel::AGENT_LABEL, self.peer.ending().await)
                 .await;
             tracing::warn!("{why} (writing the prompt failed: {broken})");
-            self.turn.lock().await.id = None;
+            self.turn.lock().expect("built-in turn").id = None;
             anyhow::bail!(why);
         }
         Ok(turn_id)
@@ -476,7 +469,7 @@ impl AgentSession for GenetSession {
 
     async fn interrupt(&self) -> Result<()> {
         {
-            let mut turn = self.turn.lock().await;
+            let mut turn = self.turn.lock().expect("built-in turn");
             turn.canceled = true;
         }
         self.peer.send(&json!({ "type": "abort" })).await
@@ -484,7 +477,7 @@ impl AgentSession for GenetSession {
 
     async fn steer(&self, text: &str, attachments: &[Attachment]) -> Result<bool> {
         {
-            let turn = self.turn.lock().await;
+            let turn = self.turn.lock().expect("built-in turn");
             if turn.id.is_none() || turn.canceled {
                 return Ok(false);
             }
@@ -513,10 +506,10 @@ impl AgentSession for GenetSession {
         // first can orphan them; its abort protocol drops those tool futures
         // before agent_end. Keep ownership if that acknowledgement is missing.
         let (_, mut events) = self.events.subscribe();
-        if self.turn.lock().await.id.is_some() {
+        if self.turn.lock().expect("built-in turn").id.is_some() {
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 self.interrupt().await?;
-                while self.turn.lock().await.id.is_some() {
+                while self.turn.lock().expect("built-in turn").id.is_some() {
                     if events.recv().await.is_none() {
                         return Err(anyhow!("agent stopped before confirming tool cancellation"));
                     }
@@ -581,26 +574,22 @@ impl AgentSession for GenetSession {
     }
 }
 
-async fn translate_stream(
-    mut received: tokio::sync::mpsc::Receiver<Inbound>,
+async fn finish_process(
     events: LiveFeed,
-    turn: Arc<Mutex<TurnState>>,
+    turn: Arc<std::sync::Mutex<TurnState>>,
     peer: Arc<Peer>,
-    exit: Exit,
+    closing: Arc<AtomicBool>,
+    note_file: PathBuf,
 ) {
-    while let Some(Inbound::Frame(frame)) = received.recv().await {
-        let mut state = turn.lock().await;
-        translate_frame(&frame, &mut state, &events);
-    }
-
+    peer.exited().await;
     // The process died. If a turn was in flight the client is still waiting for
     // it, so fail it explicitly rather than leaving a spinner forever — and say
     // what the process said, which is the part that can be acted on.
     let ending = peer.ending().await;
-    if exit.closing.load(Ordering::SeqCst) {
+    if closing.load(Ordering::SeqCst) {
         // The platform stopped it; there is nothing to explain.
         tracing::info!(?ending, "agent stopped by the platform");
-        if let Some(turn_id) = turn.lock().await.id.take() {
+        if let Some(turn_id) = turn.lock().expect("built-in turn").id.take() {
             let _ = events.send(SessionEvent::TurnFailed {
                 turn_id,
                 error: TurnError {
@@ -620,11 +609,11 @@ async fn translate_stream(
         let reason = ending
             .map(|e| e.describe(crate::channel::AGENT_LABEL))
             .unwrap_or_default();
-        if let Err(error) = std::fs::write(&exit.note_file, exit_note(&reason)) {
+        if let Err(error) = std::fs::write(&note_file, exit_note(&reason)) {
             tracing::warn!(%error, "could not leave the exit note");
         }
     }
-    let mut state = turn.lock().await;
+    let mut state = turn.lock().expect("built-in turn");
     if let Some(turn_id) = state.id.take() {
         let _ = events.send(SessionEvent::TurnFailed {
             turn_id,

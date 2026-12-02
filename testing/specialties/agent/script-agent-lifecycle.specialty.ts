@@ -346,6 +346,33 @@ lifecycleCase(
 );
 
 lifecycleCase(
+  "exit-after-initialize-recovers",
+  "An Agent that exits immediately after responding to initialize becomes available again",
+  "the first real script process replies to initialize and exits, and a different process accepts a user turn without an explicit reload",
+  ["stdout EOF during Agent registration leaves a dead process registered"],
+  async t => {
+    const agent = installScriptAgent(t.env, { id: "fixture-early-exit", control: {
+      profile: "exit-after-initialize", once: true,
+    } });
+    await withWorkspace(t, async opened => {
+      await t.flows.branches.waitForAgent(opened.client, agent.agentId, t.flows.branches.agentReady, {
+        what: "ready after the first process exited",
+      });
+      const failed = journalOf(agent, "fault")[0];
+      if (!failed || alive(failed.pid)) throw new Error("the first process did not exit");
+      const sessionId = await t.flows.main.createAgentSession(opened.client, {
+        workspaceId: opened.workspaceId, agentId: agent.agentId, modelId: "fixture",
+      });
+      const events = await t.flows.main.attachEventLog(opened.client, sessionId);
+      await t.flows.main.sendPrompt(opened.client, sessionId, "follow-up after initialization");
+      t.assertions.assert((await waitForTerminal(t, events, 0)).type === "turnCompleted", "the turn did not finish");
+      const prompt = journalOf(agent, "prompt").at(-1);
+      t.assertions.assert(!!prompt && prompt.pid !== failed.pid, "the prompt did not reach the replacement process");
+    }, [agent]);
+  },
+);
+
+lifecycleCase(
   "crash-mid-turn-recovers",
   "A serve process that dies mid-turn fails that turn and the session recovers",
   "when the script exits mid-turn the turn ends turnFailed(agentCrashed), the daemon restarts the process and re-starts the session with its persisted resume value, and the next send in the same session completes",

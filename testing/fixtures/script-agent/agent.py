@@ -60,6 +60,7 @@ PROFILES = (
     "stdin-never-drains",
     "flood-events",
     "crash-on-start",
+    "exit-after-initialize",
     "login",
     "requests",
     "durable",
@@ -552,6 +553,9 @@ class FixtureAgent(Agent):
                 signal.SIGTERM, lambda: journal("signal-ignored", signal=int(signal.SIGTERM))
             )
         journal("initialized", agentId=ctx.agent_id, stateDir=ctx.state_dir)
+        if PROFILE == "exit-after-initialize" and fault_armed():
+            fire_fault("exit-after-initialize")
+            os._exit(3)
         await self.refresh(ctx)
 
     async def refresh(self, ctx: Any) -> None:

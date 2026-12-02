@@ -32,7 +32,7 @@ use tokio::sync::Mutex;
 use super::layout::{self, Layout, Manifest, Resolved};
 use super::runtime::Runtime;
 use super::{ScriptSession, SessionBinding};
-use crate::adapter::stdio::{CallError, Inbound, LogRing, Peer, Wire};
+use crate::adapter::stdio::{CallError, LogRing, Peer, Wire};
 use crate::adapter::SessionConfig;
 use crate::dataplane::file_table::FileTableAdapter;
 use crate::os_process::Command;
@@ -508,43 +508,40 @@ impl AgentHost {
 
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.state.lock().expect("never poisoned").report_version = None;
-        // Whether this process ever became the live one. An exit of a process
-        // that never did was already handled as a failed start.
-        let became_live = Arc::new(AtomicBool::new(false));
-        let (peer, mut received) = Peer::attach(
+        let observer = Arc::downgrade(host);
+        let peer = Peer::attach(
             child,
             Wire::Script,
             format!("agent:{}", self.id),
             self.logs.clone(),
-        );
-        let pump = Arc::downgrade(host);
-        let origin = Arc::downgrade(&peer);
-        let live = became_live.clone();
-        tokio::spawn(async move {
-            while let Some(message) = received.recv().await {
-                let Some(host) = pump.upgrade() else { break };
-                match message {
-                    Inbound::Frame(serde_json::Value::Object(mut frame)) => {
-                        if host.generation.load(Ordering::SeqCst) == generation
-                            && frame.get("id").and_then(Value::as_u64).is_none()
-                        {
+            {
+                let observer = observer.clone();
+                move |frame, origin| {
+                    let Some(host) = observer.upgrade() else {
+                        return;
+                    };
+                    if host.generation.load(Ordering::SeqCst) == generation
+                        && frame.get("id").and_then(Value::as_u64).is_none()
+                    {
+                        if let Value::Object(mut frame) = frame {
                             let method = frame.remove("method");
                             if let Some(method) = method.as_ref().and_then(Value::as_str) {
                                 host.on_notification(
                                     method,
                                     frame.remove("params").unwrap_or_default(),
-                                    &origin,
+                                    origin,
                                 );
                             }
                         }
                     }
-                    Inbound::Frame(_) => {}
-                    Inbound::Exited => {
-                        if live.load(Ordering::SeqCst) {
-                            host.on_exit(generation).await;
-                        }
-                    }
                 }
+            },
+        );
+        let exited = peer.exited();
+        tokio::spawn(async move {
+            exited.await;
+            if let Some(host) = observer.upgrade() {
+                host.on_exit(generation).await;
             }
         });
 
@@ -579,12 +576,18 @@ impl AgentHost {
                 anyhow::bail!("Agent 脚本没有完成握手：{error}{}", self.log_hint());
             }
         }
-        if self.closed.load(Ordering::SeqCst) {
+        let published = {
+            let mut current = self.peer.lock().expect("never poisoned");
+            let publish = !self.closed.load(Ordering::SeqCst);
+            if publish {
+                *current = Some((generation, peer.clone()));
+            }
+            publish
+        };
+        if !published {
             peer.kill().await;
             anyhow::bail!("GeneHub 正在退出");
         }
-        became_live.store(true, Ordering::SeqCst);
-        *self.peer.lock().expect("never poisoned") = Some((generation, peer.clone()));
         if resolved.source == AgentSource::Override {
             self.layout.note_override_base(&self.id);
         }
@@ -690,25 +693,21 @@ impl AgentHost {
 
     /// The process that became live as `generation` is gone.
     async fn on_exit(&self, generation: u64) {
-        let gone = {
+        // Startup publishes under this same control lock. EOF after initialize
+        // therefore cannot be lost between the handshake and installation.
+        let _guard = self.control.lock().await;
+        let peer = {
             let mut current = self.peer.lock().expect("never poisoned");
-            match current.as_ref() {
-                // A newer process is already serving: the daemon replaced
-                // this one itself and has failed its turns already.
-                Some((live, _)) if *live != generation => return,
-                Some(_) => current.take().map(|(_, peer)| peer),
-                None => None,
+            if !current
+                .as_ref()
+                .is_some_and(|(live, _)| *live == generation)
+            {
+                return;
             }
+            current.take().expect("current Agent process").1
         };
-        let mut ending = None;
-        if let Some(peer) = gone {
-            // How it ended first: a signal from outside reads differently
-            // from the script's own exit (§6.2).
-            ending = peer.ending().await;
-            // Stdout closed, but the process (or what it started) may still
-            // be there.
-            peer.kill().await;
-        }
+        let ending = peer.ending().await;
+        peer.kill().await;
         // A stop the platform asked for ends in its own SIGTERM; that is
         // recorded in `stopping` before it is sent, and is not "external".
         let ours = self.stopping.load(Ordering::SeqCst);
@@ -935,7 +934,6 @@ impl AgentHost {
                         if still_current {
                             // The exit that follows is handled like any crash:
                             // turns failed, restart with backoff.
-                            host.peer.lock().expect("never poisoned").take();
                             peer.kill().await;
                         }
                     });

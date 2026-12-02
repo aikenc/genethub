@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::dataplane::stdio_sync::{write_frame, StdioSyncBridge};
@@ -44,11 +44,6 @@ pub(super) enum Wire {
 enum ReplyId {
     Builtin(String),
     Script(u64),
-}
-
-pub(super) enum Inbound {
-    Frame(Value),
-    Exited,
 }
 
 #[derive(Debug)]
@@ -90,6 +85,7 @@ pub(super) struct Peer {
     stdin: Mutex<ChildStdin>,
     pending: Arc<Pending>,
     next_id: AtomicU64,
+    ended: watch::Receiver<bool>,
     child: Mutex<Option<Child>>,
     stdout: Mutex<Option<JoinHandle<()>>>,
     stderr: Mutex<Option<JoinHandle<()>>>,
@@ -102,12 +98,13 @@ impl Peer {
         wire: Wire,
         target: String,
         logs: Arc<LogRing>,
-    ) -> (Arc<Self>, mpsc::Receiver<Inbound>) {
+        mut on_frame: impl FnMut(Value, &std::sync::Weak<Self>) + Send + 'static,
+    ) -> Arc<Self> {
         let output = child.stdout.take().expect("stdout was piped");
         let errors = child.stderr.take().expect("stderr was piped");
         let stdin = child.stdin.take().expect("stdin was piped");
         let pending = Arc::new(Pending::new(Some(HashMap::new())));
-        let (inbound, received) = mpsc::channel(64);
+        let (ended, exit) = watch::channel(false);
 
         let stderr = tokio::spawn({
             let logs = logs.clone();
@@ -122,49 +119,53 @@ impl Peer {
             }
         });
 
-        let stdout = tokio::spawn({
-            let pending = pending.clone();
-            let logs = logs.clone();
-            async move {
-                let mut reader = StdioSyncBridge::new(output, u64::MAX);
-                while let Ok(Some(line)) = reader.read(false).await {
-                    if line.iter().all(u8::is_ascii_whitespace) {
-                        continue;
-                    }
-                    let Ok(frame) = serde_json::from_slice::<Value>(line) else {
-                        logs.push("[daemon] 无法解析 Agent 协议行".into());
-                        continue;
-                    };
-                    if let Some(id) = wire.reply_id(&frame) {
-                        let waiting = pending
-                            .lock()
-                            .expect("Agent replies")
-                            .as_mut()
-                            .and_then(|waiting| waiting.remove(&id));
-                        if let Some(reply) = waiting {
-                            let _ = reply.send(wire.reply(frame));
-                        }
-                    } else if inbound.send(Inbound::Frame(frame)).await.is_err() {
-                        break;
-                    }
-                }
-                // Removing the table also refuses calls registered after EOF.
-                pending.lock().expect("Agent replies").take();
-                let _ = inbound.send(Inbound::Exited).await;
-                tracing::info!(target: "agent", "{target}: exited");
-            }
-        });
-
         let peer = Arc::new(Self {
             stdin: Mutex::new(stdin),
-            pending,
+            pending: pending.clone(),
             next_id: AtomicU64::new(1),
+            ended: exit,
             child: Mutex::new(Some(child)),
-            stdout: Mutex::new(Some(stdout)),
+            stdout: Mutex::new(None),
             stderr: Mutex::new(Some(stderr)),
-            logs,
+            logs: logs.clone(),
         });
-        (peer, received)
+        let origin = Arc::downgrade(&peer);
+        *peer.stdout.try_lock().expect("new Agent stdout") = Some(tokio::spawn(async move {
+            let mut reader = StdioSyncBridge::new(output, u64::MAX);
+            while let Ok(Some(line)) = reader.read(false).await {
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                let Ok(frame) = serde_json::from_slice::<Value>(line) else {
+                    logs.push("[daemon] 无法解析 Agent 协议行".into());
+                    continue;
+                };
+                if let Some(id) = wire.reply_id(&frame) {
+                    let waiting = pending
+                        .lock()
+                        .expect("Agent replies")
+                        .as_mut()
+                        .and_then(|waiting| waiting.remove(&id));
+                    if let Some(reply) = waiting {
+                        let _ = reply.send(wire.reply(frame));
+                    }
+                } else {
+                    on_frame(frame, &origin);
+                }
+            }
+            // Removing the table also refuses calls registered after EOF.
+            pending.lock().expect("Agent replies").take();
+            ended.send_replace(true);
+            tracing::info!(target: "agent", "{target}: exited");
+        }));
+        peer
+    }
+
+    pub fn exited(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut ended = self.ended.clone();
+        async move {
+            let _ = ended.wait_for(|exited| *exited).await;
+        }
     }
 
     pub async fn active_pid(&self) -> Option<u32> {

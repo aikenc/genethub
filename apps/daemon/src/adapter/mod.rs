@@ -550,17 +550,13 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
-    fn watch_child(
-        child: crate::os_process::Child,
-    ) -> (
-        Arc<stdio::Peer>,
-        tokio::sync::mpsc::Receiver<stdio::Inbound>,
-    ) {
+    fn watch_child(child: crate::os_process::Child) -> Arc<stdio::Peer> {
         stdio::Peer::attach(
             child,
             stdio::Wire::Builtin,
             "test-agent".into(),
             Arc::new(stdio::LogRing::default()),
+            |_, _| {},
         )
     }
 
@@ -579,7 +575,7 @@ mod tests {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("sh runs");
-        let (peer, _received) = watch_child(child);
+        let peer = watch_child(child);
         let message = peer.diagnose("Claude Code", peer.ending().await).await;
         assert!(
             message.contains("Invalid API key"),
@@ -604,7 +600,7 @@ mod tests {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("sh runs");
-        let (peer, _received) = watch_child(child);
+        let peer = watch_child(child);
         let message = peer
             .diagnose(crate::channel::AGENT_LABEL, peer.ending().await)
             .await;
@@ -625,7 +621,7 @@ mod tests {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("sh runs");
-        let (peer, _received) = watch_child(child);
+        let peer = watch_child(child);
         let ending = peer.ending().await;
         assert_eq!(ending, Some(Ending::Signal(9)));
         let message = peer.diagnose(crate::channel::AGENT_LABEL, ending).await;
