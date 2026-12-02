@@ -768,6 +768,44 @@ def projection_content(sessions, references):
     }, references=references)
 
 
+def install_projection(t, root, snapshot, *, receiver_root=None):
+    if receiver_root is not None and (
+        not isinstance(snapshot, dict) or snapshot.get('version') != 1
+        or len(json.dumps(snapshot).encode()) > 524288
+    ):
+        raise t.ExpertError('无效协作摘要', '旧摘要保留', '核对源端版本与记录规模')
+    source, revision = snapshot.get('source'), snapshot.get('revision')
+    path = os.path.join(root, '.genethub', 'session-coordination.json')
+    pointer_path = os.path.join(root, '.genethub', 'coordination-source.json')
+    pointer = dict(version=1, source=source, projection='session-coordination.json')
+    if receiver_root is None and t.read_json(pointer_path) == pointer:
+        if (t.read_dispatch_record(path) or {}).get('revision', 0) >= revision:
+            return
+    with t.inbox_lock(root, 'projection', purpose='协作投影'):
+        old = t.read_dispatch_record(path) or {}
+        if receiver_root is not None:
+            owner = t.read_dispatch_record(os.path.join(receiver_root, '.genethub', 'task-source.json')) or {}
+            expected = owner.get('source') or old.get('source')
+            if type(revision) is not int or revision < 1 or not isinstance(source, str) or not source or (expected and expected != source):
+                raise t.ExpertError('协作摘要来源或版本不符', '旧摘要保留', '核对源 Team 和原安装绑定')
+            rows = snapshot.get('sessions')
+            if not isinstance(rows, dict) or len(rows) > 4096 or any(
+                not t.SESSION_ID.fullmatch(sid) or not isinstance(value, dict) or value.get('source') != source
+                or type(value.get('active')) is not bool
+                or any(type(value.get(k, 0)) is not int or not 0 <= value.get(k, 0) <= 4294967295 for k in ('pending', 'ready', 'unknown'))
+                for sid, value in rows.items()
+            ):
+                raise t.ExpertError('协作摘要内容无效', '旧摘要保留', '核对源端的通用会话摘要格式')
+        before = old.get('revision', 0)
+        if receiver_root is not None and revision == before and any(old.get(k) != v for k, v in snapshot.items() if k != 'receivedAtMs'):
+            raise t.ExpertError('同一摘要版本内容不同', '旧摘要保留', '源端递增 revision 后重发')
+        if (receiver_root is None or revision > before) and t.read_json(pointer_path) != pointer:
+            t.write_json(pointer_path, pointer)
+        if revision > before:
+            accepted = dict(snapshot, receivedAtMs=t.now_ms()) if receiver_root is not None else snapshot
+            t.write_json(path, accepted)
+
+
 def _publish(t, root):
     """A single indexed snapshot of durable obligations; no remote history scans."""
     now = t.now_ms()
@@ -777,7 +815,8 @@ def _publish(t, root):
         if not sid or not t.SESSION_ID.fullmatch(sid):
             return None
         return projected.setdefault(sid, dict(source=source, taskId=None, active=False, pending=0, ready=0, unknown=0, updatedAtMs=now, stale=False))
-    for record in records(t, root, 'pending'):
+    pending = records(t, root, 'pending')
+    for record in pending:
         own = row(record.get('sessionId'))
         if own is not None:
             own['active'] = True
@@ -857,39 +896,27 @@ def _publish(t, root):
         t.write_json(markers_path, markers)
         snapshot = dict(version=1, source=source, revision=revision, receivedAtMs=now, updatedAtMs=now, sessions=projected, references=references)
         t.write_json(snapshot_path, snapshot)
-    pointer = dict(version=1, source=source, projection='session-coordination.json')
     for target in roots:
         if os.path.isdir(target) and os.path.realpath(target) != os.path.realpath(root):
-            pointer_path = os.path.join(target, '.genethub', 'coordination-source.json')
-            target_snapshot = os.path.join(target, '.genethub', 'session-coordination.json')
-            old = t.read_dispatch_record(target_snapshot) or {}
-            if old.get('revision', 0) >= revision and t.read_json(pointer_path) == pointer:
-                continue
-            with t.inbox_lock(target, 'projection', purpose='本地协作投影'):
-                if t.read_json(pointer_path) != pointer:
-                    t.write_json(pointer_path, pointer)
-                old = t.read_dispatch_record(target_snapshot) or {}
-                if old.get('revision', 0) < revision:
-                    t.write_json(target_snapshot, snapshot)
+            install_projection(t, target, snapshot)
     # Changed projections or a one-minute heartbeat only, and only to bindings
     # with an actual task/pending execution. Empty views clear previous hints.
-    remote_roles = {(x.get('machine'), x.get('kind')) for x in records(t, root, 'pending') if x.get('machine')}
+    remote_roles = {(x.get('machine'), x.get('kind')) for x in pending if x.get('machine')}
     for task in tasks:
         owner = task.get('owner') or {}
         if owner.get('machine'): remote_roles.add((owner['machine'], owner.get('space')))
     bindings = t.remote_targets(root)
-    content_id = identity(json.dumps(content, sort_keys=True))
     previous_markers = dict(markers)
     for role, target in bindings.items():
         key = identity(json.dumps(target, sort_keys=True))
         before = markers.get(key, {})
         if (target.get('machineId'), role) not in remote_roles and not before:
             continue
-        if before.get('content') == content_id and 'error' not in before and 0 <= now - before.get('atMs', 0) < 60_000:
+        if before.get('revision') == revision and 'error' not in before:
             continue
         try:
             t.remote_receive(target, dict(id=source, operation='coordination', workspaceId=target['workspaceId'], role=role, snapshot={k:v for k,v in snapshot.items() if k != 'receivedAtMs'}))
-            markers[key] = dict(content=content_id, atMs=now)
+            markers[key] = dict(revision=revision)
         except t.ExpertError as error:
             markers[key] = dict(before, error=error.what)
     if markers != previous_markers:

@@ -142,7 +142,7 @@ def genet(*args, ok_codes=(0,)):
     if len(args) >= 2 and args[0] == "space" and args[1] == "open":
         _WORKSPACES_CACHE["items"] = None
     if not _reads_only(args):
-        _SYNC["fresh"].clear()
+        _SYNC["current"].clear()
     return envelope.get("data") or {}
 
 
@@ -571,31 +571,7 @@ def _cmd_receive(args):
                               "在定义源把该岗位的 TEAM_MACHINE 指向本机后运行 `run.py employee sync`")
     role_root = workspace_root(entry)
     if request.get("operation") == "coordination":
-        snapshot = request.get("snapshot")
-        if not isinstance(snapshot, dict) or snapshot.get("version") != 1 or len(json.dumps(snapshot).encode()) > 524288:
-            raise ExpertError("无效协作摘要", "旧摘要保留", "核对源端版本与记录规模")
-        destination = os.path.join(role_root, ".genethub", "session-coordination.json")
-        with inbox_lock(role_root, "projection", purpose="协作投影"):
-            old_projection = read_dispatch_record(destination) or {}
-            owner = read_dispatch_record(os.path.join(root, ".genethub", "task-source.json")) or {}
-            expected = owner.get("source") or old_projection.get("source")
-            revision, source = snapshot.get("revision"), snapshot.get("source")
-            if type(revision) is not int or revision < 1 or not isinstance(source, str) or not source or (expected and expected != source):
-                raise ExpertError("协作摘要来源或版本不符", "旧摘要保留", "核对源 Team 和原安装绑定")
-            rows = snapshot.get("sessions")
-            if not isinstance(rows, dict) or len(rows) > 4096 or any(
-                not SESSION_ID.fullmatch(sid) or not isinstance(value, dict) or value.get("source") != source
-                or type(value.get("active")) is not bool
-                or any(type(value.get(k, 0)) is not int or not 0 <= value.get(k, 0) <= 4294967295 for k in ("pending", "ready", "unknown"))
-                for sid, value in rows.items()
-            ):
-                raise ExpertError("协作摘要内容无效", "旧摘要保留", "核对源端的通用会话摘要格式")
-            before = old_projection.get("revision", 0)
-            if revision > before:
-                write_json(os.path.join(role_root, ".genethub", "coordination-source.json"), {"version": 1, "source": source})
-                write_json(destination, dict(snapshot, receivedAtMs=now_ms()))
-            elif revision == before and any(old_projection.get(k) != v for k, v in snapshot.items() if k != "receivedAtMs"):
-                raise ExpertError("同一摘要版本内容不同", "旧摘要保留", "源端递增 revision 后重发")
+        team_tasks.install_projection(sys.modules[__name__], role_root, request.get("snapshot"), receiver_root=root)
         print(json.dumps({"ok": True, "projected": True}))
         return
     if request.get("operation") == "task-operation":
@@ -802,49 +778,44 @@ HOOK_SESSIONS_TTL = 20.0
 
 def clear_sessions_cache():
     _WORKSPACE_SESSIONS_CACHE.clear()
-    _SYNC["fresh"].clear()
+    _SYNC["current"].clear()
 
 
 # 定时钩子每台机器每轮一次 `session list --since` 增量同步，本轮的 sessions_of/session_summary 由它提供；
 # 本轮里自己改过会话（派单、发消息等）后下次读取再同步一次。只换数据来源：每处到点、超时、卡住等时间判定
 # 仍按当前时间每轮照常计算，钩子不因“没有变化”跳过任何一轮。目标机不支持或同步失败时，本轮回到逐个查询。
-_SYNC = {"root": None, "wanted": {}, "fresh": set(), "rows": {}, "covered": {}, "off": set()}
+_SYNC = {"root": None, "wanted": {}, "current": {}, "off": set()}
 SYNC_MAX_PAGES = 50
 SYNC_MAX_WORKSPACES = 100
 SYNC_FORGET_MS = 24 * 3600 * 1000
 
 
-def _sync_pull(machine, scope, since):
-    """Changed rows, removed ids, the next cursor, and whether the target restarted the scope."""
+def _sync_pull(machine, scope, since=None, rows=None):
+    """Apply a complete pull to a private set of rows before publishing it."""
     flags = ["session", "list"]
     for workspace_id in sorted(scope):
         flags += ["--workspace", workspace_id]
     flags += [*machine_args(machine), "--since", since or "start"]
-    changed, removed, reset = {}, set(), False
+    if rows is None:
+        rows = {}
     for _ in range(SYNC_MAX_PAGES):
         page = genet(*flags)
-        rows, gone, cursor = page.get("sessions"), page.get("removed"), page.get("cursor")
-        if not isinstance(rows, list) or not isinstance(gone, list) or not isinstance(cursor, str) or not cursor:
+        updates, gone, cursor = page.get("sessions"), page.get("removed"), page.get("cursor")
+        if not isinstance(updates, list) or not isinstance(gone, list) or not isinstance(cursor, str) or not cursor:
             raise ExpertError("会话增量响应无法核对", "本轮回到逐个查询，没有按空列表处理", "核对目标机 session list --since 回执")
         if page.get("reset") is True:
-            changed.clear()
-            removed.clear()
-            reset = True
+            rows.clear()
         for ref in gone:
             if not isinstance(ref, dict) or not isinstance(ref.get("id"), str):
                 raise ExpertError("会话增量删除记录无法核对", "本轮回到逐个查询", "核对目标机 session list --since 回执")
-            key = (ref.get("workspaceId"), ref["id"])
-            changed.pop(key, None)
-            removed.add(key)
-        for row in rows:
+            rows.pop((ref.get("workspaceId"), ref["id"]), None)
+        for row in updates:
             if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or not SESSION_ID.match(row["id"])
                     or row.get("workspaceId") not in scope or not isinstance(row.get("status"), str)):
                 raise ExpertError("会话增量记录无法核对", "本轮回到逐个查询，没有发布部分结果", "核对目标机 session list --since 回执")
-            key = (row["workspaceId"], row["id"])
-            removed.discard(key)
-            changed[key] = row
+            rows[(row["workspaceId"], row["id"])] = row
         if page.get("complete") is True:
-            return changed, removed, cursor, reset
+            return rows, cursor
         flags[-1] = cursor
     raise ExpertError("会话增量同步没有收敛", "本轮回到逐个查询", "核对目标机 session list --since 的 cursor 是否推进")
 
@@ -879,30 +850,18 @@ def _sync_machine(key):
     machine = key or None
     covered = set(entry.get("covered") or [])
     cursor = entry.get("cursor") if isinstance(entry.get("cursor"), str) and covered else None
-    rows = {}
-    for row in entry.get("sessions") or []:
-        if isinstance(row, dict) and row.get("workspaceId") in covered & scope and isinstance(row.get("id"), str):
-            rows[(row["workspaceId"], row["id"])] = row
-    if cursor is None:
-        rows, _, cursor, _ = _sync_pull(machine, scope, None)
-    else:
-        added = scope - covered
-        if added:
-            fresh, _, _, _ = _sync_pull(machine, added, None)
-            rows.update(fresh)
-        changed, removed, cursor, reset = _sync_pull(machine, scope, cursor)
-        if reset:
-            rows = changed
-        else:
-            for gone in removed:
-                rows.pop(gone, None)
-            rows.update(changed)
+    retained = covered & scope if cursor is not None else set()
+    rows = {(row["workspaceId"], row["id"]): row for row in entry.get("sessions") or []
+            if isinstance(row, dict) and row.get("workspaceId") in retained and isinstance(row.get("id"), str)}
+    if cursor is not None:
+        if added := scope - covered:
+            initial, _ = _sync_pull(machine, added)
+            rows.update(initial)
+    rows, cursor = _sync_pull(machine, scope, cursor, rows)
     machines[key] = {"cursor": cursor, "covered": sorted(scope), "workspaces": used,
                      "sessions": list(rows.values()), "syncedAtMs": now_ms()}
     write_json(path, {"version": 1, "machines": machines})
-    _SYNC["rows"][key] = rows
-    _SYNC["covered"][key] = scope
-    _SYNC["fresh"].add(key)
+    return rows, scope
 
 
 def _sync_remember():
@@ -939,16 +898,17 @@ def _synced(machine, workspace_id=None):
                       and isinstance(target.get("workspaceId"), str) and target["workspaceId"])
     if workspace_id:
         wanted.add(workspace_id)
-    if key not in _SYNC["fresh"] or (workspace_id and workspace_id not in _SYNC["covered"].get(key, ())):
+    current = _SYNC["current"].get(key)
+    if current is None or (workspace_id and workspace_id not in current[1]):
         try:
-            _sync_machine(key)
+            current = _sync_machine(key)
         except ExpertError:
-            # Offline or not upgraded: the stored snapshot is kept for the next tick, never used now.
+            # Keep the last durable cursor for the next tick, never use it now.
             _SYNC["off"].add(key)
             return None
-    if key not in _SYNC["fresh"]:
-        return None
-    return _SYNC["rows"].get(key, {}), _SYNC["covered"].get(key, set())
+        if current is not None:
+            _SYNC["current"][key] = current
+    return current
 
 
 def auto_describe_session(session_id, text):
@@ -4825,7 +4785,7 @@ def cmd_hook(_args):
     global SESSIONS_TTL
     SESSIONS_TTL = HOOK_SESSIONS_TTL  # 一轮钩子共用一份 session 快照；非钩子命令仍用 2s
     root = find_root()
-    _SYNC.update(root=root, wanted={}, fresh=set(), rows={}, covered={}, off=set())
+    _SYNC.update(root=root, wanted={}, current={}, off=set())
     SYSTEM_ISSUES_SEEN.discard(root)
     name, mine = me(root)
     _SYNC["wanted"][""] = set(mine["spaces"].values())
