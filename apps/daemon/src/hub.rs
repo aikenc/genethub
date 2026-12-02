@@ -316,18 +316,39 @@ impl Client {
         Ok(reply.machines)
     }
 
-    /// Publishes the complete safe workspace catalogue for this node.
-    ///
-    /// It intentionally remains a small HTTP bootstrap call during the Fabric
-    /// migration. The body type has no field for an absolute path, and the
-    /// node's existing credential is presented only as an Authorization
-    /// header. Real-time operations use the single Fabric socket instead.
+    /// Publishes path-free catalog changes using the node's own credential.
     pub async fn sync_workspace_catalog(
         &self,
         enrollment: &Enrollment,
         catalog: &WorkspaceCatalog,
+        previous: Option<&WorkspaceCatalog>,
         replaces_generation: Option<&str>,
     ) -> Result<()> {
+        let url = self.url("/api/fabric/v2/workspace-catalog/sync")?;
+        let send = |base| {
+            let url = url.clone();
+            async move {
+                self.http
+                    .put(url)
+                    .bearer_auth(&enrollment.secret)
+                    .json(&catalog.batch(base, replaces_generation)?)
+                    .send()
+                    .await
+                    .context("publishing workspace catalogue changes")
+            }
+        };
+        let mut response = send(previous).await?;
+        if previous.is_some() && response.status().as_u16() == 409 {
+            // A rejected base can be repaired by a same-generation snapshot.
+            // The Hub still controls generation replacement and rejects stale revisions.
+            response = send(None).await?;
+        }
+        if response.status().as_u16() != 404 {
+            return require_success(response, "the Hub refused the workspace catalogue").map(drop);
+        }
+
+        // A daemon can be upgraded before the Hub knows the sync endpoint.
+        // An older Hub still receives the same confirmed, path-free rows.
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Upload<'a> {
@@ -1019,20 +1040,26 @@ mod tests {
         };
 
         Client::new(&origin)
-            .sync_workspace_catalog(&enrollment, &catalog, Some("wcg_previous"))
+            .sync_workspace_catalog(&enrollment, &catalog, None, Some("wcg_previous"))
             .await
             .unwrap();
         let request = seen_rx.await.unwrap();
-        assert!(request.starts_with("PUT /api/fabric/v2/workspace-catalog "));
+        assert!(request.starts_with("PUT /api/fabric/v2/workspace-catalog/sync "));
         assert!(request
             .to_ascii_lowercase()
             .contains("authorization: bearer node-secret"));
         let body = request.split("\r\n\r\n").nth(1).unwrap();
         let json: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(json["generation"], "wcg_public");
-        assert_eq!(json["replacesGeneration"], "wcg_previous");
-        assert_eq!(json["revision"], 7);
-        assert_eq!(json["workspaces"][0]["localWorkspaceId"], "w_opaque");
+        assert_eq!(
+            json["version"],
+            serde_json::json!(["wcg_public", 7]).to_string()
+        );
+        assert_eq!(
+            json["baseVersion"],
+            serde_json::json!(["wcg_previous", null]).to_string()
+        );
+        assert_eq!(json["reset"], true);
+        assert_eq!(json["ops"][0]["value"]["localWorkspaceId"], "w_opaque");
         assert!(json.get("machineId").is_none());
         assert!(json.get("daemonId").is_none());
         assert!(

@@ -406,7 +406,7 @@ fn publish_workspaces(
     let enrollment = enrollment.clone();
     tokio::spawn(async move {
         let client = hub::Client::new(&enrollment.hub_url);
-        let mut published: Option<crate::workspace::CatalogVersion> = None;
+        let mut published: Option<crate::workspace::WorkspaceCatalog> = None;
         let mut retry_seconds = 5u64;
         loop {
             changes.borrow_and_update();
@@ -415,7 +415,7 @@ fn publish_workspaces(
             };
             let known = published
                 .as_ref()
-                .map(|(generation, revision)| (generation.as_str(), *revision));
+                .map(|catalog| (catalog.generation.as_str(), catalog.revision));
             let generation = known
                 .map(|(generation, _)| generation)
                 .or(enrollment.workspace_catalog_generation.as_deref());
@@ -426,12 +426,17 @@ fn publish_workspaces(
                 .context("workspace catalogue projection failed");
             drop(state);
             let uploaded = match catalog {
-                Ok(Some(catalog)) => {
-                    sync_catalog_version(&client, &weak_state, &enrollment, &catalog, generation)
-                        .await
-                        .context("workspace catalogue was not published and durably acknowledged")
-                        .map(Some)
-                }
+                Ok(Some(catalog)) => sync_catalog_version(
+                    &client,
+                    &weak_state,
+                    &enrollment,
+                    &catalog,
+                    published.as_ref(),
+                    generation,
+                )
+                .await
+                .context("workspace catalogue was not published and durably acknowledged")
+                .map(|_| Some(catalog)),
                 Ok(None) => Ok(None),
                 Err(error) => Err(error),
             };
@@ -470,11 +475,12 @@ async fn sync_catalog_version(
     weak_state: &Weak<AppState>,
     enrollment: &Enrollment,
     catalog: &crate::workspace::WorkspaceCatalog,
+    previous: Option<&crate::workspace::WorkspaceCatalog>,
     generation: Option<&str>,
 ) -> Result<crate::workspace::CatalogVersion> {
     let replaces_generation = generation.filter(|generation| *generation != catalog.generation);
     client
-        .sync_workspace_catalog(enrollment, catalog, replaces_generation)
+        .sync_workspace_catalog(enrollment, catalog, previous, replaces_generation)
         .await?;
 
     if generation != Some(&catalog.generation) {
@@ -690,7 +696,7 @@ mod tests {
         let generation = expected.workspace_catalog_generation.as_deref();
 
         crate::config::fail_next_private_save(&state_path);
-        sync_catalog_version(&client, &weak_state, &expected, &catalog, generation)
+        sync_catalog_version(&client, &weak_state, &expected, &catalog, None, generation)
             .await
             .expect_err("the successful PUT must not hide a failed cursor save");
 
@@ -704,8 +710,14 @@ mod tests {
             Some("wcg_previous")
         );
         let first = requests.recv().await.unwrap();
-        assert_eq!(first["generation"], catalog.generation);
-        assert_eq!(first["replacesGeneration"], "wcg_previous");
+        assert_eq!(
+            first["version"],
+            serde_json::json!([catalog.generation, catalog.revision]).to_string()
+        );
+        assert_eq!(
+            first["baseVersion"],
+            serde_json::json!(["wcg_previous", null]).to_string()
+        );
 
         // The outer sync loop has no acknowledged publication and retries. The fake
         // Hub has already advanced to the incoming generation, just like the
@@ -715,9 +727,10 @@ mod tests {
         // acknowledgement can be confirmed without publishing it again.
         use crate::config::tests::file_replace_test_hooks::{fail_next_file_replace_at, Step};
         fail_next_file_replace_at(&state_path, Step::DirectorySynced);
-        let published = sync_catalog_version(&client, &weak_state, &expected, &catalog, generation)
-            .await
-            .unwrap();
+        let published =
+            sync_catalog_version(&client, &weak_state, &expected, &catalog, None, generation)
+                .await
+                .unwrap();
         assert_eq!(published, (catalog.generation.clone(), catalog.revision));
         assert_eq!(
             MachineState::load(&state_path)
@@ -729,8 +742,7 @@ mod tests {
             Some(&*catalog.generation)
         );
         let replay = requests.recv().await.unwrap();
-        assert_eq!(replay["generation"], catalog.generation);
-        assert_eq!(replay["replacesGeneration"], "wcg_previous");
+        assert_eq!(replay, first);
 
         // A restarted publisher takes its CAS cursor from state.json. It may
         // harmlessly republish the current snapshot, but no longer claims to
@@ -741,13 +753,15 @@ mod tests {
             &weak_state,
             &restarted,
             &catalog,
+            None,
             restarted.workspace_catalog_generation.as_deref(),
         )
         .await
         .unwrap();
         let after_restart = requests.recv().await.unwrap();
-        assert_eq!(after_restart["generation"], catalog.generation);
-        assert!(after_restart.get("replacesGeneration").is_none());
+        assert_eq!(after_restart["version"], first["version"]);
+        assert!(after_restart["baseVersion"].is_null());
+        assert_eq!(after_restart["reset"], true);
     }
 
     #[tokio::test]
@@ -790,12 +804,14 @@ mod tests {
             .unwrap();
         publisher.abort();
 
-        assert_eq!(renamed["generation"], initial["generation"]);
-        assert!(renamed["revision"].as_u64() > initial["revision"].as_u64());
-        let projects = renamed["workspaces"].as_array().unwrap();
-        assert!(projects
-            .iter()
-            .any(|row| row["localWorkspaceId"] == workspace.id && row["reportedName"] == "after"));
+        assert_eq!(initial["reset"], true);
+        assert_eq!(renamed["reset"], false);
+        assert_eq!(renamed["baseVersion"], initial["version"]);
+        assert_ne!(renamed["version"], initial["version"]);
+        let ops = renamed["ops"].as_array().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["key"], workspace.id);
+        assert_eq!(ops[0]["value"]["reportedName"], "after");
         assert!(!renamed
             .to_string()
             .contains(&dir.path().to_string_lossy().to_string()));
@@ -911,14 +927,18 @@ mod tests {
                 };
                 let body = &buffer[header_end + 4..header_end + 4 + content_length];
                 let json: serde_json::Value = serde_json::from_slice(body).unwrap();
-                let incoming = json["generation"].as_str().unwrap();
-                let replacement = json
-                    .get("replacesGeneration")
-                    .and_then(serde_json::Value::as_str);
-                let accepted = incoming == current_generation
-                    || replacement == Some(current_generation.as_str());
+                let version: (String, u64) =
+                    serde_json::from_str(json["version"].as_str().unwrap()).unwrap();
+                let base: Option<(String, Option<u64>)> = json["baseVersion"]
+                    .as_str()
+                    .map(|token| serde_json::from_str(token).unwrap());
+                let accepted = version.0 == current_generation
+                    || (json["reset"] == true
+                        && base.as_ref().is_some_and(|(generation, revision)| {
+                            *generation == current_generation && revision.is_none()
+                        }));
                 if accepted {
-                    current_generation = incoming.to_string();
+                    current_generation = version.0;
                 }
                 requests_tx.send(json).unwrap();
                 let status = if accepted {

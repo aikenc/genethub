@@ -83,6 +83,45 @@ pub struct WorkspaceCatalog {
     pub workspaces: Vec<CatalogWorkspace>,
 }
 
+impl WorkspaceCatalog {
+    pub(crate) fn batch(
+        &self,
+        previous: Option<&Self>,
+        replaces_generation: Option<&str>,
+    ) -> Result<genehub_proto::SyncBatch> {
+        use genehub_proto::SyncOp;
+        let previous = previous.filter(|previous| previous.generation == self.generation);
+        let mut prior: HashMap<_, _> = previous
+            .into_iter()
+            .flat_map(|previous| &previous.workspaces)
+            .map(|row| (&row.local_workspace_id, row))
+            .collect();
+        let mut ops = Vec::new();
+        for row in &self.workspaces {
+            if prior.remove(&row.local_workspace_id) != Some(row) {
+                ops.push(SyncOp::Put {
+                    key: row.local_workspace_id.clone(),
+                    value: serde_json::to_value(row)?,
+                });
+            }
+        }
+        let mut removals: Vec<_> = prior.into_keys().cloned().collect();
+        removals.sort_unstable();
+        ops.extend(removals.into_iter().map(|key| SyncOp::Remove { key }));
+        Ok(genehub_proto::SyncBatch {
+            version: serde_json::json!([self.generation, self.revision]).to_string(),
+            base_version: previous
+                .map(|old| serde_json::json!([old.generation, old.revision]).to_string())
+                .or_else(|| {
+                    replaces_generation.map(|old| serde_json::json!([old, null]).to_string())
+                }),
+            reset: previous.is_none(),
+            complete: true,
+            ops,
+        })
+    }
+}
+
 pub(crate) type CatalogVersion = (String, u64);
 const SUMMARY_SCOPE: &str = "directory.workspaces";
 
@@ -107,13 +146,14 @@ pub struct Workspaces {
 
 // The encoding is derived from these immutable facts, so it shares their lifetime.
 struct WorkspaceSummary {
+    catalog: CatalogVersion,
     workspaces: Vec<WorkspaceInfo>,
     directory: OnceCell<Arc<Snapshot>>,
 }
 
 impl PartialEq for WorkspaceSummary {
     fn eq(&self, other: &Self) -> bool {
-        self.workspaces == other.workspaces
+        self.catalog == other.catalog && self.workspaces == other.workspaces
     }
 }
 
@@ -756,9 +796,14 @@ impl Workspaces {
                     .registered_workspaces()
                     .map(|entry| self.project_workspace(entry, &config, &terminations))
                     .collect();
+                let catalog = (
+                    config.workspace_catalog_generation.clone(),
+                    config.workspace_catalog_revision,
+                );
                 drop(config);
                 workspaces.sort_by(|a, b| a.name.cmp(&b.name));
                 Ok(WorkspaceSummary {
+                    catalog,
                     workspaces,
                     directory: OnceCell::new(),
                 })
@@ -868,16 +913,31 @@ impl Workspaces {
         &self,
         known: Option<(&str, u64)>,
     ) -> Result<Option<WorkspaceCatalog>> {
-        // Config is installed under its write lock only after persistence.
-        // Hub sees the registry fields and their durable version in that read.
-        let config = self.config.read().await;
-        let generation = config.workspace_catalog_generation.clone();
-        let revision = config.workspace_catalog_revision;
-        if known == Some((generation.as_str(), revision)) {
-            return Ok(None);
+        let confirmed = {
+            let config = self.config.read().await;
+            let generation = &config.workspace_catalog_generation;
+            let revision = config.workspace_catalog_revision;
+            if known == Some((generation.as_str(), revision)) {
+                return Ok(None);
+            }
+            (generation.clone(), revision)
+        };
+        let mut summary = self
+            .observe_summary(ReconcileSnapshot::Cached)
+            .await?
+            .expect("workspace observation loads missing workspaces");
+        // A different registry view can share the config owner without sharing
+        // this Projection. Its committed version still takes precedence.
+        if summary.catalog != confirmed {
+            summary = self
+                .observe_summary(ReconcileSnapshot::Refresh)
+                .await?
+                .expect("explicit workspace observation always reads");
         }
-        let mut workspaces: Vec<_> = config
-            .registered_workspaces()
+        let (generation, revision) = &summary.catalog;
+        let mut workspaces: Vec<_> = summary
+            .workspaces
+            .iter()
             .map(|workspace| CatalogWorkspace {
                 local_workspace_id: workspace.id.clone(),
                 reported_name: safe_catalog_name(&workspace.name, &workspace.id),
@@ -886,8 +946,8 @@ impl Workspaces {
             .collect();
         workspaces.sort_by(|a, b| a.local_workspace_id.cmp(&b.local_workspace_id));
         Ok(Some(WorkspaceCatalog {
-            generation,
-            revision,
+            generation: generation.clone(),
+            revision: *revision,
             workspaces,
         }))
     }
@@ -2319,7 +2379,14 @@ fn update_path_digest(digest: &mut Sha256, path: &Path) {
 /// only the path-free discovery projection gets a deterministic fallback.
 fn safe_catalog_name(name: &str, local_workspace_id: &str) -> String {
     let trimmed = name.trim();
-    let invalid = trimmed.is_empty()
+    let bytes = trimmed.as_bytes();
+    let absolute = trimmed.starts_with(['/', '\\'])
+        || trimmed
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        || matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+    let invalid = absolute
+        || trimmed.is_empty()
         || trimmed.chars().any(|character| {
             character.is_control()
                 || matches!(
@@ -3646,10 +3713,15 @@ mod tests {
 
         let catalog = spaces.catalog_after(None).await.unwrap().unwrap();
         assert_eq!(catalog.workspaces[0].reported_name, "Workspace · 12345678");
-        assert!(!catalog.workspaces[0]
-            .reported_name
-            .chars()
-            .any(char::is_control));
+        for name in [
+            "/private/project",
+            r"C:\Users\owner",
+            "file:///private/project",
+        ] {
+            spaces.rename("w_unsafe12345678", name).await.unwrap();
+            let catalog = spaces.catalog_after(None).await.unwrap().unwrap();
+            assert_eq!(catalog.workspaces[0].reported_name, "Workspace · 12345678");
+        }
     }
 
     #[tokio::test]

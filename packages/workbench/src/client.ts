@@ -47,7 +47,7 @@ export { MachineConnections, machineRefs } from "./protocol/machine-connections"
 export type { MachineRef, MachineLease, MachineSource, MachineConnectionOptions } from "./protocol/machine-connections";
 
 export { clearDirectoryCaches } from "./protocol/scope-cache";
-export { readPages } from "./protocol/sync";
+export { applySyncPart, confirmSyncBase, decodeSyncBatch, readPages } from "./protocol/sync";
 
 export { fileTreeFromSync, gitStatusFromSync } from "./protocol/sync";
 

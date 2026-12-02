@@ -59,6 +59,7 @@ export type {
   SessionInspection,
   SessionNarrativePage,
   SessionRoundPage,
+  SessionSnapshot,
   SessionSummary,
   SupportDiagnostics,
   LogTail,

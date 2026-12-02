@@ -62,6 +62,10 @@ defineSpecialty({
       {machineId:b.client.identity!.machineId,workspaceId:b.workspaceId,name:"共享验证"},
       {machineId:"m_unavailable",workspaceId:"w_unknown",name:"离线岗位"},
     ]}));
+    await t.tools.waitUntil(async () => {
+      const directory = await account.json<{ workspaces: Array<{ name: string }> }>("/app/workspaces");
+      return directory.workspaces.some(workspace => workspace.name === "共享验证");
+    }, 15_000);
     // An in-place edit from outside the daemon reaches the unscoped catalog
     // within its 30s cold look, not on the next call.
     await t.tools.waitUntil(async()=>{
@@ -74,6 +78,23 @@ defineSpecialty({
     }).filter(cookie => cookie.name);
     await browser.context.addCookies(cookies);
     const page = browser.page; let connects = 0;
+    await page.addInitScript(() => {
+      const roster = new Set<EventSource>();
+      const native = window.EventSource;
+      window.EventSource = class extends native {
+        constructor(url: string | URL, options?: EventSourceInit) {
+          super(url, options);
+          if (new URL(url, location.href).pathname === "/app/machines") roster.add(this);
+        }
+        override close() { roster.delete(this); super.close(); }
+      };
+      document.addEventListener("test-close-machine-roster", () => {
+        for (const source of roster) {
+          source.close();
+          source.dispatchEvent(new Event("error"));
+        }
+      });
+    });
     page.on("pageerror", error => t.note(`Browser error: ${error.message}`));
     page.on("request", request => { if (request.method() === "POST" && /\/app\/machines\/[^/]+\/connect$/.test(new URL(request.url()).pathname)) connects++; });
     await page.goto(`${hub.origin}/d/${a.client.identity!.machineId}/w/${a.workspaceId}/s/${first}`);
@@ -128,13 +149,34 @@ defineSpecialty({
     await page.reload();
     await page.getByRole("heading", { name: "Hosted B session", exact: true }).waitFor();
     t.assertions.assert(page.url().includes(b.client.identity!.machineId.slice(2,10)), "reload did not preserve the selected source URL");
+    phase = "confirmed roster delta";
+    const rosterRead = (request: import("playwright").Request) =>
+      new URL(request.url()).pathname === "/app/machines" && !request.headers().accept?.includes("text/event-stream");
+    const named = await account.json<{ machines: Array<{ id: string; name: string }> }>("/app/me");
+    const hostedB = named.machines.find(machine => machine.name === "Hosted B");
+    if (!hostedB) throw new Error("Hosted B is missing from the account");
+    const restReads: string[] = [];
+    const recordRosterRead = (request: import("playwright").Request) => {
+      if (rosterRead(request)) restReads.push(request.url());
+    };
+    page.on("request", recordRosterRead);
+    try {
+      const rename = await account.fetch(`/app/machines/${hostedB.id}/rename`, {
+        method: "POST", body: JSON.stringify({ name: "Renamed Hosted B" }),
+      });
+      t.assertions.assert(rename.ok, "account machine rename failed");
+      await list.getByRole("button", { name: "机器筛选", exact: true }).click();
+      await list.getByRole("menuitemradio", { name: /Renamed Hosted B.*在线/ }).waitFor();
+      await page.keyboard.press("Escape");
+      t.assertions.assert(restReads.length === 0, "confirmed roster delta triggered a full REST read");
+    } finally {
+      page.off("request", recordRosterRead);
+    }
     phase="superseded history lookup";
     const latest = await t.flows.main.createBuiltinSession(b.client, b.workspaceId);
     await act(b.client, "session.updateMeta", { sessionId: latest, title: "Latest Hosted B session" });
     const latestRow = list.getByRole("button", { name: /Latest Hosted B session/ });
     await latestRow.waitFor();
-    const rosterRead = (request: import("playwright").Request) =>
-      new URL(request.url()).pathname === "/app/machines" && !request.headers().accept?.includes("text/event-stream");
     let releaseLookup!: () => void;
     let acknowledgeLookup!: () => void;
     const held = new Promise<void>(resolve => { releaseLookup = resolve; });
@@ -148,6 +190,7 @@ defineSpecialty({
     await page.route("**/app/machines", holdFirst);
     try {
       const lookup = page.waitForRequest(rosterRead);
+      await page.evaluate(() => document.dispatchEvent(new Event("test-close-machine-roster")));
       await page.evaluate(path => {
         history.pushState({}, "", path);
         dispatchEvent(new PopStateEvent("popstate"));
