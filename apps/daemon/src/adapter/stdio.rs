@@ -244,6 +244,18 @@ impl Peer {
         params: Value,
         deadline: Duration,
     ) -> Result<Value, CallError> {
+        self.call_if(method, params, deadline, || Ok(())).await
+    }
+
+    /// Check ownership under the writer lock so a close can follow a start
+    /// already on the pipe or prevent one that has not been written yet.
+    pub async fn call_if(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Duration,
+        admit: impl FnOnce() -> Result<(), CallError>,
+    ) -> Result<Value, CallError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let (sender, receiver) = oneshot::channel();
@@ -258,9 +270,13 @@ impl Peer {
             id,
         };
         tokio::time::timeout(deadline, async {
-            self.send(&frame)
-                .await
-                .map_err(|error| CallError::Gone(error.to_string()))?;
+            {
+                let mut stdin = self.stdin.lock().await;
+                admit()?;
+                write_frame(&mut *stdin, &frame)
+                    .await
+                    .map_err(|error| CallError::Gone(error.to_string()))?;
+            }
             receiver.await.map_err(|_| exited())?
         })
         .await

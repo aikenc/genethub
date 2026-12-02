@@ -684,6 +684,9 @@ class FixtureAgent(Agent):
         await handles[0].wait()
 
     async def open_session(self, ctx: Any) -> Session:
+        if ctx.config.resume is not None and CONTROL.get("resumeDelayMs"):
+            journal("resume-starting", genehubSession=ctx.session_id)
+            await asyncio.sleep(CONTROL["resumeDelayMs"] / 1000)
         if PROFILE == "hang-session-new" and fault_armed():
             # The CLI is up; its handshake never completes. Cancelling this
             # start (the user pressed stop) has to take that CLI with it.

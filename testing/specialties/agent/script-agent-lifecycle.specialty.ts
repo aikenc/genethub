@@ -477,7 +477,9 @@ lifecycleCase(
     "the session cannot be used after the restart",
   ],
   async (t) => {
-    const agent = installScriptAgent(t.env, { id: "fixture-setmodel", control: { profile: "ignore-set-model", once: true } });
+    const agent = installScriptAgent(t.env, {
+      id: "fixture-setmodel", control: { profile: "ignore-set-model", once: true, resumeDelayMs: 5_000 },
+    });
     await withWorkspace(t, async (opened) => {
       await t.flows.branches.waitForAgent(opened.client, agent.agentId, t.flows.branches.agentReady, { what: "ready" });
       const sessionId = await t.flows.main.createAgentSession(opened.client, {
@@ -502,10 +504,16 @@ lifecycleCase(
         `no daemon note about the missed deadline: ${logs.slice(-8).join(" | ")}`);
       await t.flows.branches.waitForAgent(opened.client, agent.agentId, t.flows.branches.agentReady, { what: "ready after the restart" });
 
+      await t.tools.waitUntil(() => journalOf(agent, "resume-starting").some(entry =>
+        entry.pid !== servePid && entry.genehubSession === sessionId), 10_000);
+      t.assertions.assert(!journalOf(agent, "resumed").some(entry => entry.pid !== servePid),
+        "the delayed resume had already completed before the send");
       const mark = events.length;
       await t.flows.main.sendPrompt(opened.client, sessionId, "after the restart");
       const terminal = await waitForTerminal(t, events, mark, 30_000);
       t.assertions.assert(terminal.type === "turnCompleted", `the turn after the restart ended ${JSON.stringify(terminal)}`);
+      t.assertions.assert(journalOf(agent, "resumed").filter(entry => entry.pid !== servePid).length === 1,
+        "the session was installed more than once on the replacement process");
     }, [agent]);
   },
   40_000,

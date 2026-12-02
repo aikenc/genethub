@@ -616,18 +616,14 @@ impl AgentHost {
         }
 
         for link in self.live_sessions() {
-            let Some(config) = link.resume_config() else {
+            if !link.update(|binding| binding.started.is_some()) {
                 continue;
-            };
+            }
             let peer = peer.clone();
-            let logs = self.logs.clone();
+            let host = host.clone();
             tokio::spawn(async move {
-                let params = json!({ "sessionId": link.id, "config": config });
-                if let Err(error) = peer
-                    .call("session.start", params, super::SESSION_START)
-                    .await
-                {
-                    logs.push(format!("[daemon] 重启后接回会话 {} 失败：{error}", link.id));
+                if let Err(error) = host.start_session(&link, &peer).await {
+                    host.logs.push(format!("[daemon] 重启后接回会话 {} 失败：{error}", link.id));
                 }
             });
         }
@@ -902,8 +898,35 @@ impl AgentHost {
             .map_err(|error| anyhow!("Agent 调用意外中止：{error}"))?
     }
 
-    async fn call_owned(&self, method: &str, params: Value, deadline: Duration) -> Result<Value> {
+    async fn call_owned(&self, method: &str, params: Value, mut deadline: Duration) -> Result<Value> {
+        if method == "session.close" {
+            return match self.current_peer() {
+                Some(peer) => self
+                    .call_on(peer, method, params, deadline, || Ok(()))
+                    .await,
+                None => Ok(json!({})),
+            };
+        }
         let peer = self.ensure_running().await?;
+        if method.starts_with("session.") {
+            let link = params["sessionId"]
+                .as_str()
+                .and_then(|id| self.session(id))
+                .ok_or_else(|| anyhow!("Agent 会话已关闭"))?;
+            if !link.started_on(&peer) {
+                let until = tokio::time::Instant::now() + deadline;
+                let process = peer.clone();
+                let host = link.host.clone();
+                // The attachment stays owned when this request runs out of time.
+                let startup = tokio::spawn(async move { host.start_session(&link, &process).await });
+                let result = tokio::time::timeout_at(until, startup)
+                    .await
+                    .map_err(|_| anyhow!("Agent 会话尚未恢复"))?;
+                result??;
+                deadline = until.saturating_duration_since(tokio::time::Instant::now());
+                anyhow::ensure!(!deadline.is_zero(), "Agent 会话尚未恢复");
+            }
+        }
         if method == "action.resume" {
             // Starting may fall back to another adapter. Bind the dispatch to
             // the process we will actually call, as well as the on-disk code.
@@ -931,7 +954,18 @@ impl AgentHost {
                 "恢复执行的进程已改变；不会派发答案"
             );
         }
-        match peer.call(method, params, deadline).await {
+        self.call_on(peer, method, params, deadline, || Ok(())).await
+    }
+
+    async fn call_on(
+        &self,
+        peer: Arc<Peer>,
+        method: &str,
+        params: Value,
+        deadline: Duration,
+        admit: impl FnOnce() -> Result<(), CallError>,
+    ) -> Result<Value> {
+        match peer.call_if(method, params, deadline, admit).await {
             Ok(value) => Ok(value),
             Err(CallError::Timeout) => {
                 self.logs.push(format!(
@@ -1208,6 +1242,35 @@ impl AgentHost {
             .and_then(Weak::upgrade)
     }
 
+    async fn start_session(&self, link: &ScriptSession, peer: &Arc<Peer>) -> Result<()> {
+        let _opening = link.opening.lock().await;
+        if link.started_on(peer) {
+            return Ok(());
+        }
+        let mut config = link.update(|binding| binding.config.clone());
+        config
+            .as_object_mut()
+            .expect("session configuration")
+            .entry("resume")
+            .or_insert(Value::Null);
+        self.call_on(
+            peer.clone(),
+            "session.start",
+            json!({ "sessionId": link.id, "config": config }),
+            super::SESSION_START,
+            || {
+                self.session(&link.id)
+                    .as_deref()
+                    .filter(|current| std::ptr::eq(*current, link))
+                    .map(|_| ())
+                    .ok_or_else(|| CallError::Remote("Agent 会话已关闭".into()))
+            },
+        )
+        .await?;
+        link.update(|binding| binding.started = Some(Arc::downgrade(peer)));
+        Ok(())
+    }
+
     pub(super) async fn open_session(
         self: &Arc<Self>,
         config: &SessionConfig,
@@ -1227,7 +1290,7 @@ impl AgentHost {
             "controllerToken": config.controller_token,
             "resume": config.resume.as_ref().map(|handle| handle.value.clone()),
         });
-        let mut resume = wire.clone();
+        let mut resume = wire;
         if config.resume.is_none() {
             resume
                 .as_object_mut()
@@ -1242,25 +1305,28 @@ impl AgentHost {
                 config: resume,
                 pid: None,
                 turn: None,
-                started: false,
+                started: None,
             }),
+            opening: Mutex::new(()),
         });
         self.sessions
             .lock()
             .expect("never poisoned")
             .insert(link.id.clone(), Arc::downgrade(&link));
-        let params = json!({ "sessionId": link.id, "config": wire });
         let host = self.clone();
         // Running before the start is sent, so a `session.close` for a start
         // the caller gave up on can never overtake it on the pipe.
-        if let Err(error) = self.ensure_running().await {
-            self.forget_session(&link);
-            return Err(error);
-        }
+        let peer = match self.ensure_running().await {
+            Ok(peer) => peer,
+            Err(error) => {
+                self.forget_session(&link);
+                return Err(error);
+            }
+        };
         let opened = link.clone();
         let (answer, answered) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let start = host.call_owned("session.start", params, super::SESSION_START);
+            let start = host.start_session(&opened, &peer);
             tokio::pin!(start);
             let mut answer = answer;
             let result = tokio::select! {
@@ -1271,19 +1337,14 @@ impl AgentHost {
                     // CLI was starting). Tell the script now, so it can end
                     // what it already started, instead of after the start
                     // deadline.
-                    host.abandon_session(&opened);
+                    host.abandon_session(&opened, &peer);
                     let _ = start.await;
                     return;
                 }
             };
-            if result.is_ok() {
-                // Set here, not by the caller: a restart that follows must
-                // start this session again even if nobody is waiting.
-                opened.update(|binding| binding.started = true);
-            }
             if let Err(result) = answer.send(result) {
                 if result.is_ok() {
-                    host.abandon_session(&opened);
+                    host.abandon_session(&opened, &peer);
                 }
             }
         });
@@ -1301,15 +1362,16 @@ impl AgentHost {
     /// process it started for that session on `session.close`; if the script
     /// stopped reading, the close misses its deadline and the restart that
     /// follows ends the script, whose SIGTERM handler ends them instead.
-    fn abandon_session(&self, session: &ScriptSession) {
+    fn abandon_session(&self, session: &ScriptSession, peer: &Arc<Peer>) {
         if !self.forget_session(session) {
             return;
         }
         let Some(host) = self.arc() else { return };
         let id = session.id.clone();
+        let peer = peer.clone();
         tokio::spawn(async move {
             let _ = host
-                .call_owned("session.close", json!({ "sessionId": id }), CLOSE)
+                .call_on(peer, "session.close", json!({ "sessionId": id }), CLOSE, || Ok(()))
                 .await;
         });
     }

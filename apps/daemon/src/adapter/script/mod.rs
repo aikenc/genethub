@@ -12,7 +12,7 @@ pub mod layout;
 pub mod runtime;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::dataplane::live::LiveReader;
@@ -25,6 +25,7 @@ use genehub_proto::{
 use serde_json::{json, Value};
 
 use self::host::AgentHost;
+use super::stdio::Peer;
 use super::{
     AgentAdapter, AgentSession, ImportCandidate, ImportedHistory, PersistHandle, PromptInput,
     ProviderMap, SessionConfig,
@@ -217,7 +218,7 @@ struct SessionBinding {
     config: Value,
     pid: Option<u32>,
     turn: Option<String>,
-    started: bool,
+    started: Option<Weak<Peer>>,
 }
 
 struct ScriptSession {
@@ -225,6 +226,7 @@ struct ScriptSession {
     host: Arc<AgentHost>,
     events: crate::dataplane::live::LiveFeed,
     binding: std::sync::Mutex<SessionBinding>,
+    opening: tokio::sync::Mutex<()>,
 }
 
 impl ScriptSession {
@@ -240,17 +242,12 @@ impl ScriptSession {
         });
     }
 
-    fn resume_config(&self) -> Option<Value> {
+    fn started_on(&self, peer: &Arc<Peer>) -> bool {
         self.update(|binding| {
-            if !binding.started {
-                return None;
-            }
-            let mut config = binding.config.clone();
-            config
-                .as_object_mut()?
-                .entry("resume")
-                .or_insert(Value::Null);
-            Some(config)
+            binding
+                .started
+                .as_ref()
+                .is_some_and(|started| started.as_ptr() == Arc::as_ptr(peer))
         })
     }
 

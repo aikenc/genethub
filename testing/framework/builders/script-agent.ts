@@ -121,6 +121,8 @@ export interface ScriptAgentControl {
   questionCount?: number;
   usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; llmRounds: number; tokenUsageStatus: "reported" | "partial" | "unavailable" };
   delayMs?: number;
+  /** Delay installation of a resumed session after the process reports ready. */
+  resumeDelayMs?: number;
   floods?: number;
   /** Space flood events over time instead of one synchronous output burst. */
   floodIntervalMs?: number;
