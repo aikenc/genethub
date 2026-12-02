@@ -75,40 +75,47 @@ pub struct CatalogWorkspace {
     pub is_git_repo: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct WorkspaceCatalog {
     pub generation: String,
     pub revision: u64,
-    pub workspaces: Vec<CatalogWorkspace>,
+    rows: Snapshot,
 }
 
 impl WorkspaceCatalog {
+    pub(crate) fn new(
+        generation: String,
+        revision: u64,
+        workspaces: impl IntoIterator<Item = CatalogWorkspace>,
+    ) -> Result<Self> {
+        let rows = workspaces
+            .into_iter()
+            .map(|row| Ok((row.local_workspace_id.clone(), serde_json::to_value(row)?)))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            generation,
+            revision,
+            rows: Snapshot::from_objects(rows),
+        })
+    }
+
+    pub(crate) fn legacy_upload(&self, replaces_generation: Option<&str>) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "generation": self.generation, "revision": self.revision,
+            "workspaces": self.rows.values().collect::<Vec<_>>(),
+        });
+        if let Some(generation) = replaces_generation {
+            body["replacesGeneration"] = generation.into();
+        }
+        body
+    }
+
     pub(crate) fn batch(
         &self,
         previous: Option<&Self>,
         replaces_generation: Option<&str>,
-    ) -> Result<genehub_proto::SyncBatch> {
-        use genehub_proto::SyncOp;
+    ) -> genehub_proto::SyncBatch {
         let previous = previous.filter(|previous| previous.generation == self.generation);
-        let mut prior: HashMap<_, _> = previous
-            .into_iter()
-            .flat_map(|previous| &previous.workspaces)
-            .map(|row| (&row.local_workspace_id, row))
-            .collect();
-        let mut ops = Vec::new();
-        for row in &self.workspaces {
-            if prior.remove(&row.local_workspace_id) != Some(row) {
-                ops.push(SyncOp::Put {
-                    key: row.local_workspace_id.clone(),
-                    value: serde_json::to_value(row)?,
-                });
-            }
-        }
-        let mut removals: Vec<_> = prior.into_keys().cloned().collect();
-        removals.sort_unstable();
-        ops.extend(removals.into_iter().map(|key| SyncOp::Remove { key }));
-        Ok(genehub_proto::SyncBatch {
+        genehub_proto::SyncBatch {
             version: serde_json::json!([self.generation, self.revision]).to_string(),
             base_version: previous
                 .map(|old| serde_json::json!([old.generation, old.revision]).to_string())
@@ -117,8 +124,10 @@ impl WorkspaceCatalog {
                 }),
             reset: previous.is_none(),
             complete: true,
-            ops,
-        })
+            ops: self
+                .rows
+                .changes_from(previous.map(|previous| &previous.rows)),
+        }
     }
 }
 
@@ -146,14 +155,13 @@ pub struct Workspaces {
 
 // The encoding is derived from these immutable facts, so it shares their lifetime.
 struct WorkspaceSummary {
-    catalog: CatalogVersion,
     workspaces: Vec<WorkspaceInfo>,
     directory: OnceCell<Arc<Snapshot>>,
 }
 
 impl PartialEq for WorkspaceSummary {
     fn eq(&self, other: &Self) -> bool {
-        self.catalog == other.catalog && self.workspaces == other.workspaces
+        self.workspaces == other.workspaces
     }
 }
 
@@ -796,14 +804,9 @@ impl Workspaces {
                     .registered_workspaces()
                     .map(|entry| self.project_workspace(entry, &config, &terminations))
                     .collect();
-                let catalog = (
-                    config.workspace_catalog_generation.clone(),
-                    config.workspace_catalog_revision,
-                );
                 drop(config);
                 workspaces.sort_by(|a, b| a.name.cmp(&b.name));
                 Ok(WorkspaceSummary {
-                    catalog,
                     workspaces,
                     directory: OnceCell::new(),
                 })
@@ -913,43 +916,20 @@ impl Workspaces {
         &self,
         known: Option<(&str, u64)>,
     ) -> Result<Option<WorkspaceCatalog>> {
-        let confirmed = {
-            let config = self.config.read().await;
-            let generation = &config.workspace_catalog_generation;
-            let revision = config.workspace_catalog_revision;
-            if known == Some((generation.as_str(), revision)) {
-                return Ok(None);
-            }
-            (generation.clone(), revision)
-        };
-        let mut summary = self
-            .observe_summary(ReconcileSnapshot::Cached)
-            .await?
-            .expect("workspace observation loads missing workspaces");
-        // A different registry view can share the config owner without sharing
-        // this Projection. Its committed version still takes precedence.
-        if summary.catalog != confirmed {
-            summary = self
-                .observe_summary(ReconcileSnapshot::Refresh)
-                .await?
-                .expect("explicit workspace observation always reads");
+        let config = self.config.read().await;
+        let generation = &config.workspace_catalog_generation;
+        let revision = config.workspace_catalog_revision;
+        if known == Some((generation.as_str(), revision)) {
+            return Ok(None);
         }
-        let (generation, revision) = &summary.catalog;
-        let mut workspaces: Vec<_> = summary
-            .workspaces
-            .iter()
+        let workspaces = config
+            .registered_workspaces()
             .map(|workspace| CatalogWorkspace {
                 local_workspace_id: workspace.id.clone(),
                 reported_name: safe_catalog_name(&workspace.name, &workspace.id),
                 is_git_repo: workspace.is_git_repo,
-            })
-            .collect();
-        workspaces.sort_by(|a, b| a.local_workspace_id.cmp(&b.local_workspace_id));
-        Ok(Some(WorkspaceCatalog {
-            generation: generation.clone(),
-            revision: *revision,
-            workspaces,
-        }))
+            });
+        WorkspaceCatalog::new(generation.clone(), revision, workspaces).map(Some)
     }
 
     pub async fn get(&self, id: &str) -> Result<WorkspaceEntry> {
@@ -3601,19 +3581,20 @@ mod tests {
             WorkspaceHomes::default(),
         );
         let opened = spaces.open(&project, None).await.unwrap();
-
+        let prior = spaces.catalog_after(None).await.unwrap().unwrap();
         spaces
             .remove_planned(&opened.id, &spaces.removal_plan(&opened.id).await.unwrap())
             .await
             .unwrap();
         assert!(spaces.confirmed_list().await.unwrap().is_empty());
-        assert!(spaces
-            .catalog_after(None)
-            .await
-            .unwrap()
-            .unwrap()
-            .workspaces
-            .is_empty());
+        let after = spaces.catalog_after(None).await.unwrap().unwrap();
+        assert!(after.batch(None, None).ops.is_empty());
+        assert_eq!(
+            after.batch(Some(&prior), None).ops,
+            vec![genehub_proto::SyncOp::Remove {
+                key: opened.id.clone()
+            }]
+        );
         assert!(spaces.get(&opened.id).await.is_err());
         assert_eq!(
             std::fs::read_to_string(&session).unwrap(),
@@ -3668,14 +3649,17 @@ mod tests {
         let catalog = spaces.catalog_after(None).await.unwrap().unwrap();
         assert_eq!(catalog.generation, "wcg_test");
         assert_eq!(catalog.revision, 2);
-        assert_eq!(catalog.workspaces.len(), 2);
-        assert!(catalog
-            .workspaces
-            .windows(2)
-            .all(|pair| pair[0].local_workspace_id < pair[1].local_workspace_id));
-        let wire = serde_json::to_string(&catalog).unwrap();
-        assert!(!wire.contains("secret-path"));
-        assert!(!wire.contains("root"));
+        let legacy = catalog.legacy_upload(None);
+        let entries = legacy["workspaces"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0]["localWorkspaceId"].as_str() < entries[1]["localWorkspaceId"].as_str());
+        for wire in [
+            legacy.to_string(),
+            serde_json::to_string(&catalog.batch(None, None)).unwrap(),
+        ] {
+            assert!(!wire.contains("secret-path"));
+            assert!(!wire.contains("root"));
+        }
     }
 
     #[tokio::test]
@@ -3712,7 +3696,10 @@ mod tests {
         spaces.load().await;
 
         let catalog = spaces.catalog_after(None).await.unwrap().unwrap();
-        assert_eq!(catalog.workspaces[0].reported_name, "Workspace · 12345678");
+        assert_eq!(
+            catalog.rows.values().next().unwrap()["reportedName"],
+            "Workspace · 12345678"
+        );
         for name in [
             "/private/project",
             r"C:\Users\owner",
@@ -3720,7 +3707,10 @@ mod tests {
         ] {
             spaces.rename("w_unsafe12345678", name).await.unwrap();
             let catalog = spaces.catalog_after(None).await.unwrap().unwrap();
-            assert_eq!(catalog.workspaces[0].reported_name, "Workspace · 12345678");
+            assert_eq!(
+                catalog.rows.values().next().unwrap()["reportedName"],
+                "Workspace · 12345678"
+            );
         }
     }
 
@@ -3747,7 +3737,10 @@ mod tests {
         spaces.rename(&opened.id, "renamed").await.unwrap();
         let current = spaces.catalog_after(None).await.unwrap().unwrap();
         assert_eq!(current.revision, 2);
-        assert_eq!(current.workspaces[0].reported_name, "renamed");
+        assert_eq!(
+            current.rows.values().next().unwrap()["reportedName"],
+            "renamed"
+        );
         assert_eq!(spaces.confirmed_list().await.unwrap()[0].name, "renamed");
         assert!(spaces
             .catalog_after(Some((&current.generation, current.revision)))
@@ -3799,7 +3792,7 @@ mod tests {
         assert_eq!(spaces.scan_spaces(&discovered, true).await.opened, 2);
         let after = spaces.catalog_after(None).await.unwrap().unwrap();
         assert_eq!(after.revision, latest.revision + 1);
-        assert_eq!(after.workspaces.len(), latest.workspaces.len() + 2);
+        assert_eq!(after.batch(Some(&latest), None).ops.len(), 2);
         assert_eq!(
             Config::load(&dir.path().join("config.json"))
                 .unwrap()

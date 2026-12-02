@@ -849,18 +849,36 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     pub(crate) fn new(objects: Objects) -> Result<Self> {
         let version = super::object_versions::object_version(&objects)?;
-        let objects = objects
-            .into_iter()
-            .map(|(key, value)| {
-                let body = Arc::new(value);
-                (key, (ObjectProof::Content(body.clone()), body))
-            })
-            .collect();
         Ok(Self {
-            objects,
             version: Some(version),
-            ..Self::default()
+            ..Self::from_objects(objects)
         })
+    }
+
+    pub(crate) fn from_objects(objects: Objects) -> Self {
+        Self {
+            objects: objects
+                .into_iter()
+                .map(|(key, value)| {
+                    let body = Arc::new(value);
+                    (key, (ObjectProof::Content(body.clone()), body))
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &Value> {
+        self.objects.values().map(|(_, body)| body.as_ref())
+    }
+
+    pub(crate) fn changes_from(&self, baseline: Option<&Self>) -> Vec<SyncOp> {
+        let mut proof = baseline
+            .into_iter()
+            .flat_map(|snapshot| &snapshot.objects)
+            .map(|(key, (proof, _))| (key.clone(), proof.clone()))
+            .collect();
+        self.apply(&mut proof, true)
     }
 
     #[cfg(test)]

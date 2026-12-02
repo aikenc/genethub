@@ -331,7 +331,7 @@ impl Client {
                 self.http
                     .put(url)
                     .bearer_auth(&enrollment.secret)
-                    .json(&catalog.batch(base, replaces_generation)?)
+                    .json(&catalog.batch(base, replaces_generation))
                     .send()
                     .await
                     .context("publishing workspace catalogue changes")
@@ -349,23 +349,11 @@ impl Client {
 
         // A daemon can be upgraded before the Hub knows the sync endpoint.
         // An older Hub still receives the same confirmed, path-free rows.
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Upload<'a> {
-            #[serde(flatten)]
-            catalog: &'a WorkspaceCatalog,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            replaces_generation: Option<&'a str>,
-        }
-
         let response = self
             .http
             .put(self.url("/api/fabric/v2/workspace-catalog")?)
             .bearer_auth(&enrollment.secret)
-            .json(&Upload {
-                catalog,
-                replaces_generation,
-            })
+            .json(&catalog.legacy_upload(replaces_generation))
             .send()
             .await
             .context("publishing the workspace catalogue")?;
@@ -1029,15 +1017,16 @@ mod tests {
             secret: "node-secret".into(),
             workspace_catalog_generation: Some("wcg_previous".into()),
         };
-        let catalog = WorkspaceCatalog {
-            generation: "wcg_public".into(),
-            revision: 7,
-            workspaces: vec![crate::workspace::CatalogWorkspace {
+        let catalog = WorkspaceCatalog::new(
+            "wcg_public".into(),
+            7,
+            [crate::workspace::CatalogWorkspace {
                 local_workspace_id: "w_opaque".into(),
                 reported_name: "Project".into(),
                 is_git_repo: true,
             }],
-        };
+        )
+        .unwrap();
 
         Client::new(&origin)
             .sync_workspace_catalog(&enrollment, &catalog, None, Some("wcg_previous"))
