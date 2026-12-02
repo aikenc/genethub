@@ -16,6 +16,7 @@ const previewMock = vi.hoisted(() => ({
     client?: Client | null;
     host?: Host;
     runtimeSessionId?: string | null;
+    preferIndependent?: boolean;
     onRuntimeArtifactSaved?: (bundle: SessionArtifactBundle) => void;
     onRuntimeReady?: () => void;
   },
@@ -114,6 +115,7 @@ describe("standalone Preview window", () => {
 
     expect(previewMock.props?.runtimeSessionId).toBe("s_demo");
     expect(previewMock.props?.client).toBe(sharedClient);
+    expect(previewMock.props?.preferIndependent).toBe(false);
     expect(activeDiagnosticClient()).toBe(sharedClient);
     expect(posted).not.toContainEqual(expect.objectContaining({ type: "ready" }));
 
@@ -141,6 +143,21 @@ describe("standalone Preview window", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "关闭" }));
     expect(screen.queryByRole("dialog", { name: "运行产物已保存" })).not.toBeInTheDocument();
+  });
+
+  it("prefers independent review for direct owner links and keeps explicit compatibility", () => {
+    const originalUrl = location.href;
+    const source = { deviceHandle: "m_demo", workspaceHandle: "", path: "/project/index.html" };
+    try {
+      history.replaceState(null, "", "/assets/preview/v3/m_demo?path=%2Fproject%2Findex.html");
+      const { rerender } = render(<PreviewPopoutPage source={source} context={null} />);
+      expect(previewMock.props?.preferIndependent).toBe(true);
+      history.replaceState(null, "", "?path=%2Fproject%2Findex.html&previewCompatibility=1");
+      rerender(<PreviewPopoutPage source={source} context={null} />);
+      expect(previewMock.props?.preferIndependent).toBe(false);
+    } finally {
+      history.replaceState(null, "", originalUrl);
+    }
   });
 
   it("keeps the Bundle line selectable when browser copy permission fails", async () => {
