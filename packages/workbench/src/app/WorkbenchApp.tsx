@@ -1210,6 +1210,8 @@ export function App({
                             ? workbench.timeline.runtimeValues
                             : (draft?.runtimeValues ?? {})
                         }
+                        canScheduleAgentTarget={workbench.client?.identity?.features?.includes("session.next-agent-target.v1")}
+                        pendingAgentTarget={session?.pendingAgentTarget}
                         commands={currentAgent?.catalog.commands}
                         restoreDraft={workbench.restoreDraft}
                         insertDraft={

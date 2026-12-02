@@ -563,7 +563,7 @@ interface WorkbenchState {
   importSessionCandidate(workspaceId: string, candidateId: string): Promise<boolean>;
   interrupt(): Promise<void>;
   setModel(modelId: string): Promise<void>;
-  setAgentTarget(target: SessionAgentTarget, filterTags: string[]): Promise<void>;
+  setAgentTarget(target: SessionAgentTarget, filterTags: string[]): Promise<boolean>;
   setTags(tags: string[]): Promise<void>;
   /** Resolves true once the machine has stored the preferences; false when it refused (the error is already shown). */
   setAgentPreferences(preferences: AgentSelectionPreferences): Promise<boolean>;
@@ -2424,12 +2424,18 @@ return create<WorkbenchState>((set, get) => ({
         runtimeValues,
       });
       await get().setAgentPreferences(remembered);
-      return;
+      return true;
     }
     const sessionId = state.activeSessionId;
-    if (!sessionId) return;
+    if (!sessionId) return false;
     const session = state.sessions.find((entry) => entry.id === sessionId);
+    const busy = Boolean(state.timeline.pending || state.timeline.activeTurn)
+      || state.timeline.status === "running" || state.timeline.status === "waiting"
+      || session?.status === "running" || session?.status === "waiting";
+    const nextTurn = state.client?.identity?.features?.includes("session.next-agent-target.v1")
+      && Boolean(busy || session?.pendingAgentTarget || session?.routingTags?.length);
     if (
+      !nextTurn &&
       session &&
       session.agentId === target.agentId &&
       (target.modelId != null || session.modelId == null)
@@ -2454,17 +2460,27 @@ return create<WorkbenchState>((set, get) => ({
         }
       }
       await get().setAgentPreferences(remembered);
-      return;
+      return true;
     }
     const reply = await asked(set, () =>
       require_(state.client).call({
         type: "session.switchAgent",
-        payload: { sessionId, target: exact },
+        payload: { sessionId, target: exact, ...(nextTurn ? { nextTurn: true } : {}) },
       }),
     );
-    if (reply?.type !== "session") return;
-    adoptRoutedSession(reply.data, set);
+    if (reply?.type !== "session") return false;
+    if (get().client !== state.client) return false;
+    if (nextTurn) {
+      set((current) => ({ sessions: current.sessions.map((entry) =>
+        entry.id === sessionId
+          ? { ...entry, pendingAgentTarget: reply.data.pendingAgentTarget }
+          : entry,
+      ) }));
+    } else {
+      adoptRoutedSession(reply.data, set);
+    }
     await get().setAgentPreferences(remembered);
+    return true;
   },
 
   async setTags(input) {
@@ -3609,7 +3625,7 @@ async function ensureWorkbenchTagRoute(
   const requiredMedia = mediaRequiredBy(pending);
   if (requiredMedia.length === 0) return;
   const session = get().sessions.find((candidate) => candidate.id === sessionId);
-  if (!session) return;
+  if (!session || session.pendingAgentTarget) return;
   const preferences = normalizeAgentPreferences(
     get().settings?.agentPreferences,
     get().agents,
@@ -3983,6 +3999,16 @@ function applySessionStatus(
   event: import("@genehub/proto").SessionEvent,
   set: Setter,
 ): void {
+  if (event.type === "pendingAgentTargetChanged") {
+    set((state) => ({
+      sessions: state.sessions.map((session) =>
+        session.id === sessionId
+          ? { ...session, pendingAgentTarget: event.target ?? undefined }
+          : session,
+      ),
+    }));
+    return;
+  }
   if (event.type === "agentChanged") {
     set((state) => ({
       sessions: state.sessions.map((session) =>
@@ -3995,7 +4021,7 @@ function applySessionStatus(
               effortId: event.effortId,
               fast: event.fast,
               runtimeValues: event.runtimeValues,
-              routingTags: event.routingTags ?? session.routingTags,
+              routingTags: event.routingTags ?? [],
               mediaTags: event.mediaTags ?? session.mediaTags,
             }
           : session,

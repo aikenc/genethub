@@ -28,6 +28,8 @@ export function ComposerControls({
   runtimeValues,
   disabled,
   busy,
+  canScheduleAgentTarget,
+  pendingAgentTarget,
   onOpenChange,
   onPickTarget,
 }: {
@@ -42,10 +44,11 @@ export function ComposerControls({
   fast?: boolean | null;
   runtimeValues?: Record<string, string> | null;
   disabled?: boolean;
-  /** A turn is in flight: same-Agent runtime picks stay live, cross-Agent ones wait. */
   busy?: boolean;
+  canScheduleAgentTarget?: boolean;
+  pendingAgentTarget?: SessionAgentTarget;
   onOpenChange?(open: boolean): void;
-  onPickTarget?(target: SessionAgentTarget, filterTags: string[]): Promise<void> | void;
+  onPickTarget?(target: SessionAgentTarget, filterTags: string[]): Promise<boolean | void> | boolean | void;
 }) {
   const [open, setOpen] = useState(false);
   const generatedId = useId();
@@ -97,8 +100,19 @@ export function ComposerControls({
           : modelId ?? "默认")
       }`
     : "未匹配 Agent";
+  const scheduledAgent = agents.find((agent) => agent.id === pendingAgentTarget?.agentId);
+  const scheduledLabel = pendingAgentTarget
+    ? `${scheduledAgent ? resolveAgentPresentation(scheduledAgent).label : pendingAgentTarget.agentId} · ${pendingAgentTarget.modelId
+      ? resolveModelPresentation({
+          agentId: pendingAgentTarget.agentId,
+          modelId: pendingAgentTarget.modelId,
+          modelLabel: scheduledAgent?.catalog.models.find((model) => model.id === pendingAgentTarget.modelId)?.label,
+        }).fullLabel
+      : "默认"}`
+    : null;
   const summary = [
     `模型：${routeLabel}`,
+    scheduledLabel ? `下一轮：${scheduledLabel}` : null,
     `筛选：${[...selectedTags, ...automaticTags].join(" + ") || "无"}`,
     effort ? `思考强度：${effort.fullLabel}` : null,
     mode ? `${permissionAxis ? "权限" : "模式"}：${mode.fullLabel}` : null,
@@ -130,7 +144,7 @@ export function ComposerControls({
       >
         <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden opacity-80">
           <Boxes className="h-4 w-4 shrink-0 text-accent" aria-hidden />
-          <span className="truncate text-fg">{routeLabel}</span>
+          <span className="truncate text-fg">{scheduledLabel ? `下一轮 · ${scheduledLabel}` : routeLabel}</span>
           {effort ? (
             <span
               className="flex shrink-0 items-center gap-0.5 whitespace-nowrap text-muted"
@@ -174,11 +188,11 @@ export function ComposerControls({
           mediaTags={automaticTags}
           disabled={disabled}
           busy={busy}
+          canScheduleAgentTarget={canScheduleAgentTarget}
+          pendingAgentTarget={pendingAgentTarget}
           returnFocusRef={trigger}
           onClose={closePanel}
-          onPickTarget={async (target, filters) => {
-            await onPickTarget?.(target, filters);
-          }}
+          onPickTarget={(target, filters) => onPickTarget?.(target, filters)}
         />
       ) : null}
     </>

@@ -638,8 +638,38 @@ pub(crate) async fn route_session(
     selected_tags: Option<Vec<String>>,
     incoming_media_tags: Vec<String>,
 ) -> Result<SessionSummary> {
-    let (routing_enabled, stored_tags, stored_media) =
+    let (routing_enabled, stored_tags, stored_media, pending) =
         state.sessions.routing_requirements(session_id).await?;
+    if let Some(target) = pending.filter(|_| selected_tags.is_none()) {
+        let resolved_model =
+            ensure_concrete_route_allowed(state, &target.agent_id, target.model_id.clone()).await?;
+        anyhow::ensure!(
+            resolved_model == target.model_id,
+            "the scheduled model is no longer available; choose another model"
+        );
+        let required_media =
+            normalize_tags(stored_media.iter().chain(&incoming_media_tags).cloned());
+        if !required_media.is_empty() {
+            let preferences = state
+                .config
+                .read()
+                .await
+                .agent_preferences
+                .clone()
+                .unwrap_or_default();
+            ensure_concrete_route_supports_media_in_preferences(
+                &preferences,
+                &target.agent_id,
+                target.model_id.as_deref(),
+                &required_media,
+            )?;
+        }
+        let providers = state.providers().await;
+        return state
+            .sessions
+            .apply_scheduled_agent_target(session_id, target, &providers)
+            .await;
+    }
     // `session.create` remains the concrete-route compatibility API used by
     // native/controlled Agents. Do not silently retarget such a Session on an
     // ordinary turn. `session.createRouted`, a routed Fork, or an explicit

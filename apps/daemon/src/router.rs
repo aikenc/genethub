@@ -518,6 +518,7 @@ async fn dispatch(
                     "preview.share.directories.v1".to_string(),
                     "session.switch-agent.v1".to_string(),
                     "agent-tag-routing.v1".to_string(),
+                    "session.next-agent-target.v1".to_string(),
                     "access.status.v1".to_string(),
                     "workspace.terminate.v1".to_string(),
                     genehub_proto::SPEECH_FEATURE_TRANSCRIBE.to_string(),
@@ -1597,7 +1598,7 @@ async fn dispatch(
             }
         }).await,
 
-        Request::SessionSwitchAgent { session_id, mut target } => Box::pin(async move {
+        Request::SessionSwitchAgent { session_id, mut target, next_turn } => Box::pin(async move {
             target.model_id = match crate::agent_routing::ensure_concrete_route_allowed(
                 state,
                 &target.agent_id,
@@ -1608,12 +1609,13 @@ async fn dispatch(
                 Ok(model_id) => model_id,
                 Err(error) => return failed(error),
             };
-            let providers = state.providers().await;
-            match state
-                .sessions
-                .switch_agent(&session_id, target, &providers)
-                .await
-            {
+            let result = if next_turn == Some(true) {
+                state.sessions.schedule_agent_target(&session_id, target).await
+            } else {
+                let providers = state.providers().await;
+                state.sessions.switch_agent(&session_id, target, &providers).await
+            };
+            match result {
                 Ok(summary) => Handled::ok(Reply::Session(summary)),
                 Err(error) => failed(error),
             }

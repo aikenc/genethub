@@ -363,6 +363,11 @@ pub enum SessionEvent {
     },
     #[serde(rename_all = "camelCase")]
     ModelChanged { model_id: String },
+    #[serde(rename_all = "camelCase")]
+    PendingAgentTargetChanged {
+        #[serde(default)]
+        target: Option<crate::SessionAgentTarget>,
+    },
     /// Atomic identity/runtime replacement for one durable Session. One event
     /// prevents clients from rendering a mixed old-Agent/new-model state.
     #[serde(rename_all = "camelCase")]
