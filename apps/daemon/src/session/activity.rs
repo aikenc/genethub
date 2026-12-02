@@ -2,77 +2,67 @@
 use super::*;
 
 pub(super) async fn observe(live: &Live, event: &SessionEvent) -> u32 {
-    let mut work = live.items.read(|items| match event {
-        SessionEvent::ItemDelta {
-            delta: ItemDelta::Text { delta },
-            ..
-        } => !delta.is_empty(),
-        SessionEvent::ItemDelta {
-            item_id,
-            delta:
-                ItemDelta::ToolStatus {
-                    status,
-                    detail,
-                    images,
-                },
-            ..
-        } => match items.get(item_id).map(Arc::as_ref) {
+    let mut work = live.items.read(|items| {
+        let previous = |id: &str| items.get(id).map(Arc::as_ref);
+        let (id, name, status, detail, images) = match event {
+            SessionEvent::ItemDelta {
+                delta: ItemDelta::Text { delta },
+                ..
+            } => return !delta.is_empty(),
+            SessionEvent::ItemDelta {
+                item_id,
+                delta:
+                    ItemDelta::ToolStatus {
+                        status,
+                        detail,
+                        images,
+                    },
+                ..
+            } => (item_id, None, status, detail.as_ref(), images),
+            SessionEvent::Item {
+                item:
+                    TimelineItem::ToolCall {
+                        id,
+                        name,
+                        status,
+                        detail,
+                        images,
+                        ..
+                    },
+                ..
+            } => (id, Some(name), status, Some(detail), images),
+            SessionEvent::Item {
+                item:
+                    TimelineItem::AssistantMessage { id, text, .. }
+                    | TimelineItem::Reasoning { id, text, .. },
+                ..
+            } => {
+                return !text.is_empty()
+                    && match previous(id) {
+                        Some(
+                            TimelineItem::AssistantMessage { text: before, .. }
+                            | TimelineItem::Reasoning { text: before, .. },
+                        ) => before != text,
+                        _ => true,
+                    }
+            }
+            _ => return false,
+        };
+        match previous(id) {
             Some(TimelineItem::ToolCall {
-                status: previous,
-                detail: previous_detail,
-                images: previous_images,
+                name: before_name,
+                status: before_status,
+                detail: before_detail,
+                images: before_images,
                 ..
             }) => {
-                previous != status
-                    || detail
-                        .as_ref()
-                        .is_some_and(|detail| detail != previous_detail)
-                    || (!images.is_empty() && images != previous_images)
+                name.is_some_and(|name| name != before_name)
+                    || status != before_status
+                    || detail.is_some_and(|detail| detail != before_detail)
+                    || (!images.is_empty() && images != before_images)
             }
             _ => true,
-        },
-        SessionEvent::Item {
-            item:
-                TimelineItem::ToolCall {
-                    id,
-                    name,
-                    status,
-                    detail,
-                    images,
-                    ..
-                },
-            ..
-        } => match items.get(id).map(Arc::as_ref) {
-            Some(TimelineItem::ToolCall {
-                name: previous_name,
-                status: previous_status,
-                detail: previous_detail,
-                images: previous_images,
-                ..
-            }) => {
-                name != previous_name
-                    || status != previous_status
-                    || detail != previous_detail
-                    || (!images.is_empty() && images != previous_images)
-            }
-            _ => true,
-        },
-        SessionEvent::Item {
-            item:
-                TimelineItem::AssistantMessage { id, text, .. }
-                | TimelineItem::Reasoning { id, text, .. },
-            ..
-        } => {
-            !text.is_empty()
-                && match items.get(id).map(Arc::as_ref) {
-                    Some(
-                        TimelineItem::AssistantMessage { text: previous, .. }
-                        | TimelineItem::Reasoning { text: previous, .. },
-                    ) => previous != text,
-                    _ => true,
-                }
         }
-        _ => false,
     });
     let usage = match event {
         SessionEvent::TurnProgress { turn_id, usage }

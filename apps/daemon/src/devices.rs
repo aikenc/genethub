@@ -74,6 +74,21 @@ struct State {
     seen_nonces: VecDeque<String>,
 }
 
+impl State {
+    fn prune_invites(&mut self) -> chrono::DateTime<Utc> {
+        let now = Utc::now();
+        self.invites.retain(|invite| invite.expires_at > now);
+        now
+    }
+
+    fn invite_index(&self, id: &str) -> Result<usize> {
+        self.invites
+            .iter()
+            .position(|invite| invite.id == id)
+            .ok_or_else(|| anyhow!("this pairing link is no longer valid"))
+    }
+}
+
 pub struct Devices {
     path: PathBuf,
     state: Mutex<State>,
@@ -87,44 +102,31 @@ impl Devices {
     pub fn load(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let (mut devices, writable) = match std::fs::read_to_string(&path) {
-            Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-                Ok(file) => match migrate_devices(&path, &raw, file) {
-                    Ok(devices) => (devices, true),
-                    Err(error) => {
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(file) => migrate_devices(&path, &raw, file).map_or_else(
+                    |error| {
                         tracing::error!(%error, "device authority migration failed; preserving original and denying access");
                         (Vec::new(), false)
-                    }
-                },
+                    },
+                    |devices| (devices, true),
+                ),
                 Err(error) => {
-                    // Keep the bytes: starting from an empty list is fine,
-                    // but the next pairing must not overwrite the only copy.
-                    let backup = path.with_extension(format!(
-                        "corrupt-{}",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|elapsed| elapsed.as_secs())
-                            .unwrap_or_default()
-                    ));
-                    let moved = std::fs::rename(&path, &backup);
-                    tracing::error!(
-                        %error,
-                        backup = %backup.display(),
-                        kept = moved.is_ok(),
-                        "devices.json is unreadable; starting from an empty list"
-                    );
-                    (Vec::new(), moved.is_ok())
+                    // Move the unreadable bytes before allowing future writes.
+                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_secs());
+                    let backup = path.with_extension(format!("corrupt-{stamp}"));
+                    let kept = std::fs::rename(&path, &backup).is_ok();
+                    tracing::error!(%error, backup = %backup.display(), kept, "devices.json is unreadable; starting from an empty list");
+                    (Vec::new(), kept)
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
             Err(error) => {
-                tracing::error!(
-                    %error,
-                    "devices.json could not be read; refusing to overwrite it"
-                );
+                tracing::error!(%error, "devices.json could not be read; refusing to overwrite it");
                 (Vec::new(), false)
             }
         };
-        devices = devices.into_iter().take(MAX_DEVICES).collect();
+        devices.truncate(MAX_DEVICES);
         Devices {
             path,
             state: Mutex::new(State {
@@ -161,17 +163,14 @@ impl Devices {
             .any(|device| device.id == device_id)
     }
 
-    /// Mints a one-time code. `rendezvous_url` is filled in by the caller,
-    /// which is the only part of the system that knows whether this machine is
-    /// currently reachable from outside.
+    /// Mints a one-time code. The caller supplies the reachable rendezvous URL.
     pub fn invite(&self) -> DeviceInvite {
         let id = format!("inv_{}", uuid::Uuid::new_v4().simple());
         let secret = random_token();
         let code = format!("{id}.{secret}");
         let expires_at = Utc::now() + Duration::minutes(INVITE_LIFETIME_MINUTES);
         let mut state = self.state.lock().unwrap();
-        let now = Utc::now();
-        state.invites.retain(|invite| invite.expires_at > now);
+        state.prune_invites();
         if state.invites.len() >= MAX_INVITES {
             state.invites.remove(0);
         }
@@ -197,13 +196,8 @@ impl Devices {
     ) -> Result<(String, String, SessionKey)> {
         validate_nonce(&auth.nonce)?;
         let mut state = self.state.lock().unwrap();
-        let now = Utc::now();
-        state.invites.retain(|invite| invite.expires_at > now);
-        let invite = state
-            .invites
-            .iter()
-            .find(|invite| invite.id == auth.invite_id)
-            .ok_or_else(|| anyhow!("this pairing link is no longer valid"))?;
+        state.prune_invites();
+        let invite = &state.invites[state.invite_index(&auth.invite_id)?];
         let context = format!("invite:{}", auth.invite_id);
         let (answer, key) = channel_auth::accept_proof(
             &invite.secret,
@@ -225,18 +219,12 @@ impl Devices {
     ) -> Result<(DeviceCredential, String)> {
         let device_name = validate_device_name(device_name)?;
         let mut state = self.state.lock().unwrap();
-        let now = Utc::now();
-        state.invites.retain(|invite| invite.expires_at > now);
-        let position = state
-            .invites
-            .iter()
-            .position(|invite| invite.id == invite_id)
-            .ok_or_else(|| anyhow!("this pairing link is no longer valid"))?;
-        if state.devices.len() >= MAX_DEVICES {
-            return Err(anyhow!(
-                "this machine has reached its authorized-device limit"
-            ));
-        }
+        let now = state.prune_invites();
+        let position = state.invite_index(invite_id)?;
+        anyhow::ensure!(
+            state.devices.len() < MAX_DEVICES,
+            "this machine has reached its authorized-device limit"
+        );
         let device = Device {
             id: format!("d_{}", random_token()),
             name: device_name,
@@ -258,12 +246,7 @@ impl Devices {
         Ok((credential, id))
     }
 
-    /// Authenticates a device and derives a connection-specific key.
-    ///
-    /// Both fresh nonces and the device id are bound into the transcript. A
-    /// relay that records one whole connection
-    /// therefore cannot replay its signed requests after reconnect or on a
-    /// different device channel.
+    /// Derives a connection key bound to the device ID and both fresh nonces.
     pub fn authenticate_session(
         &self,
         auth: &DeviceAuth,
@@ -328,9 +311,10 @@ impl Devices {
     /// Without this, a proof observed once could be replayed forever, and the
     /// whole point of not sending the secret would be lost.
     fn remember_nonce(&self, state: &mut State, nonce: &str) -> Result<()> {
-        if state.seen_nonces.iter().any(|seen| seen == nonce) {
-            return Err(anyhow!("this challenge has already been used"));
-        }
+        anyhow::ensure!(
+            !state.seen_nonces.iter().any(|seen| seen == nonce),
+            "this challenge has already been used"
+        );
         if state.seen_nonces.len() >= NONCE_MEMORY {
             state.seen_nonces.pop_front();
         }
@@ -387,59 +371,50 @@ fn migrate_devices(
         || rows
             .iter()
             .any(|r| r.get("grants").is_some() || r.get("grantsVersion").is_some());
+    use std::collections::BTreeSet;
+    let historical: BTreeSet<_> = [
+        "handshake",
+        "read",
+        "session",
+        "files",
+        "git",
+        "pty",
+        "devices",
+        "settings",
+        "update",
+    ]
+    .into_iter()
+    .collect();
+    let historical_speech = historical
+        .iter()
+        .copied()
+        .chain(["speech"])
+        .collect::<BTreeSet<_>>();
+    let current = historical_speech
+        .iter()
+        .copied()
+        .chain(["services", "pty:unconfined"])
+        .collect::<BTreeSet<_>>();
     let mut devices = Vec::new();
     for row in rows {
-        let grant_version = match row.get("grantsVersion") {
+        let grant_version = match row.get("grantsVersion").map(serde_json::Value::as_u64) {
             None => 0,
-            Some(v) => match v.as_u64() {
-                Some(v) => v,
-                None => continue,
-            },
+            Some(Some(version @ 0..=1)) => version,
+            Some(_) => continue,
         };
-        let full = grant_version <= 1
-            && match row.get("grants") {
-                None => version == 1 || row.get("grantsVersion").is_none(),
-                Some(serde_json::Value::Array(values)) => {
-                    let names: Option<std::collections::BTreeSet<_>> =
-                        values.iter().map(|v| v.as_str()).collect();
-                    names.is_some_and(|names| {
-                        let current = [
-                            "handshake",
-                            "read",
-                            "session",
-                            "files",
-                            "git",
-                            "pty",
-                            "pty:unconfined",
-                            "devices",
-                            "settings",
-                            "speech",
-                            "services",
-                            "update",
-                        ]
-                        .into_iter()
-                        .collect();
-                        let old: std::collections::BTreeSet<_> = [
-                            "handshake",
-                            "read",
-                            "session",
-                            "files",
-                            "git",
-                            "pty",
-                            "devices",
-                            "settings",
-                            "update",
-                        ]
-                        .into_iter()
-                        .collect();
-                        let mut old_speech = old.clone();
-                        old_speech.insert("speech");
-                        names == current
-                            || (grant_version == 0 && (names == old || names == old_speech))
-                    })
-                }
-                _ => false,
-            };
+        let full = match row.get("grants") {
+            None => version == 1 || row.get("grantsVersion").is_none(),
+            Some(serde_json::Value::Array(values)) => {
+                let names: Option<BTreeSet<_>> =
+                    values.iter().map(serde_json::Value::as_str).collect();
+                names.is_some_and(|names| {
+                    names == current
+                        || (grant_version == 0
+                            && (names == historical || names == historical_speech))
+                })
+            }
+            _ => false,
+        };
         if full {
             devices.push(serde_json::from_value::<Device>(row)?);
         }
@@ -462,11 +437,7 @@ fn migrate_devices(
 
 fn validate_device_name(name: &str) -> Result<String> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > MAX_DEVICE_NAME_CHARS {
-        return Err(anyhow!(
-            "the device name must contain 1 through {MAX_DEVICE_NAME_CHARS} characters"
-        ));
-    }
+    anyhow::ensure!(!name.is_empty() && name.chars().count() <= MAX_DEVICE_NAME_CHARS, "the device name must contain 1 through {MAX_DEVICE_NAME_CHARS} characters");
     if name.chars().any(|character| {
         character.is_control()
             || matches!(

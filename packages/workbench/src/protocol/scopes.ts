@@ -2,10 +2,9 @@ import type { BlobPayload, BlobRef, CatalogScopeError, CatalogSessionRow, Catalo
 import type { RegisteredRawScope, RegisteredViews } from "@genehub/proto/sync-types";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
-import { confirmedRoundEntry, historyKey, installNarrativeItem, narrativeItem, readCachedRoundLayer, roundLayerKey } from "./history-cache";
+import { confirmedRoundEntry, historyKey, historyPrefix, installNarrativeItem, narrativeItem, readCachedRoundLayer, roundLayerKey } from "./history-cache";
 export { clearHistory, confirmHistorySnapshot, historyFor, readEarlierHistory, timelineNarrative, type TimelineNarrative } from "./history-cache";
 import { batchScopePublication, beginScopeRead, compatible, confirmScopeObject, confirmScopeReadBatch, notifyScopeCache, readScopeQuery, restoreScope, scheduleScopePersistence, scopeCacheEpoch, scopeQueryCursor, seedScopeObjects, reusableScopeRead, sourceScopeCache, scopeReadFence, subscribeScopeCache, updateScopeObjects, writeScopeValue, type ScopeCache } from "./scope-cache";
-import { historyPrefix } from "./history-cache";
 import { memoScopeProjection, readPages, scopeQueryKey, settleScopeRead } from "./sync";
 import type { Target } from "./target";
 import { withDeadline } from "./machine-connections";
@@ -29,15 +28,9 @@ const subscribeVisibility = (change: () => void) => {
 };
 export const pageVisible = () => document.visibilityState === "visible";
 
-export function usePageVisible() {
-  return useSyncExternalStore(subscribeVisibility, pageVisible, () => false);
-}
+export const usePageVisible = () => useSyncExternalStore(subscribeVisibility, pageVisible, () => false);
 
-const absent = {
-  snapshot: () => undefined,
-  subscribe: () => () => {},
-  refresh: () => Promise.resolve(),
-};
+const absent = { snapshot: () => undefined, subscribe: () => () => {}, refresh: () => Promise.resolve() };
 
 export function useSourceCache<T>(client: Client | null, read: () => T, serverRead = read): T {
   const cache = sourceScopeCache(client);
@@ -54,17 +47,14 @@ export function useScopeHandle<Name extends Scope>(
   const lifetime = useScopeReadLifetime(client, key);
   const refresh = useCallback(async () => {
     const current = lifetime.current();
-    if (!current()) return;
-    await settleScopeRead(current, () => subscription.refresh(), undefined, onError && (error => onError(String(error))));
+    if (current()) await settleScopeRead(current, subscription.refresh, undefined, onError && (error => onError(String(error))));
   }, [subscription, lifetime, onError]);
   return { value, refresh, reads: lifetime };
 }
 
-export function useScope<Name extends Scope>(
+export const useScope = <Name extends Scope>(
   client: Client | null, name: Name, query?: ScopeQuery<Name>, onError?: (message: string) => void,
-) {
-  return useScopeHandle(client, name, query, onError).value;
-}
+) => useScopeHandle(client, name, query, onError).value;
 
 /** Decode a confirmed raw view and report an unusable snapshot without losing its subscription. */
 export function useScopeSelection<T>(
@@ -90,14 +80,11 @@ export function useScopeReadLifetime(client: Client | null, selection?: string |
   }, [lifetime]);
   return useMemo(() => {
     const retire = () => { lifetime.pending = Symbol(); };
-    const fence = (owner: () => false | symbol) =>
-      scopeReadFence(sourceScopeCache(client), "", client?.identity?.daemonInstanceId, owner);
+    const fence = (pending: boolean) => scopeReadFence(sourceScopeCache(client), "", client?.identity?.daemonInstanceId,
+      () => pending ? lifetime.visit && lifetime.pending : lifetime.visit);
     return {
-      current: () => fence(() => lifetime.visit),
-      begin: () => {
-        retire();
-        return fence(() => lifetime.visit && lifetime.pending);
-      },
+      current: () => fence(false),
+      begin: () => { retire(); return fence(true); },
       retire,
     };
   }, [client, lifetime]);
@@ -108,9 +95,8 @@ export async function act<Name extends RegisteredAction>(client: Client | null, 
   return client.act(name, args);
 }
 
-export function useAction<Name extends RegisteredAction>(client: Client | null, name: Name) {
-  return useCallback((args: ActionArgs<Name>) => act(client, name, args), [client, name]);
-}
+export const useAction = <Name extends RegisteredAction>(client: Client | null, name: Name) =>
+  useCallback((args: ActionArgs<Name>) => act(client, name, args), [client, name]);
 
 export function usePendingAction() {
   const [pending, setPending] = useState(0);
@@ -134,13 +120,8 @@ export function readNarrativeItem(client: Client, id: string, itemId: string, so
   const current = () => narrativeItem(cache, id, itemId);
   return readScopeQuery(cache, {
     prefix: historyPrefix(id), source,
-    read: async () => ({
-      before: current(),
-      item: await lookupNarrativeItem(client, id, itemId),
-    }),
-    confirm: ({ before, item }) => {
-      if (item && current() === before) installNarrativeItem(cache, id, item);
-    },
+    read: async () => ({ before: current(), item: await lookupNarrativeItem(client, id, itemId) }),
+    confirm: ({ before, item }) => { if (item && current() === before) installNarrativeItem(cache, id, item); },
   });
 }
 
@@ -233,6 +214,7 @@ export function readBlobObjects(client: Client, id: string, refs: BlobRef[], cur
 
 export const sessionObject = (workspace: string, session: string) => JSON.stringify(["session", workspace, session]);
 
+type DirectoryContinuation = { key: string; prefix: string; expectedCursor: string | null };
 type PageSource = { active(): boolean; accepted(continued: boolean): void };
 /** A lease exposes directory observation and finite pages from one source. */
 export interface CatalogSource {
@@ -248,7 +230,7 @@ export const catalogSources = new WeakMap<Client, CatalogSource>();
 /** Read bounded pages and publish their members through the source's object cache. */
 export function readSessionPages(
   client: Client, requests: SessionPageRequest[], includeArchived: boolean, wanted = () => true,
-  continuation?: { key: string; prefix: string; expectedCursor: string | null },
+  continuation?: DirectoryContinuation,
 ) {
   if (continuation && requests.length !== 1) throw new Error("目录续接一次只能确认一页。");
   const binding = catalogSources.get(client), source = binding?.pages, cache = sourceScopeCache(client);
@@ -261,7 +243,8 @@ export function readSessionPages(
     continuation: ownedContinuation,
     read: async () => {
       const views = requests.map(request => {
-        const key = JSON.stringify([request.workspaceId, request.cursor, request.limit, includeArchived, request.activeOnly ?? false]);
+        const { workspaceId, cursor, limit, activeOnly = false } = request;
+        const key = JSON.stringify([workspaceId, cursor, limit, includeArchived, activeOnly ?? false]);
         const known = reusableScopeRead(cache, key);
         return { key, query: known ? { ...request, ifNoneMatch: known.version } : request };
       });
@@ -270,32 +253,29 @@ export function readSessionPages(
       return { views, pages };
     },
     keyOf: () => continuation?.key,
-    confirm: (result, version) => batchScopePublication(cache, () => {
-      const { views, pages } = result;
-      if (pages.length !== requests.length || pages.some((page, index) =>
-        page.workspaceId !== requests[index]!.workspaceId ||
-        page.workspaceId != null && page.rows.some(row => row.summary.workspaceId !== page.workspaceId)
-      )) {
-        throw new Error("目标机器没有返回所需的会话页。");
-      }
-      if (continuation && pages[0]?.error) throw new Error(pages[0].error);
-      const accepted = pages.flatMap((result, index) => result.error ? [] : [{
-        result, key: views[index]!.key,
-        page: {
-          revision: result.catalogRevision ?? 0, etag: result.etag, notModified: result.notModified,
-          requestedEtag: views[index]!.query.ifNoneMatch ?? undefined,
-          rows: result.notModified ? [] : result.rows.map(item => [
-            sessionObject(item.summary.workspaceId, item.summary.id), item,
-          ] as const),
-        },
-      }]);
+    confirm: ({ views, pages }, version) => batchScopePublication(cache, () => {
+      if (pages.length !== requests.length) throw new Error("目标机器没有返回所需的会话页。");
+      const accepted = pages.flatMap((result, index) => {
+        const { workspaceId, rows, error, notModified, etag, catalogRevision } = result;
+        const view = views[index]!;
+        if (workspaceId !== requests[index]!.workspaceId ||
+            workspaceId != null && rows.some(row => row.summary.workspaceId !== workspaceId)) {
+          throw new Error("目标机器没有返回所需的会话页。");
+        }
+        if (error) {
+          if (continuation) throw new Error(error);
+          return [];
+        }
+        return [{ result, key: view.key, page: {
+          etag, notModified, revision: catalogRevision ?? 0, requestedEtag: view.query.ifNoneMatch ?? undefined,
+          rows: notModified ? [] : rows.map(row => [sessionObject(row.summary.workspaceId, row.summary.id), row] as const),
+        } }];
+      });
       const confirmed = confirmScopeReadBatch(cache, accepted, version, ownedContinuation && {
         ...ownedContinuation, nextCursor: pages[0]?.nextCursor ?? null,
       });
       if (!confirmed) return null;
-      for (const [index, { result }] of accepted.entries()) {
-        result.rows = confirmed[index]!;
-      }
+      accepted.forEach(({ result }, index) => { result.rows = confirmed[index]!; });
       if (accepted.length && current()) source?.accepted(ownedContinuation !== undefined);
       return pages;
     }),
@@ -308,7 +288,7 @@ export function readSessionPages(
 
 export async function readSessionPage(
   client: Client, request: SessionPageRequest, archived: boolean, wanted?: () => boolean,
-  continuation?: { key: string; prefix: string; expectedCursor: string | null },
+  continuation?: DirectoryContinuation,
 ) {
   const [page] = await readSessionPages(client, [request], archived, wanted, continuation);
   if (!page || page.error) throw new Error(page?.error ?? "目标机器没有返回会话页。");
@@ -361,13 +341,12 @@ export function catalogWorkspaceSessions(sessions: SessionSummary[] | undefined,
   if (!sessions || workspaceId === undefined) return [];
   let index = workspaceSessions.get(sessions);
   if (!index) {
-    index = new Map();
+    workspaceSessions.set(sessions, index = new Map());
     for (const session of sessions) {
-      const group = index.get(session.workspaceId);
+      const key = session.workspaceId, group = index.get(key);
       if (group) group.push(session);
-      else index.set(session.workspaceId, [session]);
+      else index.set(key, [session]);
     }
-    workspaceSessions.set(sessions, index);
   }
   return index.get(workspaceId) ?? [];
 }
@@ -378,10 +357,10 @@ export const catalogSession = (client: Client | null, id: string | null, workspa
 export const pointCheckedAt = (source: MachineSummary | null, session: SessionSummary) =>
   source?.pointChecks?.get(sessionObject(session.workspaceId, session.id))?.at ?? 0;
 export function confirmSessionObservation(client: Client, summary: SessionSummary, observation: unknown) {
-  if (Array.isArray(observation) && Number.isSafeInteger(observation[0]) && observation[0] >= 0 &&
-      typeof observation[1] === "string" && /^[0-9a-f]{64}:[01]$/.test(observation[1])) {
-    return catalogSources.get(client)?.confirm?.(summary, observation[0], observation[1]);
-  }
+  if (!Array.isArray(observation)) return;
+  const [revision, version] = observation;
+  if (Number.isSafeInteger(revision) && revision >= 0 && typeof version === "string" && /^[0-9a-f]{64}:[01]$/.test(version))
+    return catalogSources.get(client)?.confirm?.(summary, revision, version);
 }
 export function notifyCatalogSource(client: Client, row: MachineSummary, failed?: () => void) {
   const binding = row.state === "denied" ? {} : catalogSources.get(client) ?? {};
@@ -392,11 +371,11 @@ export function notifyCatalogSource(client: Client, row: MachineSummary, failed?
 export function observeCatalogSource(client: Client, reader: (row: MachineSummary) => void) {
   let prior = catalogSourceSnapshot(client);
   const stop = subscribeScopeCache(sourceScopeCache(client), () => {
-    const source = catalogSources.get(client);
     const value = catalogSourceSnapshot(client);
     if (prior === value) return;
     prior = value;
-    if (prior) try { reader(prior); } catch { source?.onReaderError?.(); }
+    const failed = catalogSources.get(client)?.onReaderError;
+    if (value) try { reader(value); } catch { failed?.(); }
   });
   if (prior) reader(prior);
   return stop;

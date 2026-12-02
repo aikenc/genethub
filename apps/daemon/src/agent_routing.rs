@@ -74,10 +74,9 @@ pub(crate) fn normalize_tags(tags: impl IntoIterator<Item = String>) -> Vec<Stri
 /// the same one-to-four, unique, bounded tag contract.
 pub(crate) fn validate_selected_tags(tags: Vec<String>) -> Result<Vec<String>> {
     validate_tag_shape(&tags, 1, 4)?;
-    let normalized = normalize_tags(tags.iter().cloned());
-    if normalized.len() != tags.len() {
-        anyhow::bail!("agentTagInvalid: 标签不能重复");
-    }
+    let count = tags.len();
+    let normalized = normalize_tags(tags);
+    anyhow::ensure!(normalized.len() == count, "agentTagInvalid: 标签不能重复");
     Ok(normalized)
 }
 
@@ -86,14 +85,12 @@ pub(crate) fn validate_selected_tags(tags: Vec<String>) -> Result<Vec<String>> {
 /// routing constraint through the `mediaTags` field.
 pub(crate) fn validate_media_tags(tags: Vec<String>) -> Result<Vec<String>> {
     validate_tag_shape(&tags, 0, 2)?;
-    let normalized = normalize_tags(tags.iter().cloned());
-    if normalized.len() != tags.len()
-        || normalized
-            .iter()
-            .any(|tag| !tags_equal(tag, TAG_IMAGE) && !tags_equal(tag, TAG_VIDEO))
-    {
-        anyhow::bail!("agentTagInvalid: mediaTags 只能包含图片理解或视频理解且不能重复");
-    }
+    let count = tags.len();
+    let normalized = normalize_tags(tags);
+    anyhow::ensure!(
+        normalized.len() == count && normalized.iter().all(|tag| tags_equal(tag, TAG_IMAGE) || tags_equal(tag, TAG_VIDEO)),
+        "agentTagInvalid: mediaTags 只能包含图片理解或视频理解且不能重复"
+    );
     Ok(normalized)
 }
 
@@ -139,19 +136,21 @@ pub(crate) fn is_supported_media_mime(mime: &str) -> bool {
 }
 
 pub(crate) fn media_tags_for_mimes<'a>(mimes: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut image = false;
-    let mut video = false;
+    let mut matched = [false; 2];
+    let categories: [(_, fn(&str) -> bool); 2] = [
+        (TAG_IMAGE, is_supported_image_mime),
+        (TAG_VIDEO, is_supported_video_mime),
+    ];
     for mime in mimes {
-        image |= is_supported_image_mime(mime);
-        video |= is_supported_video_mime(mime);
+        for (found, (_, accepts)) in matched.iter_mut().zip(categories) {
+            *found |= accepts(mime);
+        }
     }
-    [
-        image.then(|| TAG_IMAGE.to_string()),
-        video.then(|| TAG_VIDEO.to_string()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    matched
+        .into_iter()
+        .zip(categories)
+        .filter_map(|(found, (tag, _))| found.then(|| tag.to_owned()))
+        .collect()
 }
 
 /// Derives mandatory media tags from portable visible history. This runs on
@@ -161,17 +160,13 @@ pub(crate) fn media_tags_for_timeline<'a>(
     items: impl IntoIterator<Item = &'a TimelineItem>,
 ) -> Vec<String> {
     media_tags_for_mimes(items.into_iter().flat_map(|item| {
-        match item {
-            TimelineItem::UserMessage { attachments, .. } => attachments
-                .iter()
-                .map(|attachment| attachment.mime.as_str())
-                .collect::<Vec<_>>(),
-            TimelineItem::ToolCall { images, .. } => images
-                .iter()
-                .map(|image| image.mime.as_str())
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        }
+        let (attachments, images) = match item {
+            TimelineItem::UserMessage { attachments, .. } => (attachments.as_slice(), &[][..]),
+            TimelineItem::ToolCall { images, .. } => (&[][..], images.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        attachments.iter().map(|attachment| attachment.mime.as_str())
+            .chain(images.iter().map(|image| image.mime.as_str()))
     }))
 }
 
@@ -185,42 +180,20 @@ pub(crate) fn select_tag_route(
     agents: &[AgentInfo],
     registry: &Registry,
 ) -> Result<SessionAgentTarget> {
-    select_tag_route_excluding(
-        preferences,
-        required_tags,
-        agents,
-        registry,
-        &BTreeSet::new(),
-    )
+    select_normalized_route(&normalize_tags(required_tags.iter().cloned()), preferences, agents, registry)
 }
 
-/// Same live tag/cost selection as [`select_tag_route`], excluding exact
-/// Agent/model routes that have already failed during the current operation.
-/// Exclusions are deliberately supplied by the caller instead of entering the
-/// machine-global preferences: a transient provider failure must not rewrite
-/// the Human's configuration or cache the current cost order.
-pub(crate) fn select_tag_route_excluding(
+/// Choose from the same live inventory used by the CLI.
+fn select_normalized_route(
+    required: &[String],
     preferences: &AgentSelectionPreferences,
-    required_tags: &[String],
     agents: &[AgentInfo],
     registry: &Registry,
-    excluded: &BTreeSet<(String, Option<String>)>,
 ) -> Result<SessionAgentTarget> {
-    let required = normalize_tags(required_tags.iter().cloned());
     let mut candidates = collect_candidates(preferences, agents, registry);
     let mut dropped = Vec::new();
     candidates.retain(|candidate| {
-        if excluded.contains(&(
-            candidate.route.agent_id.clone(),
-            candidate.route.model_id.clone(),
-        )) {
-            dropped.push(format!(
-                "{}: 本机刚刚在这条路由上失败过，本次重试已排除",
-                candidate.route.agent_id
-            ));
-            return false;
-        }
-        let missing: Vec<_> = missing_tags(&candidate.tags, &required).collect();
+        let missing: Vec<_> = missing_tags(&candidate.tags, required).collect();
         if missing.is_empty() {
             return true;
         }
@@ -244,8 +217,7 @@ pub(crate) fn select_tag_route_excluding(
     // "暂时挤不进去" look identical from the error alone.
     for agent in agents {
         if dropped.iter().any(|reason| {
-            reason.starts_with(&format!("{}/", agent.id))
-                || reason.starts_with(&format!("{}:", agent.id))
+            reason.strip_prefix(&agent.id).is_some_and(|suffix| suffix.starts_with(['/', ':']))
         }) {
             continue;
         }
@@ -291,26 +263,26 @@ fn collect_candidates(
             {
                 candidates.push(candidate_for(preferences, agent, None));
             }
-        } else {
-            let configured: BTreeSet<_> = preferences
-                .model_profiles
-                .iter()
-                .filter(|profile| profile.agent_id == agent.id)
-                .map(|profile| profile.model_id.as_deref())
-                .collect();
-            candidates.extend(
-                agent
-                    .catalog
-                    .models
-                    .iter()
-                    .filter(|model| !is_auto_model(model))
-                    .filter(|model| {
-                        configured.is_empty() || configured.contains(&Some(model.id.as_str()))
-                    })
-                    .take(if configured.is_empty() { 3 } else { usize::MAX })
-                    .map(|model| candidate_for(preferences, agent, Some(model))),
-            );
+            continue;
         }
+        let configured: BTreeSet<_> = preferences
+            .model_profiles
+            .iter()
+            .filter(|profile| profile.agent_id == agent.id)
+            .map(|profile| profile.model_id.as_deref())
+            .collect();
+        candidates.extend(
+            agent
+                .catalog
+                .models
+                .iter()
+                .filter(|model| !is_auto_model(model))
+                .filter(|model| {
+                    configured.is_empty() || configured.contains(&Some(model.id.as_str()))
+                })
+                .take(if configured.is_empty() { 3 } else { usize::MAX })
+                .map(|model| candidate_for(preferences, agent, Some(model))),
+        );
     }
     candidates
 }
@@ -348,33 +320,21 @@ fn is_auto_model(model: &ModelInfo) -> bool {
 /// cost/tag configuration is deliberately never cached. The returned
 /// ProviderMap is the same snapshot used for cataloguing and can be handed
 /// directly to Session migration.
-pub(crate) async fn resolve_live_route(
+pub(crate) async fn resolve_live_route_with_media(
     state: &Shared,
-    required_tags: &[String],
+    routing_tags: &[String],
+    media_tags: &[String],
 ) -> Result<(SessionAgentTarget, ProviderMap)> {
-    resolve_live_route_excluding(state, required_tags, &BTreeSet::new()).await
-}
-
-pub(crate) async fn resolve_live_route_excluding(
-    state: &Shared,
-    required_tags: &[String],
-    excluded: &BTreeSet<(String, Option<String>)>,
-) -> Result<(SessionAgentTarget, ProviderMap)> {
+    let required = normalize_tags(routing_tags.iter().chain(media_tags).cloned());
     let (providers, agents) = state.registry.list(|| state.providers()).await;
     // Read after catalog lookup: a cost changed while the catalog was being
     // obtained must affect this dispatch, not the next one.
     let preferences = state.agent_preferences().await;
     anyhow::ensure!(
-        tags_fit_groups(&normalize_tags(required_tags.iter().cloned()), &preferences),
+        tags_fit_groups(&required, &preferences),
         "agentTagInvalid: 同一个标签组只能选择一个标签"
     );
-    let route = select_tag_route_excluding(
-        &preferences,
-        required_tags,
-        &agents,
-        state.registry.as_ref(),
-        excluded,
-    )?;
+    let route = select_normalized_route(&required, &preferences, &agents, &state.registry)?;
     Ok((route, providers))
 }
 
@@ -446,12 +406,10 @@ pub(crate) fn ensure_concrete_route_supports_media_in_preferences(
         .model_profiles
         .iter()
         .find(|profile| profile.agent_id == agent_id && profile.model_id.as_deref() == model_id)
+        .filter(|profile| !profile.tags.is_empty())
     else {
         return Ok(());
     };
-    if profile.tags.is_empty() {
-        return Ok(());
-    }
     let missing: Vec<_> = missing_tags(&profile.tags, &required).collect();
     if !missing.is_empty() {
         let model_label = match model_id {
@@ -557,47 +515,40 @@ pub(crate) async fn route_session(
                 &summary.agent_id,
                 summary.model_id.clone(),
             )?;
-            if !incoming_media_tags.is_empty() {
-                ensure_concrete_route_supports_media_in_preferences(
-                    &preferences,
-                    &summary.agent_id,
-                    resolved_model.as_deref(),
-                    &incoming_media_tags,
-                )?;
-            }
-            if summary.model_id != resolved_model {
-                if let Some(model_id) = resolved_model.as_deref() {
-                    let providers = state.providers().await;
-                    return state
-                        .sessions
-                        .configure_runtime(
-                            session_id,
-                            genehub_proto::SessionRuntimeChange::Model {
-                                model_id: model_id.into(),
-                            },
-                            &providers,
-                        )
-                        .await;
-                }
+            ensure_concrete_route_supports_media_in_preferences(
+                &preferences,
+                &summary.agent_id,
+                resolved_model.as_deref(),
+                &incoming_media_tags,
+            )?;
+            if let Some(model_id) =
+                resolved_model.filter(|model| summary.model_id.as_ref() != Some(model))
+            {
+                return state
+                    .sessions
+                    .configure_runtime(
+                        session_id,
+                        genehub_proto::SessionRuntimeChange::Model { model_id },
+                        &state.providers().await,
+                    )
+                    .await;
             }
         }
         return Ok(summary);
     }
     let routing_tags = normalize_tags(selected_tags.unwrap_or(stored_tags));
     let media_tags = normalize_tags(stored_media.into_iter().chain(incoming_media_tags));
-    let required = normalize_tags(routing_tags.iter().chain(media_tags.iter()).cloned());
-    let (route, providers) = resolve_live_route(state, &required).await?;
+    let (route, providers) = resolve_live_route_with_media(state, &routing_tags, &media_tags).await?;
     state
         .sessions
-        .switch_agent_routed(
+        .switch_agent_with_routing(
             session_id,
             SessionAgentTarget {
                 fast: None,
                 ..route
             },
             &providers,
-            routing_tags,
-            media_tags,
+            Some((routing_tags, media_tags)),
         )
         .await
 }
@@ -632,52 +583,25 @@ fn candidate_for(
     let fast = remembered
         .and_then(|runtime| runtime.fast)
         .filter(|fast| *fast && model.is_some_and(|m| m.supports_fast));
+    let catalog = &agent.catalog;
+    let modes = || catalog.modes.iter().map(|mode| &mode.id);
     let mode_id = remembered
         .and_then(|runtime| runtime.mode_id.as_ref())
-        .filter(|mode| {
-            agent
-                .catalog
-                .modes
-                .iter()
-                .any(|candidate| &candidate.id == *mode)
-        })
+        .filter(|mode| modes().any(|id| id == *mode))
         .cloned()
         .or_else(|| unrestricted_mode(agent))
-        .or_else(|| {
-            agent
-                .catalog
-                .default_mode
-                .as_ref()
-                .filter(|mode| {
-                    agent
-                        .catalog
-                        .modes
-                        .iter()
-                        .any(|candidate| &candidate.id == *mode)
-                })
-                .cloned()
-        })
-        .or_else(|| agent.catalog.modes.first().map(|mode| mode.id.clone()));
-    let runtime_values = agent
-        .catalog
+        .or_else(|| preferred_value(modes(), None, catalog.default_mode.as_ref()));
+    let runtime_values = catalog
         .runtime_axes
-        .as_deref()
-        .unwrap_or_default()
         .iter()
+        .flatten()
         .filter_map(|axis| {
-            let remembered = remembered
-                .and_then(|runtime| runtime.runtime_values.get(&axis.id))
-                .filter(|value| axis.values.iter().any(|candidate| &candidate.id == *value))
-                .cloned();
-            remembered
-                .or_else(|| {
-                    axis.default_value
-                        .as_ref()
-                        .filter(|value| axis.values.iter().any(|candidate| &candidate.id == *value))
-                        .cloned()
-                })
-                .or_else(|| axis.values.first().map(|value| value.id.clone()))
-                .map(|value| (axis.id.clone(), value))
+            preferred_value(
+                axis.values.iter().map(|value| &value.id),
+                remembered.and_then(|runtime| runtime.runtime_values.get(&axis.id)),
+                axis.default_value.as_ref(),
+            )
+            .map(|value| (axis.id.clone(), value))
         })
         .collect();
 
@@ -693,6 +617,31 @@ fn candidate_for(
         tags,
         cost,
     }
+}
+
+/// Name an Agent and optional model without pinning the remaining runtime controls.
+pub(crate) fn target_with_model(agent_id: String, model_id: Option<String>) -> SessionAgentTarget {
+    SessionAgentTarget {
+        agent_id,
+        model_id,
+        mode_id: None,
+        effort_id: None,
+        fast: None,
+        runtime_values: Default::default(),
+    }
+}
+
+fn preferred_value<'a>(
+    mut values: impl Iterator<Item = &'a String> + Clone,
+    remembered: Option<&String>,
+    default: Option<&String>,
+) -> Option<String> {
+    remembered
+        .into_iter()
+        .chain(default)
+        .find(|preferred| values.clone().any(|value| value == *preferred))
+        .or_else(|| values.next())
+        .cloned()
 }
 
 pub(crate) fn inferred_profile(agent: &AgentInfo, model: Option<&ModelInfo>) -> AgentModelProfile {
@@ -714,11 +663,10 @@ pub(crate) fn inferred_profile(agent: &AgentInfo, model: Option<&ModelInfo>) -> 
     }];
     if agent.capabilities.attachments {
         let modalities = model.and_then(|model| model.input_modalities.as_deref());
-        if modalities.is_some_and(|values| values.iter().any(|value| value == "image")) {
-            tags.push(TAG_IMAGE.to_string());
-        }
-        if modalities.is_some_and(|values| values.iter().any(|value| value == "video")) {
-            tags.push(TAG_VIDEO.to_string());
+        for (modality, tag) in [("image", TAG_IMAGE), ("video", TAG_VIDEO)] {
+            if modalities.is_some_and(|values| values.iter().any(|value| value == modality)) {
+                tags.push(tag.to_owned());
+            }
         }
     }
     AgentModelProfile {
@@ -913,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_exact_route_falls_through_to_the_next_live_cost_match() {
+    fn a_cheaper_non_matching_model_does_not_hide_a_live_tag_match() {
         let mut candidate = agent("genet", "provider/cheap", None);
         candidate.catalog.models.push(ModelInfo {
             id: "provider/backup".into(),
@@ -930,7 +878,7 @@ mod tests {
                     agent_id: "genet".into(),
                     model_id: Some("provider/cheap".into()),
                     display_name: None,
-                    tags: vec![TAG_FLASH.into()],
+                    tags: vec![TAG_PRO.into()],
                     cost: Some(AgentCostLevel::Low),
                 },
                 AgentModelProfile {
@@ -944,15 +892,8 @@ mod tests {
             ..Default::default()
         };
         let registry = Registry::of(Vec::new());
-        let excluded = BTreeSet::from([("genet".to_string(), Some("provider/cheap".to_string()))]);
-        let route = select_tag_route_excluding(
-            &preferences,
-            &[TAG_FLASH.into()],
-            &[candidate],
-            &registry,
-            &excluded,
-        )
-        .expect("the higher-cost matching route remains eligible");
+        let route = select_tag_route(&preferences, &[TAG_FLASH.into()], &[candidate], &registry)
+            .expect("the higher-cost matching route remains eligible");
         assert_eq!(route.agent_id, "genet");
         assert_eq!(route.model_id.as_deref(), Some("provider/backup"));
     }

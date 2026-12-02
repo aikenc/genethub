@@ -49,10 +49,8 @@ impl SessionManager {
     /// at inbox entries would lose its completion notification.
     pub(crate) async fn recover_updates(&self, state: &Shared) -> Result<()> {
         let directory = records::root(&state.paths.root).join("sessions");
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+        let Some(entries) = crate::config::ignore_not_found(std::fs::read_dir(&directory))? else {
+            return Ok(());
         };
         let mut budget = crate::blocking::WorkBudget::new();
         for entry in entries {
@@ -64,14 +62,14 @@ impl SessionManager {
                     continue;
                 }
             };
-            if entry.path().extension().is_none_or(|ext| ext != "json") {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
             }
             let recovered: Result<()> = async {
-                let continuation: Continuation = records::read(&entry.path())?;
+                let continuation: Continuation = records::read(&path)?;
                 anyhow::ensure!(
-                    records::session_file(&state.paths.root, &continuation.session_id)?
-                        == entry.path(),
+                    records::session_file(&state.paths.root, &continuation.session_id)? == path,
                     "update continuation identity does not match its file"
                 );
                 if continuation.state == "waiting" {
@@ -119,13 +117,17 @@ impl SessionManager {
             return false;
         }
         let meta = live.meta.lock().await.clone();
+        let settle = |receipt: &mut Continuation, status: &str| {
+            receipt.state = status.into();
+            records::write_continuation(&state.paths.root, receipt).map(|()| false)
+        };
         let result:Result<bool>=async {
             let dir=records::job(&state.paths.root,&c.request_id)?;
             let request:Request=records::read(&dir.join("request.json"))?;
             let progress:Progress=records::read(&dir.join("progress.json"))?;
             let closing=live.closing.load(Ordering::SeqCst);
             if meta.inbox.paused || (!closing && live.status().await==SessionStatus::Closed) {
-                c.state="skipped".into();records::write_continuation(&state.paths.root,&c)?;return Ok(false);
+                return settle(&mut c, "skipped");
             }
             // An old guest draining for reload is not a Human pause/close.
             // Leave its handoff for the next instance instead of retiring it.
@@ -140,7 +142,7 @@ impl SessionManager {
             if current.instance_id==request.from.instance_id {
                 // Preparation failed or there was no newer version. The
                 // original execution still owns its input; do not send twice.
-                c.state="notInterrupted".into();records::write_continuation(&state.paths.root,&c)?;return Ok(false);
+                return settle(&mut c, "notInterrupted");
             }
             if let Some(running)=&progress.running {
                 anyhow::ensure!(running.instance_id==current.instance_id && running.component_version==current.component_version && running.app_version==current.app_version,"update result belongs to a different running daemon instance");
@@ -151,32 +153,23 @@ impl SessionManager {
                     format!("Software update {} has finished. Inspect its recorded result, then continue the original conversation goal. Do not repeat the installation.",c.request_id),
                     Vec::new(),None,"system",None).await?;
             }
-            c.state="ready".into();records::write_continuation(&state.paths.root,&c)?;Ok(false)
+            settle(&mut c, "ready")
         }.await;
-        match result {
-            Ok(blocked) => {
-                live.update_waiting.store(blocked, Ordering::SeqCst);
-                blocked
-            }
-            Err(error) => {
-                c.state = "resumeFailed".into();
-                c.error = Some(format!("{error:#}"));
-                let _ = records::write_continuation(&state.paths.root, &c);
-                live.update_waiting.store(false, Ordering::SeqCst);
-                false
-            }
-        }
+        let blocked = result.unwrap_or_else(|error| {
+            c.error = Some(format!("{error:#}"));
+            let _ = settle(&mut c, "resumeFailed");
+            false
+        });
+        live.update_waiting.store(blocked, Ordering::SeqCst);
+        blocked
     }
-    pub(super) async fn update_context(
+    pub(super) fn update_context(
         &self,
         state: &Shared,
         session_id: &str,
         text: String,
     ) -> String {
-        let Ok(path) = records::session_file(&state.paths.root, session_id) else {
-            return text;
-        };
-        let Ok(c) = records::read::<Continuation>(&path) else {
+        let Ok(c) = read_continuation(state, session_id) else {
             return text;
         };
         if !matches!(c.state.as_str(), "ready" | "resumeFailed") {
@@ -196,10 +189,7 @@ impl SessionManager {
         session_id: &str,
         result: std::result::Result<(), String>,
     ) {
-        let Ok(path) = records::session_file(&state.paths.root, session_id) else {
-            return;
-        };
-        let Ok(mut c) = records::read::<Continuation>(&path) else {
+        let Ok(mut c) = read_continuation(state, session_id) else {
             return;
         };
         if c.state != "ready" {
@@ -214,4 +204,8 @@ impl SessionManager {
         }
         let _ = records::write_continuation(&state.paths.root, &c);
     }
+}
+
+fn read_continuation(state: &Shared, session_id: &str) -> Result<Continuation> {
+    records::read(&records::session_file(&state.paths.root, session_id)?)
 }

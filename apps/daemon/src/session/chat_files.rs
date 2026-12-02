@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use genehub_proto::Attachment;
 
 pub(crate) const MAX_MESSAGE_ATTACHMENTS: usize = 16;
@@ -26,65 +26,63 @@ pub(crate) fn validate_attachments(
     workspace_root: &Path,
     session_dir: &Path,
 ) -> Result<()> {
-    if attachments.len() > MAX_MESSAGE_ATTACHMENTS {
-        bail!("one message is limited to {MAX_MESSAGE_ATTACHMENTS} attachments");
-    }
+    ensure!(
+        attachments.len() <= MAX_MESSAGE_ATTACHMENTS,
+        "one message is limited to {MAX_MESSAGE_ATTACHMENTS} attachments"
+    );
     let artifacts_root = session_dir.join("artifacts");
     let mut file_total = 0u64;
     for attachment in attachments.iter_mut() {
         if crate::agent_routing::is_supported_media_mime(&attachment.mime) {
             if let Some(path) = attachment.path.as_deref() {
                 let absolute = safe_join(workspace_root, path)?;
-                match fs::symlink_metadata(&absolute) {
-                    Ok(_) => {
-                        validate_workspace_file(path, workspace_root)?;
-                        if let Ok(metadata) = fs::metadata(&absolute) {
-                            attachment.bytes = Some(metadata.len());
-                        }
-                    }
-                    // A deleted or never-uploaded media path is not a send
-                    // failure: the Agent renders the bounded unavailable-media
-                    // explanation into the model history instead.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(error)
-                            .with_context(|| format!("reading attachment path {path}"))
-                    }
+                // Missing media paths become an unavailable-media note in Agent history.
+                if crate::config::ignore_not_found(fs::symlink_metadata(&absolute))
+                    .with_context(|| format!("reading attachment path {path}"))?
+                    .is_some()
+                {
+                    resolve_scoped_file(path, workspace_root, None)?;
+                    attachment.bytes = fs::metadata(&absolute)
+                        .ok()
+                        .map(|metadata| metadata.len())
+                        .or(attachment.bytes);
                 }
             }
             continue;
         }
-        if attachment.data_base64.is_some() {
-            bail!("file attachments must be uploaded to session artifacts before sending");
-        }
-        let Some(path) = attachment.path.as_deref() else {
-            bail!("file attachment {} has no stored path", attachment.name);
-        };
-        let file = resolve_artifact_file(path, workspace_root, &artifacts_root)?;
+        ensure!(
+            attachment.data_base64.is_none(),
+            "file attachments must be uploaded to session artifacts before sending"
+        );
+        let path = attachment
+            .path
+            .as_deref()
+            .with_context(|| format!("file attachment {} has no stored path", attachment.name))?;
+        let file = resolve_scoped_file(path, workspace_root, Some(&artifacts_root))?;
         let metadata = fs::metadata(&file)
             .with_context(|| format!("reading attachment {}", attachment.name))?;
-        if !metadata.is_file() {
-            bail!("attachment {} is not a regular file", attachment.name);
-        }
+        ensure!(
+            metadata.is_file(),
+            "attachment {} is not a regular file",
+            attachment.name
+        );
         let bytes = metadata.len();
-        if bytes > MAX_CHAT_FILE_BYTES {
-            bail!(
-                "attachment {} exceeds {} MiB",
-                attachment.name,
-                MAX_CHAT_FILE_BYTES / 1024 / 1024
-            );
-        }
+        ensure!(
+            bytes <= MAX_CHAT_FILE_BYTES,
+            "attachment {} exceeds {} MiB",
+            attachment.name,
+            MAX_CHAT_FILE_BYTES / 1024 / 1024
+        );
         file_total = file_total
             .checked_add(bytes)
-            .ok_or_else(|| anyhow!("attachment size overflow"))?;
+            .context("attachment size overflow")?;
         attachment.bytes = Some(bytes);
     }
-    if file_total > MAX_CHAT_FILES_TOTAL_BYTES {
-        bail!(
-            "file attachments exceed {} MiB per message",
-            MAX_CHAT_FILES_TOTAL_BYTES / 1024 / 1024
-        );
-    }
+    ensure!(
+        file_total <= MAX_CHAT_FILES_TOTAL_BYTES,
+        "file attachments exceed {} MiB per message",
+        MAX_CHAT_FILES_TOTAL_BYTES / 1024 / 1024
+    );
     Ok(())
 }
 
@@ -179,45 +177,37 @@ fn attachment_file(workspace_root: &Path, path: &str) -> Result<PathBuf> {
     let metadata = fs::symlink_metadata(&absolute)
         .with_context(|| format!("reading attachment path {path}"))?;
     crate::config::reject_link_or_reparse(&absolute, &metadata)?;
-    if !metadata.is_file() {
-        bail!("attachment path {path} is not a regular file");
-    }
+    ensure!(
+        metadata.is_file(),
+        "attachment path {path} is not a regular file"
+    );
     absolute
         .canonicalize()
         .with_context(|| format!("resolving attachment path {path}"))
 }
 
-fn resolve_artifact_file(
-    path: &str,
-    workspace_root: &Path,
-    artifacts_root: &Path,
-) -> Result<PathBuf> {
-    let canonical = attachment_file(workspace_root, path)?;
-    let canonical_root = artifacts_root
+fn resolve_scoped_file(path: &str, workspace: &Path, artifacts: Option<&Path>) -> Result<PathBuf> {
+    let canonical = attachment_file(workspace, path)?;
+    let (scope, label, outside) = match artifacts {
+        Some(dir) => (dir, "artifacts directory", "this session's artifacts"),
+        None => (workspace, "workspace", "the workspace"),
+    };
+    let scope = scope
         .canonicalize()
-        .with_context(|| format!("resolving artifacts directory {}", artifacts_root.display()))?;
-    if !canonical.starts_with(&canonical_root) {
-        bail!("attachment path {path} is outside this session's artifacts");
-    }
+        .with_context(|| format!("resolving {label} {}", scope.display()))?;
+    ensure!(
+        canonical.starts_with(scope),
+        "attachment path {path} is outside {outside}"
+    );
     Ok(canonical)
-}
-
-fn validate_workspace_file(path: &str, workspace_root: &Path) -> Result<()> {
-    let canonical = attachment_file(workspace_root, path)?;
-    let canonical_root = workspace_root
-        .canonicalize()
-        .with_context(|| format!("resolving workspace {}", workspace_root.display()))?;
-    if !canonical.starts_with(&canonical_root) {
-        bail!("attachment path {path} is outside the workspace");
-    }
-    Ok(())
 }
 
 fn safe_join(root: &Path, path: &str) -> Result<PathBuf> {
     let relative = Path::new(path);
-    if relative.is_absolute() {
-        bail!("attachment path {path} must be workspace-relative");
-    }
+    ensure!(
+        relative.is_relative(),
+        "attachment path {path} must be workspace-relative"
+    );
     if relative
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
@@ -247,21 +237,12 @@ fn relative_path(path: &Path, base: &Path) -> Option<PathBuf> {
     let base = base.canonicalize().ok()?;
     let mut path_components = path.components().peekable();
     let mut base_components = base.components().peekable();
-    match (path_components.peek(), base_components.peek()) {
-        (Some(left), Some(right)) if left == right => {
-            path_components.next();
-            base_components.next();
-        }
-        _ => return None,
+    if path_components.peek().is_none() || path_components.peek() != base_components.peek() {
+        return None;
     }
-    loop {
-        match (path_components.peek(), base_components.peek()) {
-            (Some(left), Some(right)) if left == right => {
-                path_components.next();
-                base_components.next();
-            }
-            _ => break,
-        }
+    while path_components.peek().is_some() && path_components.peek() == base_components.peek() {
+        path_components.next();
+        base_components.next();
     }
     let mut out = PathBuf::new();
     for _ in base_components {

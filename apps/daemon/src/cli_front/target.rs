@@ -1,18 +1,7 @@
-//! The two global selectors: which machine runs a command, and in which
-//! directory it runs.
-//!
-//! Both are parsed once, ahead of dispatch, because both are properties of the
-//! call rather than of any single command (`genet-remote-execution.md` §5.1 and
-//! §5.5). Neither is ever inferred. There is no remembered machine, no name
-//! prefix matching, and `--cwd` never falls back to the caller's process
-//! directory — an agent that typed a command in `/tmp` must not have it
-//! mysteriously act on `/tmp`.
+//! Resolve command routing after the front door parses global selectors.
 
 use super::{generic::CommandMetadata, output::CliFailure};
 
-// Parsing `--machine` and `--cwd` is front-door work: it happens before any
-// verb exists. The table below — which verbs a selector *means* something for —
-// is business, and stays here with the verbs.
 pub use genet_frontdoor::selectors::{split, Routing, Selection};
 
 /// Command heads and the retired workflow name are reserved from Agent shorthand.
@@ -28,12 +17,7 @@ pub(super) fn reserved() -> &'static std::collections::BTreeSet<&'static str> {
     })
 }
 
-/// Resolve the routing name and the arguments following the recognized path.
-///
-/// A first token that is neither reserved nor a flag is an agent id, but only
-/// when something follows it — `genet <agentId>` with nothing to say is a
-/// mistake, not a conversation, and it keeps a plain typo reporting the usage
-/// error instead of dialling the daemon.
+/// A word outside the reserved command heads is shorthand only with a prompt.
 pub(super) fn invocation(args: &[String]) -> Option<(String, &[String])> {
     let first = args.first()?.as_str();
     if first.starts_with('-') {
@@ -44,18 +28,16 @@ pub(super) fn invocation(args: &[String]) -> Option<(String, &[String])> {
         return verb.map(|_| ("agent.run".into(), &args[1..]));
     }
     let (name, consumed) = match (first, verb) {
-        ("space", Some(group @ ("component" | "parent" | "lifecycle"))) => {
-            (format!("space.{group}.{}", args.get(2)?), 3)
-        }
-        ("speech", Some("runtime")) => (format!("speech.runtime.{}", args.get(2)?), 3),
+        ("space", Some(group @ ("component" | "parent" | "lifecycle")))
+        | ("speech", Some(group @ "runtime")) => (format!("{first}.{group}.{}", args.get(2)?), 3),
         ("preview", Some("feedback")) => ("preview.feedback".into(), 3),
         ("process", None) => ("process.list".into(), 1),
         ("process", Some("kill-all")) => ("process.killAll".into(), 2),
-        ("schema" | "context" | "capabilities" | "status" | "update", _) => (first.into(), 1),
-        // Everything after `shell` is the command line, so the token following
-        // it is not a verb. Reading it as one would make `genet shell ls` a
-        // request to route a command called `shell.ls`, which exists nowhere.
-        ("shell" | "sync" | "call" | "stream", _) => (first.into(), 1),
+        (
+            "schema" | "context" | "capabilities" | "status" | "update" | "shell" | "sync" | "call"
+            | "stream",
+            _,
+        ) => (first.into(), 1),
         (_, Some(verb)) if !verb.starts_with('-') => (format!("{first}.{verb}"), 2),
         _ => return None,
     };
@@ -67,9 +49,6 @@ pub(super) fn canonical(args: &[String]) -> Option<String> {
     invocation(args).map(|(name, _)| name)
 }
 
-/// The one place that decides what a selector means for a command it does not
-/// apply to. Keeping it central is why the classification cannot drift into
-/// scattered `if` statements.
 pub(super) fn enforce(
     selection: &Selection,
     command: Option<&str>,

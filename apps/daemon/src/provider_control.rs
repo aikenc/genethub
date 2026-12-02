@@ -44,14 +44,23 @@ fn operation_lock(state: &Shared, path: &Path) -> Result<std::sync::Arc<tokio::s
         path.to_path_buf(),
     ))
 }
-fn digest(value: &Option<ProviderConfig>) -> Result<String> {
+fn digest(value: &Option<impl Serialize>) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 fn save(path: &Path, record: &Record) -> Result<()> {
     crate::dataplane::file_table::FileTableAdapter(path).replace(record, false)
 }
-fn load(path: &Path) -> Result<Option<Record>> {
-    crate::dataplane::file_table::FileTableAdapter(path).read_bounded(64 * 1024)
+fn load(state: &Shared, path: &Path, session_id: &str, id: &str) -> Result<Option<Record>> {
+    let record = crate::dataplane::file_table::FileTableAdapter(path).read_bounded(64 * 1024)?;
+    if let Some(record) = &record {
+        check_owner(state, record, session_id, id)?;
+    }
+    Ok(record)
+}
+fn reject(path: &Path, record: &mut Record) -> Result<()> {
+    record.decision = Some(false);
+    record.receipt.state = "rejected".into();
+    save(path, record)
 }
 fn action_id(command: &ProviderOperationCommand) -> &str {
     match command {
@@ -116,35 +125,29 @@ fn describe_capabilities(draft: &ProviderDraft) -> String {
     };
     let mut lines = vec!["模型能力（批准后按用户配置保存）：".to_string()];
     for (model, caps) in capabilities {
-        let mut parts = Vec::new();
-        if let Some(thinking) = &caps.thinking {
-            parts.push(format!("思考方式={thinking}"));
-        }
-        if let Some(window) = caps.context_window {
-            parts.push(format!("上下文窗口={window}"));
-        }
-        if let Some(max) = caps.max_tokens {
-            parts.push(format!("最大输出={max}"));
-        }
-        if let Some(reasoning) = caps.reasoning {
-            parts.push(format!("推理={reasoning}"));
-        }
-        if let Some(efforts) = &caps.efforts {
-            parts.push(format!("档位={}", efforts.join("/")));
-        }
-        if let Some(inputs) = &caps.inputs {
-            parts.push(format!(
-                "输入={}",
-                if inputs.is_empty() {
-                    "仅文本".to_string()
-                } else {
-                    inputs.join("/")
-                }
-            ));
-        }
-        if caps.compat.is_some() {
-            parts.push("compat".into());
-        }
+        let inputs = caps.inputs.as_ref().map(|values| {
+            if values.is_empty() {
+                "仅文本".into()
+            } else {
+                values.join("/")
+            }
+        });
+        let fields = [
+            ("思考方式", caps.thinking.clone()),
+            (
+                "上下文窗口",
+                caps.context_window.map(|value| value.to_string()),
+            ),
+            ("最大输出", caps.max_tokens.map(|value| value.to_string())),
+            ("推理", caps.reasoning.map(|value| value.to_string())),
+            ("档位", caps.efforts.as_ref().map(|values| values.join("/"))),
+            ("输入", inputs),
+        ];
+        let mut parts: Vec<_> = fields
+            .into_iter()
+            .filter_map(|(label, value)| value.map(|value| format!("{label}={value}")))
+            .collect();
+        parts.extend(caps.compat.as_ref().map(|_| "compat".to_owned()));
         lines.push(format!("- {model}：{}", parts.join("，")));
     }
     format!("\n{}", lines.join("\n"))
@@ -176,18 +179,17 @@ fn request(record: &Record) -> PermissionRequest {
         )),
         tool_call_id: None,
         questions: None,
-        options: vec![
-            PermissionOption {
-                id: "approve".into(),
-                label: "保存并验证".into(),
-                kind: PermissionOptionKind::AllowOnce,
-            },
-            PermissionOption {
-                id: "reject".into(),
-                label: "取消配置".into(),
-                kind: PermissionOptionKind::Reject,
-            },
-        ],
+        options: [
+            ("approve", "保存并验证", PermissionOptionKind::AllowOnce),
+            ("reject", "取消配置", PermissionOptionKind::Reject),
+        ]
+        .into_iter()
+        .map(|(id, label, kind)| PermissionOption {
+            id: id.into(),
+            label: label.into(),
+            kind,
+        })
+        .collect(),
     }
 }
 fn check_owner(state: &Shared, record: &Record, session_id: &str, id: &str) -> Result<()> {
@@ -230,14 +232,16 @@ async fn reconcile(state: &Shared, path: &Path, record: &mut Record) -> Result<(
         record.receipt.validation.detail = "验证被中断；请显式重新验证，配置不会重复保存".into();
     }
     if applying || interrupted {
-        save(path, record)?;
+        return save(path, record);
     }
     Ok(())
 }
 async fn continue_session(state: &Shared, record: &Record) -> Result<()> {
-    if !matches!(record.receipt.state.as_str(), "saved" | "rejected") {
-        return Ok(());
-    }
+    let option = match record.receipt.state.as_str() {
+        "saved" => "approve",
+        "rejected" => "reject",
+        _ => return Ok(()),
+    };
     let id = format!("provider-{}", record.receipt.action_id);
     // Active stop/close removes the card: it must not recreate the obligation.
     if !state
@@ -253,12 +257,7 @@ async fn continue_session(state: &Shared, record: &Record) -> Result<()> {
             &record.receipt.session_id,
             &id,
             PermissionOutcome::Selected {
-                option_id: if record.receipt.state == "saved" {
-                    "approve"
-                } else {
-                    "reject"
-                }
-                .into(),
+                option_id: option.into(),
             },
             &state.providers().await,
         )
@@ -290,8 +289,7 @@ async fn verify_record(state: &Shared, path: &Path, record: &mut Record) -> Resu
         };
     }
     record.receipt.updated_at_ms = crate::session::store::now_ms();
-    save(path, record)?;
-    Ok(())
+    save(path, record)
 }
 
 pub(crate) async fn execute(
@@ -318,8 +316,7 @@ pub(crate) async fn receipt(
         .await?;
     // Atomic replacement makes each saved receipt a complete read, even
     // while a separate operation is verifying or recovering it.
-    let record = load(&path)?.context("provider operation not found")?;
-    check_owner(state, &record, session_id, id)?;
+    let record = load(state, &path, session_id, id)?.context("provider operation not found")?;
     Ok(record.receipt)
 }
 
@@ -356,11 +353,11 @@ async fn advance(
         "provider operation is active on another daemon; inspect its receipt before retrying",
     )?;
     crate::config::restrict_to_owner(&lock_path)?;
-    let mut record = load(&path)?;
+    let mut record = load(state, &path, session_id, id)?;
     if let Some(record) = &mut record {
-        check_owner(state, record, session_id, id)?;
         reconcile(state, &path, record).await?;
     }
+    let request_id = format!("provider-{id}");
     match command {
         Some(ProviderOperationCommand::Prepare { draft, .. }) => {
             validate(&draft)?;
@@ -371,16 +368,12 @@ async fn advance(
                 );
             } else {
                 if let Some(parent) = path.parent() {
-                    let count = match std::fs::read_dir(parent) {
-                        Ok(entries) => entries
-                            .filter_map(Result::ok)
-                            .filter(|entry| {
-                                entry.path().extension().is_some_and(|ext| ext == "json")
-                            })
-                            .count(),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-                        Err(e) => return Err(e.into()),
-                    };
+                    let count = crate::config::ignore_not_found(std::fs::read_dir(parent))?
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                        .count();
                     ensure!(
                         count < 64,
                         "this Session already has 64 provider operations"
@@ -421,16 +414,14 @@ async fn advance(
             if record.receipt.state == "pending" {
                 let pending = state
                     .sessions
-                    .has_provider_request(session_id, &format!("provider-{id}"))
+                    .has_provider_request(session_id, &request_id)
                     .await?;
                 if record.presented && !pending {
-                    record.receipt.state = "rejected".into();
-                    record.decision = Some(false);
-                    save(&path, record)?;
+                    reject(&path, record)?;
                 } else {
                     state
                         .sessions
-                        .request_provider_configuration(session_id, request(record))
+                        .request_human_interaction(session_id, request(record))
                         .await?;
                     record.presented = true;
                     save(&path, record)?;
@@ -446,9 +437,7 @@ async fn advance(
                     .is_none_or(|key| key.len() <= 16 * 1024 && !key.chars().any(char::is_control)),
                 "credential input is invalid"
             );
-            let record = record
-                .as_mut()
-                .ok_or_else(|| anyhow!("provider operation not found"))?;
+            let record = record.as_mut().context("provider operation not found")?;
             if let Some(decision) = record.decision {
                 ensure!(
                     decision == approved,
@@ -469,67 +458,64 @@ async fn advance(
                         || (!approved && record.receipt.state == "stale"),
                     "operation is not awaiting confirmation"
                 );
-                state.sessions.apply_provider_confirmation(session_id, &format!("provider-{id}"), async {
+                state.sessions.apply_provider_confirmation(session_id, &request_id, async {
                 if !approved {
-                    record.decision = Some(false);
-                    record.receipt.state = "rejected".into();
-                    save(&path, record)?;
-                } else {
-                    let mut config = state.config.write().await;
-                    let original = config
-                        .agents
-                        .providers
-                        .get(&record.receipt.draft.provider_id)
-                        .cloned();
-                    if digest(&original)? != record.baseline {
-                        record.receipt.state = "stale".into();
-                        save(&path, record)?;
-                        bail!("provider changed after preparation; cancel this request and prepare a fresh actionId");
-                    }
-                    let mut entry = original.unwrap_or_default();
-                    let draft = &record.receipt.draft;
-                    if record.receipt.replaces_endpoint {
-                        crate::capabilities::retarget(&mut entry);
-                    }
-                    if let Some(key) = api_key {
-                        entry.api_key = (!key.is_empty()).then_some(key);
-                    }
-                    ensure!(
-                        entry.api_key.as_deref().is_some_and(|key| !key.is_empty()),
-                        "enter a credential in the workbench to save this configuration"
-                    );
-                    entry.base_url = Some(draft.base_url.clone());
-                    entry.label = Some(draft.label.clone());
-                    entry.dialect = Some(draft.dialect.clone());
-                    entry.models = draft.models.clone();
-                    // Approved by the Human, so these are the user's values now;
-                    // fields the draft does not name keep what was there.
-                    for (model, caps) in draft.model_capabilities.iter().flatten() {
-                        entry
-                            .model_capabilities
-                            .entry(model.clone())
-                            .or_default()
-                            .overlay(caps);
-                    }
-                    record.credential_fingerprint = entry
-                        .api_key
-                        .as_ref()
-                        .map(|key| format!("{:x}", Sha256::digest(key.as_bytes())));
-                    record.expected = Some(digest(&Some(entry.clone()))?);
-                    record.decision = Some(true);
-                    record.receipt.state = "applying".into();
-                    save(&path, record)?;
-                    // Config lock protects compare + atomic save from every existing settings writer.
-                    let mut next = config.clone();
-                    next.agents
-                        .providers
-                        .insert(draft.provider_id.clone(), entry);
-                    state.commit_settings(&mut config, next)?;
-                    record.receipt.state = "saved".into();
-                    record.receipt.updated_at_ms = crate::session::store::now_ms();
-                    save(&path, record)?;
-                    drop(config);
+                    return reject(&path, record);
                 }
+                let mut config = state.config.write().await;
+                let original = config
+                    .agents
+                    .providers
+                    .get(&record.receipt.draft.provider_id)
+                    .cloned();
+                if digest(&original)? != record.baseline {
+                    record.receipt.state = "stale".into();
+                    save(&path, record)?;
+                    bail!("provider changed after preparation; cancel this request and prepare a fresh actionId");
+                }
+                let mut entry = original.unwrap_or_default();
+                let draft = &record.receipt.draft;
+                if record.receipt.replaces_endpoint {
+                    crate::capabilities::retarget(&mut entry);
+                }
+                if let Some(key) = api_key {
+                    entry.api_key = (!key.is_empty()).then_some(key);
+                }
+                ensure!(
+                    entry.api_key.as_deref().is_some_and(|key| !key.is_empty()),
+                    "enter a credential in the workbench to save this configuration"
+                );
+                entry.base_url = Some(draft.base_url.clone());
+                entry.label = Some(draft.label.clone());
+                entry.dialect = Some(draft.dialect.clone());
+                entry.models = draft.models.clone();
+                // Approved by the Human, so these are the user's values now;
+                // fields the draft does not name keep what was there.
+                for (model, caps) in draft.model_capabilities.iter().flatten() {
+                    entry
+                        .model_capabilities
+                        .entry(model.clone())
+                        .or_default()
+                        .overlay(caps);
+                }
+                record.credential_fingerprint = entry
+                    .api_key
+                    .as_ref()
+                    .map(|key| format!("{:x}", Sha256::digest(key.as_bytes())));
+                record.expected = Some(digest(&Some(&entry))?);
+                record.decision = Some(true);
+                record.receipt.state = "applying".into();
+                save(&path, record)?;
+                // Config lock protects compare + atomic save from every existing settings writer.
+                let mut next = config.clone();
+                next.agents
+                    .providers
+                    .insert(draft.provider_id.clone(), entry);
+                state.commit_settings(&mut config, next)?;
+                record.receipt.state = "saved".into();
+                record.receipt.updated_at_ms = crate::session::store::now_ms();
+                save(&path, record)?;
+                drop(config);
                 Ok(())
                 }).await?;
                 if approved {
@@ -538,9 +524,7 @@ async fn advance(
             }
         }
         Some(ProviderOperationCommand::Verify { .. }) => {
-            let record = record
-                .as_mut()
-                .ok_or_else(|| anyhow!("provider operation not found"))?;
+            let record = record.as_mut().context("provider operation not found")?;
             ensure!(
                 record.receipt.state == "saved",
                 "only a saved operation can be verified"
@@ -549,11 +533,11 @@ async fn advance(
         }
         None => {}
     }
-    if let Some(record) = record {
-        continue_session(state, &record).await?;
-        return Ok(Some(record.receipt));
-    }
-    Ok(None)
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    continue_session(state, &record).await?;
+    Ok(Some(record.receipt))
 }
 
 pub(crate) async fn recover(state: &Shared, session_id: &str, request_id: &str) -> Result<()> {

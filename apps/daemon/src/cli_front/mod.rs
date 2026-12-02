@@ -162,30 +162,24 @@ async fn confirm_flow(receipt: &mut Option<tokio::sync::oneshot::Receiver<()>>) 
     accepted
 }
 
+fn emit(text: &str, record: impl FnOnce(String) -> CliRecord) -> bool {
+    COMMAND
+        .try_with(|(_, sink)| {
+            let _ = sink.send(record(text.to_owned()));
+        })
+        .is_ok()
+}
+
 pub fn emit_stdout(line: impl AsRef<str>) {
     let line = line.as_ref();
-    if COMMAND
-        .try_with(|(_, sink)| {
-            let _ = sink.send(CliRecord::Stdout {
-                line: line.to_owned(),
-            });
-        })
-        .is_err()
-    {
+    if !emit(line, |line| CliRecord::Stdout { line }) {
         println!("{line}");
     }
 }
 
 pub fn emit_stderr(text: impl AsRef<str>) {
     let text = text.as_ref();
-    if COMMAND
-        .try_with(|(_, sink)| {
-            let _ = sink.send(CliRecord::Stderr {
-                text: text.to_owned(),
-            });
-        })
-        .is_err()
-    {
+    if !emit(text, |text| CliRecord::Stderr { text }) {
         eprint!("{text}");
         if !text.ends_with('\n') {
             eprintln!();
@@ -227,9 +221,10 @@ async fn dispatch(args: Vec<String>) -> i32 {
         }
     }
     let head = args.first().map(String::as_str);
+    let tail = args.get(1..).unwrap_or_default();
     let invocation = target::invocation(&args);
     let (explicit, words) = invocation.as_ref().map_or(
-        (None, args.get(1..).unwrap_or_default()),
+        (None, tail),
         |(name, words)| (Some(name.as_str()), *words),
     );
     // Bare hook and hook --workspace keep their legacy selector behavior.
@@ -249,21 +244,19 @@ async fn dispatch(args: Vec<String>) -> i32 {
     }
     let message = match head {
         Some(verb @ ("sync" | "call" | "stream")) => {
-            return Box::pin(generic::run(verb, &args[1..], &selection)).await;
+            return Box::pin(generic::run(verb, tail, &selection))
+                .await.unwrap_or_else(output::fail);
         }
-        Some(head @ ("session" | "agent")) if head == "agent" || args.len() > 1 => {
-            return Box::pin(converse::dispatch(head, &args[1..], &selection)).await;
-        }
-        Some("workspace" | "file-access" | "access" | "session") => {
+        Some("workspace" | "file-access" | "access") => {
             return output::fail(query::unknown_arguments());
         }
         Some("preview") => return output::fail(preview::usage_error(
-            args.get(1).map(String::as_str),
+            tail.first().map(String::as_str),
             selection.machine.is_some(),
         )),
         Some("provider") => "genet provider <list|configure|get|verify>",
-        Some("shell") => return Box::pin(shell::shell(&args[1..], &selection)).await,
-        Some("file") => return Box::pin(file::file(&args[1..], &selection)).await,
+        Some("shell") => return Box::pin(shell::shell(tail, &selection)).await,
+        Some("file") => return Box::pin(file::file(tail, &selection)).await,
         Some("client") => "genet schema client.list",
         Some("speech") => "genet speech runtime <status|probe|register|unregister>",
         Some("space") if selection.machine.is_some() => {
@@ -275,25 +268,26 @@ async fn dispatch(args: Vec<String>) -> i32 {
         Some("process") => "genet process <list|kill|kill-all>",
         Some("hook") if selection.machine.is_some() => "hook 命令只在当前机器执行，不能使用 --machine",
         Some("hook") => {
-            let Some(verb) = args.get(1) else { return usage() };
+            let Some(verb) = tail.first() else { return usage() };
             return output::fail(output::CliFailure::invalid_args(format!(
                 "`hook {verb}` is not a command; the only one is list. Hooks are files in .genethub/hooks/: write or delete the file. usage: {}",
                 generic::command_synopsis("hook.list"),
             )));
         }
-        Some("machine") => return Box::pin(machine::machine(&args[1..])).await,
+        Some("machine") => return Box::pin(machine::machine(tail)).await,
         Some("device") => "genet device <list|invite|revoke>",
-        Some("hub") => return Box::pin(hub::hub(&args[1..])).await,
-        Some("desktop") => return Box::pin(desktop::desktop(&args[1..])).await,
-        Some("update") => return Box::pin(update::update(&args[1..])).await,
+        Some("hub") => return Box::pin(hub::hub(tail)).await,
+        Some("desktop") => return Box::pin(desktop::desktop(tail)).await,
+        Some("update") => return Box::pin(update::update(tail)).await,
         Some("status" | "daemon" | "agent-serve") => return fail(
             "invalid_args",
             "this verb stays on the native CLI and is not forwarded",
             EXIT_INVALID_ARGS,
         ),
-        Some(head) if !head.starts_with('-') && args.len() > 1 => {
-            return Box::pin(converse::dispatch(head, &args[1..], &selection)).await;
+        Some(head) if head == "agent" || !head.starts_with('-') && args.len() > 1 => {
+            return Box::pin(converse::dispatch(head, tail, &selection)).await;
         }
+        Some("session") => return output::fail(query::unknown_arguments()),
         _ => return usage(),
     };
     output::fail(output::CliFailure::invalid_args(message))

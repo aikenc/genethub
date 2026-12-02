@@ -361,6 +361,17 @@ impl Group {
         self.child.stdin.take()
     }
 
+    /// Feed a fixed input and close its pipe independently of the process wait.
+    pub(crate) fn feed_stdin(&mut self, bytes: Vec<u8>) {
+        if let Some(mut sink) = self.stdin() {
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = sink.write_all(&bytes).await;
+                let _ = sink.shutdown().await;
+            });
+        }
+    }
+
     pub fn stdout(&mut self) -> Option<crate::os_process::ChildStdout> {
         self.child.stdout.take()
     }

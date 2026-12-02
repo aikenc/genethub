@@ -20,37 +20,27 @@ pub(super) async fn resolve_workspace(
     if let Some(workspace_id) = explicit {
         return query::require_workspace(rpc, workspace_id).await;
     }
-    // A Session's AgentSpace identity is stronger than cwd containment. A
-    // Coder/Reviewer Space normally mounts the project root as an additional
-    // folder, so cwd alone can match several siblings and accidentally choose
-    // a child as the project. Walk the caller's ownership tree instead.
+    // Mounted project folders can match sibling roles; session callers follow ownership.
     if let crate::authz::Principal::SessionController { session_id, .. } = super::caller_principal()
     {
-        let state = super::local_state()
-            .map_err(|message| CliFailure::business("projectBindingUnavailable", message, None))?;
+        let unavailable =
+            |message| CliFailure::business("projectBindingUnavailable", message, None);
+        let state = super::local_state().map_err(unavailable)?;
         let workspace = state
             .sessions
             .workspace_of(&session_id)
             .await
-            .ok_or_else(|| crate::session::manager::SessionMissing(session_id))
-            .map_err(|error| {
-                CliFailure::business(
-                    "projectBindingUnavailable",
-                    format!("无法读取当前会话：{error:#}"),
-                    None,
-                )
+            .ok_or_else(|| {
+                unavailable(format!(
+                    "无法读取当前会话：{:#}",
+                    crate::session::manager::SessionMissing(session_id)
+                ))
             })?;
         let root = state
             .workspaces
             .project_root(&workspace)
             .await
-            .map_err(|error| {
-                CliFailure::business(
-                    "projectBindingUnavailable",
-                    format!("无法解析所属项目：{error:#}"),
-                    None,
-                )
-            })?;
+            .map_err(|error| unavailable(format!("无法解析所属项目：{error:#}")))?;
         return query::require_workspace(rpc, &root).await;
     }
     let cwd = super::caller_cwd();

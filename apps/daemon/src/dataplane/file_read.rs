@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use anyhow::Result;
 use genehub_proto::ErrorCode;
 
-use super::endpoint::{require_request, send_error, send_error_at, PeerServices, ServerStream};
+use super::endpoint::{require_request, PeerServices, ServerStream};
 use crate::transfer::{
     digest,
     wire::{FileIdentity, FileReadHead, FileReadRequest},
@@ -46,7 +46,7 @@ pub(super) async fn git_diff(stream: &mut ServerStream, services: &PeerServices)
             diff.map(String::into_bytes)
                 .map_err(crate::router::protocol_failure)
         });
-    super::endpoint::send_reply(stream, reply).await
+    stream.send_reply(reply).await
 }
 
 pub(super) async fn write(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
@@ -56,19 +56,18 @@ pub(super) async fn write(stream: &mut ServerStream, services: &PeerServices) ->
             path: Some(path),
         }) if stream.head.body_length.is_some() => (workspace_id, path),
         _ => {
-            return send_error(
-                stream,
-                ErrorCode::BadRequest,
-                "invalid file.write target or length",
-            )
-            .await;
+            return stream
+                .send_error(ErrorCode::BadRequest, "invalid file.write target or length")
+                .await;
         }
     };
     let bytes = stream.read_body(genehub_proto::MAX_RPC_BODY_BYTES).await?;
     let content = match std::str::from_utf8(&bytes) {
         Ok(content) => content,
         Err(_) => {
-            return send_error(stream, ErrorCode::BadRequest, "file.write requires UTF-8").await;
+            return stream
+                .send_error(ErrorCode::BadRequest, "file.write requires UTF-8")
+                .await;
         }
     };
     let state = &services.state;
@@ -85,7 +84,7 @@ pub(super) async fn write(stream: &mut ServerStream, services: &PeerServices) ->
                 .map(|()| Vec::new())
                 .map_err(crate::router::protocol_failure)
         });
-    super::endpoint::send_reply(stream, result).await
+    stream.send_reply(result).await
 }
 
 pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) -> Result<()> {
@@ -99,20 +98,17 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return send_error(
-                stream,
-                ErrorCode::NotFound,
-                "the source file does not exist",
-            )
-            .await;
+            return stream
+                .send_error(ErrorCode::NotFound, "the source file does not exist")
+                .await;
         }
         Err(error) => {
-            return send_error(
-                stream,
-                ErrorCode::Forbidden,
-                format!("cannot open the source: {error}"),
-            )
-            .await;
+            return stream
+                .send_error(
+                    ErrorCode::Forbidden,
+                    format!("cannot open the source: {error}"),
+                )
+                .await;
         }
     };
     let metadata = file.metadata()?;
@@ -125,35 +121,35 @@ pub(super) async fn handle(stream: &mut ServerStream, _services: &PeerServices) 
         .as_ref()
         .is_some_and(|expected| *expected != identity)
     {
-        return send_error(
-            stream,
-            ErrorCode::Conflict,
-            "sourceChanged: the source file changed since this transfer began",
-        )
-        .await;
+        return stream
+            .send_error(
+                ErrorCode::Conflict,
+                "sourceChanged: the source file changed since this transfer began",
+            )
+            .await;
     }
 
     let (remaining, sha256) = if request.digest {
         let (total, digest) = digest(&mut file).await?;
         let after = FileIdentity::of(&file.metadata()?);
         if total != identity.size || after != identity {
-            return send_error(
-                stream,
-                ErrorCode::Conflict,
-                "sourceChanged: the source file changed while it was hashed",
-            )
-            .await;
+            return stream
+                .send_error(
+                    ErrorCode::Conflict,
+                    "sourceChanged: the source file changed while it was hashed",
+                )
+                .await;
         }
         (0, Some(digest))
     } else {
         if request.offset > identity.size {
-            return send_error_at(
-                stream,
-                416,
-                ErrorCode::BadRequest,
-                "the requested offset is past the end of the source",
-            )
-            .await;
+            return stream
+                .send_error_at(
+                    416,
+                    ErrorCode::BadRequest,
+                    "the requested offset is past the end of the source",
+                )
+                .await;
         }
         file.seek(SeekFrom::Start(request.offset))?;
         (identity.size - request.offset, None)

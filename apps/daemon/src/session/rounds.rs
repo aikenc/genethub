@@ -1,15 +1,5 @@
-//! Round records and trunk pagination.
-//!
-//! A `RoundRecord` in the history archive represents the folded state of
-//! one user request (`docs/session-storage.md` §3.1). It carries no item ids
-//! and no trunk summaries on purpose — work items are located by path
-//! (`history/r-NNN/t-NNNN.jsonl`) and trunk summaries live in that round's own
-//! index — so nothing here grows with how long the round ran.
-//!
-//! Deliberately narrower than the proposal's full shape: no `contended` or
-//! `workspaceDelta` field, because nothing populates them yet
-//! (`docs/agent-analysis-substrate-proposal.md` §8 step 5) — an empty-looking
-//! field would be a false claim of completeness (rule D).
+//! Durable round records and bounded work trunks. Ordinals locate the files
+//! described in `docs/session-storage.md`.
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -22,14 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::overview;
 
-/// Bumped whenever `RoundRecord`'s on-disk shape changes in a way an old
-/// reader could misread rather than merely ignore. A reader that meets a
-/// version it does not know must fall back to a read-only, ledger-less view
-/// of the session rather than guess at the new fields' meaning.
-///
-/// 4: the path-as-index relayout. `itemIds` and `trunkSummaries` are gone,
-/// `ord` and `trunkCount` arrived, and `outcome` became optional so a round is
-/// on disk the moment it opens rather than only once it settles.
+/// Version 4 keeps the round ordinal and trunk count. A provisional record
+/// can be persisted before its outcome is known.
 pub const SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,23 +30,13 @@ pub enum RoundOutcome {
     Superseded,
 }
 
-/// One round: the durable, referenceable unit of "what happened for one user
-/// request" (G8).
-///
-/// Written twice — once provisionally when the round opens, once complete when
-/// it settles — and read last-wins per `round_id`, so the file stays
-/// append-only while a crashed daemon still leaves evidence that the request
-/// existed. `outcome` is `None` on the provisional line; a `None` read back
-/// from disk for a round nobody is running means the daemon died mid-request.
+/// Last-wins record keyed by round ID. Opening records survive an interrupted turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoundRecord {
     pub schema_version: u32,
     pub round_id: String,
-    /// Position in the session, and the round's own directory name
-    /// (`history/r-{ord:03}`). This is the whole mapping from the protocol's
-    /// `roundId` to storage — resolved from the history, which any reader has
-    /// already loaded before it can ask for a round.
+    /// Paths use `history/r-{ord:03}`.
     pub ord: u32,
     /// The user message that opened this round, if it had one.
     #[serde(default)]
@@ -79,44 +53,24 @@ pub struct RoundRecord {
     /// counted as the agent's own working time.
     #[serde(default)]
     pub blocked_ms: i64,
-    /// `true` for a record backfilled from a session that predates the round
-    /// ledger, where one adapter turn is treated as one round because the
-    /// real stitching (approvals, guidance, `continuesRound`) was never
-    /// recorded. A round settled live by the daemon always reports `false`.
+    /// Older data reconstructed one round per adapter turn.
     #[serde(default)]
     pub synthesized: bool,
-    /// How many trunks this round closed. The trunk summaries themselves live
-    /// in each archived trunk header; keeping only the count here is what
-    /// stops a day-long round from writing a quarter-megabyte line.
+    /// Trunk summaries live in their own files.
     #[serde(default)]
     pub trunk_count: u32,
-    /// Optional single-line preview of the user message that opened this round,
-    /// so Agents searching `history/` can match user intent to `roundId`
-    /// on the same line without changing the schema version.
+    /// Task preview for searching the archive by user intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_preview: Option<String>,
 }
 
 pub type TrunkSummary = RoundTrunkSummary;
 
-/// Once a batch has accumulated this many LLM rounds, the next reasoning block
-/// is useful enough to become the title of a fresh semantic batch.
 pub const BATCH_REASONING_ROUND_THRESHOLD: u32 = 16;
-/// A tool-only run still needs a bounded fallback when the agent provides no
-/// narration or reasoning boundary at all.
 pub const BATCH_MAX_ROUNDS: u32 = 64;
-/// Reasoning is a blob too. Keep a wider storage safety bound so a malformed
-/// or unusually chatty adapter cannot grow one batch without limit, while
-/// leaving normal grouping driven by semantic tool boundaries.
 pub const BATCH_MAX_BLOBS: u32 = 128;
-/// Once a trunk has passed this many LLM rounds, its next semantic batch starts
-/// a new trunk. This is deliberately a soft threshold: a batch is never cut in
-/// half merely to make the number exact.
+/// Trunks roll over at batch boundaries. The blob threshold covers adapters with no round count.
 pub const TRUNK_ROUND_THRESHOLD: u32 = 100;
-/// Hard storage bound for one trunk. An adapter that never reports LLM rounds
-/// (or a model that never narrates) would otherwise grow a single trunk
-/// without limit; at a batch boundary past this many blobs the trunk closes
-/// regardless of the round counter.
 pub const TRUNK_MAX_BLOBS: u32 = 500;
 
 pub(super) enum TrunkItem {
@@ -224,60 +178,37 @@ impl TrunkBuilder {
 
 fn first_sentence(text: &str) -> String {
     let text = text.trim();
-    let mut end = text.len();
-    for (index, character) in text.char_indices() {
-        if matches!(character, '。' | '！' | '？' | '.' | '!' | '?' | '\n') {
-            let candidate = index + character.len_utf8();
-            if text[..candidate]
-                .chars()
-                .filter(|character| !character.is_whitespace())
-                .count()
-                > 15
-            {
-                end = candidate;
-                break;
-            }
-        }
-    }
+    let mut nonspace = 0;
+    let end = text
+        .char_indices()
+        .find_map(|(index, ch)| {
+            nonspace += usize::from(!ch.is_whitespace());
+            (nonspace > 15 && matches!(ch, '。' | '！' | '？' | '.' | '!' | '?' | '\n'))
+                .then(|| index + ch.len_utf8())
+        })
+        .unwrap_or(text.len());
     overview::clip(text[..end].trim(), 100)
 }
 
-/// The wall-clock and tool-time facts one timeline item contributes to its
-/// batch/trunk. Monologue and reasoning carry no timestamps; only tool calls
-/// know when they started and finished.
 fn item_timing(item: &TimelineItem) -> ItemTiming {
-    match item {
-        TimelineItem::ToolCall {
-            started_at_ms,
-            finished_at_ms,
-            ..
-        } => {
-            let duration_ms = elapsed_ms(*started_at_ms, *finished_at_ms);
-            ItemTiming {
-                started_at_ms: *started_at_ms,
-                finished_at_ms: *finished_at_ms,
-                tool_duration_ms: duration_ms,
-            }
-        }
-        // A monologue/reasoning/compaction marks its own instant: it starts
-        // the batch clock when it leads and never extends the tool total.
-        TimelineItem::AssistantMessage {
-            received_at_ms: Some(at),
-            ..
-        }
-        | TimelineItem::Reasoning {
-            received_at_ms: Some(at),
-            ..
-        }
-        | TimelineItem::Compaction {
-            received_at_ms: Some(at),
-            ..
-        } => ItemTiming {
-            started_at_ms: Some(*at),
-            finished_at_ms: Some(*at),
-            tool_duration_ms: None,
-        },
-        _ => ItemTiming::default(),
+    if let TimelineItem::ToolCall {
+        started_at_ms,
+        finished_at_ms,
+        ..
+    } = item
+    {
+        return ItemTiming {
+            started_at_ms: *started_at_ms,
+            finished_at_ms: *finished_at_ms,
+            tool_duration_ms: elapsed_ms(*started_at_ms, *finished_at_ms),
+        };
+    }
+    // An observed narrative instant can start the clock without adding tool time.
+    let at = item.received_at_ms();
+    ItemTiming {
+        started_at_ms: at,
+        finished_at_ms: at,
+        tool_duration_ms: None,
     }
 }
 
@@ -341,14 +272,19 @@ pub fn trunks_from_items_with_rounds(
 ) -> Vec<RoundTrunk> {
     let delta = |item: &TimelineItem| llm_round_deltas.get(item.id()).copied().unwrap_or_default();
     let mut shape = TrunkBuilder::default();
+    let boundaries = items
+        .iter()
+        .map(Borrow::borrow)
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let kind = TrunkItem::from_item(item)?;
+            Some((index, shape.push(kind, delta(item))))
+        });
     let mut start = None;
     let mut batches = Vec::new();
     let mut trunks = Vec::new();
-    for (index, item) in items.iter().map(Borrow::borrow).enumerate() {
-        let Some(kind) = TrunkItem::from_item(item) else {
-            continue;
-        };
-        let boundary = shape.push(kind, delta(item));
+    for (index, boundary) in boundaries.chain(std::iter::once((items.len(), Boundary::TrunkBefore)))
+    {
         if boundary != Boundary::Continue {
             if let Some(from) = start.take() {
                 batches.push(from..index);
@@ -356,21 +292,16 @@ pub fn trunks_from_items_with_rounds(
             if boundary == Boundary::TrunkAfter {
                 batches.push(index..index + 1);
             }
-            if matches!(boundary, Boundary::TrunkBefore | Boundary::TrunkAfter) {
+            if matches!(boundary, Boundary::TrunkBefore | Boundary::TrunkAfter)
+                && !batches.is_empty()
+            {
                 trunks.push(fold_trunk(items, trunks.len() as u32, &batches, delta));
                 batches.clear();
             }
-            if boundary == Boundary::TrunkAfter {
-                continue;
-            }
         }
-        start.get_or_insert(index);
-    }
-    if let Some(from) = start {
-        batches.push(from..items.len());
-    }
-    if !batches.is_empty() {
-        trunks.push(fold_trunk(items, trunks.len() as u32, &batches, delta));
+        if boundary != Boundary::TrunkAfter {
+            start.get_or_insert(index);
+        }
     }
     trunks
 }
@@ -407,10 +338,6 @@ fn fold_trunk(
         let mut timing = ItemTiming::default();
         let mut blobs = Vec::new();
         for item in items[range.clone()].iter().map(Borrow::borrow) {
-            if TrunkItem::from_item(item).is_none() {
-                continue;
-            }
-            rounds = rounds.saturating_add(delta(item));
             match item {
                 TimelineItem::AssistantMessage { text, .. } => {
                     monologue.get_or_insert(text.as_str());
@@ -424,13 +351,14 @@ fn fold_trunk(
                     tool_count += 1;
                     blob_count += 1;
                 }
-                TimelineItem::Compaction { .. } => continue,
+                TimelineItem::Compaction { .. } => {}
                 _ => continue,
             }
-            let item_timing = item_timing(item);
-            timing.include(item_timing);
-            trunk_timing.include(item_timing);
-            blobs.extend(blob_overviews(item));
+            rounds = rounds.saturating_add(delta(item));
+            if !matches!(item, TimelineItem::Compaction { .. }) {
+                timing.include(item_timing(item));
+                blobs.extend(blob_overviews(item));
+            }
         }
         let text = if marker.is_some() {
             "上下文压缩".to_owned()
@@ -442,6 +370,7 @@ fn fold_trunk(
                 .find(|text| !text.is_empty())
                 .unwrap_or_else(|| format!("调用了 {tool_count} 次工具"))
         };
+        trunk_timing.include(timing);
         trunk_rounds = trunk_rounds.saturating_add(rounds);
         trunk_blobs += blob_count;
         batches.push(RoundBatch {
@@ -467,18 +396,23 @@ fn fold_trunk(
                 .map(|batch| overview::clip(&batch.summary.text, 32))
         })
         .unwrap_or_else(|| "工作过程".into());
-    let batches = split_produced_image_batches(batches);
-    RoundTrunk {
-        summary: RoundTrunkSummary {
+    with_batches(
+        RoundTrunkSummary {
             index,
             first_item_id: items[ranges[0].start].borrow().id().to_owned(),
             blob_count: trunk_blobs,
             title,
-            batches: batches.iter().map(|batch| batch.summary.clone()).collect(),
+            batches: Vec::new(),
             timing: timing_summary(trunk_timing, trunk_rounds),
         },
         batches,
-    }
+    )
+}
+
+pub(super) fn with_batches(mut summary: RoundTrunkSummary, batches: Vec<RoundBatch>) -> RoundTrunk {
+    let batches = split_produced_image_batches(batches);
+    summary.batches = batches.iter().map(|batch| batch.summary.clone()).collect();
+    RoundTrunk { summary, batches }
 }
 
 /// Search-friendly overview, input (up to 160 chars preserving head/tail), and output tail (up to 2x80 chars) for on-disk `t-NNNN.jsonl` rows.
@@ -506,19 +440,14 @@ pub fn smart_clip_input(text: &str, max: usize) -> String {
 }
 
 pub fn tail_excerpt_output(text: &str) -> Option<String> {
-    let lines: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| {
-            !(line.is_empty() || line.starts_with("… 已省略 ") && line.ends_with(" 行 …"))
-        })
-        .map(|line| overview::clip(line, 80))
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let start = lines.len().saturating_sub(2);
-    Some(lines[start..].join(" | "))
+    let mut lines = text.lines().rev().map(str::trim).filter(|line| {
+        !(line.is_empty() || line.starts_with("… 已省略 ") && line.ends_with(" 行 …"))
+    });
+    let tail = overview::clip(lines.next()?, 80);
+    Some(match lines.next() {
+        Some(previous) => format!("{} | {tail}", overview::clip(previous, 80)),
+        None => tail,
+    })
 }
 
 pub fn blob_search_hint(item: &TimelineItem) -> Option<BlobSearchHint> {
@@ -527,8 +456,7 @@ pub fn blob_search_hint(item: &TimelineItem) -> Option<BlobSearchHint> {
             let shortened = overview::shorten(text, overview::TRUNK_REASONING_CHARS);
             (!shortened.is_empty()).then_some(BlobSearchHint {
                 overview: Some(shortened),
-                input: None,
-                output: None,
+                ..BlobSearchHint::default()
             })
         }
         TimelineItem::ToolCall { detail, .. } => {
@@ -536,28 +464,34 @@ pub fn blob_search_hint(item: &TimelineItem) -> Option<BlobSearchHint> {
             let clean_input = smart_clip_input(&raw_input, 160);
             let clean_input = (!clean_input.is_empty()).then_some(clean_input);
             let clean_output = tail_excerpt_output(&raw_output);
-            if clean_input.is_none() && clean_output.is_none() {
-                None
-            } else {
-                Some(BlobSearchHint {
-                    overview: None,
-                    input: clean_input,
-                    output: clean_output,
-                })
-            }
+            (clean_input.is_some() || clean_output.is_some()).then_some(BlobSearchHint {
+                input: clean_input,
+                output: clean_output,
+                ..BlobSearchHint::default()
+            })
         }
         _ => None,
     }
 }
 
-/// The compact rows for one work item: one for the work itself, plus one per
-/// image its result carried. Image rows take a synthetic id
-/// (`<tool item>:img:<n>`) — the same id the pump's blob writer used — so the
-/// regular ref merge addresses their produced-image payloads.
+/// Image IDs use the same synthetic keys as the blob writer.
 pub fn blob_overviews(item: &TimelineItem) -> Vec<BlobOverview> {
-    let (kind, overview, started_at_ms, duration_ms, tool_kind, status) = match item {
+    let row = |item_id, kind, overview| BlobOverview {
+        item_id,
+        kind,
+        overview,
+        blob: None,
+        thumb: None,
+        path: None,
+        started_at_ms: None,
+        duration_ms: None,
+        tool_kind: None,
+        status: None,
+    };
+    let id = item.id();
+    match item {
         TimelineItem::Reasoning { text, .. } => {
-            (BlobKind::Reasoning, text.clone(), None, None, None, None)
+            vec![row(id.into(), BlobKind::Reasoning, text.clone())]
         }
         TimelineItem::ToolCall {
             name,
@@ -565,6 +499,7 @@ pub fn blob_overviews(item: &TimelineItem) -> Vec<BlobOverview> {
             status,
             started_at_ms,
             finished_at_ms,
+            images,
             ..
         } => {
             let (overview, tool_kind) = match detail {
@@ -575,47 +510,50 @@ pub fn blob_overviews(item: &TimelineItem) -> Vec<BlobOverview> {
                 } => (overview.clone(), Some(*tool_kind)),
                 _ => (name.clone(), None),
             };
-            let duration_ms = elapsed_ms(*started_at_ms, *finished_at_ms);
-            (
-                BlobKind::ToolCall,
-                overview,
-                *started_at_ms,
-                duration_ms,
+            let mut rows = vec![BlobOverview {
+                started_at_ms: *started_at_ms,
+                duration_ms: elapsed_ms(*started_at_ms, *finished_at_ms),
                 tool_kind,
-                Some(*status),
-            )
+                status: Some(*status),
+                ..row(id.into(), BlobKind::ToolCall, overview)
+            }];
+            rows.extend(
+                images
+                    .iter()
+                    .enumerate()
+                    .map(|(index, image)| BlobOverview {
+                        thumb: image.thumb.clone(),
+                        path: image.path.clone(),
+                        ..row(
+                            format!("{id}:img:{index}"),
+                            BlobKind::Image,
+                            image.alt.clone(),
+                        )
+                    }),
+            );
+            rows
         }
-        _ => return Vec::new(),
-    };
-    let mut rows = vec![BlobOverview {
-        item_id: item.id().to_string(),
-        kind,
-        overview,
-        blob: None,
-        thumb: None,
-        path: None,
-        started_at_ms,
-        duration_ms,
-        tool_kind,
-        status,
-    }];
-    if let TimelineItem::ToolCall { id, images, .. } = item {
-        for (index, image) in images.iter().enumerate() {
-            rows.push(BlobOverview {
-                item_id: format!("{id}:img:{index}"),
-                kind: BlobKind::Image,
-                overview: image.alt.clone(),
-                blob: None,
-                thumb: image.thumb.clone(),
-                path: image.path.clone(),
-                started_at_ms: None,
-                duration_ms: None,
-                tool_kind: None,
-                status: None,
-            });
-        }
+        _ => Vec::new(),
     }
-    rows
+}
+
+pub(super) fn blob_batch(
+    blobs: Vec<BlobOverview>,
+    first_item_id: String,
+    text: String,
+) -> RoundBatch {
+    RoundBatch {
+        summary: RoundBatchSummary {
+            index: 0,
+            first_item_id,
+            blob_count: blobs.len() as u32,
+            text,
+            marker: None,
+            timing: RoundTiming::default(),
+        },
+        monologue: None,
+        blobs,
+    }
 }
 
 /// Session-directory originals the agent produced. Read images keep a
@@ -643,15 +581,8 @@ pub fn split_produced_image_batches(batches: Vec<RoundBatch>) -> Vec<RoundBatch>
             out.push(batch);
             continue;
         }
-        let mut work = Vec::new();
-        let mut produced = Vec::new();
-        for row in batch.blobs {
-            if is_produced_image(&row) {
-                produced.push(row);
-            } else {
-                work.push(row);
-            }
-        }
+        let (produced, work): (Vec<_>, Vec<_>) =
+            batch.blobs.into_iter().partition(is_produced_image);
         let has_work = !work.is_empty()
             || batch
                 .monologue
@@ -664,18 +595,9 @@ pub fn split_produced_image_batches(batches: Vec<RoundBatch>) -> Vec<RoundBatch>
             });
         }
         if let Some(first) = produced.first() {
-            out.push(RoundBatch {
-                summary: RoundBatchSummary {
-                    index: 0,
-                    first_item_id: first.item_id.clone(),
-                    blob_count: produced.len() as u32,
-                    text: format!("{} 张图片", produced.len()),
-                    marker: None,
-                    timing: RoundTiming::default(),
-                },
-                monologue: None,
-                blobs: produced,
-            });
+            let id = first.item_id.clone();
+            let title = format!("{} 张图片", produced.len());
+            out.push(blob_batch(produced, id, title));
         }
     }
     for (index, batch) in out.iter_mut().enumerate() {

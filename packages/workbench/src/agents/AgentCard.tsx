@@ -4,39 +4,24 @@ import { useState } from "react";
 import { AgentMark } from "../presentation/AgentMark";
 import { usePendingAction, useScope } from "../protocol/scopes";
 import { agentRequestKey, useWorkbench, useWorkbenchAction } from "../session/store";
-import {
-  AgentActionButton,
-  AgentJobProgress,
-  agentNeedsRepair,
-  agentSourceLabel,
-  visibleAgentJob,
-} from "./AgentLifecycle";
-import {
-  agentStatus,
-  confirmQuestion,
-  groupAgentActions,
-  isDestructiveAction,
-  isAgentBusy,
-  type AgentStatusKind,
-} from "./agentConfig";
+import { AgentActionButton, AgentJobProgress, agentNeedsRepair, agentSourceLabel, visibleAgentJob } from "./AgentLifecycle";
+import { agentStatus, confirmQuestion, groupAgentActions, isDestructiveAction, isAgentBusy } from "./agentConfig";
 
 const QUIET_BUTTON =
   "min-h-11 shrink-0 rounded border border-line px-3 text-xs text-fg hover:border-accent disabled:opacity-40";
 
-const DOT: Record<AgentStatusKind, string> = {
-  ready: "bg-ok",
-  needsLogin: "bg-accent",
-  notInstalled: "bg-accent",
-  busy: "bg-accent animate-pulse",
-  unavailable: "bg-danger",
-};
+const CHIP = "shrink-0 rounded bg-raised px-1.5 py-0.5 text-[10px] text-muted";
 
-/**
- * One Agent in the 模型与 Agent dialog: what it is, where it stands, and the
- * buttons its script declared. The platform renders and runs them; what a
- * button leads to (a login link, an install confirmation) arrives as an Agent
- * request card and never passes through a model.
- */
+export function AgentStatusBadge({ agent, className }: { agent: AgentInfo; className?: string }) {
+  const { kind, label } = agentStatus(agent);
+  const tone = kind === "ready" ? "bg-ok" : kind === "unavailable" ? "bg-danger"
+    : kind === "busy" ? "bg-accent animate-pulse" : "bg-accent";
+  return <p className={"flex items-center gap-1.5 text-xs text-muted" + (className ? " " + className : "")} data-status={kind}>
+    <span className={"h-2 w-2 shrink-0 rounded-full " + tone} aria-hidden />
+    <span>{label}</span>
+  </p>;
+}
+
 export function AgentCard({ agent }: { agent: AgentInfo }) {
   const runAgentAction = useWorkbenchAction("agent.action");
   const restartAgent = useWorkbenchAction("agent.restart");
@@ -53,7 +38,6 @@ export function AgentCard({ agent }: { agent: AgentInfo }) {
   const [confirming, setConfirming] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
 
-  const status = agentStatus(agent);
   const source = agentSourceLabel(agent);
   const job = visibleAgentJob(agent);
   const running = isAgentBusy(agent);
@@ -64,177 +48,79 @@ export function AgentCard({ agent }: { agent: AgentInfo }) {
   const reloadable = agent.source === "user" || agent.source === "override" || repairing;
   const resettable = agent.source === "override";
   const repairable = agentNeedsRepair(agent);
-  const hasMore = reloadable || resettable || repairable;
-
-  const runAction = (action: AgentActionInfo) => {
-    if (isDestructiveAction(action)) {
-      setConfirming(action.id);
-      return;
-    }
-    run(() => runAgentAction({ agentId: agent.id, actionId: action.id }));
-  };
   const disabled = busy || running;
+  const submit = (actionId: string) => run(() => runAgentAction({ agentId: agent.id, actionId }));
+  const restore = (reset: boolean) => run(() => restartAgent({ agentId: agent.id, reset }));
+  const maintenance = [
+    reloadable && { label: "重新加载", disabled, action: () => restore(false) },
+    resettable && { label: "恢复内置", disabled, action: () => restore(true) },
+    repairable && { label: "让内置 Agent 修复", disabled: busy, action: () => run(() => repairAgent(agent.id)) },
+  ].filter((item): item is Exclude<typeof item, false> => item !== false);
 
   return (
-    <li
-      data-agent-id={agent.id}
-      className="flex flex-col gap-2 rounded-xl border border-line bg-surface p-3"
-    >
+    <li data-agent-id={agent.id} className="flex flex-col gap-2 rounded-xl border border-line bg-surface p-3">
       <div className="flex min-w-0 items-start gap-3">
         <AgentMark agent={agent} className="h-8 w-8 shrink-0" fallbackToText={false} />
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             <h4 className="min-w-0 truncate text-sm font-medium text-fg">{agent.label}</h4>
             {agent.version ? <span className="shrink-0 text-xs text-faint">{agent.version}</span> : null}
-            {source ? (
-              <span className="shrink-0 rounded bg-raised px-1.5 py-0.5 text-[10px] text-muted">{source}</span>
-            ) : null}
-            {agent.source === "override" && agent.overrideStale ? (
-              <span className="shrink-0 rounded bg-raised px-1.5 py-0.5 text-[10px] text-muted">
-                基于旧内置版本
-              </span>
-            ) : null}
+            {source && <span className={CHIP}>{source}</span>}
+            {agent.source === "override" && agent.overrideStale && <span className={CHIP}>基于旧内置版本</span>}
           </div>
-          <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted" data-status={status.kind}>
-            <span className={`h-2 w-2 shrink-0 rounded-full ${DOT[status.kind]}`} aria-hidden />
-            <span>{status.label}</span>
-          </p>
+          <AgentStatusBadge agent={agent} className="mt-0.5" />
         </div>
       </div>
 
-      {/* What a not-yet-usable script Agent is, from its manifest (proposal §8.2). */}
-      {agent.source != null && !ready && agent.description ? (
-        <p className="text-xs text-faint">{agent.description}</p>
-      ) : null}
-      {agent.message ? (
-        <p className="whitespace-pre-wrap text-xs text-muted">{agent.message}</p>
-      ) : null}
-      {job ? <AgentJobProgress job={job} /> : null}
-
-      {hiddenRequest || groups.length > 0 ? (
+      {agent.source != null && !ready && agent.description && <p className="text-xs text-faint">{agent.description}</p>}
+      {agent.message && <p className="whitespace-pre-wrap text-xs text-muted">{agent.message}</p>}
+      {job && <AgentJobProgress job={job} />}
+      {(hiddenRequest || groups.length > 0) && (
         <div className="flex flex-col gap-2">
-          {hiddenRequest ? (
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                className={QUIET_BUTTON}
-                onClick={() => showAgentRequest(hiddenRequest.agentId, hiddenRequest.id)}
-              >
-                查看请求：{hiddenRequest.title}
-              </button>
-            </div>
-          ) : null}
-          {groups.map((group) => {
-            const buttons = (
-              <div className="flex flex-wrap items-center gap-2">
-                {group.actions.map((action) =>
-                  confirming === action.id ? (
-                    <ConfirmAction
-                      key={action.id}
-                      agentLabel={agent.label}
-                      action={action}
-                      disabled={disabled}
-                      onConfirm={() => {
-                        setConfirming(null);
-                        run(() => runAgentAction({ agentId: agent.id, actionId: action.id }));
-                      }}
-                      onCancel={() => setConfirming(null)}
-                    />
-                  ) : (
-                    <AgentActionButton
-                      key={action.id}
-                      action={action}
-                      agentLabel={agent.label}
-                      disabled={disabled}
-                      onRun={() => runAction(action)}
-                    />
-                  ),
-                )}
-              </div>
-            );
-            // Choices most people never need stay folded; the Agent's own
-            // confirmation card still stands between a click and the change.
-            return group.id === "advanced" ? (
-              <details key={group.id} className="text-xs" aria-label={`${agent.label} ${group.title ?? "高级"}`}>
-                <summary className="min-h-9 cursor-pointer py-2 text-[11px] text-faint hover:text-fg">
-                  {group.title ?? "高级"}
-                </summary>
+          {hiddenRequest && <div className="flex flex-wrap gap-2">
+            <button type="button" className={QUIET_BUTTON}
+              onClick={() => showAgentRequest(hiddenRequest.agentId, hiddenRequest.id)}>查看请求：{hiddenRequest.title}</button>
+          </div>}
+          {groups.map(group => {
+            const buttons = <div className="flex flex-wrap items-center gap-2">
+              {group.actions.map(action => confirming === action.id ? (
+                <ConfirmAction key={action.id} agentLabel={agent.label} action={action} disabled={disabled}
+                  onConfirm={() => { setConfirming(null); void submit(action.id); }} onCancel={() => setConfirming(null)} />
+              ) : <AgentActionButton key={action.id} action={action} agentLabel={agent.label} disabled={disabled}
+                onRun={() => isDestructiveAction(action) ? setConfirming(action.id) : void submit(action.id)} />)}
+            </div>;
+            const advanced = group.id === "advanced";
+            const title = advanced ? group.title ?? "高级" : group.title || "操作";
+            return advanced ? (
+              <details key={group.id} className="text-xs" aria-label={agent.label + " " + title}>
+                <summary className="min-h-9 cursor-pointer py-2 text-[11px] text-faint hover:text-fg">{title}</summary>
                 <div className="mt-1">{buttons}</div>
               </details>
             ) : (
-              <div
-                key={group.id}
-                role="group"
-                aria-label={group.title ? `${agent.label} ${group.title}` : `${agent.label} 操作`}
-                className="flex flex-col gap-1"
-              >
-                {group.title ? <span className="text-[11px] text-faint">{group.title}</span> : null}
+              <div key={group.id} role="group" aria-label={agent.label + " " + title} className="flex flex-col gap-1">
+                {group.title && <span className="text-[11px] text-faint">{group.title}</span>}
                 {buttons}
               </div>
             );
           })}
         </div>
-      ) : null}
-
-      {hasMore ? (
+      )}
+      {maintenance.length > 0 && (
         <div className="flex flex-col gap-2">
-          <button
-            type="button"
-            aria-expanded={moreOpen}
-            aria-label={`${agent.label} 更多`}
+          <button type="button" aria-expanded={moreOpen} aria-label={agent.label + " 更多"}
             className="min-h-11 self-start rounded px-1 text-xs text-muted hover:text-fg"
-            onClick={() => setMoreOpen((open) => !open)}
-          >
-            更多 {moreOpen ? "▴" : "▾"}
-          </button>
-          {moreOpen ? (
-            <div className="flex flex-wrap gap-2">
-              {reloadable ? (
-                <button
-                  type="button"
-                  disabled={disabled}
-                  className={QUIET_BUTTON}
-                  onClick={() => run(() => restartAgent({ agentId: agent.id, reset: false }))}
-                >
-                  重新加载
-                </button>
-              ) : null}
-              {resettable ? (
-                <button
-                  type="button"
-                  disabled={disabled}
-                  className={QUIET_BUTTON}
-                  onClick={() => run(() => restartAgent({ agentId: agent.id, reset: true }))}
-                >
-                  恢复内置
-                </button>
-              ) : null}
-              {repairable ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  className={QUIET_BUTTON}
-                  onClick={() => run(() => repairAgent(agent.id))}
-                >
-                  让内置 Agent 修复
-                </button>
-              ) : null}
-            </div>
-          ) : null}
+            onClick={() => setMoreOpen(open => !open)}>更多 {moreOpen ? "▴" : "▾"}</button>
+          {moreOpen && <div className="flex flex-wrap gap-2">
+            {maintenance.map(item => <button key={item.label} type="button" disabled={item.disabled}
+              className={QUIET_BUTTON} onClick={() => void item.action()}>{item.label}</button>)}
+          </div>}
         </div>
-      ) : null}
+      )}
     </li>
   );
 }
 
-/** Inline "are you sure" for an action that ends something. */
-function ConfirmAction({
-  agentLabel,
-  action,
-  disabled,
-  onConfirm,
-  onCancel,
-}: {
+function ConfirmAction({ agentLabel, action, disabled, onConfirm, onCancel }: {
   agentLabel: string;
   action: AgentActionInfo;
   disabled: boolean;
@@ -242,29 +128,13 @@ function ConfirmAction({
   onCancel(): void;
 }) {
   return (
-    <span
-      role="group"
-      aria-label={`${agentLabel} ${action.label} 确认`}
-      className="flex flex-wrap items-center gap-2 rounded border border-danger/50 px-2"
-    >
+    <span role="group" aria-label={agentLabel + " " + action.label + " 确认"}
+      className="flex flex-wrap items-center gap-2 rounded border border-danger/50 px-2">
       <span className="text-xs text-fg">{confirmQuestion(action)}</span>
-      <button
-        type="button"
-        disabled={disabled}
-        aria-label={`${agentLabel} 确认${action.label}`}
-        className="min-h-11 rounded px-2 text-xs text-danger hover:underline disabled:opacity-40"
-        onClick={onConfirm}
-      >
-        确认
-      </button>
-      <button
-        type="button"
-        aria-label={`${agentLabel} 取消${action.label}`}
-        className="min-h-11 rounded px-2 text-xs text-muted hover:text-fg"
-        onClick={onCancel}
-      >
-        取消
-      </button>
+      <button type="button" disabled={disabled} aria-label={agentLabel + " 确认" + action.label}
+        className="min-h-11 rounded px-2 text-xs text-danger hover:underline disabled:opacity-40" onClick={onConfirm}>确认</button>
+      <button type="button" aria-label={agentLabel + " 取消" + action.label}
+        className="min-h-11 rounded px-2 text-xs text-muted hover:text-fg" onClick={onCancel}>取消</button>
     </span>
   );
 }

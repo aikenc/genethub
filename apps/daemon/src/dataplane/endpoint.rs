@@ -13,19 +13,22 @@ use tracing::Instrument;
 
 use super::authenticated_channel::{authenticated_channel, AuthenticatedWriter, Role};
 pub use super::authenticated_channel::{carrier_channels, Carrier};
+use super::logical_connection::WriteClass;
 use crate::authz::{Principal, StreamMethod};
 use crate::channel_auth::SessionKey;
 use crate::dataplane::frame::{encode_message, Frame, Kind, HEADER_BYTES, MAX_PAYLOAD_BYTES};
 use crate::router;
 use crate::state::Shared;
 
-const WRITER_COMMAND_QUEUE: usize = 1024;
+const WRITER_IN_FLIGHT: usize = 256;
+const STREAM_RETIRE_QUEUE: usize = 1024;
 const STREAM_CHUNK_QUEUE: usize = 256;
 pub(crate) const SEND_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const RECEIVE_QUEUE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_RPC_BODY_BYTES: usize = 3 * 1024 * 1024;
+pub(super) const MAX_REQUEST_BODY_BYTES: usize = 3 * 1024 * 1024;
 
 pub const RESET_CANCELLED: u32 = 1;
+pub(crate) const JSON_CODEC: &str = "json-u32be";
 pub const RESET_PROTOCOL: u32 = 2;
 pub const RESET_REFUSED: u32 = 3;
 pub const RESET_TOO_LARGE: u32 = 4;
@@ -70,44 +73,84 @@ pub struct PeerAccess {
     pub bootstrap_invite: Option<String>,
 }
 
-struct IncomingChunk {
+pub(super) struct BufferedChunk {
     bytes: Vec<u8>,
-    _permit: OwnedSemaphorePermit,
-    _connection_budget: OwnedSemaphorePermit,
+    _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 }
 
-enum Incoming {
-    Chunk(IncomingChunk),
-    Fin,
-    Reset(u32),
+impl BufferedChunk {
+    pub(super) fn reserve(
+        bytes: Vec<u8>,
+        first: &Arc<Semaphore>,
+        second: &Arc<Semaphore>,
+    ) -> Option<Self> {
+        let length = u32::try_from(bytes.len()).ok()?;
+        let first = first.clone().try_acquire_many_owned(length).ok()?;
+        let second = second.clone().try_acquire_many_owned(length).ok()?;
+        Some(Self {
+            bytes,
+            _permits: (first, second),
+        })
+    }
+
+    pub(super) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+type Incoming = StreamInput<BufferedChunk>;
+
+#[derive(Default)]
+struct BodyProgress {
+    sequence: u32,
+    bytes: u64,
+    expected: Option<u64>,
+    finished: bool,
+}
+
+impl BodyProgress {
+    fn next_sequence(&self) -> Result<u32> {
+        self.sequence
+            .checked_add(1)
+            .context("stream sequence exhausted")
+    }
+
+    fn next_bytes(&self, length: usize, direction: &str) -> Result<u64> {
+        let next = self
+            .bytes
+            .checked_add(length as u64)
+            .with_context(|| format!("{direction} body length overflow"))?;
+        anyhow::ensure!(
+            self.expected.is_none_or(|expected| next <= expected),
+            "{direction} body exceeds the length in its head"
+        );
+        Ok(next)
+    }
+
+    fn complete(&self) -> bool {
+        self.expected.is_none_or(|expected| expected == self.bytes)
+    }
 }
 
 struct StreamState {
-    diagnostic_id: Option<String>,
-    handler: Option<tokio::task::AbortHandle>,
+    diagnostic_id: Option<Arc<str>>,
+    handler: tokio::task::AbortHandle,
     inbound: mpsc::Sender<Incoming>,
     inbound_budget: Arc<Semaphore>,
-    remote_sequence: u32,
-    remote_bytes: u64,
-    expected_remote_bytes: Option<u64>,
-    remote_finished: bool,
+    body: BodyProgress,
 }
 
 struct WriterCommand {
-    class: super::logical_connection::WriteClass,
-    stream_id: u32,
+    class: WriteClass,
     frame: Frame,
-    complete: oneshot::Sender<Result<WriterCompletion>>,
-    measured_enqueued_at: Option<Instant>,
-    _budget: OwnedSemaphorePermit,
-    _count: OwnedSemaphorePermit,
+    complete: Option<oneshot::Sender<Result<Option<WriterTiming>>>>,
+    measured: bool,
+    _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 }
 
-#[derive(Default)]
-struct WriterCompletion {
-    actor_queue_us: u64,
-    actor_send_us: u64,
-    accepted_at: Option<Instant>,
+struct WriterTiming {
+    started: Instant,
+    accepted: Instant,
 }
 
 #[derive(Clone)]
@@ -132,92 +175,83 @@ pub(crate) struct WriteTimings {
 }
 
 impl Writer {
+    fn frame_budget(&self, frame: &Frame) -> (Arc<Semaphore>, u32) {
+        let semaphore = if frame.kind as u8 >= 4 {
+            &self.progress
+        } else {
+            &self.budget
+        };
+        (
+            semaphore.clone(),
+            (frame.payload.len() + HEADER_BYTES) as u32,
+        )
+    }
+
     async fn send(&self, frame: Frame) -> Result<()> {
-        self.send_inner(frame, None, super::logical_connection::WriteClass::Ordinary)
-            .await
+        self.send_inner(frame, None, WriteClass::Ordinary).await
     }
 
     async fn send_inner(
         &self,
         frame: Frame,
-        mut timings: Option<&mut WriteTimings>,
-        class: super::logical_connection::WriteClass,
+        timings: Option<&mut WriteTimings>,
+        class: WriteClass,
     ) -> Result<()> {
-        let stream_id = frame.stream_id;
-        let (complete, answer) = oneshot::channel();
-        let budget = if frame.kind as u8 >= 4 {
-            &self.progress
-        } else {
-            &self.budget
-        };
-        let began = timings.as_ref().map(|_| Instant::now());
-        let budget = budget
-            .clone()
-            .acquire_many_owned((frame.payload.len() + HEADER_BYTES) as u32)
-            .await?;
-        if let (Some(timings), Some(began)) = (timings.as_mut(), began) {
-            timings.budget_us += began.elapsed().as_micros() as u64;
-        }
-        let began = timings.as_ref().map(|_| Instant::now());
+        let measured = timings.is_some();
+        let now = || measured.then(Instant::now);
+        let reserving = now();
+        let (budget, bytes) = self.frame_budget(&frame);
+        let budget = budget.acquire_many_owned(bytes).await?;
+        let enqueuing = now();
         let count = self.count.clone().acquire_owned().await?;
+        let queued = now();
+        let (complete, answer) = oneshot::channel();
+        let command = WriterCommand {
+            frame,
+            class,
+            complete: Some(complete),
+            measured,
+            _permits: (budget, count),
+        };
         self.commands
-            .send(WriterCommand {
-                class,
-                stream_id,
-                frame,
-                complete,
-                measured_enqueued_at: timings.as_ref().map(|_| Instant::now()),
-                _budget: budget,
-                _count: count,
-            })
-            .await
+            .try_send(command)
             .map_err(|_| anyhow!("the data-plane writer stopped"))?;
-        if let (Some(timings), Some(began)) = (timings.as_mut(), began) {
-            timings.enqueue_us += began.elapsed().as_micros() as u64;
-        }
-        let began = timings.as_ref().map(|_| Instant::now());
+        let waiting = now();
         let completion = answer
             .await
             .map_err(|_| anyhow!("the data-plane writer dropped a frame"))??;
-        if let (Some(timings), Some(began)) = (timings.as_mut(), began) {
-            timings.completion_us += began.elapsed().as_micros() as u64;
-            timings.actor_queue_us += completion.actor_queue_us;
-            timings.actor_send_us += completion.actor_send_us;
-            if let Some(accepted_at) = completion.accepted_at {
-                timings.wake_us += accepted_at.elapsed().as_micros() as u64;
-            }
+        if let Some((timings, timing)) = timings.zip(completion) {
+            let [reserving, enqueuing, queued, waiting] =
+                [reserving, enqueuing, queued, waiting].map(|stamp| stamp.expect("measured write"));
+            let micros = |from: Instant, to: Instant| to.duration_since(from).as_micros() as u64;
+            let woke = Instant::now();
+            timings.budget_us += micros(reserving, enqueuing);
+            timings.enqueue_us += micros(enqueuing, waiting);
+            timings.completion_us += micros(waiting, woke);
+            timings.actor_queue_us += micros(queued, timing.started);
+            timings.actor_send_us += micros(timing.started, timing.accepted);
+            timings.wake_us += micros(timing.accepted, woke);
+            timings.frames += 1;
         }
         Ok(())
     }
 
     fn try_send(&self, frame: Frame) -> Result<()> {
-        let stream_id = frame.stream_id;
-        let (complete, _answer) = oneshot::channel();
-        let budget = if frame.kind as u8 >= 4 {
-            &self.progress
-        } else {
-            &self.budget
-        };
-        let budget = budget
-            .clone()
-            .try_acquire_many_owned((frame.payload.len() + HEADER_BYTES) as u32)?;
-        let count = self.count.clone().try_acquire_owned()?;
+        let (budget, bytes) = self.frame_budget(&frame);
+        let permits = (
+            budget.try_acquire_many_owned(bytes)?,
+            self.count.clone().try_acquire_owned()?,
+        );
         self.commands
             .try_send(WriterCommand {
-                class: super::logical_connection::WriteClass::Ordinary,
-                stream_id,
                 frame,
-                complete,
-                measured_enqueued_at: None,
-                _budget: budget,
-                _count: count,
+                class: WriteClass::Ordinary,
+                complete: None,
+                measured: false,
+                _permits: permits,
             })
             .map_err(|_| anyhow!("the data-plane writer queue is full"))
     }
-}
-
-enum EndpointCommand {
-    Retire(u32),
 }
 
 pub(crate) struct ServerStream {
@@ -225,18 +259,15 @@ pub(crate) struct ServerStream {
     pub(crate) head: ExchangeRequestHead,
     inbound: mpsc::Receiver<Incoming>,
     writer: Writer,
-    commands: mpsc::Sender<EndpointCommand>,
-    local_sequence: u32,
-    local_bytes: u64,
-    expected_local_bytes: Option<u64>,
+    commands: mpsc::Sender<u32>,
+    body: BodyProgress,
     response_status: Option<u16>,
+    diagnostic_id: Option<Arc<str>>,
     diagnostic_operation: Option<String>,
-    local_head_sent: bool,
-    local_finished: bool,
 }
 
-pub(crate) enum StreamInput {
-    Chunk(Vec<u8>),
+pub(crate) enum StreamInput<Chunk = Vec<u8>> {
+    Chunk(Chunk),
     Fin,
     Reset(u32),
 }
@@ -250,13 +281,59 @@ macro_rules! require_request {
         }
     };
 }
-pub(super) use require_request;
+pub(crate) use require_request;
 
 impl ServerStream {
-    pub(crate) async fn bad_request(&mut self, message: impl Into<String>) -> Result<()> {
-        send_error(self, ErrorCode::BadRequest, message).await
+    pub(super) fn diagnostic_id(&self) -> Option<&str> {
+        self.diagnostic_id.as_deref()
     }
 
+    pub(crate) async fn bad_request(&mut self, message: impl Into<String>) -> Result<()> {
+        self.send_error(ErrorCode::BadRequest, message).await
+    }
+
+    pub(super) async fn send_reply(
+        &mut self,
+        reply: router::ProtocolResult<Vec<u8>>,
+    ) -> Result<()> {
+        let body = match reply {
+            Ok(body) => body,
+            Err(error) => return self.send_protocol_error(error).await,
+        };
+        tracing::debug!(
+            target: "diagnostic",
+            operation = self.diagnostic_operation.as_deref().unwrap_or("rpc"),
+            request_id = self.diagnostic_id(),
+            response_bytes = body.len(),
+            "RPC response prepared"
+        );
+        self.send_body(200, serde_json::Value::Null, &body).await
+    }
+
+    pub(super) async fn send_protocol_error(&mut self, error: ProtocolError) -> Result<()> {
+        self.send_error(error.code, error.message).await
+    }
+
+    pub(crate) async fn send_error(
+        &mut self,
+        code: ErrorCode,
+        message: impl Into<String>,
+    ) -> Result<()> {
+        self.send_error_at(router::error_response(code).0, code, message)
+            .await
+    }
+
+    pub(crate) async fn send_error_at(
+        &mut self,
+        status: u16,
+        code: ErrorCode,
+        message: impl Into<String>,
+    ) -> Result<()> {
+        let error = router::wire_error(code, message);
+        self.respond(status, serde_json::Value::Null, Some(0), Some(error))
+        .await?;
+        self.finish().await
+    }
     pub(super) fn request_metadata<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
         T::deserialize(&self.head.metadata)
     }
@@ -265,16 +342,10 @@ impl ServerStream {
     pub(crate) async fn next_input(&mut self) -> Result<StreamInput> {
         match self.inbound.recv().await {
             Some(Incoming::Chunk(chunk)) => {
-                let IncomingChunk {
-                    bytes,
-                    _permit,
-                    _connection_budget,
-                } = chunk;
-                drop(_connection_budget);
-                drop(_permit);
+                let bytes = chunk.into_bytes();
                 if self.head.method == CALL_METHOD {
                     tracing::debug!(target: "diagnostic",
-                        request_id = diagnostic_id(&self.head.metadata), request_bytes = bytes.len(),
+                        request_id = self.diagnostic_id(), request_bytes = bytes.len(),
                         "RPC request chunk received");
                 }
                 Ok(StreamInput::Chunk(bytes))
@@ -290,12 +361,8 @@ impl ServerStream {
         loop {
             match self.next_input().await? {
                 StreamInput::Chunk(bytes) => {
-                    let next = body
-                        .len()
-                        .checked_add(bytes.len())
-                        .ok_or_else(|| anyhow!("request body length overflow"))?;
-                    if next > maximum {
-                        self.reset(RESET_TOO_LARGE).await;
+                    if bytes.len() > maximum - body.len() {
+                        let _ = self.terminal(Kind::Reset, RESET_TOO_LARGE).await;
                         anyhow::bail!("request body is too large");
                     }
                     body.extend_from_slice(&bytes);
@@ -308,23 +375,24 @@ impl ServerStream {
         }
     }
 
+    pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
+        &mut self,
+        maximum: usize,
+    ) -> Result<serde_json::Result<T>> {
+        Ok(serde_json::from_slice(&self.read_body(maximum).await?))
+    }
+
     pub(crate) async fn respond_data(
         &mut self,
         status: u16,
         metadata: serde_json::Value,
         body_length: Option<u64>,
     ) -> Result<()> {
-        self.respond(&ExchangeResponseHead {
-            status,
-            metadata,
-            body_length,
-            error: None,
-        })
-        .await
+        self.respond(status, metadata, body_length, None).await
     }
 
     pub(super) async fn respond_messages(&mut self, mut metadata: serde_json::Value) -> Result<()> {
-        metadata["codec"] = serde_json::Value::String("json-u32be".into());
+        metadata["codec"] = serde_json::Value::String(JSON_CODEC.into());
         self.respond_data(200, metadata, None).await
     }
 
@@ -334,7 +402,6 @@ impl ServerStream {
         metadata: serde_json::Value,
         body: &[u8],
     ) -> Result<()> {
-        use super::logical_connection::WriteClass;
         self.respond_data(status, metadata, Some(body.len() as u64))
             .await?;
         // Small RPC replies must progress while this same peer's preview is busy.
@@ -349,38 +416,35 @@ impl ServerStream {
         self.finish().await
     }
 
-    async fn respond(&mut self, head: &ExchangeResponseHead) -> Result<()> {
-        if self.local_head_sent || self.local_finished {
-            anyhow::bail!("response head was already sent");
-        }
-        if !(100..=599).contains(&head.status)
-            || head
-                .body_length
-                .is_some_and(|length| length > genehub_proto::MAX_FINITE_EXCHANGE_BODY_BYTES as u64)
-        {
-            anyhow::bail!("response head contains an invalid finite body");
-        }
-        let payload = serde_json::to_vec(head)?;
-        if payload.is_empty() || payload.len() > genehub_proto::MAX_EXCHANGE_HEAD_BYTES {
-            anyhow::bail!("response head exceeds its bounded wire field");
-        }
-        self.writer
-            .send(Frame {
-                kind: Kind::Head,
-                stream_id: self.id,
-                value: 0,
-                payload,
-            })
-            .await?;
-        self.expected_local_bytes = head.body_length;
-        self.response_status = Some(head.status);
-        self.local_head_sent = true;
+    async fn respond(
+        &mut self,
+        status: u16,
+        metadata: serde_json::Value,
+        body_length: Option<u64>,
+        error: Option<ProtocolError>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.response_status.is_none() && !self.body.finished,
+            "response head was already sent"
+        );
+        anyhow::ensure!(
+            (100..=599).contains(&status)
+                && body_length.is_none_or(
+                    |length| length <= genehub_proto::MAX_FINITE_EXCHANGE_BODY_BYTES as u64
+                ),
+            "response head contains an invalid finite body"
+        );
+        let head = ExchangeResponseHead { status, metadata, body_length, error };
+        let frame = encode_head(Kind::Head, self.id, &head)?
+            .context("response head exceeds its bounded wire field")?;
+        self.writer.send(frame).await?;
+        self.body.expected = body_length;
+        self.response_status = Some(status);
         Ok(())
     }
 
     pub(crate) async fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        self.write_inner(bytes, None, super::logical_connection::WriteClass::Ordinary)
-            .await
+        self.write_inner(bytes, None, WriteClass::Ordinary).await
     }
 
     pub(crate) async fn write_measured(
@@ -388,57 +452,37 @@ impl ServerStream {
         bytes: &[u8],
         timings: &mut WriteTimings,
     ) -> Result<()> {
-        self.write_inner(
-            bytes,
-            Some(timings),
-            super::logical_connection::WriteClass::Ordinary,
-        )
-        .await
+        self.write_inner(bytes, Some(timings), WriteClass::Ordinary)
+            .await
     }
 
     async fn write_inner(
         &mut self,
         bytes: &[u8],
         mut timings: Option<&mut WriteTimings>,
-        class: super::logical_connection::WriteClass,
+        class: WriteClass,
     ) -> Result<()> {
-        if !self.local_head_sent || self.local_finished {
-            anyhow::bail!("response body cannot be written in this stream state");
-        }
-        let mut offset = 0;
-        while offset < bytes.len() {
-            let length = (bytes.len() - offset).min(MAX_PAYLOAD_BYTES);
-            let next = self
-                .local_bytes
-                .checked_add(length as u64)
-                .ok_or_else(|| anyhow!("response body length overflow"))?;
-            if self
-                .expected_local_bytes
-                .is_some_and(|expected| next > expected)
-            {
-                anyhow::bail!("response body exceeds the length in its head");
-            }
-            self.local_sequence = self
-                .local_sequence
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("stream sequence exhausted"))?;
+        anyhow::ensure!(
+            self.response_status.is_some() && !self.body.finished,
+            "response body cannot be written in this stream state"
+        );
+
+        for chunk in bytes.chunks(MAX_PAYLOAD_BYTES) {
+            let next = self.body.next_bytes(chunk.len(), "response")?;
+            self.body.sequence = self.body.next_sequence()?;
             self.writer
                 .send_inner(
                     Frame {
                         kind: Kind::Data,
                         stream_id: self.id,
-                        value: self.local_sequence,
-                        payload: bytes[offset..offset + length].to_vec(),
+                        value: self.body.sequence,
+                        payload: chunk.to_vec(),
                     },
                     timings.as_deref_mut(),
                     class,
                 )
                 .await?;
-            if let Some(timings) = timings.as_mut() {
-                timings.frames += 1;
-            }
-            self.local_bytes = next;
-            offset += length;
+            self.body.bytes = next;
         }
         Ok(())
     }
@@ -448,38 +492,23 @@ impl ServerStream {
     }
 
     pub(crate) async fn finish(&mut self) -> Result<()> {
-        if self.local_finished {
-            return Ok(());
-        }
-        if !self.local_head_sent {
-            anyhow::bail!("response stream cannot finish before its head");
-        }
-        if self
-            .expected_local_bytes
-            .is_some_and(|expected| expected != self.local_bytes)
-        {
-            anyhow::bail!("response body length does not match its head");
-        }
-        self.local_finished = true;
-        self.writer
-            .send(Frame {
-                kind: Kind::Fin,
-                stream_id: self.id,
-                value: 0,
-                payload: Vec::new(),
-            })
-            .await?;
-        let _ = self.commands.send(EndpointCommand::Retire(self.id)).await;
-        Ok(())
+        self.terminal(Kind::Fin, 0).await
     }
 
-    async fn reset(&mut self, code: u32) {
-        if self.local_finished {
-            return;
+    async fn terminal(&mut self, kind: Kind, code: u32) -> Result<()> {
+        if self.body.finished {
+            return Ok(());
         }
-        self.local_finished = true;
-        let _ = self.writer.send(reset_frame(self.id, code)).await;
-        let _ = self.commands.send(EndpointCommand::Retire(self.id)).await;
+        if kind == Kind::Fin {
+            anyhow::ensure!(self.response_status.is_some(), "response stream cannot finish before its head");
+            anyhow::ensure!(self.body.complete(), "response body length does not match its head");
+        }
+        self.body.finished = true;
+        let sent = self.writer.send(control_frame(kind, self.id, code)).await;
+        if sent.is_ok() || kind == Kind::Reset {
+            let _ = self.commands.send(self.id).await;
+        }
+        sent
     }
 }
 
@@ -498,13 +527,11 @@ impl PeerServices {
     }
 
     fn admission_valid(&self) -> bool {
-        if !device_allowed(&self.state, &self.access) {
-            return false;
-        }
-        match &self.access.logical_id {
-            Some(id) => self.state.logical_connections.access(id).is_ok(),
-            None => super::logical_registry::validate_access(&self.access).is_ok(),
-        }
+        device_allowed(&self.state, &self.access)
+            && match &self.access.logical_id {
+                Some(id) => self.state.logical_connections.access(id).is_ok(),
+                None => super::logical_registry::validate_access(&self.access).is_ok(),
+            }
     }
 
     pub(super) fn stream_admitted(&self, method: StreamMethod) -> bool {
@@ -514,10 +541,7 @@ impl PeerServices {
     pub(super) fn require_admission(&self, message: &str) -> Result<(), ProtocolError> {
         self.admission_valid()
             .then_some(())
-            .ok_or_else(|| ProtocolError {
-                code: ErrorCode::Unauthorized,
-                message: message.into(),
-            })
+            .ok_or_else(|| router::wire_error(ErrorCode::Unauthorized, message))
     }
 }
 
@@ -527,13 +551,15 @@ struct PeerRuntime {
     streams: HashMap<u32, StreamState>,
     handlers: JoinSet<()>,
     services: Arc<PeerServices>,
+    writer: Writer,
+    receive_budget: Arc<Semaphore>,
+    retired: mpsc::Sender<u32>,
     writer_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for PeerRuntime {
     fn drop(&mut self) {
-        // This also runs when the serve future is cancelled (e.g. RTC teardown),
-        // not just on the normal/error return paths below. No await in teardown.
+        // Cancellation also tears down handlers and the authenticated writer.
         self.handlers.abort_all();
         self.writer_task.abort();
         if let Some(device_id) = &self.services.access.device_id {
@@ -552,8 +578,7 @@ pub async fn serve(
     carrier: Carrier,
     carrier_kind: CarrierKind,
 ) -> Result<()> {
-    // Bootstrap is intentionally non-resumable and retains the same stream
-    // engine with physical lifetime; it cannot create registry credentials.
+    // Bootstrap uses the physical lifetime and cannot create registry credentials.
     if access.bootstrap_invite.is_some() {
         let (reader, writer) = authenticated_channel(key, carrier, Role::Server);
         return serve_streams(state, access, reader, writer, carrier_kind, None).await;
@@ -621,27 +646,25 @@ pub(crate) async fn serve_streams(
     carrier_kind: CarrierKind,
     caller: Option<Principal>,
 ) -> Result<()> {
+    let services = Arc::new(PeerServices {
+        caller,
+        state,
+        access,
+        carrier_kind,
+    });
+    let (state, access) = (&services.state, &services.access);
     let mut device_changes = state.devices.projection.subscribe();
-    if !device_allowed(&state, &access) {
-        anyhow::bail!("the peer device was revoked");
-    }
-    let (writer_tx, writer_rx) = mpsc::channel(WRITER_COMMAND_QUEUE);
+    anyhow::ensure!(device_allowed(state, access), "the peer device was revoked");
+    let (writer_tx, writer_rx) = mpsc::channel(WRITER_IN_FLIGHT);
     let writer = Writer {
         commands: writer_tx,
         budget: Arc::new(Semaphore::new(SEND_QUEUE_BYTES)),
         progress: Arc::new(Semaphore::new(64 * 1024)),
-        count: Arc::new(Semaphore::new(256)),
+        count: Arc::new(Semaphore::new(WRITER_IN_FLIGHT)),
     };
     let (writer_failed_tx, mut writer_failed) = oneshot::channel();
     let writer_task = tokio::spawn(run_writer(channel_writer, writer_rx, writer_failed_tx));
-    let (commands_tx, mut commands) = mpsc::channel::<EndpointCommand>(WRITER_COMMAND_QUEUE);
-    let services = Arc::new(PeerServices {
-        caller,
-        state: state.clone(),
-        access: access.clone(),
-        carrier_kind,
-    });
-
+    let (commands_tx, mut commands) = mpsc::channel::<u32>(STREAM_RETIRE_QUEUE);
     if !matches!(carrier_kind, CarrierKind::Cli) {
         state.diagnostics.record(
             "stream",
@@ -656,65 +679,50 @@ pub(crate) async fn serve_streams(
     let mut peer = PeerRuntime {
         streams: HashMap::new(),
         handlers: JoinSet::new(),
-        services,
+        services: services.clone(),
+        writer,
+        receive_budget: Arc::new(Semaphore::new(RECEIVE_QUEUE_BYTES)),
+        retired: commands_tx,
         writer_task,
     };
-
-    let receive_budget = Arc::new(Semaphore::new(RECEIVE_QUEUE_BYTES));
     let mut clock = tokio::time::interval(std::time::Duration::from_secs(5));
-    // Hosted revocation is already checked by the control-plane monitor.
-    // Do not add a whole physical heartbeat period before retiring RTC work.
-    // Keep physical probes on their original clock; only admitted Hosted or
-    // expiring access needs the shorter authorization check in this same task.
+    // Hosted or expiring admissions are checked independently of physical heartbeat.
     let mut authorization_clock = tokio::time::interval(std::time::Duration::from_secs(1));
     authorization_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_received = Instant::now();
-    let outcome = async {
+    let physical_heartbeat = !matches!(carrier_kind, CarrierKind::Cli | CarrierKind::Fabric);
+    let heartbeat_deadline = physical_heartbeat || access.bootstrap_invite.is_some();
+    let outcome: Result<()> = async {
         loop {
             tokio::select! {
                 plaintext = channel_reader.receive() => {
                     let Some(bytes) = plaintext? else { break Ok(()); };
                     last_received = Instant::now();
-                    dispatch(
-                        Frame::decode(&bytes)?,
-                        &receive_budget,
-                        &mut peer.streams,
-                        &writer,
-                        &commands_tx,
-                        &peer.services,
-                        &mut peer.handlers,
-                    )?;
+                    dispatch(Frame::decode(&bytes)?, &mut peer)?;
                 }
                 _ = peer.handlers.join_next(), if !peer.handlers.is_empty() => {}
                 command = commands.recv() => {
-                    match command {
-                        Some(EndpointCommand::Retire(stream_id)) => { peer.streams.remove(&stream_id); }
-                        None => break Ok(()),
-                    }
+                    let Some(stream_id) = command else { break Ok(()); };
+                    peer.streams.remove(&stream_id);
                 }
                 failed = &mut writer_failed => {
                     break Err(failed.unwrap_or_else(|_| anyhow!("data-plane writer stopped")));
                 }
                 _ = authorization_clock.tick(), if access.hosted_authority.is_some() || access.authorization_expires_at.is_some() => {
-                    super::logical_registry::validate_access(&access)?;
+                    super::logical_registry::validate_access(access)?;
                 }
                 _ = clock.tick(), if !matches!(carrier_kind, CarrierKind::Cli) => {
-                    if (!matches!(carrier_kind, CarrierKind::Fabric) || access.bootstrap_invite.is_some()) && last_received.elapsed() >= std::time::Duration::from_secs(15) {
+                    if heartbeat_deadline && last_received.elapsed() >= std::time::Duration::from_secs(15) {
                         break Err(anyhow!("peer heartbeat timed out"));
                     }
-                    // Bootstrap has no encrypted admission round trip. Its peer
-                    // may still be deriving keys after WELCOME; do not emit an
-                    // unsolicited record before its one claim. The idle expiry
-                    // above still bounds an abandoned invitation connection.
-                    if !matches!(carrier_kind, CarrierKind::Fabric) && access.bootstrap_invite.is_none() {
-                        writer.try_send(Frame { kind: Kind::Ping, stream_id: 0, value: 0, payload: Vec::new() })?;
+                    // A bootstrap peer may still be deriving its keys after WELCOME.
+                    if physical_heartbeat && access.bootstrap_invite.is_none() {
+                        peer.writer.try_send(control_frame(Kind::Ping, 0, 0))?;
                     }
                 }
                 changed = device_changes.changed(), if access.device_id.is_some() => {
                     changed?;
-                    if !device_allowed(&state, &access) {
-                        break Err(anyhow!("the peer device was revoked"));
-                    }
+                    anyhow::ensure!(device_allowed(state, access), "the peer device was revoked");
                 }
             }
         }
@@ -729,7 +737,7 @@ pub(crate) async fn serve_streams(
         outcome = if outcome.is_ok() { "closed" } else { "error" },
         "physical data endpoint ended"
     );
-    if let Err(error) = &outcome {
+    let status = if let Err(error) = &outcome {
         let message = error.to_string();
         let reason = if message.contains("heartbeat") {
             "heartbeat_timeout"
@@ -747,131 +755,110 @@ pub(crate) async fn serve_streams(
             "data endpoint failed"
         );
         tracing::debug!(%error, "data endpoint failure detail");
-    }
-    peer.handlers.abort_all();
-    while peer.handlers.join_next().await.is_some() {}
+        ("error", Some("carrier"))
+    } else {
+        ("offline", None)
+    };
+    peer.handlers.shutdown().await;
     drop(peer);
-    state.diagnostics.record(
-        "stream",
-        "data.endpoint",
-        if outcome.is_ok() { "offline" } else { "error" },
-        if outcome.is_ok() {
-            None
-        } else {
-            Some("carrier")
-        },
-    );
+    state
+        .diagnostics
+        .record("stream", "data.endpoint", status.0, status.1);
     outcome
 }
 
-fn reset_frame(stream_id: u32, reason: u32) -> Frame {
-    Frame {
-        kind: Kind::Reset,
+pub(super) fn bounded_head(payload: &[u8]) -> bool {
+    !payload.is_empty() && payload.len() <= genehub_proto::MAX_EXCHANGE_HEAD_BYTES
+}
+
+pub(super) fn encode_head(
+    kind: Kind,
+    stream_id: u32,
+    head: &impl serde::Serialize,
+) -> Result<Option<Frame>> {
+    let payload = serde_json::to_vec(head)?;
+    Ok(bounded_head(&payload).then_some(Frame {
+        kind,
         stream_id,
-        value: reason,
+        value: 0,
+        payload,
+    }))
+}
+
+pub(super) fn control_frame(kind: Kind, stream_id: u32, value: u32) -> Frame {
+    Frame {
+        kind,
+        stream_id,
+        value,
         payload: Vec::new(),
     }
 }
 
-fn refuse_inbound(
-    streams: &mut HashMap<u32, StreamState>,
-    writer: &Writer,
-    stream_id: u32,
-) -> Result<()> {
-    if let Some(handler) = streams
-        .get(&stream_id)
-        .and_then(|stream| stream.handler.as_ref())
-    {
-        handler.abort();
-    }
-    streams.remove(&stream_id);
-    writer.try_send(reset_frame(stream_id, RESET_REFUSED))
-}
-
-fn dispatch(
-    frame: Frame,
-    receive_budget: &Arc<Semaphore>,
-    streams: &mut HashMap<u32, StreamState>,
-    writer: &Writer,
-    commands: &mpsc::Sender<EndpointCommand>,
-    services: &Arc<PeerServices>,
-    handlers: &mut JoinSet<()>,
-) -> Result<()> {
-    if matches!(frame.kind, Kind::Ping) {
-        if frame.stream_id != 0 || !frame.payload.is_empty() {
-            anyhow::bail!("malformed data-plane ping");
+fn dispatch(frame: Frame, peer: &mut PeerRuntime) -> Result<()> {
+    let PeerRuntime {
+        receive_budget,
+        streams,
+        writer,
+        retired,
+        services,
+        handlers,
+        ..
+    } = peer;
+    let Frame {
+        kind,
+        stream_id,
+        value,
+        payload,
+    } = frame;
+    let control = |kind, value| writer.try_send(control_frame(kind, stream_id, value));
+    let reset = |code| control(Kind::Reset, code);
+    match kind {
+        Kind::Ping => {
+            anyhow::ensure!(payload.is_empty(), "malformed data-plane ping");
+            return control(Kind::Pong, value);
         }
-        writer.try_send(Frame {
-            kind: Kind::Pong,
-            ..frame
-        })?;
-        return Ok(());
-    }
-    if matches!(frame.kind, Kind::Pong) {
-        return Ok(());
+        Kind::Pong => return Ok(()),
+        _ => {}
     }
 
-    if matches!(frame.kind, Kind::Open) {
-        if frame.stream_id == 0
-            || frame.stream_id.is_multiple_of(2)
-            || streams.contains_key(&frame.stream_id)
+    if matches!(kind, Kind::Open) {
+        if stream_id.is_multiple_of(2)
+            || streams.contains_key(&stream_id)
             || streams.len() >= genehub_proto::MAX_ACTIVE_DATA_STREAMS
-            || frame.payload.is_empty()
-            || frame.payload.len() > genehub_proto::MAX_EXCHANGE_HEAD_BYTES
+            || !bounded_head(&payload)
         {
-            writer.try_send(reset_frame(frame.stream_id, RESET_REFUSED))?;
-            return Ok(());
+            return reset(RESET_REFUSED);
         }
         let head: ExchangeRequestHead =
-            serde_json::from_slice(&frame.payload).context("invalid exchange request head")?;
+            serde_json::from_slice(&payload).context("invalid exchange request head")?;
         if head.version != genehub_proto::DATA_PLANE_VERSION
-            || frame.value != 0
+            || value != 0
             || head.method.is_empty()
             || head.method.len() > 128
             || head
                 .body_length
-                .is_some_and(|length| length > MAX_RPC_BODY_BYTES as u64)
+                .is_some_and(|length| length > MAX_REQUEST_BODY_BYTES as u64)
             || head
                 .timeout_ms
                 .is_some_and(|timeout| timeout == 0 || timeout > 3_600_000)
         {
-            writer.try_send(reset_frame(frame.stream_id, RESET_PROTOCOL))?;
-            return Ok(());
+            return reset(RESET_PROTOCOL);
         }
         let (inbound, receiver) = mpsc::channel(STREAM_CHUNK_QUEUE);
-        let inbound_budget = Arc::new(Semaphore::new(MAX_RPC_BODY_BYTES));
-        streams.insert(
-            frame.stream_id,
-            StreamState {
-                diagnostic_id: if head.method == CALL_METHOD
-                    && tracing::enabled!(target: "diagnostic", tracing::Level::DEBUG)
-                {
-                    diagnostic_id(&head.metadata)
-                } else {
-                    None
-                },
-                handler: None,
-                inbound,
-                inbound_budget,
-                remote_sequence: 0,
-                remote_bytes: 0,
-                expected_remote_bytes: head.body_length,
-                remote_finished: false,
-            },
-        );
+        let diagnostic_id = diagnostic_field(&head.metadata, "diagnosticId", 96).map(Arc::from);
+        let log_request_fin = head.method == CALL_METHOD
+            && tracing::enabled!(target: "diagnostic", tracing::Level::DEBUG);
+        let expected_remote_bytes = head.body_length;
         let stream = ServerStream {
-            id: frame.stream_id,
+            id: stream_id,
             head,
             inbound: receiver,
             writer: writer.clone(),
-            commands: commands.clone(),
-            local_sequence: 0,
-            local_bytes: 0,
-            expected_local_bytes: None,
+            commands: retired.clone(),
+            body: BodyProgress::default(),
             response_status: None,
+            diagnostic_id: diagnostic_id.clone(),
             diagnostic_operation: None,
-            local_head_sent: false,
-            local_finished: false,
         };
         let services = services.clone();
         let handler = handlers.spawn(async move {
@@ -879,127 +866,100 @@ fn dispatch(
                 tracing::debug!(%error, "data-plane stream ended");
             }
         });
-        streams.get_mut(&frame.stream_id).unwrap().handler = Some(handler);
+        streams.insert(
+            stream_id,
+            StreamState {
+                diagnostic_id: diagnostic_id.filter(|_| log_request_fin),
+                handler,
+                inbound,
+                inbound_budget: Arc::new(Semaphore::new(MAX_REQUEST_BODY_BYTES)),
+                body: BodyProgress {
+                    expected: expected_remote_bytes,
+                    ..BodyProgress::default()
+                },
+            },
+        );
         return Ok(());
     }
 
-    let Some(stream) = streams.get_mut(&frame.stream_id) else {
-        if !matches!(frame.kind, Kind::Reset) {
-            writer.try_send(reset_frame(frame.stream_id, RESET_PROTOCOL))?;
-        }
-        return Ok(());
+    let Some(stream) = streams.get_mut(&stream_id) else {
+        return if kind == Kind::Reset {
+            Ok(())
+        } else {
+            reset(RESET_PROTOCOL)
+        };
     };
-    match frame.kind {
+    let enqueued = match kind {
         Kind::Data => {
-            let expected = stream
-                .remote_sequence
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("stream sequence exhausted"))?;
-            if stream.remote_finished || frame.value != expected || frame.payload.is_empty() {
-                anyhow::bail!("invalid stream data sequence");
-            }
-            let next_bytes = stream
-                .remote_bytes
-                .checked_add(frame.payload.len() as u64)
-                .ok_or_else(|| anyhow!("request body length overflow"))?;
-            if stream
-                .expected_remote_bytes
-                .is_some_and(|expected| next_bytes > expected)
-            {
-                anyhow::bail!("request body exceeds the length in its head");
-            }
-            let bytes = u32::try_from(frame.payload.len())?;
-            let queued = (|| {
-                let connection_budget =
-                    receive_budget.clone().try_acquire_many_owned(bytes).ok()?;
-                let permit = stream
-                    .inbound_budget
-                    .clone()
-                    .try_acquire_many_owned(bytes)
-                    .ok()?;
-                stream
-                    .inbound
-                    .try_send(Incoming::Chunk(IncomingChunk {
-                        bytes: frame.payload,
-                        _permit: permit,
-                        _connection_budget: connection_budget,
-                    }))
-                    .ok()
-            })();
-            if queued.is_none() {
-                return refuse_inbound(streams, writer, frame.stream_id);
-            }
-            stream.remote_sequence = expected;
-            stream.remote_bytes = next_bytes;
+            let expected = stream.body.next_sequence()?;
+            anyhow::ensure!(
+                !stream.body.finished && value == expected && !payload.is_empty(),
+                "invalid stream data sequence"
+            );
+            stream.body.bytes = stream.body.next_bytes(payload.len(), "request")?;
+            stream.body.sequence = expected;
+            BufferedChunk::reserve(payload, receive_budget, &stream.inbound_budget)
+                .is_some_and(|chunk| stream.inbound.try_send(Incoming::Chunk(chunk)).is_ok())
         }
         Kind::Fin => {
-            if stream.remote_finished
-                || frame.value != 0
-                || !frame.payload.is_empty()
-                || stream
-                    .expected_remote_bytes
-                    .is_some_and(|expected| expected != stream.remote_bytes)
-            {
-                anyhow::bail!("malformed stream FIN");
+            anyhow::ensure!(
+                !stream.body.finished && value == 0 && payload.is_empty() && stream.body.complete(),
+                "malformed stream FIN"
+            );
+            stream.body.finished = stream.inbound.try_send(Incoming::Fin).is_ok();
+            if let Some(request_id) = stream.diagnostic_id.as_deref().filter(|_| stream.body.finished) {
+                tracing::debug!(target: "diagnostic", request_id, "RPC request FIN dispatched");
             }
-            if stream.inbound.try_send(Incoming::Fin).is_err() {
-                return refuse_inbound(streams, writer, frame.stream_id);
-            }
-            if let Some(request_id) = &stream.diagnostic_id {
-                tracing::debug!(target: "diagnostic", request_id,
-                    "RPC request FIN dispatched");
-            }
-            stream.remote_finished = true;
+            stream.body.finished
         }
         Kind::Reset => {
-            if frame.value == 0 || !frame.payload.is_empty() {
-                anyhow::bail!("malformed stream RESET");
-            }
-            if let Some(handler) = &stream.handler {
-                handler.abort();
-            }
-            let _ = stream.inbound.try_send(Incoming::Reset(frame.value));
-            streams.remove(&frame.stream_id);
+            anyhow::ensure!(value != 0 && payload.is_empty(), "malformed stream RESET");
+            stream.handler.abort();
+            let _ = stream.inbound.try_send(Incoming::Reset(value));
+            streams.remove(&stream_id);
+            true
         }
         Kind::Head | Kind::Open | Kind::Ping | Kind::Pong => {
             anyhow::bail!("invalid client-to-daemon stream transition")
         }
+    };
+    if !enqueued {
+        streams
+            .remove(&stream_id)
+            .expect("stream rejected from active table")
+            .handler
+            .abort();
+        return reset(RESET_REFUSED);
     }
     Ok(())
 }
 
 async fn handle_stream(mut stream: ServerStream, services: Arc<PeerServices>) -> Result<()> {
     let started = Instant::now();
-    let request_id = diagnostic_id(&stream.head.metadata);
     let exchange_method = stream.head.method.clone();
     let request_bytes = stream.head.body_length;
     let registration = StreamMethod::registration(&exchange_method);
     let method = registration.map(|(method, _)| method);
-    let result = if let Some(timeout_ms) = stream.head.timeout_ms {
-        match tokio::time::timeout_at(
-            tokio::time::Instant::from_std(started)
-                + std::time::Duration::from_millis(timeout_ms as u64),
-            serve_stream(&mut stream, &services, method),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                stream.reset(RESET_TIMEOUT).await;
-                Err(anyhow!("stream deadline expired"))
-            }
-        }
-    } else {
-        serve_stream(&mut stream, &services, method).await
+    let deadline = stream.head.timeout_ms.map(|ms| {
+        tokio::time::Instant::from_std(started) + std::time::Duration::from_millis(ms.into())
+    });
+    let serve = serve_stream(&mut stream, &services, method);
+    let (result, reset) = match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, serve).await {
+            Ok(result) => (result, RESET_PROTOCOL),
+            Err(_) => (Err(anyhow!("stream deadline expired")), RESET_TIMEOUT),
+        },
+        None => (serve.await, RESET_PROTOCOL),
     };
     if result.is_err() {
-        stream.reset(RESET_PROTOCOL).await;
+        let _ = stream.terminal(Kind::Reset, reset).await;
     }
     {
+        let request_id = stream.diagnostic_id();
         let operation = stream
             .diagnostic_operation
-            .clone()
-            .unwrap_or_else(|| exchange_method.clone());
+            .as_deref()
+            .unwrap_or(&exchange_method);
         let status = stream.response_status;
         let outcome = if result.is_ok() && status.is_some_and(|value| value < 400) {
             "ok"
@@ -1020,7 +980,7 @@ async fn handle_stream(mut stream: ServerStream, services: Arc<PeerServices>) ->
                 tracing::event!(
                     target: "diagnostic", $level, operation, request_id,
                     transport = services.carrier_kind.as_str(), status, duration_ms,
-                    request_bytes, response_bytes = stream.local_bytes, $message
+                    request_bytes, response_bytes = stream.body.bytes, $message
                 );
             };
         }
@@ -1047,27 +1007,24 @@ async fn serve_stream(
         return handle_call(stream, services).await;
     }
     let Some(method) = method else {
-        return send_error(stream, ErrorCode::NotFound, "unknown exchange method").await;
+        return stream
+            .send_error(ErrorCode::NotFound, "unknown exchange method")
+            .await;
     };
     let principal = services.principal();
     if !principal.permits_stream(method) {
-        let (code, message) = match (method, &principal) {
-            (StreamMethod::ProtocolIdentity, _) => {
-                (ErrorCode::Unauthorized, "connection authorization revoked")
-            }
-            (_, Principal::PreviewShare { .. }) => (
-                ErrorCode::Forbidden,
-                "preview share does not allow this operation",
-            ),
-            _ => (
-                ErrorCode::Forbidden,
-                "this connection does not permit this stream",
-            ),
+        if method == StreamMethod::ProtocolIdentity {
+            return stream.send_error(ErrorCode::Unauthorized, "connection authorization revoked").await;
+        }
+        let message = if matches!(principal, Principal::PreviewShare { .. }) {
+            "preview share does not allow this operation"
+        } else {
+            "this connection does not permit this stream"
         };
-        return send_error(stream, code, message).await;
+        return stream.send_error(ErrorCode::Forbidden, message).await;
     }
     if let Err(error) = services.require_admission("connection authorization expired or revoked") {
-        return send_protocol_error(stream, error).await;
+        return stream.send_protocol_error(error).await;
     }
     macro_rules! serve_registered_stream {
         ($($(#[$attribute:meta])* $kind:ident => ($wire:expr, $report:expr, $call:expr),)+) => {
@@ -1078,20 +1035,17 @@ async fn serve_stream(
 }
 
 async fn append_artifact(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    let args: genehub_proto::SessionArtifactChunk = require_request!(
-        stream,
-        stream
-            .request_metadata()
-            .ok()
-            .filter(|_| stream.head.body_length.is_some())
-            .ok_or(()),
-        _ => "invalid session artifact chunk target or length"
-    );
+    const INVALID_CHUNK: &str = "invalid session artifact chunk target or length";
+    if stream.head.body_length.is_none() {
+        return stream.bad_request(INVALID_CHUNK).await;
+    }
+    let args: genehub_proto::SessionArtifactChunk =
+        require_request!(stream, stream.request_metadata(), _ => INVALID_CHUNK);
     let bytes = stream
         .read_body(crate::session::artifacts::MAX_ARTIFACT_CHUNK_BYTES as usize)
         .await?;
     if let Err(error) = services.require_admission("connection authorization revoked") {
-        return send_protocol_error(stream, error).await;
+        return stream.send_protocol_error(error).await;
     }
     let reply = services
         .state
@@ -1103,30 +1057,20 @@ async fn append_artifact(stream: &mut ServerStream, services: &PeerServices) -> 
         })
         .map(|()| Vec::new())
         .map_err(router::protocol_failure);
-    send_reply(stream, reply).await
+    stream.send_reply(reply).await
 }
 
-async fn read_blob_content(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    content(
-        stream,
-        services,
-        async |sessions, args: genehub_proto::BlobRead| {
-            sessions.blobs(&args.session_id, &args.blobs).await
-        },
-    )
-    .await
+macro_rules! content_reader {
+    ($handler:ident, $query:ty, $method:ident, $field:ident) => {
+        async fn $handler(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
+            content(stream, services, async |sessions, args: $query| {
+                sessions.$method(&args.session_id, &args.$field).await
+            }).await
+        }
+    };
 }
-
-async fn read_fork_content(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    content(
-        stream,
-        services,
-        async |sessions, args: genehub_proto::ForkRead| {
-            sessions.fork_export(&args.session_id, &args.turn_id).await
-        },
-    )
-    .await
-}
+content_reader!(read_blob_content, genehub_proto::BlobRead, blobs, blobs);
+content_reader!(read_fork_content, genehub_proto::ForkRead, fork_export, turn_id);
 
 async fn content<Q: serde::de::DeserializeOwned, T: serde::Serialize>(
     stream: &mut ServerStream,
@@ -1134,9 +1078,10 @@ async fn content<Q: serde::de::DeserializeOwned, T: serde::Serialize>(
     read: impl AsyncFnOnce(&crate::session::SessionManager, Q) -> Result<T>,
 ) -> Result<()> {
     stream.diagnostic_operation = Some(stream.head.method.clone());
-    let body = stream.read_body(genehub_proto::MAX_RPC_BODY_BYTES).await?;
-    let query =
-        require_request!(stream, serde_json::from_slice(&body), _ => "invalid content request");
+    let query = require_request!(
+        stream, stream.read_json(genehub_proto::MAX_RPC_BODY_BYTES).await?,
+        _ => "invalid content request"
+    );
     let rows = read(&services.state.sessions, query).await;
     let reply = services
         .require_admission("connection authorization expired or revoked")
@@ -1144,7 +1089,7 @@ async fn content<Q: serde::de::DeserializeOwned, T: serde::Serialize>(
             rows.map_err(router::protocol_failure)
                 .and_then(router::views::reply_body)
         });
-    send_reply(stream, reply).await
+    stream.send_reply(reply).await
 }
 
 async fn handle_protocol_identity(
@@ -1165,56 +1110,48 @@ async fn handle_protocol_identity(
 }
 
 async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    let body = stream.read_body(MAX_RPC_BODY_BYTES).await?;
+    let body = stream.read_body(MAX_REQUEST_BODY_BYTES).await?;
     let call = require_request!(
         stream,
         serde_json::from_slice::<genehub_proto::Call>(&body).and_then(genehub_proto::Call::decode),
         error => format!("invalid call operation body: {error}")
     );
-    stream.diagnostic_operation = diagnostic_field(&stream.head.metadata, "operation", 128);
+    stream.diagnostic_operation =
+        diagnostic_field(&stream.head.metadata, "operation", 128).map(str::to_owned);
     tracing::debug!(
         target: "diagnostic",
         operation = stream.diagnostic_operation.as_deref().unwrap_or("rpc"),
-        request_id = diagnostic_id(&stream.head.metadata),
+        request_id = stream.diagnostic_id(),
         request_bytes = body.len(),
         "call request decoded"
     );
     if let Some(invite_id) = services.access.bootstrap_invite.as_deref() {
-        let genehub_proto::registry::NativeAction::DeviceClaim(args) = call else {
-            return send_error(
-                stream,
-                ErrorCode::Unauthorized,
-                "pairing sessions may only redeem their invitation",
-            )
-            .await;
-        };
-        if args.code != invite_id {
-            return send_error(
-                stream,
-                ErrorCode::Unauthorized,
-                "pairing invitation does not match this peer session",
-            )
-            .await;
-        }
-        let reply = match services
-            .state
-            .devices
-            .claim_authenticated(invite_id, &args.device_name)
-        {
-            Ok((mut credential, _)) => {
-                credential.machine_name = crate::link::default_display_name();
-                credential.machine_id = services.state.machine.machine_id.clone();
-                credential.fingerprint = services.state.machine.fingerprint();
-                router::views::action_body(credential)
+        let reply = (|| {
+            use genehub_proto::registry::NativeAction::DeviceClaim;
+            let unauthorized = |message: &str| router::wire_error(ErrorCode::Unauthorized, message);
+            let DeviceClaim(args) = call else {
+                return Err(unauthorized(
+                    "pairing sessions may only redeem their invitation",
+                ));
+            };
+            if args.code != invite_id {
+                return Err(unauthorized(
+                    "pairing invitation does not match this peer session",
+                ));
             }
-            Err(error) => {
-                return send_error(stream, ErrorCode::Unauthorized, format!("{error:#}")).await;
-            }
-        };
-        return send_reply(stream, reply).await;
+            let state = &services.state;
+            let (mut credential, _) = state
+                .devices
+                .claim_authenticated(invite_id, &args.device_name)
+                .map_err(|error| unauthorized(&format!("{error:#}")))?;
+            credential.machine_name = crate::link::default_display_name();
+            credential.machine_id = state.machine.machine_id.clone();
+            credential.fingerprint = state.machine.fingerprint();
+            router::views::action_body(credential)
+        })();
+        return stream.send_reply(reply).await;
     }
-    // Each endpoint owns one admission. Check its live registry entry on
-    // every RPC; authorization renewal admits a fresh endpoint.
+    // Every RPC rechecks the endpoint’s live admission.
     if let Err(error) = services.require_admission("hosted admission expired or revoked; reconnect")
     {
         services.state.diagnostics.record(
@@ -1223,15 +1160,13 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
             "error",
             Some("admissionExpired"),
         );
-        return send_protocol_error(stream, error).await;
+        return stream.send_protocol_error(error).await;
     }
-    // Resolved once and carried into the router: a request that decides what
-    // to enforce on a spawned process must be looking at the same caller the
-    // gate just admitted, not at a second lookup that could disagree with it.
+    // Carry the admitted principal through the action.
     let caller = services.principal();
     let span = tracing::warn_span!(
         "rpc_read_context",
-        request_id = diagnostic_id(&stream.head.metadata),
+        request_id = stream.diagnostic_id(),
         logical_id = services.access.logical_id.as_deref(),
         transport = services.carrier_kind.as_str(),
         stream_id = stream.id,
@@ -1245,21 +1180,21 @@ async fn handle_call(stream: &mut ServerStream, services: &PeerServices) -> Resu
     )
     .instrument(span)
     .await;
-    send_reply(stream, handled).await
+    stream.send_reply(handled).await
 }
 
-pub(super) fn diagnostic_id(metadata: &serde_json::Value) -> Option<String> {
-    diagnostic_field(metadata, "diagnosticId", 96)
-}
-
-fn diagnostic_field(metadata: &serde_json::Value, key: &str, limit: usize) -> Option<String> {
+fn diagnostic_field<'a>(
+    metadata: &'a serde_json::Value,
+    key: &str,
+    limit: usize,
+) -> Option<&'a str> {
     let value = metadata.get(key)?.as_str()?;
     (!value.is_empty()
         && value.len() <= limit
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')))
-    .then(|| value.to_owned())
+    .then_some(value)
 }
 
 fn support_status_code(status: Option<u16>, transport_error: bool) -> Option<&'static str> {
@@ -1271,79 +1206,7 @@ fn support_status_code(status: Option<u16>, transport_error: bool) -> Option<&'s
     }
 }
 
-pub(super) async fn send_reply(
-    stream: &mut ServerStream,
-    reply: Result<Vec<u8>, ProtocolError>,
-) -> Result<()> {
-    let body = match reply {
-        Ok(body) => body,
-        Err(error) => return send_protocol_error(stream, error).await,
-    };
-    tracing::debug!(
-        target: "diagnostic",
-        operation = stream.diagnostic_operation.as_deref().unwrap_or("rpc"),
-        request_id = diagnostic_id(&stream.head.metadata),
-        response_bytes = body.len(),
-        "RPC response prepared"
-    );
-    stream.send_body(200, serde_json::Value::Null, &body).await
-}
-
-pub(super) async fn send_protocol_error(
-    stream: &mut ServerStream,
-    error: ProtocolError,
-) -> Result<()> {
-    let status = match error.code {
-        ErrorCode::BadRequest => 400,
-        ErrorCode::Unauthorized => 401,
-        ErrorCode::Forbidden => 403,
-        ErrorCode::NotFound => 404,
-        ErrorCode::Conflict => 409,
-        ErrorCode::Unsupported => 422,
-        ErrorCode::WebProtocol => 426,
-        ErrorCode::Internal => 500,
-    };
-    send_error_at(stream, status, error.code, error.message).await
-}
-
-pub(crate) async fn send_error(
-    stream: &mut ServerStream,
-    code: ErrorCode,
-    message: impl Into<String>,
-) -> Result<()> {
-    send_protocol_error(
-        stream,
-        ProtocolError {
-            code,
-            message: message.into(),
-        },
-    )
-    .await
-}
-
-/// For transport-specific rejection statuses, such as a full stream budget.
-pub(crate) async fn send_error_at(
-    stream: &mut ServerStream,
-    status: u16,
-    code: ErrorCode,
-    message: impl Into<String>,
-) -> Result<()> {
-    stream
-        .respond(&ExchangeResponseHead {
-            status,
-            metadata: serde_json::Value::Null,
-            body_length: Some(0),
-            error: Some(ProtocolError {
-                code,
-                message: message.into(),
-            }),
-        })
-        .await?;
-    stream.finish().await
-}
-
-/// A subscribe for a session this peer already follows is always allowed; a
-/// new one is refused once the peer has used its whole allowance.
+/// Schedule ready frames in stream order while giving new control queues priority.
 async fn run_writer(
     mut channel: AuthenticatedWriter,
     mut commands: mpsc::Receiver<WriterCommand>,
@@ -1351,66 +1214,56 @@ async fn run_writer(
 ) {
     let mut queues = HashMap::<u32, VecDeque<WriterCommand>>::new();
     let mut runnable = VecDeque::<u32>::new();
-    let outcome: Result<()> = async {
-        loop {
-            if runnable.is_empty() {
-                let Some(command) = commands.recv().await else {
-                    return Ok(());
-                };
-                enqueue_writer(command, &mut queues, &mut runnable);
-            }
-            while let Ok(command) = commands.try_recv() {
-                enqueue_writer(command, &mut queues, &mut runnable);
-            }
-            let Some(stream_id) = runnable.pop_front() else {
-                continue;
+    let error = loop {
+        if runnable.is_empty() {
+            let Some(command) = commands.recv().await else {
+                break anyhow!("data-plane writer stopped");
             };
-            let Some(queue) = queues.get_mut(&stream_id) else {
-                continue;
-            };
-            let Some(command) = queue.pop_front() else {
-                queues.remove(&stream_id);
-                continue;
-            };
-            if !queue.is_empty() {
-                runnable.push_back(stream_id);
-            } else {
-                queues.remove(&stream_id);
-            }
-            let actor_started = command.measured_enqueued_at.map(|_| Instant::now());
-            let actor_queue_us = command
-                .measured_enqueued_at
-                .zip(actor_started)
-                .map(|(queued, started)| started.duration_since(queued).as_micros() as u64)
-                .unwrap_or_default();
-            match channel.send(&command.frame.encode()?).await {
-                Ok(()) => {
-                    let _ = command.complete.send(Ok(WriterCompletion {
-                        actor_queue_us,
-                        actor_send_us: actor_started
-                            .map(|started| started.elapsed().as_micros() as u64)
-                            .unwrap_or_default(),
-                        accepted_at: actor_started.map(|_| Instant::now()),
-                    }));
-                }
-                Err(_) => {
-                    let error = anyhow!("the peer carrier writer stopped");
-                    let _ = command.complete.send(Err(anyhow!(error.to_string())));
-                    return Err(error);
-                }
-            }
+            enqueue_writer(command, &mut queues, &mut runnable);
         }
-    }
-    .await;
-    let error = outcome
-        .err()
-        .unwrap_or_else(|| anyhow!("data-plane writer stopped"));
-    for (_, queue) in queues {
-        for command in queue {
-            let _ = command.complete.send(Err(anyhow!(error.to_string())));
+        while let Ok(command) = commands.try_recv() {
+            enqueue_writer(command, &mut queues, &mut runnable);
         }
+        let stream_id = runnable.pop_front().expect("a queued stream is runnable");
+        let queue = queues
+            .get_mut(&stream_id)
+            .expect("a runnable stream has a queue");
+        let command = queue.pop_front().expect("a runnable queue has a frame");
+        if queue.is_empty() {
+            queues.remove(&stream_id);
+        } else {
+            runnable.push_back(stream_id);
+        }
+        let started = command.measured.then(Instant::now);
+        let bytes = match command.frame.encode() {
+            Ok(bytes) => bytes,
+            Err(error) => break error,
+        };
+        let sent = channel
+            .send(&bytes)
+            .await
+            .map_err(|_| anyhow!("the peer carrier writer stopped"));
+        if let Err(error) = sent {
+            fail_write(command, &error);
+            break error;
+        }
+        if let Some(complete) = command.complete {
+            let _ = complete.send(Ok(started.map(|started| WriterTiming {
+                started,
+                accepted: Instant::now(),
+            })));
+        }
+    };
+    for command in queues.into_values().flatten() {
+        fail_write(command, &error);
     }
     let _ = failed.send(error);
+}
+
+fn fail_write(command: WriterCommand, error: &anyhow::Error) {
+    if let Some(complete) = command.complete {
+        let _ = complete.send(Err(anyhow!(error.to_string())));
+    }
 }
 
 fn enqueue_writer(
@@ -1418,12 +1271,12 @@ fn enqueue_writer(
     queues: &mut HashMap<u32, VecDeque<WriterCommand>>,
     runnable: &mut VecDeque<u32>,
 ) {
-    let queue = queues.entry(command.stream_id).or_default();
+    let id = command.frame.stream_id;
+    let queue = queues.entry(id).or_default();
     if queue.is_empty() {
-        if command.class == super::logical_connection::WriteClass::Control {
-            runnable.push_front(command.stream_id);
-        } else {
-            runnable.push_back(command.stream_id);
+        match command.class {
+            WriteClass::Control => runnable.push_front(id),
+            WriteClass::Ordinary => runnable.push_back(id),
         }
     }
     queue.push_back(command);
@@ -1435,19 +1288,21 @@ mod tests {
 
     #[test]
     fn writer_queue_rotates_streams_without_business_priorities() {
-        let command = |stream_id| WriterCommand {
-            class: crate::dataplane::logical_connection::WriteClass::Ordinary,
-            stream_id,
-            frame: Frame {
+        let command = |stream_id| {
+            let frame = Frame {
                 kind: Kind::Data,
                 stream_id,
                 value: 1,
                 payload: vec![1],
-            },
-            complete: oneshot::channel().0,
-            measured_enqueued_at: None,
-            _budget: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-            _count: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            };
+            let permit = || Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            WriterCommand {
+                frame,
+                class: WriteClass::Ordinary,
+                complete: None,
+                measured: false,
+                _permits: (permit(), permit()),
+            }
         };
         let mut queues = HashMap::new();
         let mut runnable = VecDeque::new();

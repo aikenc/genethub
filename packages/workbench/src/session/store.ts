@@ -3,25 +3,9 @@ import { timelineExecution } from "../protocol/history-cache";
 import type { RegisteredActionResults } from "@genehub/proto/sync-types";
 import { savedInputReceipts, saveInputReceipt, rememberDraftIdentity, draftIdentities, forgetDraftIdentity, saveLocalValue, localValue } from "./localConversation";
 import type {
-  AgentSpaceOperation,
-  AgentInfo,
-  AgentSelectionPreferences,
-  Attachment,
-  ForkDestination,
-  HubClaim,
-  LogTail,
-  PermissionOutcome,
-  BlobPayload,
-  BlobRef,
-  SessionEvent,
-  SessionImportListing,
-  SessionDraft,
-  SessionDraftRow,
-  SessionAgentTarget,
-  SessionSummary,
-  SpeechRuntimeStatus,
-  UpdateComponent,
-  UpdateStatus,
+  AgentSpaceOperation, AgentInfo, AgentSelectionPreferences, Attachment, ForkDestination, HubClaim, LogTail,
+  PermissionOutcome, BlobPayload, BlobRef, SessionEvent, SessionImportListing, SessionDraft,
+  SessionDraftRow, SessionAgentTarget, SessionSummary, SpeechRuntimeStatus, UpdateComponent, UpdateStatus,
   WorkspaceInfo,
 } from "@genehub/proto";
 import { create, createStore, useStore, type StoreApi, type UseBoundStore } from "zustand";
@@ -29,11 +13,7 @@ import { useShallow } from "zustand/react/shallow";
 
 import { takeLandingIntent, type LandingIntent } from "../location/landing";
 import {
-  decodeTabToken,
-  expandLocator,
-  expandPreviewPath,
-  locatorsMatch,
-  NEW_SESSION_ID,
+  decodeTabToken, expandLocator, expandPreviewPath, locatorsMatch, NEW_SESSION_ID,
 } from "../location/locator";
 import type { AddressScope } from "../location/workbench";
 import type { ActionArgs, Client, ConnectionState, RegisteredAction, TimelineSnapshot } from "../protocol/client";
@@ -51,43 +31,17 @@ import { resolveFileMime, stagedFileName, videoExtension } from "./attachments";
 import { canOpenIndependentPreview, cancelIndependentPreviewTab, reserveIndependentPreviewTab, supportsIndependentPreview } from "../preview/independentPreviewTab";
 import { canStartAgent } from "../presentation/catalog/resolve";
 import {
-  configuredMediaInputSupport,
-  IMAGE_TAG,
-  normalizeGroupedTags,
-  normalizeAgentPreferences,
-  resolveAgentRuntime,
-  resolveTagRoute,
-  VIDEO_TAG,
-  withRuntimePreference,
-  withSelectedTags,
+  configuredMediaInputSupport, IMAGE_TAG, normalizeGroupedTags, normalizeAgentPreferences,
+  resolveAgentRuntime, resolveTagRoute, VIDEO_TAG, withRuntimePreference, withSelectedTags,
 } from "./capability-preferences";
 import {
-  emptyTimelineRuntime,
-  runtimeFields,
-  sessionCreateArgs,
-  timelineControlChanges,
-  unconfirmedInputs,
-  type PendingMessage,
-  type TimelineControls,
-  type TimelineRuntime,
-  type TimelineState,
+  emptyTimelineRuntime, runtimeFields, sessionCreateArgs, timelineControlChanges, unconfirmedInputs,
+  type PendingMessage, type TimelineControls, type TimelineRuntime, type TimelineState,
 } from "./timeline";
 
-/**
- * A closable work surface, not a global mode switch.
- *
- * `extra:*` belongs to whoever embedded the workbench; the store carries it
- * around and never looks inside.
- */
-export type TabKind =
-  | "chat"
-  | "files"
-  | "terminal"
-  | "settings"
-  | "devices"
-  | "logs"
-  | "processes"
-  | `extra:${string}`;
+/** Each tab is a work surface; embedded tools use the extra: prefix. */
+export type TabKind = "chat" | "files" | "terminal" | "settings" | "devices" | "logs" | "processes" |
+  `extra:${string}`;
 
 export interface WorkbenchTab {
   id: string;
@@ -115,25 +69,12 @@ export type PreviewFloatTarget = {
   independentTab?: Window;
 };
 
-export type PreviewFloatRequest = Omit<PreviewFloatTarget, "sessionId" | "independentTab"> & {
-  sessionId?: string | null;
-  fallbackPath?: string;
-};
+export type PreviewFloatRequest = Omit<PreviewFloatTarget, "sessionId" | "independentTab"> &
+  { sessionId?: string | null; fallbackPath?: string };
 
 let pendingPreviewPath: AbortController | undefined;
 
-/**
- * A conversation that has been opened but not started.
- *
- * Nothing exists on the machine while this is all there is: `session.create`
- * waits for the first message. Pressing "new session" used to write a session
- * to disk straight away, so every one that was opened and then abandoned —
- * every mis-tap, every look around — stayed in the list forever as another row
- * called "新会话", indistinguishable from the rest.
- *
- * It carries the choices made before there was anywhere to put them, so picking
- * a model in an empty chat is not silently dropped.
- */
+/** Local Agent and runtime choices, persisted as a session on first send or explicit save. */
 export interface Draft {
   /** Local identity, never a daemon Session ID. */
   localId?: string;
@@ -166,12 +107,7 @@ export type ComposerDraftInsert = {
   text: string;
 };
 
-/**
- * A forward capsule parked on a composer, shown as a removable quote card
- * rather than poured into the text field. On send the composer prepends
- * `capsule` to the user's own text, so the user reviews before anything is
- * sent (proposal §3.5).
- */
+/** A removable quote card with its source and attachments. */
 export type ForwardDraft = {
   pendingId?: string;
   /** `null` is the unstarted conversation's composer. */
@@ -203,16 +139,8 @@ function recalledForward(key: string): ForwardDraft | null {
   return forwardMemory.has(key) ? forwardMemory.get(key)! : localValue<ForwardDraft>(key);
 }
 
-/**
- * A finished piece of work the user may want to act on — a Fork or forward
- * that landed on another machine. The action is theirs to take; nothing here
- * navigates on its own.
- */
-export type CompletionNotice = {
-  text: string;
-  actionLabel?: string;
-  onAction?: () => void;
-};
+/** Offers optional navigation after a cross-machine operation. */
+export type CompletionNotice = { text: string; actionLabel?: string; onAction?: () => void; };
 
 let composerDraftInsertSequence = 0;
 
@@ -221,190 +149,14 @@ export const PROVIDERS_TARGET = "providers";
 
 export interface AgentConfigState {
   open: boolean;
-  /**
-   * The window opened over the model list: an Agent's id, `PROVIDERS_TARGET`
-   * for the model providers, or null for the list alone.
-   */
+  /** Agent ID, PROVIDERS_TARGET, or null to show the list alone. */
   target: string | null;
 }
 
-interface WorkbenchState {
-  client: Client | null;
-  connection: ConnectionState;
-  /** Agent-level user requests waiting for a person, oldest first. In memory only. */
-  /** Requests this window set aside (`agentRequestKey`); still pending on the daemon. */
-  hiddenAgentRequests: string[];
-  /** Agents a "让内置 Agent 修复" session was opened for in this window. */
-  repairingAgentIds: string[];
-  /**
-   * The one "模型与 Agent" dialog. `null` until it was first opened; afterwards
-   * `open` says whether it is on screen and `target` which window sits over it.
-   */
-  agentConfig: AgentConfigState | null;
-  activeWorkspaceId: string | null;
-  activeSessionId: string | null;
-  /** Set while an unstarted conversation is on screen. See `Draft`. */
-  draft: Draft | null;
-  /**
-   * How much of the current draft or conversation the address should name.
-   *
-   * A machine or workspace home keeps a draft on screen without rewriting a
-   * bookmarked `/m-…` or `/m-…/w-…` into a session.
-   */
-  addressScope: AddressScope;
-  tabs: WorkbenchTab[];
-  activeTabId: string | null;
-  rightPanel: RightPanel;
-  /** Default Preview surface; null when closed. New-tab Preview is opt-in only. */
-  previewFloat: PreviewFloatTarget | null;
-  /** Six tabs fit a phone; a desktop can keep sixteen useful work surfaces. */
-  tabLimit: number;
-  notice: string | null;
-  /** Bounded, memory-only UI diagnostics; never copied into automatic feedback. */
-  interfaceLogs: Array<{ at: number; machine: string; message: string }>;
-  /**
-   * Content on its way back to the composer, put there by `editPending`.
-   *
-   * The draft itself belongs to the composer, so a failed message can only be
-   * returned for editing through a channel like this one; whoever picks it up
-   * clears it with `restoredDraft`.
-   */
-  restoreDraft: { text: string; attachments: Attachment[]; videoFiles?: File[]; files?: File[] } | null;
-  /** Lines waiting to be appended to a session's composer without sending it. */
-  composerDraftInserts: ComposerDraftInsert[];
-  /** The forward capsule parked on a composer, if any. One at a time. */
-  forwardDraft: ForwardDraft | null;
-  /** A completed cross-machine outcome offering a follow-up action. */
-  completionNotice: CompletionNotice | null;
-  /**
-   * The last way into this machine's identity the Hub handed out.
-   *
-   * Kept here rather than in the component that asked for it: the tray can ask
-   * too, and both have to end up on the same screen. Never fetched on mount —
-   * a recovery key comes back once, so it exists only where it was minted.
-   */
-  /** A pending preference edit, displayed until the settings scope confirms it. */
-  preferenceEdit: AgentSelectionPreferences | null;
-  attach(client: Client): Promise<void>;
-  detach(client: Client): void;
-  /** Stop consuming conversation bodies while retaining local tabs and text. */
-  pauseSessionBody(): void;
-  /** Restore the focused body after its page becomes visible again. */
-  resumeSessionBody(): void;
-  openWorkspace(root: string): Promise<void>;
-  selectWorkspace(workspaceId: string): Promise<void>;
-  /** Changes a workspace's display name without moving its folders. */
-  renameWorkspace(workspaceId: string, name: string): Promise<void>;
-  /**
-   * Hides a workspace registration without deleting files or conversations.
-   * A daemon that supports it first stops the project's sessions; nothing is
-   * written into the project.
-   */
-  removeWorkspace(workspaceId: string): Promise<void>;
-  /** Applies one Human-authored AgentSpace change under the displayed CAS revision. */
-  configureAgentSpace(
-    workspaceId: string,
-    expectedRevision: number,
-    operation: AgentSpaceOperation,
-  ): Promise<void>;
-  loadLog(name?: string): Promise<void>;
-  /** Checks both the Live component and this machine's App build, both answered
-   * by the daemon. */
-  checkUpdates(): Promise<void>;
-  probeSpeechRuntime(): Promise<SpeechRuntimeStatus | null>;
-  /**
-   * Opens an empty conversation. Writes nothing until the first message.
-   *
-   * Both arguments default to what is already on screen, so the "+" in the
-   * header needs to know nothing about projects or agents.
-   */
-  newSession(
-    workspaceId?: string | null,
-    agentId?: string | null,
-    options?: {
-      addressScope?: AddressScope;
-      localId?: string;
-      tags?: string[];
-      target?: SessionAgentTarget;
-    },
-  ): void;
-  selectSession(sessionId: string, initial?: Pick<SessionSummary, "title" | "workspaceId">): Promise<void>;
-  loadHistory(): Promise<void>;
-  loadNarrativeItem(itemId: string): Promise<void>;
-  loadRound(roundId: string, cursor?: string): Promise<void>;
-  loadTrunk(roundId: string, trunkIndex: number): Promise<void>;
-  editSessionMetadata(patch: ActionArgs<"session.updateMeta">): Promise<boolean>;
-  /** Erases a session. There is no undo; the caller does the asking. */
-  deleteSession(sessionId: string): Promise<boolean>;
-  openTab(kind: TabKind, title?: string): void;
-  /** Adds URL strip tokens without changing which tab is focused. */
-  restoreStrip(tokens: string[]): void;
-  activateTab(tabId: string): void;
-  setTabLimit(limit: number): void;
-  setRightPanel(panel: RightPanel): void;
-  openPreviewFloat(target: PreviewFloatRequest): void;
-  closePreviewFloat(): void;
-  send(text: string, attachments?: Attachment[], videoFiles?: File[], files?: File[]): Promise<boolean>;
-  /** Sends a failed message again, unchanged. */
-  retryPending(messageId?: string): Promise<void>;
-  /** Takes a failed message back into the composer instead of resending it. */
-  editPending(messageId?: string): void;
-  /** Acknowledges that the composer has taken `restoreDraft` back. */
-  restoredDraft(): void;
-  /**
-   * Adds one intact line to a session's current composer draft.
-   *
-   * `null` addresses the composer of a conversation that has not been created
-   * yet, which is the one a suggested prompt is written into.
-   */
-  appendComposerDraftLine(sessionId: string | null, text: string): void;
-  /** Acknowledges that one queued composer insertion has been applied. */
-  consumedComposerDraftInsert(id: string): void;
-  /** Parks (or clears, with `null`) the forward capsule on a composer. */
-  setForwardDraft(draft: ForwardDraft | null): Promise<void>;
-  saveComposerDraft(text: string, attachments: Attachment[], videoFiles?: File[], files?: File[]): Promise<boolean>;
-  removeSessionDrafts(drafts: SessionDraftRow[]): Promise<boolean>;
-  updateSessionDraft(draft: SessionDraftRow, videoFiles?: File[], files?: File[]): Promise<boolean>;
-  /** Drops sent preview notes without a revision, so notes added during send stay. */
-  consumePreviewAnnotations(ids: string[]): Promise<boolean>;
-  /** Shows (or clears, with `null`) the completed-work banner. */
-  setCompletionNotice(notice: CompletionNotice | null): void;
-  /**
-   * Batch fetches for the forward dialog's detail fill (proposal §7.0).
-   * Results are also cached into the session's timeline, which the round
-   * layer's own expansion then reuses.
-   */
-  fetchBlobPayloads(sessionId: string, refs: BlobRef[]): Promise<BlobPayload[] | null>;
-  /** Creates an independent Agent context through one completed turn. */
-  forkSession(turnId: string, destination?: ForkDestination): Promise<boolean>;
-  listImportableSessions(workspaceId: string, current: () => boolean): Promise<SessionImportListing | null>;
-  /** Imports one expiring candidate and opens the resulting GeneHub session. */
-  importSessionCandidate(workspaceId: string, candidateId: string, current: () => boolean): Promise<boolean>;
-  interrupt(): Promise<void>;
-  setAgentTarget(target: SessionAgentTarget, filterTags: string[]): Promise<void>;
-  /** Resolves true once the machine has stored the preferences; false when it refused (the error is already shown). */
-  setAgentPreferences(preferences: AgentSelectionPreferences): Promise<boolean>;
-  answerPermission(outcome: PermissionOutcome): Promise<void>;
-  /**
-   * Re-probes every Agent. Opening the picker after an install, or finishing a
-   * turn that may have installed one, must not keep showing the first answer
-   * the daemon cached for its lifetime.
-   */
-  refreshAgents(): Promise<void>;
-  /** Sets a request aside on this window only; another device may answer it. */
-  hideAgentRequest(agentId: string, requestId: string): void;
-  showAgentRequest(agentId: string, requestId: string): void;
-  /** Opens the dialog; `target` also opens that Agent's (or the providers') window over it. */
-  openAgentConfig(target?: string | null): void;
-  /** Closes the window over the list, keeping the list. */
-  closeAgentConfigTarget(): void;
-  closeAgentConfig(): void;
-  /** Opens a built-in Agent session whose first message carries `agentId`'s
-   * logs and directory and asks it to repair the Agent under `user/`. */
-  repairAgent(agentId: string): Promise<boolean>;
-  /** A fresh link into this machine's identity, to open on another device. */
-  claimLink(): Promise<HubClaim | null>;
-}
+type MachineState = ReturnType<typeof initialMachineState>;
+
+type DraftOptions = { addressScope?: AddressScope; localId?: string; tags?: string[]; target?: SessionAgentTarget };
+type WorkbenchState = MachineState & Omit<ReturnType<typeof machineActions>, "connectSource">;
 
 const idleRuntime = emptyTimelineRuntime();
 type PendingControls = Partial<Pick<TimelineControls, "pending" | "inputOutbox" | "permissionProgress">>;
@@ -416,9 +168,8 @@ function updateControls(client: Client | null, id: string | null, patch: Pending
   if (client) writeScopeValue(sourceScopeCache(client), controlsKey(id), { ...pendingControls(client, id), ...patch });
 }
 
-function runtimeOf(state: WorkbenchState, id: string | null): TimelineRuntime {
-  const summary = catalogSession(state.client, id);
-  return projectRuntime(summary, timelineExecution(state.client, id), pendingControls(state.client, id));
+function runtimeOf({ client }: WorkbenchState, id: string | null): TimelineRuntime {
+  return projectRuntime(catalogSession(client, id), timelineExecution(client, id), pendingControls(client, id));
 }
 function projectRuntime(summary: SessionSummary | undefined, execution: ReturnType<typeof timelineExecution>, controls: PendingControls) {
   return { ...idleRuntime, ...(summary && runtimeFields(summary)), ...execution, ...controls };
@@ -433,32 +184,62 @@ export function useTimeline({ client, activeSessionId: id }: WorkbenchState): Ti
   return { ...projectRuntime(summary, execution, controls), ...narrative };
 }
 
-function endsATurn(type: SessionEvent["type"]): boolean {
-  return type === "turnCompleted" || type === "turnFailed" || type === "turnCanceled";
-}
+const endsATurn = (type: SessionEvent["type"]) =>
+  type === "turnCompleted" || type === "turnFailed" || type === "turnCanceled";
 
 // Only the notice installed by the current source can be withdrawn on recovery.
 const recoveryNotices = new WeakMap<Setter, string>();
 
-/**
- * Surfaces a failure and remembers it when it is a dropped connection
- * speaking, so the banner can be withdrawn when the connection returns.
- */
 function reportError(set: Setter, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
-  if (error instanceof ConnectionOutcomeUnknownError || message.startsWith("the connection was lost")) {
+  if (error instanceof ConnectionOutcomeUnknownError || message.startsWith("the connection was lost"))
     recoveryNotices.set(set, message);
-  }
   set({ notice: message });
 }
 
-const clearedSessionContent = {
-  activeSessionId: null, activeWorkspaceId: null,
-  tabs: [], activeTabId: null, previewFloat: null, draft: null, forwardDraft: null, preferenceEdit: null,
-};
+const clearedSessionContent = () => ({
+  activeSessionId: null as string | null,
+  activeWorkspaceId: null as string | null,
+  activeTabId: null as string | null,
+  tabs: [] as WorkbenchTab[],
+  previewFloat: null as PreviewFloatTarget | null,
+  draft: null as Draft | null,
+  forwardDraft: null as ForwardDraft | null,
+  preferenceEdit: null as AgentSelectionPreferences | null,
+});
 
-function createMachineStore() {
-let attachedListeners: (() => void)[] = [];
+const clearedMachineUI = () => ({
+  ...clearedSessionContent(),
+  rightPanel: null as RightPanel,
+  completionNotice: null as CompletionNotice | null,
+  hiddenAgentRequests: [] as string[],
+  repairingAgentIds: [] as string[],
+  agentConfig: null as AgentConfigState | null,
+  notice: null as string | null,
+});
+
+const initialMachineState = () => ({
+  ...clearedMachineUI(),
+  client: null as Client | null,
+  connection: "connecting" as ConnectionState,
+  addressScope: "machine" as AddressScope,
+  tabLimit: 16,
+  interfaceLogs: [] as Array<{ at: number; machine: string; message: string }>,
+  restoreDraft: null as { text: string; attachments: Attachment[]; videoFiles?: File[]; files?: File[] } | null,
+  composerDraftInserts: [] as ComposerDraftInsert[],
+});
+
+function activateExistingTab(tabs: WorkbenchTab[], id: string): WorkbenchTab[] {
+  return tabs.map(tab => tab.id === id ? { ...tab, lastActivatedAt: Date.now() } : tab);
+}
+
+function openOrActivate(tabs: WorkbenchTab[], tab: WorkbenchTab) {
+  return tabs.some(existing => existing.id === tab.id) ? activateExistingTab(tabs, tab.id)
+    : [...tabs, { ...tab, lastActivatedAt: Date.now() }];
+}
+
+function machineActions(set: Setter, get: () => WorkbenchState) {
+const attachedListeners: (() => void)[] = [];
 let selectedSessionLoad: { client: Client; sessionId: string; controller: AbortController; ready: boolean } | null = null;
 
 async function readSelectedHistory(
@@ -496,49 +277,30 @@ function releaseSelection(): void {
   current?.controller.abort();
 }
 
-return createStore<WorkbenchState & { connectSource(client: Client): Promise<void> }>((set, get) => ({
-  client: null,
-  connection: "connecting",
-  hiddenAgentRequests: [],
-  agentConfig: null,
-  repairingAgentIds: [],
-  ...clearedSessionContent,
-  addressScope: "machine",
-  rightPanel: null,
-  tabLimit: 16,
-  notice: null,
-  interfaceLogs: [],
-  restoreDraft: null,
-  composerDraftInserts: [],
-
-  completionNotice: null,
-
+return {
   attach: attachMachine,
   detach: detachMachine,
-  async connectSource(client) {
+  async connectSource(client: Client): Promise<void> {
     const previous = get().client;
     if (previous) {
       discardSource(previous);
-      for (const stop of attachedListeners) stop();
-      attachedListeners = [];
+      for (const stop of attachedListeners.splice(0)) stop();
     }
     recoveryNotices.delete(set);
-    set({ client, connection: client.connectionState, notice: null,
-      ...clearedSessionContent, rightPanel: null,
-      completionNotice: null,
-      hiddenAgentRequests: [], repairingAgentIds: [], agentConfig: null });
+    set({ ...clearedMachineUI(), client, connection: client.connectionState });
     const requests = client.watchScope("agent-requests");
+    const owned = () => get().client === client;
     const revoke = (patch: Partial<WorkbenchState>) => {
       discardSource(client);
-      if (get().client === client) set({ ...clearedSessionContent, ...patch });
+      if (owned()) set({ ...clearedSessionContent(), ...patch });
     };
     attachedListeners.push(observeCatalogSource(client, row => {
-      if (get().client !== client || row.state !== "denied") return;
+      if (!owned() || row.state !== "denied") return;
       revoke({ hiddenAgentRequests: requests.snapshot()?.map(request => agentRequestKey(request.agentId, request.id)) ?? [] });
     }));
     let wasReady = false;
     attachedListeners.push(client.onStateChange((connection) => {
-      if (get().client !== client) return;
+      if (!owned()) return;
       const failure = connection === "closed" ? client.failure : null;
       const closed = connection === "reconnecting" ? client.lastCloseReason : null;
       const reconnecting = closed?.reason ? `连接被断开（${closed.code ?? "?"} ${closed.reason}），正在重连` : undefined;
@@ -547,31 +309,30 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       const ready = connection === "ready";
       const stale = ready ? recoveryNotices.get(set) : undefined;
       if (ready) recoveryNotices.delete(set);
-      const notice = get().notice;
+      const { notice } = get();
       const patch = { connection, notice: failure?.message ?? reconnecting ?? (notice === stale ? null : notice) };
       if (failure && accessDenied(failure)) revoke(patch);
       else set(patch);
-      if (ready && get().client === client) {
-        // The Agent view supplies the initial inventory.
-        if (wasReady) void get().refreshAgents();
-        wasReady = true;
-      }
+      if (!ready || !owned()) return;
+      // The Agent view supplies the first inventory; a reconnect re-probes it.
+      if (wasReady) void get().refreshAgents();
+      wasReady = true;
     }));
     attachedListeners.push(client.watchScope("settings").subscribe(() => {
-      if (get().client === client && get().preferenceEdit) set({ preferenceEdit: null });
+      if (owned() && get().preferenceEdit) set({ preferenceEdit: null });
     }));
     let landWhenAgentsReady: (() => void) | undefined;
     let inventoryLoaded = false;
     attachedListeners.push(client.watchScope("agents", { onError: message => {
-      if (!inventoryLoaded && get().client === client) reportError(set, message);
+      if (!inventoryLoaded && owned()) reportError(set, message);
     } }).subscribe(agents => {
-      if (get().client !== client) return;
+      if (!owned()) return;
       inventoryLoaded = true;
       if (landWhenAgentsReady && agents.some(canStartAgent)) landWhenAgentsReady();
     }));
     let previousRequests = new Set<string>();
     attachedListeners.push(requests.subscribe((requests, initial) => {
-      if (get().client !== client) return;
+      if (!owned()) return;
       const live = new Set(requests.map(request => agentRequestKey(request.agentId, request.id)));
       const hidden = new Set(get().hiddenAgentRequests.filter(key => live.has(key)));
       // Requests discovered on connect stay on their Agent cards.
@@ -581,9 +342,8 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     }));
     try {
       const initial = get();
-      // Catalog hydration can finish after someone has already picked an expert.
-      // Initial landing must not replace that explicit page with the newest session.
-      const mayLand = () => activeStore().getState().client === client && get().client === client &&
+      // Honor explicit navigation if it precedes catalog hydration.
+      const mayLand = () => activeStore().getState().client === client && owned() &&
         get().draft === initial.draft && get().activeSessionId === initial.activeSessionId &&
         get().activeTabId === initial.activeTabId;
       const row = await readCatalogSource(client);
@@ -593,20 +353,14 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
         ? last.workspaceId : row.workspaces[0].id;
       set({ activeWorkspaceId: workspaceId });
       await land(get, set);
-      // A saved conversation can open while Agents probe. An empty project
-      // can open its draft when the registered inventory first becomes usable.
+      // Allow an empty workspace to land once a usable Agent appears.
       if (mayLand()) landWhenAgentsReady = () => {
         landWhenAgentsReady = undefined;
         if (mayLand()) void land(get, set).catch(unattended(client, get, set));
       };
       if (landWhenAgentsReady && readAgents(get().client).some(canStartAgent)) landWhenAgentsReady();
     } catch (error) {
-      // A connection can disappear halfway through being asked things: the tab
-      // is closing, or the daemon restarted and the shell has already pointed
-      // us at its replacement. Neither is worth reporting — but an error on the
-      // connection we are still using is, and it used to go nowhere at all.
-      if (get().client !== client) return;
-      reportError(set, error);
+      if (owned()) reportError(set, error);
     }
   },
 
@@ -619,22 +373,19 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     void get().selectSession(id).catch(unattended(client, get, set));
   },
 
-  async openWorkspace(root) {
+  async openWorkspace(root: string): Promise<void> {
     const client = require_(get().client);
     get().pauseSessionBody();
     const opened = await client.act("workspace.open", { root });
-    if (get().client !== client) return;
-    get().newSession(opened.id, null, { addressScope: "workspace" });
+    if (get().client === client) await get().selectWorkspace(opened.id);
   },
 
-  async selectWorkspace(workspaceId) {
-    // The workspace address is its homepage: a new conversation, not the last
-    // one that happened to run here. That last one stays in the list.
+  async selectWorkspace(workspaceId: string): Promise<void> {
     require_(get().client);
     get().newSession(workspaceId, null, { addressScope: "workspace" });
   },
 
-  async renameWorkspace(workspaceId, name) {
+  async renameWorkspace(workspaceId: string, name: string): Promise<void> {
     const wanted = name.trim();
     if (!wanted) return;
     const client = require_(get().client);
@@ -642,44 +393,36 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     if (!renamed) throw new Error("项目重命名失败，请检查连接或错误提示。");
   },
 
-  async removeWorkspace(workspaceId) {
+  async removeWorkspace(workspaceId: string): Promise<void> {
     const client = require_(get().client);
     const summary = readSessions(get());
     const removedIds = new Set(await changeWorkspaceLifecycle(client, workspaceId, "remove"));
     if (get().client !== client) throw new Error("设备已切换");
     const before = get();
-    const removed = [...summary, ...readSessions(before)].filter(s => removedIds.has(s.workspaceId));
-    const removedSessionIds = new Set(removed.map(s => s.id));
-    const removedTabs = before.tabs.filter(tab =>
-      (tab.sessionId && removedSessionIds.has(tab.sessionId)) ||
-      (tab.id === DRAFT_TAB && before.draft && removedIds.has(before.draft.workspaceId)));
+    const removedSessionIds = new Set([...summary, ...readSessions(before)]
+      .filter(session => removedIds.has(session.workspaceId)).map(session => session.id));
+    const removedDraft = before.draft && removedIds.has(before.draft.workspaceId);
+    const removedTabs = before.tabs.filter(tab => tab.id === DRAFT_TAB ? removedDraft
+      : tab.sessionId && removedSessionIds.has(tab.sessionId));
     discardSubscriptions(client, removedTabs);
-    const removedWasActive =
-      Boolean(before.activeWorkspaceId && removedIds.has(before.activeWorkspaceId)) ||
-      (before.activeSessionId ? removedSessionIds.has(before.activeSessionId) : false) ||
-      Boolean(before.draft && removedIds.has(before.draft.workspaceId));
-    const nextWorkspaceId = removedWasActive
-      ? (readWorkspaces(client).find(w => !removedIds.has(w.id))?.id ?? null)
+    const removedWasActive = (before.activeWorkspaceId && removedIds.has(before.activeWorkspaceId)) ||
+      (before.activeSessionId && removedSessionIds.has(before.activeSessionId)) || removedDraft;
+    const activeWorkspaceId = removedWasActive ? readWorkspaces(client).find(w => !removedIds.has(w.id))?.id ?? null
       : before.activeWorkspaceId;
-    set((state) => {
-      const tabs = state.tabs.filter((tab) => !removedTabs.some((removed) => removed.id === tab.id));
-      const activeTabId = tabs.some((tab) => tab.id === state.activeTabId)
-        ? state.activeTabId
-        : (tabs.at(-1)?.id ?? null);
+    const retired = new Set(removedTabs.map(tab => tab.id));
+    set(state => {
+      const tabs = state.tabs.filter(tab => !retired.has(tab.id));
       return {
-        activeWorkspaceId: nextWorkspaceId,
+        activeWorkspaceId, tabs,
         activeSessionId: removedWasActive ? null : state.activeSessionId,
         draft: state.draft && removedIds.has(state.draft.workspaceId) ? null : state.draft,
-        tabs,
-        activeTabId,
+        activeTabId: tabs.some(tab => tab.id === state.activeTabId) ? state.activeTabId : tabs.at(-1)?.id ?? null,
       };
     });
-    if (removedWasActive && nextWorkspaceId) {
-      get().newSession(nextWorkspaceId, null, { addressScope: "workspace" });
-    }
+    if (removedWasActive && activeWorkspaceId) get().newSession(activeWorkspaceId, null, { addressScope: "workspace" });
   },
 
-  async configureAgentSpace(workspaceId, expectedRevision, operation) {
+  async configureAgentSpace(workspaceId: string, expectedRevision: number, operation: AgentSpaceOperation): Promise<void> {
     const client = require_(get().client);
     const actionId = crypto.randomUUID();
     const submit = () => client.act("agentSpace.configure", { workspaceId, expectedRevision, operation, actionId });
@@ -693,7 +436,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     });
   },
 
-  newSession(workspaceId, agentId, options) {
+  newSession(workspaceId?: string | null, agentId?: string | null, options?: DraftOptions): void {
     const target = workspaceId ?? currentWorkspace(get());
     if (!target) return;
     get().pauseSessionBody();
@@ -721,20 +464,10 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
         runtimeValues: cachedDraft?.runtimeValues ?? inferred?.runtimeValues ?? {},
       }),
     };
-    if (state.client?.identity) {
-      rememberDraftIdentity(state.client.identity.machineId, { ...draft, localId, title: "新会话草稿" });
-    }
-    const opened = state.tabs.some((tab) => tab.id === DRAFT_TAB)
-      ? state.tabs
-      : [
-          ...state.tabs,
-          {
-            id: DRAFT_TAB,
-            kind: "chat" as const,
-            title: "新会话",
-            lastActivatedAt: Date.now(),
-          },
-        ];
+    persistDraftIdentity(state.client, draft);
+    const opened = state.tabs.some(tab => tab.id === DRAFT_TAB) ? state.tabs : [...state.tabs, {
+      id: DRAFT_TAB, kind: "chat" as const, title: "新会话", lastActivatedAt: Date.now(),
+    }];
     set({
       ...retainTabs(state, opened, DRAFT_TAB, true),
       draft,
@@ -748,7 +481,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     });
   },
 
-  async selectSession(sessionId, initial) {
+  async selectSession(sessionId: string, initial?: Pick<SessionSummary, "title" | "workspaceId">): Promise<void> {
     const client = require_(get().client);
     const previousSelection = selectedSessionLoad;
     const warm = previousSelection?.client === client && previousSelection.sessionId === sessionId && previousSelection.ready;
@@ -760,37 +493,15 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     if (summary && client.identity) saveLocalValue(`last:${client.identity.machineId}:${summary.workspaceId}`, sessionId);
     const tabId = `chat:${sessionId}`;
     set((state) => {
-      // The unstarted conversation gives way to a real one, whether because it
-      // just became this session or because the user went elsewhere. Keeping
-      // its tab would leave a second "新会话" strip that opens onto nothing.
+      // The draft tab is retired when a saved session is selected.
       const kept = state.tabs.filter((tab) => tab.id !== DRAFT_TAB);
-      const existing = kept.find((tab) => tab.id === tabId);
-      const opened = existing
-        ? kept.map((tab) =>
-            tab.id === tabId
-              ? { ...tab, lastActivatedAt: Date.now() }
-              : tab,
-          )
-        : [
-            ...kept,
-            {
-              id: tabId,
-              kind: "chat" as const,
-              title: TAB_TITLES.chat!,
-              sessionId,
-              lastActivatedAt: Date.now(),
-            },
-          ];
+      const opened = openOrActivate(kept, { id: tabId, kind: "chat", title: TAB_TITLES.chat!, sessionId });
       return {
         ...retainTabs(state, opened, tabId, true),
         activeSessionId: sessionId,
         forwardDraft: recalledForward(forwardKey(state, sessionId)),
         draft: null,
-        // The project follows the conversation. Every workspace's sessions are
-        // in the list at once now, so the one just clicked may belong to a
-        // different project than the one on screen — and the file tree, the
-        // terminal and the diff all read `activeWorkspaceId`. Without this they
-        // would go on showing the project the user just navigated away from.
+        // Files, terminal and diff follow the selected session's workspace.
         activeWorkspaceId: summary?.workspaceId ?? state.activeWorkspaceId,
         addressScope: "session",
         activeTabId: tabId,
@@ -844,10 +555,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
         const stopSummary = source.watchScope("session.summary", options).subscribe((summary, _initial, objects) => {
           installSelection(summary, objects?.get("catalog.revision"), source.identity?.daemonInstanceId);
         });
-        return () => {
-          stopRound();
-          stopSummary();
-        };
+        return () => { stopRound(); stopSummary(); };
       },
       executionModel: () => runtimeOf(get(), sessionId).modelId,
       onEvent: ({ event }, before) => {
@@ -871,18 +579,15 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     if (!typedSnapshot) selection.controller.abort();
   },
 
-  loadNarrativeItem: itemId => readSelectedHistory(get, (client, sessionId, current) =>
-    readNarrativeItem(client, sessionId, itemId, current)),
-
   loadHistory: () => readSelectedHistory(get, readEarlierHistory),
-
-  loadRound: (roundId, cursor) => readSelectedHistory(get, (client, sessionId, current) =>
+  loadNarrativeItem: (itemId: string) => readSelectedHistory(get, (client, sessionId, current) =>
+    readNarrativeItem(client, sessionId, itemId, current)),
+  loadRound: (roundId: string, cursor?: string) => readSelectedHistory(get, (client, sessionId, current) =>
     readRoundPage(client, sessionId, roundId, current, cursor)),
-
-  loadTrunk: (roundId, trunkIndex) => readSelectedHistory(get, (client, sessionId, current) =>
+  loadTrunk: (roundId: string, trunkIndex: number) => readSelectedHistory(get, (client, sessionId, current) =>
     readTrunkObjects(client, sessionId, [{ roundId, trunkIndex }], current, true)),
 
-  restoreStrip(tokens) {
+  restoreStrip(tokens: string[]): void {
     if (tokens.length === 0) return;
     set((state) => {
       const existing = new Map(state.tabs.map((tab) => [tab.id, tab]));
@@ -907,51 +612,37 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     });
   },
 
-  openTab(kind, title) {
+  openTab(kind: TabKind, title?: string): void {
     if (kind !== "chat") get().pauseSessionBody();
     const id = kind === "chat" ? `chat:${get().activeSessionId ?? "draft"}` : kind;
     set((state) => {
-      if (state.tabs.some((tab) => tab.id === id)) {
-        return {
-          activeTabId: id,
-          tabs: state.tabs.map((tab) =>
-            tab.id === id ? { ...tab, lastActivatedAt: Date.now() } : tab,
-          ),
-        };
+      if (state.tabs.some(tab => tab.id === id)) {
+        return { activeTabId: id, tabs: activateExistingTab(state.tabs, id) };
       }
-      const opened = [...state.tabs, {
-        id, kind, title: title ?? TAB_TITLES[kind] ?? kind, lastActivatedAt: Date.now(),
-      }];
+      const opened = openOrActivate(state.tabs, { id, kind, title: title ?? TAB_TITLES[kind] ?? kind });
       return { ...retainTabs(state, opened, id), activeTabId: id };
     });
   },
 
-  activateTab(tabId) {
+  activateTab(tabId: string): void {
     const tab = get().tabs.find((entry) => entry.id === tabId);
     if (!tab) return;
     if (tab.kind !== "chat") get().pauseSessionBody();
-    set((state) => ({
-      activeTabId: tabId,
-      tabs: state.tabs.map((entry) =>
-        entry.id === tabId ? { ...entry, lastActivatedAt: Date.now() } : entry,
-      ),
-    }));
+    set(state => ({ activeTabId: tabId, tabs: activateExistingTab(state.tabs, tabId) }));
     if (tab.kind === "chat" && tab.sessionId && (tab.sessionId !== get().activeSessionId ||
         selectedSessionLoad?.client !== get().client || selectedSessionLoad?.sessionId !== tab.sessionId || !selectedSessionLoad.ready)) {
       void get().selectSession(tab.sessionId);
     }
   },
 
-  setTabLimit(limit) {
+  setTabLimit(limit: number): void {
     const bounded = Math.max(1, Math.floor(limit));
     set(state => ({ ...retainTabs(state, state.tabs, state.activeTabId, false, bounded), tabLimit: bounded }));
   },
 
-  setRightPanel(panel) {
-    set({ rightPanel: panel });
-  },
+  setRightPanel: (rightPanel: RightPanel) => set({ rightPanel }),
 
-  openPreviewFloat({fallbackPath, ...target}) {
+  openPreviewFloat({ fallbackPath, ...target }: PreviewFloatRequest): void {
     pendingPreviewPath?.abort();
     const state = get();
     cancelIndependentPreviewTab(state.previewFloat?.independentTab);
@@ -982,8 +673,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     pending.signal.addEventListener("abort", () => cancelIndependentPreviewTab(tab), {once: true});
     void fetchPreview(client, target.workspaceHandle, preview.path, "original", pending.signal).then(
       () => preview.path,
-      error => error instanceof AssetPreviewError_ && error.detail === "notFound"
-        ? fallbackPath : preview.path,
+      error => error instanceof AssetPreviewError_ && error.detail === "notFound" ? fallbackPath : preview.path,
     ).then(path => {
       if (!pending.signal.aborted && get().client === client) set({previewFloat: {...opening, path}});
       else cancelIndependentPreviewTab(tab);
@@ -998,25 +688,20 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     set({ previewFloat: null });
   },
 
-  send(text, attachments = [], videoFiles = [], files = []) {
-    return sendDurableInput(get, set, text, attachments, undefined, videoFiles, files);
-  },
+  send: (text: string, attachments: Attachment[] = [], videoFiles: File[] = [], files: File[] = []) =>
+    sendDurableInput(get, set, text, attachments, undefined, videoFiles, files),
 
-  async retryPending(messageId) {
+  async retryPending(messageId?: string): Promise<void> {
     const sessionId = get().activeSessionId;
     const input = sessionId ? runtimeOf(get(), sessionId).inputOutbox?.find(item => item.messageId === messageId) : undefined;
     if (input) await sendDurableInput(get, set, input.text, input.attachments, input);
   },
 
-  editPending() {
-    set({ notice: "这条消息的接收结果尚未确认；请先重试核对，再发送修改要求。" });
-  },
+  editPending: (_messageId?: string) => set({ notice: "这条消息的接收结果尚未确认；请先重试核对，再发送修改要求。" }),
 
-  restoredDraft() {
-    set({ restoreDraft: null });
-  },
+  restoredDraft: () => set({ restoreDraft: null }),
 
-  appendComposerDraftLine(sessionId, text) {
+  appendComposerDraftLine(sessionId: string | null, text: string): void {
     if (!text || text.includes("\n")) return;
     const insert = {
       id: `composer-insert-${Date.now().toString(36)}-${++composerDraftInsertSequence}`,
@@ -1026,13 +711,10 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     set((state) => ({ composerDraftInserts: [...state.composerDraftInserts, insert] }));
   },
 
-  consumedComposerDraftInsert(id) {
-    set((state) => ({
-      composerDraftInserts: state.composerDraftInserts.filter((insert) => insert.id !== id),
-    }));
-  },
+  consumedComposerDraftInsert: (id: string) =>
+    set(state => ({ composerDraftInserts: state.composerDraftInserts.filter(insert => insert.id !== id) })),
 
-  async setForwardDraft(draft) {
+  async setForwardDraft(draft: ForwardDraft | null): Promise<void> {
     const state = get();
     const client = state.client;
     const key = forwardKey(state, draft?.sessionId ?? undefined);
@@ -1046,7 +728,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       const sessionId = pending.sessionId ?? await start(get, set);
       if (get().client !== client) return;
       if (!sessionId) throw new Error("无法创建用于保存转发草稿的会话");
-      await require_(client).act("session.drafts.edit", { sessionId, operation: "save", draft: saved, nameSession: true });
+      await saveSessionDraft(client, sessionId, saved, true);
       for (const target of [key, forwardKey(state, sessionId)]) {
         if (forwardMemory.get(target)?.pendingId === saved.id) forwardMemory.delete(target);
       }
@@ -1056,7 +738,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     }
   },
 
-  async saveComposerDraft(text, attachments, videoFiles = [], files = []) {
+  async saveComposerDraft(text: string, attachments: Attachment[], videoFiles: File[] = [], files: File[] = []): Promise<boolean> {
     try {
       const client = get().client;
       const sessionId = get().activeSessionId ?? await start(get, set, null);
@@ -1077,62 +759,55 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     }
   },
 
-  async removeSessionDrafts(drafts) {
+  async removeSessionDrafts(drafts: SessionDraftRow[]): Promise<boolean> {
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId) return false;
     const versions = Object.fromEntries(drafts.map(({ id, version }) => [id, version]));
-    return await asked(set, () =>
-      require_(client).act("session.drafts.edit", { sessionId, operation: "remove", versions })) !== undefined;
+    const reply = await asked(set, () => require_(client).act("session.drafts.edit", { sessionId, operation: "remove", versions }));
+    return reply !== undefined;
   },
 
-  async consumePreviewAnnotations(ids) {
+  async consumePreviewAnnotations(ids: string[]): Promise<boolean> {
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId || !ids.length) return false;
-    return await asked(set, () =>
-      require_(client).act("session.previewAnnotations.edit", { sessionId, operation: "remove", ids })) !== undefined;
+    const reply = await asked(set, () => require_(client).act("session.previewAnnotations.edit", { sessionId, operation: "remove", ids }));
+    return reply !== undefined;
   },
 
-  async updateSessionDraft({ version, ...draft }, videoFiles = [], files = []) {
+  async updateSessionDraft({ version, ...draft }: SessionDraftRow, videoFiles: File[] = [], files: File[] = []): Promise<boolean> {
     const { activeSessionId: sessionId, client } = get();
     if (!sessionId) return false;
     return await asked(set, () => commitComposerDraft(get, client, sessionId, videoFiles, files,
-      uploaded => uploaded.length ? { ...draft, attachments: [...draft.attachments, ...uploaded] } : draft,
-      version)) ?? false;
+      uploaded => uploaded.length ? { ...draft, attachments: [...draft.attachments, ...uploaded] } : draft, version)) ?? false;
   },
 
-  setCompletionNotice(notice) {
-    set({ completionNotice: notice });
-  },
-
-  async fetchBlobPayloads(sessionId, refs) {
+  setCompletionNotice: (completionNotice: CompletionNotice | null) => set({ completionNotice }),
+  async fetchBlobPayloads(sessionId: string, refs: BlobRef[]): Promise<BlobPayload[] | null> {
     if (!refs.length) return [];
     const client = require_(get().client);
     return await asked(set, () => readBlobObjects(client, sessionId, refs, historySource(get, client))) ?? null;
   },
 
-  forkSession(turnId, destination = {}) {
+  forkSession(turnId: string, destination: ForkDestination = {}): Promise<boolean> {
     const sessionId = get().activeSessionId;
     return sessionId ? openCreated(get, set, client => client.act("session.fork", {
       source: { kind: "local", data: { sessionId, turnId } }, destination,
     })) : Promise.resolve(false);
   },
 
-  listImportableSessions: async (workspaceId, current) => await asked(set, () =>
+  listImportableSessions: async (workspaceId: string, current: () => boolean) => await asked(set, () =>
     require_(get().client).readScope<SessionImportListing>("session.importList", { workspaceId, limit: 30 }),
     current) ?? null,
 
-  importSessionCandidate: (workspaceId, candidateId, current) => openCreated(get, set,
+  importSessionCandidate: (workspaceId: string, candidateId: string, current: () => boolean) => openCreated(get, set,
     client => client.act("session.import", { workspaceId, candidateId }), current),
 
   async interrupt() {
-    const sessionId = get().activeSessionId;
-    if (!sessionId) return;
-    await asked(set, () =>
-      require_(get().client).act("session.interrupt", { sessionId }),
-    );
+    const { client, activeSessionId: sessionId } = get();
+    if (sessionId) await asked(set, () => require_(client).act("session.interrupt", { sessionId }));
   },
 
-  async setAgentTarget(target, filterTags) {
+  async setAgentTarget(target: SessionAgentTarget, filterTags: string[]): Promise<void> {
     const state = get();
     const preferences = preferencesFor(state);
     const tags = normalizeGroupedTags(filterTags, preferences).slice(0, 4);
@@ -1149,10 +824,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     const sessionId = state.activeSessionId;
     if (!sessionId) return;
     const client = state.client;
-    if (!client) {
-      await asked(set, async () => require_(client));
-      return;
-    }
+    if (!client) return reportError(set, "the workbench is not connected yet");
     const source = historySource(get, client);
     const session = catalogSession(state.client, sessionId);
     if (session?.agentId === target.agentId && (target.modelId != null || session.modelId == null)) {
@@ -1182,13 +854,11 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     await get().setAgentPreferences(remembered);
   },
 
-  async setAgentPreferences(preferences) {
+  async setAgentPreferences(preferences: AgentSelectionPreferences): Promise<boolean> {
     const { client } = get();
     const agents = readAgents(client);
     const before = agentPreferencesOf(get());
-    // Routing and the editor only expose currently usable catalog entries.
-    // Saving that view must not erase models hidden by a failed probe/login
-    // or a temporarily incomplete catalog. Visible entries can still be removed.
+    // Retain model profiles hidden by an incomplete Agent catalog.
     const hidden = before?.modelProfiles?.filter((profile) => {
       if (preferences.modelProfiles?.some((next) =>
         next.agentId === profile.agentId && (next.modelId ?? null) === (profile.modelId ?? null))) return false;
@@ -1197,9 +867,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
         ? !agent.catalog.models.some((model) => model.id === profile.modelId)
         : agent.catalog.models.length > 0);
     });
-    if (hidden?.length) {
-      preferences = { ...preferences, modelProfiles: [...(preferences.modelProfiles ?? []), ...hidden] };
-    }
+    if (hidden?.length) preferences = { ...preferences, modelProfiles: [...(preferences.modelProfiles ?? []), ...hidden] };
     set({ preferenceEdit: preferences });
     const reply = await asked(set, () => require_(client).act("settings.setAgentPreferences", preferences));
     if (reply === undefined && get().client === client && get().preferenceEdit === preferences)
@@ -1207,7 +875,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     return reply !== undefined;
   },
 
-  async editSessionMetadata(patch) {
+  async editSessionMetadata(patch: ActionArgs<"session.updateMeta">): Promise<boolean> {
     if (patch.title !== undefined) {
       const title = patch.title.trim();
       if (!title) return false;
@@ -1217,44 +885,35 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     return Boolean(await asked(set, () => updateSessionMetadata(client, patch))) && get().client === client;
   },
 
-  async deleteSession(sessionId) {
+  async deleteSession(sessionId: string): Promise<boolean> {
     const client = require_(get().client);
     const reply = await asked(set, () => client.act("session.delete", { sessionId }));
     if (reply !== null || get().client !== client) return false;
     clearHistory(client, [sessionId]);
-    const wasOpen = get().activeSessionId === sessionId;
-    const tabId = `chat:${sessionId}`;
-    set((state) => ({
-      tabs: state.tabs.filter((tab) => tab.id !== tabId),
+    const state = get(), tabId = "chat:" + sessionId;
+    const wasOpen = state.activeSessionId === sessionId;
+    set({
+      tabs: state.tabs.filter(tab => tab.id !== tabId),
       activeTabId: state.activeTabId === tabId ? null : state.activeTabId,
       ...(wasOpen ? { activeSessionId: null } : {}),
-    }));
-    if (selectedSessionLoad?.client === client && selectedSessionLoad.sessionId === sessionId) {
-      releaseSelection();
-    }
-    // Deleting what you were reading leaves a blank pane otherwise. `land`
-    // picks the next conversation, or opens an empty one.
+    });
+    if (selectedSessionLoad?.client === client && selectedSessionLoad.sessionId === sessionId) releaseSelection();
+    // Select the next conversation or start a new draft.
     if (wasOpen) await land(get, set, sessionId);
     return true;
   },
 
-  async loadLog(name) {
+  async loadLog(name?: string): Promise<void> {
     const client = get().client;
-    if (!client) {
-      await asked(set, async () => require_(client));
-      return;
-    }
+    if (!client) return reportError(set, "the workbench is not connected yet");
     await refreshScopeValue(sourceScopeCache(client), logTailKey, client.identity?.daemonInstanceId,
       () => client.readScope<LogTail>("log.tail", { name: name ?? null }),
       () => get().client === client, error => reportError(set, error));
   },
 
-  async checkUpdates() {
+  async checkUpdates(): Promise<void> {
     const client = get().client;
-    if (!client) {
-      await asked(set, async () => require_(client));
-      return;
-    }
+    if (!client) return reportError(set, "the workbench is not connected yet");
     const cache = sourceScopeCache(client);
     if (updateCheck(client)?.pending) return;
     const ownsCheck = scopeReadFence(cache, updateCheckKey, client.identity?.daemonInstanceId);
@@ -1272,46 +931,33 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
     if (ownsCheck()) writeScopeValue(cache, updateCheckKey, { ...updateCheck(client), pending: false });
   },
 
-  async probeSpeechRuntime() {
+  async probeSpeechRuntime(): Promise<SpeechRuntimeStatus | null> {
     set({ notice: null });
     return await asked(set, () => require_(get().client).readScope<SpeechRuntimeStatus>("speech.runtime.probe")) ?? null;
   },
 
-  async refreshAgents() {
+  async refreshAgents(): Promise<void> {
     const client = get().client;
     if (!client) return;
     await client.act("agent.refresh", null).catch(unattended(client, get, set));
   },
 
-  hideAgentRequest(agentId, requestId) {
+  hideAgentRequest(agentId: string, requestId: string): void {
     const key = agentRequestKey(agentId, requestId);
-    set((state) =>
-      state.hiddenAgentRequests.includes(key)
-        ? {}
-        : { hiddenAgentRequests: [...state.hiddenAgentRequests, key] },
-    );
+    set(state => state.hiddenAgentRequests.includes(key) ? {}
+      : { hiddenAgentRequests: [...state.hiddenAgentRequests, key] });
   },
 
-  showAgentRequest(agentId, requestId) {
-    const key = agentRequestKey(agentId, requestId);
-    set((state) => ({
-      hiddenAgentRequests: state.hiddenAgentRequests.filter((entry) => entry !== key),
-    }));
-  },
+  showAgentRequest: (agentId: string, requestId: string) => set(state => ({
+    hiddenAgentRequests: state.hiddenAgentRequests.filter(key => key !== agentRequestKey(agentId, requestId)),
+  })),
 
-  openAgentConfig(target = null) {
-    set({ agentConfig: { open: true, target } });
-  },
+  openAgentConfig: (target: string | null = null) => set({ agentConfig: { open: true, target } }),
+  closeAgentConfigTarget: () => set(state => state.agentConfig?.target
+    ? { agentConfig: { ...state.agentConfig, target: null } } : {}),
+  closeAgentConfig: () => set(state => state.agentConfig?.open ? { agentConfig: { open: false, target: null } } : {}),
 
-  closeAgentConfigTarget() {
-    set((state) => (state.agentConfig?.target ? { agentConfig: { ...state.agentConfig, target: null } } : {}));
-  },
-
-  closeAgentConfig() {
-    set((state) => (state.agentConfig?.open ? { agentConfig: { open: false, target: null } } : {}));
-  },
-
-  async repairAgent(agentId) {
+  async repairAgent(agentId: string): Promise<boolean> {
     const state = get();
     const agents = readAgents(state.client);
     const builtin = agents.find((agent) => agent.builtin);
@@ -1340,14 +986,10 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       return false;
     }
     get().newSession(workspaceId, builtin.id, { addressScope: "workspace" });
-    const sent = await get().send(
-      agentRepairPrompt({ agentId, dir, logs: logs ?? [] }),
-    );
+    const sent = await get().send( agentRepairPrompt({ agentId, dir, logs: logs ?? [] }), );
     if (sent && current()) {
-      set((current) => ({
-        repairingAgentIds: current.repairingAgentIds.includes(agentId)
-          ? current.repairingAgentIds
-          : [...current.repairingAgentIds, agentId],
+      set(({ repairingAgentIds }) => ({
+        repairingAgentIds: repairingAgentIds.includes(agentId) ? repairingAgentIds : [...repairingAgentIds, agentId],
       }));
     }
     return sent;
@@ -1355,7 +997,7 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
 
   claimLink: () => requestHubClaim(get().client, client => client.act("hub.claimLink", null)),
 
-  async answerPermission(outcome) {
+  async answerPermission(outcome: PermissionOutcome): Promise<void> {
     const sessionId = get().activeSessionId;
     const request = runtimeOf(get(), sessionId).pendingPermission;
     if (!sessionId || !request) return;
@@ -1370,7 +1012,14 @@ return createStore<WorkbenchState & { connectSource(client: Client): Promise<voi
       updateControls(client, sessionId, { permissionProgress: null });
     }
   },
-}));
+};
+}
+
+function createMachineStore() {
+  return createStore<WorkbenchState & { connectSource(client: Client): Promise<void> }>((set, get) => ({
+    ...initialMachineState(),
+    ...machineActions(set, get),
+  }));
 }
 
 // Actions retain their source store across await. Switching the visible source
@@ -1381,9 +1030,8 @@ const useVisibleMachine = create(createMachineStore);
 const activeStore = useVisibleMachine.getState;
 
 export const useWorkbench: UseBoundStore<StoreApi<WorkbenchState>> = Object.assign(
-  function useCurrentWorkbench<T = WorkbenchState>(select = (state: WorkbenchState) => state as unknown as T) {
-    return useStore(useVisibleMachine(), select);
-  },
+  <T = WorkbenchState>(select = (state: WorkbenchState) => state as unknown as T) =>
+    useStore(useVisibleMachine(), select),
   {
     getState: () => activeStore().getState(),
     getInitialState: () => useVisibleMachine.getInitialState().getInitialState(),
@@ -1422,17 +1070,14 @@ export async function requestHubClaim(
   return claim ?? null;
 }
 
-export function useHubClaim(client: Client | null) {
+function useLocalScope<T>(client: Client | null, key: string) {
   const cache = sourceScopeCache(client);
-  return useSourceCache(client, () => readScopeValue<HubClaim>(cache, hubClaimKey));
+  return useSourceCache(client, () => readScopeValue<T>(cache, key));
 }
 
 const logTailKey = "ui.log-tail";
-
-export function useLogTail(client: Client | null) {
-  const cache = sourceScopeCache(client);
-  return useSourceCache(client, () => readScopeValue<LogTail>(cache, logTailKey));
-}
+export const useHubClaim = (client: Client | null) => useLocalScope<HubClaim>(client, hubClaimKey);
+export const useLogTail = (client: Client | null) => useLocalScope<LogTail>(client, logTailKey);
 
 export function useUpdateCheck(client: Client | null) {
   return useSourceCache(client, () => updateCheck(client));
@@ -1471,18 +1116,16 @@ function detachMachine(client: Client): void {
   storesByClient.get(client)?.getState().pauseSessionBody();
   if (activeStore().getState().client === client) useVisibleMachine.setState(createMachineStore(), true);
 }
-export function agentPreferencesOf(state: WorkbenchState) {
-  return state.preferenceEdit ?? state.client?.watchScope("settings").snapshot()?.agentPreferences;
-}
+export const agentPreferencesOf = (state: WorkbenchState) =>
+  state.preferenceEdit ?? state.client?.watchScope("settings").snapshot()?.agentPreferences;
 
-function preferencesFor(state: WorkbenchState) {
-  return normalizeAgentPreferences(agentPreferencesOf(state), readAgents(state.client));
-}
+const preferencesFor = (state: WorkbenchState) => normalizeAgentPreferences(agentPreferencesOf(state), readAgents(state.client));
 
 const noWorkspaces: WorkspaceInfo[] = [];
 export const readWorkspaces = (client: Client | null) => catalogSourceSnapshot(client)?.workspaces ?? noWorkspaces;
+const useCatalogClient = () => useWorkbench(state => state.connection === "closed" ? null : state.client);
 function useCatalogValue<T>(select: (client: Client | null) => T, empty: T): T {
-  const client = useWorkbench(state => state.connection === "closed" ? null : state.client);
+  const client = useCatalogClient();
   return useSourceCache(client, () => select(client), () => empty);
 }
 export const useCatalog = () => useCatalogValue(client => catalogSourceSnapshot(client) ?? null, null);
@@ -1490,14 +1133,9 @@ export const useWorkspaces = () => useCatalogValue(readWorkspaces, noWorkspaces)
 
 const noAgents: AgentInfo[] = [];
 
-export function readAgents(client: Client | null): AgentInfo[] {
-  return client?.watchScope("agents").snapshot() ?? noAgents;
-}
+export const readAgents = (client: Client | null): AgentInfo[] => client?.watchScope("agents").snapshot() ?? noAgents;
 
-export function useAgents() {
-  const client = useWorkbench(state => state.connection === "closed" ? null : state.client);
-  return useScope(client, "agents") ?? noAgents;
-}
+export const useAgents = () => useScope(useCatalogClient(), "agents") ?? noAgents;
 
 export function useAgentPreferences() {
   const client = useWorkbench(state => state.client);
@@ -1505,14 +1143,9 @@ export function useAgentPreferences() {
   return useWorkbench(state => state.preferenceEdit) ?? settings?.agentPreferences;
 }
 
-export function workbenchForClient(client: Client): WorkbenchState | undefined {
-  return storesByClient.get(client)?.getState();
-}
-type Setter = (
-  partial:
-    | Partial<WorkbenchState>
-    | ((state: WorkbenchState) => Partial<WorkbenchState>),
-) => void;
+export const workbenchForClient = (client: Client): WorkbenchState | undefined => storesByClient.get(client)?.getState();
+type StatePatch = Partial<MachineState>;
+type Setter = (patch: StatePatch | ((state: WorkbenchState) => StatePatch)) => void;
 
 export function changeWorkspaceLifecycle(
   client: Client, workspaceId: string, operation: import("@genehub/proto").WorkspaceLifecycle,
@@ -1550,15 +1183,7 @@ export const useSessions = () => useCatalogValue(client => readSessions({ client
 export const useSessionSummary = (id: string | null, workspaceId?: string) =>
   useCatalogValue(client => catalogSession(client, id, workspaceId), undefined);
 
-/**
- * Puts the user on the page the address named, or continues the last thing
- * when there is no address (desktop, or a bare `/`).
- *
- * `/m-…` and `/m-…/w-…` are homes: a new conversation, with the most recent
- * workspace as the default on a machine home. A stored session is only opened
- * when the address names one. The splash screen remains the one case nothing
- * here can act on: no model to run the turn with.
- */
+// Open the addressed page, or restore work in the current machine home.
 async function land(get: () => WorkbenchState, set: Setter, removed?: string): Promise<void> {
   const intent = takeLandingIntent();
   if (intent) {
@@ -1566,49 +1191,25 @@ async function land(get: () => WorkbenchState, set: Setter, removed?: string): P
     if (applied === "superseded") return;
     if (applied) { finishLanding(get, set, intent); return; }
   }
-  if (intent?.workspaceId) {
-    const workspaceId = expandLocator(
-      intent.workspaceId,
-      readWorkspaces(get().client).map((entry) => entry.id),
-    );
-    if (!workspaceId) {
-      set({ notice: "这个地址对不上。" });
-    } else if (get().activeWorkspaceId !== workspaceId) {
-      await get().selectWorkspace(workspaceId);
-      finishLanding(get, set, intent);
-      return;
-    }
-  }
-
+  const workspaceId = resolveWorkspace(get().client, intent?.workspaceId);
+  if (intent?.workspaceId && !workspaceId) set({ notice: "这个地址对不上。" });
   const state = get();
-  if (state.activeSessionId) {
-    finishLanding(get, set, intent);
-    return;
+  if (workspaceId && workspaceId !== state.activeWorkspaceId) {
+    await state.selectWorkspace(workspaceId);
+  } else if (!state.activeSessionId) {
+    const home = state.activeWorkspaceId;
+    if (!home) return;
+    const sessions = catalogWorkspaceSessions(readSessions(state), home);
+    const latest = newest(sessions.filter(session => session.id !== removed));
+    if (latest) await state.selectSession(latest.id);
+    else if (readAgents(state.client).some(canStartAgent)) state.newSession(home, null, { addressScope: "machine" });
+    else return;
   }
-  const workspaceId = state.activeWorkspaceId;
-  if (!workspaceId) return;
-
-  const latest = newest(
-    catalogWorkspaceSessions(readSessions(state), workspaceId).filter(session => session.id !== removed),
-  );
-  if (latest) {
-    await get().selectSession(latest.id);
-    finishLanding(get, set, intent);
-    return;
-  }
-
-  // Catalog probing runs beside workspace loading. Do not manufacture a draft
-  // before it has answered, or a machine with no configured model is pulled
-  // past FirstRun's actionable key prompt into an unusable composer. A usable
-  // Agent with no matching tag is different: that draft is where the person
-  // can open the global Agent configuration and repair the route.
-  if (!readAgents(state.client).some(canStartAgent)) return;
-
-  // An empty conversation, not a stored one. Landing somewhere used to write a
-  // session on every first visit to a project, whether or not anything was ever
-  // said in it.
-  get().newSession(workspaceId, null, { addressScope: "machine" });
   finishLanding(get, set, intent);
+}
+
+function resolveWorkspace(client: Client | null, locator?: string | null) {
+  return locator ? expandLocator(locator, readWorkspaces(client).map(workspace => workspace.id)) : null;
 }
 
 async function applyLanding(
@@ -1618,11 +1219,9 @@ async function applyLanding(
   if (intent.sessionId && intent.sessionId !== NEW_SESSION_ID) {
     let sessionId = expandLocator(intent.sessionId, readSessions(get()).map(session => session.id));
     const client = get().client;
-    const workspaceId = intent.workspaceId ? expandLocator(intent.workspaceId, readWorkspaces(get().client).map(w => w.id)) : null;
+    const workspaceId = resolveWorkspace(client, intent.workspaceId);
     const before = get();
-    // Compact bookmarks may name a child/history session outside loaded pages.
-    // Resolve only that addressed Space, through bounded metadata pages. Never
-    // turn initial navigation into a machine-wide full-history read.
+    // Search only the addressed Space when a bookmark falls outside loaded pages.
     if (!sessionId && client && workspaceId) {
       const current = historySource(get, client, undefined, () => activeStore().getState().client === client &&
         get().activeSessionId === before.activeSessionId && get().activeTabId === before.activeTabId);
@@ -1655,46 +1254,27 @@ async function applyLanding(
       return true;
     }
   }
-  const workspaceId = intent.workspaceId
-    ? expandLocator(
-        intent.workspaceId,
-        readWorkspaces(get().client).map((entry) => entry.id),
-      )
-    : currentWorkspace(get()) ?? get().activeWorkspaceId;
+  const state = get();
+  const workspaceId = intent.workspaceId ? resolveWorkspace(state.client, intent.workspaceId) : currentWorkspace(state);
   if (intent.workspaceId && !workspaceId) {
     set({ notice: "这个地址对不上。" });
     return false;
   }
   if (!workspaceId) return false;
-  get().newSession(workspaceId, null, {
-    addressScope: intent.workspaceId ? "workspace" : "machine",
-  });
+  get().newSession(workspaceId, null, { addressScope: intent.workspaceId ? "workspace" : "machine", });
   return true;
 }
 
 function finishLanding(get: () => WorkbenchState, set: Setter, intent: LandingIntent | null): void {
   if (intent?.tabs?.length) get().restoreStrip(intent.tabs);
-  openLandingPreview(get, set, intent);
-}
-
-function openLandingPreview(get: () => WorkbenchState, set: Setter, intent: LandingIntent | null): void {
   if (!intent?.previewPath) return;
-  const device = get().client?.identity?.machineId;
-  const workspace = get().activeWorkspaceId ?? get().draft?.workspaceId;
+  const { client, activeWorkspaceId, draft } = get();
+  const device = client?.identity?.machineId, workspace = activeWorkspaceId ?? draft?.workspaceId;
   if (!device || !workspace) return;
-  const roots =
-    readWorkspaces(get().client).find((entry) => entry.id === workspace)
-      ?.folders.map((folder) => folder.rootHandle) ?? [];
+  const roots = readWorkspaces(client).find(entry => entry.id === workspace)?.folders.map(folder => folder.rootHandle) ?? [];
   const path = expandPreviewPath(intent.previewPath, roots);
-  if (!path) {
-    set({ notice: "这个地址对不上。" });
-    return;
-  }
-  get().openPreviewFloat({
-    deviceHandle: device,
-    workspaceHandle: workspace,
-    path,
-  });
+  if (path) get().openPreviewFloat({ deviceHandle: device, workspaceHandle: workspace, path });
+  else set({ notice: "这个地址对不上。" });
 }
 
 async function openCreated(
@@ -1708,29 +1288,29 @@ async function openCreated(
   return true;
 }
 
-/**
- * The session to send into, creating it from the draft if there is not one yet.
- *
- * Returns null when there is nothing to send into and no way to make one, which
- * is a caller that should quietly do nothing: `asked` has already said why if a
- * request was made and refused.
- */
+// Persist delivery state before sending so reconnects can reconcile the original message ID.
 async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: string, attachments: Attachment[], retry?: PendingMessage, videoFiles: File[] = [], files: File[] = []): Promise<boolean> {
   const client = get().client;
   const machine = client?.identity?.machineId;
   set({ notice: null });
   const pendingVideos = retry?.videoFiles ?? videoFiles;
   const pendingFiles = retry?.files ?? files;
-  const restore = { text, attachments, ...(pendingVideos.length > 0 ? { videoFiles: pendingVideos } : {}), ...(pendingFiles.length > 0 ? { files: pendingFiles } : {}) };
-  if (!client || !machine) { set({ notice: "连接恢复后再发送。", restoreDraft: restore }); return false; }
+  const media = {
+    ...(pendingVideos.length ? { videoFiles: pendingVideos } : {}),
+    ...(pendingFiles.length ? { files: pendingFiles } : {}),
+  };
+  const restore = { text, attachments, ...media };
+  if (!client || !machine) {
+    set({ notice: "连接恢复后再发送。", restoreDraft: restore });
+    return false;
+  }
   const current = historySource(get, client);
   const { activeSessionId: origin, draft } = get();
   const draftId = draft?.localId;
   if (!origin && runtimeOf(get(), null).pending) { set({ restoreDraft: restore }); return false; }
-  // A Session can receive a new independent request while its squad works.
-  // Do not silently bind arbitrary chat to the sole existing task. Explicit
-  // task references and retries retain the target captured at admission.
-  const input: PendingMessage = retry ?? { messageId: `u_${crypto.randomUUID().replaceAll("-", "")}`, text, attachments, videoFiles: pendingVideos.length > 0 ? pendingVideos : undefined, files: pendingFiles.length > 0 ? pendingFiles : undefined, sentAtMs: Date.now(), error: null };
+  const input: PendingMessage = retry ?? {
+    ...restore, messageId: "u_" + crypto.randomUUID().replaceAll("-", ""), sentAtMs: Date.now(), error: null,
+  };
   if (!origin) updateControls(client, null, { pending: input });
   const sessionId = origin ?? await start(get, set, input);
   if (!current()) return false;
@@ -1742,16 +1322,19 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
     return false;
   }
   if (!origin && draftId) forgetDraftIdentity(machine, draftId);
-  const controls = () => pendingControls(client, sessionId);
-  const outbox = () => controls().inputOutbox ?? [];
+  const { pending } = pendingControls(client, sessionId);
+  const outbox = () => pendingControls(client, sessionId).inputOutbox ?? [];
   const match = (item: PendingMessage) => item.messageId === input.messageId;
-  updateControls(client, sessionId, { pending: controls().pending?.messageId === input.messageId ? null : controls().pending,
-    inputOutbox: [...outbox().filter(item => !match(item)), { ...input, error: null }] });
+  const withoutInput = () => outbox().filter(item => !match(item));
+  updateControls(client, sessionId, {
+    pending: pending?.messageId === input.messageId ? null : pending,
+    inputOutbox: [...withoutInput(), { ...input, error: null }],
+  });
   saveInputReceipt(machine, sessionId, input);
   const admit = () => { if (!current()) throw new ConnectionOutcomeUnknownError(); };
   const received = () => {
     saveInputReceipt(machine, sessionId, input, true);
-    if (current()) updateControls(client, sessionId, { inputOutbox: outbox().filter(item => !match(item)) });
+    if (current()) updateControls(client, sessionId, { inputOutbox: withoutInput() });
     return true;
   };
   try {
@@ -1794,16 +1377,13 @@ async function sendDurableInput(get: () => WorkbenchState, set: Setter, text: st
 }
 
 async function start(
-  get: () => WorkbenchState,
-  set: Setter,
-  /** Carried into the new session's timeline, which does not exist until here. */
-  pending: PendingMessage | null = null,
+  get: () => WorkbenchState, set: Setter, pending: PendingMessage | null = null,
 ): Promise<string | null> {
   const state = get();
-  if (state.activeSessionId) return state.activeSessionId;
-  const draft = state.draft;
+  const { activeSessionId, draft } = state;
+  if (activeSessionId) return activeSessionId;
   if (!draft) return null;
-  const { agentId } = draft;
+  const { agentId, localId } = draft;
   if (!agentId) {
     set({ notice: "请先在模型选择中选择一个可用的 Agent 与模型。" });
     return null;
@@ -1814,18 +1394,22 @@ async function start(
   if (!created?.id || get().client !== state.client) return null;
 
   if (pending) updateControls(state.client, created.id, { pending });
-  const current = get();
-  if (current.draft?.localId === draft.localId && current.forwardDraft?.sessionId === null) {
-    set({ forwardDraft: { ...current.forwardDraft, sessionId: created.id } });
+  const { draft: active, forwardDraft } = get();
+  if (active?.localId === localId && forwardDraft?.sessionId === null) {
+    set({ forwardDraft: { ...forwardDraft, sessionId: created.id } });
   }
-  if (get().forwardDraft?.sessionId === created.id) {
-    const moved = get().forwardDraft;
-    forwardMemory.set(forwardKey(get(), created.id), moved);
-    if (draft.localId) { forwardMemory.delete(forwardKey(get(), draft.localId)); saveLocalValue(forwardKey(get(), draft.localId), null); }
+  const next = get();
+  if (next.forwardDraft?.sessionId === created.id) {
+    forwardMemory.set(forwardKey(next, created.id), next.forwardDraft);
+    if (localId) {
+      const key = forwardKey(next, localId);
+      forwardMemory.delete(key);
+      saveLocalValue(key, null);
+    }
   }
-  if (!pending && draft.localId && state.client?.identity) forgetDraftIdentity(state.client.identity.machineId, draft.localId);
+  if (!pending && localId && state.client?.identity) forgetDraftIdentity(state.client.identity.machineId, localId);
   // Only the originating draft may follow this late create response.
-  if (get().draft?.localId === draft.localId && !get().activeSessionId) await get().selectSession(created.id, created);
+  if (get().draft?.localId === localId && !get().activeSessionId) await get().selectSession(created.id, created);
   return created.id;
 }
 
@@ -1838,17 +1422,9 @@ function mediaRequiredBy(pending: PendingMessage | null): Array<"image" | "video
   return [...(image ? ["image" as const] : []), ...(video ? ["video" as const] : [])];
 }
 
-/**
- * Interactive sessions keep their exact Human-picked model. Only an incoming
- * medium the current configured profile cannot handle opts the conversation
- * into automatic routing, preserving seamless image/video migration without
- * turning every ordinary chat back into a cost-selected route.
- */
+// Reroute only when the explicitly selected model cannot accept the incoming media.
 async function ensureWorkbenchTagRoute(
-  get: () => WorkbenchState,
-  client: Client,
-  sessionId: string,
-  pending: PendingMessage,
+  get: () => WorkbenchState, client: Client, sessionId: string, pending: PendingMessage,
 ): Promise<void> {
   if (!client.identity?.features?.includes("agent-tag-routing.v1")) return;
   const requiredMedia = mediaRequiredBy(pending);
@@ -1856,29 +1432,27 @@ async function ensureWorkbenchTagRoute(
   const session = catalogSession(get().client, sessionId);
   if (!session) return;
   const preferences = preferencesFor(get());
-  const support = configuredMediaInputSupport(
-    preferences,
-    session.agentId,
-    session.modelId ?? null,
-  );
+  const support = configuredMediaInputSupport( preferences, session.agentId, session.modelId ?? null, );
   if (requiredMedia.every((medium) => support[medium])) return;
-  const tags = normalizeGroupedTags(
-    preferences.selectedTags?.length ? preferences.selectedTags : ["Flash"],
-    preferences,
-  );
-  const mediaTags = requiredMedia.map((medium) =>
-    medium === "image" ? IMAGE_TAG : VIDEO_TAG,
-  );
+  const selected = preferences.selectedTags;
+  const tags = normalizeGroupedTags(selected?.length ? selected : ["Flash"], preferences);
+  const mediaTags = requiredMedia.map((medium) => medium === "image" ? IMAGE_TAG : VIDEO_TAG, );
   await client.act("session.route", { sessionId, tags, mediaTags });
 }
 
 /** Records a choice made before there was a session to make it on. */
 function onDraft(get: () => WorkbenchState, set: Setter, change: Partial<Draft>): void {
-  const draft = get().draft;
+  const { draft, client } = get();
   if (!draft) return;
   const next = { ...draft, ...change };
-  if (next.localId && get().client?.identity) rememberDraftIdentity(get().client!.identity!.machineId, {...next, localId:next.localId, title:"新会话草稿"});
+  persistDraftIdentity(client, next);
   set({ draft: next });
+}
+
+function persistDraftIdentity(client: Client | null, draft: Draft) {
+  if (draft.localId && client?.identity) {
+    rememberDraftIdentity(client.identity.machineId, { ...draft, localId: draft.localId, title: "新会话草稿" });
+  }
 }
 
 type RuntimeChoice =
@@ -1979,15 +1553,7 @@ function agentsRootOf(dir: string): { root: string; sep: string } {
 }
 
 /** The opening message of a "让内置 Agent 修复" session (proposal §8.4). */
-export function agentRepairPrompt({
-  agentId,
-  dir,
-  logs,
-}: {
-  agentId: string;
-  dir: string;
-  logs: string[];
-}): string {
+export function agentRepairPrompt({ agentId, dir, logs, }: { agentId: string; dir: string; logs: string[]; }): string {
   const { root, sep } = agentsRootOf(dir);
   const builtinDir = [root, "builtin", agentId].join(sep);
   const userDir = [root, "user", agentId].join(sep);
@@ -2021,14 +1587,19 @@ async function commitComposerDraft(
   get: () => WorkbenchState, client: Client | null, sessionId: string, videos: File[], files: File[],
   form: (uploaded: Attachment[]) => SessionDraft | undefined, version?: string,
 ): Promise<boolean> {
-  const uploaded = await uploadChatAttachments(client, sessionId, videos, "video");
-  if (get().client !== client) return false;
-  uploaded.push(...await uploadChatAttachments(client, sessionId, files, "file"));
-  if (get().client !== client) return false;
+  const uploaded: Attachment[] = [];
+  for (const [pending, kind] of [[videos, "video"], [files, "file"]] as const) {
+    uploaded.push(...await uploadChatAttachments(client, sessionId, pending, kind));
+    if (get().client !== client) return false;
+  }
   const draft = form(uploaded);
   if (!draft) return false;
-  await require_(client).act("session.drafts.edit", { sessionId, operation: "save", draft, version, nameSession: false });
+  await saveSessionDraft(client, sessionId, draft, false, version);
   return true;
+}
+
+function saveSessionDraft(client: Client | null, sessionId: string, draft: SessionDraft, nameSession: boolean, version?: string) {
+  return require_(client).act("session.drafts.edit", { sessionId, operation: "save", draft, ...(nameSession ? {} : { version }), nameSession });
 }
 
 /** The upload target is the authenticated client that accepted the action. */

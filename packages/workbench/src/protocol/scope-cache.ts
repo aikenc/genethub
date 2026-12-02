@@ -26,12 +26,12 @@ export function sourceScopeCache(source: object | null, seed?: ScopeCache): Scop
   if (!source) return empty;
   const cache = sources.get(source);
   if (!cache) {
-    sources.set(source, seed ??= { objects: new Map() });
-    return seed;
+    const initial = seed ?? { objects: new Map() };
+    sources.set(source, initial);
+    return initial;
   }
-  if (seed && seed !== cache && compatible(cache, seed.instance) && Number(seed.version ?? 0) >= Number(cache.version ?? 0)) {
-    seedScopeObjects(cache, seed.objects);
-  }
+  if (seed && seed !== cache && compatible(cache, seed.instance) &&
+      Number(seed.version ?? 0) >= Number(cache.version ?? 0)) seedScopeObjects(cache, seed.objects);
   return cache;
 }
 
@@ -88,15 +88,17 @@ export const scopeQueryCursor = (cache: ScopeCache, key: string) => cache.pages?
 const currentCursor = (cache: ScopeCache, { key, expectedCursor }: Cursor) =>
   expectedCursor === undefined || expectedCursor === (scopeQueryCursor(cache, key) ?? null);
 
+const nextScopeStamp = (cache: ScopeCache) => cache.clock = (cache.clock ?? 0) + 1;
+
 function installCursor(cache: ScopeCache, { key, nextCursor }: Continuation) {
-  const pages = cache.pages ??= new Map(), prior = pages.get(key), stamp = cache.clock = (cache.clock ?? 0) + 1;
+  const pages = cache.pages ??= new Map(), prior = pages.get(key), stamp = nextScopeStamp(cache);
   pages.set(key, { ...prior, cursor: nextCursor ?? undefined, stamp });
   return nextCursor !== (prior?.cursor ?? null);
 }
 
 export function retireScopeReads(cache: ScopeCache, prefix = "") {
   if (!prefix) cache.epochs?.clear();
-  (cache.epochs ??= new Map()).set(prefix, cache.clock = (cache.clock ?? 0) + 1);
+  (cache.epochs ??= new Map()).set(prefix, nextScopeStamp(cache));
 }
 
 export function scopeReadFence(cache: ScopeCache, prefix: string, instance?: string, owner?: Owner) {
@@ -175,7 +177,7 @@ export function clearScopeObjects(cache: ScopeCache, prefixes: readonly string[]
     cursorChanged ||= query.cursor !== undefined;
     cache.pages!.delete(key);
   }
-  if (cursorChanged) cache.clock = (cache.clock ?? 0) + 1;
+  if (cursorChanged) nextScopeStamp(cache);
   updateScopeObjects(cache, [], [...cache.objects.keys()].filter(matches), undefined, false, cursorChanged);
 }
 

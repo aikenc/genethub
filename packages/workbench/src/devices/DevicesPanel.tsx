@@ -64,26 +64,20 @@ function OnAPhone({ host }: { host?: Host }) {
         <div>
           <h2 className="text-sm font-medium">在手机上打开</h2>
           <p className="text-xs text-muted">
-            {paired
-              ? "扫码或把链接发到另一台设备，看到的是同一个工作台。"
-              : "先把这台机器连上 Hub，手机才有地方找到它。"}
+            {paired ? "扫码或把链接发到另一台设备，看到的是同一个工作台。" : "先把这台机器连上 Hub，手机才有地方找到它。"}
           </p>
         </div>
         {paired ? (
           <button
-            type="button"
-            className="shrink-0 rounded bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-40"
+            type="button" className="shrink-0 rounded bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-40"
             disabled={busy}
-            onClick={() => void run(claimLink)}
-          >
+            onClick={() => void run(claimLink)} >
             生成链接和二维码
           </button>
         ) : (
           <button
-            type="button"
-            className="shrink-0 rounded border border-line px-3 py-1.5 text-xs hover:border-accent"
-            onClick={() => openTab("settings")}
-          >
+            type="button" className="shrink-0 rounded border border-line px-3 py-1.5 text-xs hover:border-accent"
+            onClick={() => openTab("settings")} >
             去连接 Hub
           </button>
         )}
@@ -118,56 +112,44 @@ function ThisMachine({ client, origin }: { client: Client | null; origin: string
 
   const attached = Boolean(remote?.relayUrl);
   const link =
-    invite?.rendezvousUrl && invite.code
-      ? pairingLink(origin, invite.code, invite.rendezvousUrl)
-      : null;
+    invite?.rendezvousUrl && invite.code ? pairingLink(origin, invite.code, invite.rendezvousUrl) : null;
 
   return (
     <section className="space-y-4">
       <header>
         <h2 className="text-sm font-medium">这台机器</h2>
-        <p className="text-xs text-muted">
-          谁能远程连进来，由这份名单决定。撤销一台设备，它的连接立刻断开。
-        </p>
+        <p className="text-xs text-muted">谁能远程连进来，由这份名单决定。撤销一台设备，它的连接立刻断开。</p>
       </header>
       {problem && <p role="alert" className="text-sm text-danger">设备操作未完成，请重试。</p>}
 
       <div className="space-y-2 rounded-lg border border-line bg-surface p-4">
         <p className="text-xs text-muted">
           {attached
-            ? remote?.online
-              ? "远程可达：其他设备现在能找到这台机器。"
-              : "已设置中转，但当前连不上。同机 loopback 仍可用；跨设备需要 Relay。"
+            ? remote?.online ? "远程可达：其他设备现在能找到这台机器。" : "已设置中转，但当前连不上。同机 loopback 仍可用；跨设备需要 Relay。"
             : "填一个中转地址，其他设备就能从外网连过来。不填也不影响本机使用。"}
         </p>
         <div className="flex flex-col gap-2 sm:flex-row">
-          <input
-            className="flex-1 rounded border border-line bg-bg px-3 py-1.5 text-sm outline-none focus:border-accent"
-            aria-label="中转地址"
-            placeholder="https://relay.example.com"
-            value={relayUrl}
-            onChange={(event) => setRelayUrl(event.target.value)}
-          />
-          <input
-            className="w-full rounded border border-line bg-bg px-3 py-1.5 text-sm outline-none focus:border-accent sm:w-48"
-            aria-label="接入令牌"
-            placeholder="接入令牌（可选）"
-            value={joinToken}
-            onChange={(event) => setJoinToken(event.target.value)}
-          />
+          {[
+            { label: "中转地址", placeholder: "https://relay.example.com",
+              width: "flex-1", value: relayUrl, change: setRelayUrl },
+            { label: "接入令牌", placeholder: "接入令牌（可选）",
+              width: "w-full sm:w-48", value: joinToken, change: setJoinToken },
+          ].map(({ label, placeholder, width, value, change }) => (
+            <input key={label} aria-label={label} placeholder={placeholder} value={value}
+              className={width + " rounded border border-line bg-bg px-3 py-1.5 text-sm outline-none focus:border-accent"}
+              onChange={event => change(event.target.value)} />
+          ))}
           {supportsChannels && <select aria-label="远程连接数" value={channelCount} onChange={event => setChannelCount(Number(event.target.value))}
             className="rounded border border-line bg-bg px-2 py-1.5 text-sm">
             {[1, 2, 4].map(count => <option key={count} value={count}>{count} 条连接</option>)}
           </select>}
           <button
-            type="button"
-            className="rounded bg-accent px-4 py-1.5 text-sm text-white disabled:opacity-40"
+            type="button" className="rounded bg-accent px-4 py-1.5 text-sm text-white disabled:opacity-40"
             disabled={busy || relayUrl.trim().length === 0}
             onClick={() => run(() => relay({
               operation: "attach", relayUrl: relayUrl.trim(), joinToken: joinToken.trim() || null,
               channelCount: supportsChannels ? channelCount : undefined,
-            }))}
-          >
+            }))} >
             {attached ? "更新" : "开启远程访问"}
           </button>
         </div>
@@ -176,8 +158,7 @@ function ThisMachine({ client, origin }: { client: Client | null; origin: string
             type="button"
             className="rounded border border-line px-3 py-1 text-xs hover:border-danger hover:text-danger"
             disabled={busy}
-            onClick={() => run(() => relay({ operation: "detach" }))}
-          >
+            onClick={() => run(() => relay({ operation: "detach" }))} >
             关闭远程访问
           </button>
         ) : null}
@@ -187,20 +168,13 @@ function ThisMachine({ client, origin }: { client: Client | null; origin: string
         <div className="flex items-center justify-between gap-2">
           <span className="text-sm">添加设备</span>
           <button
-            type="button"
-            className="rounded bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-40"
+            type="button" className="rounded bg-accent px-3 py-1.5 text-xs text-white disabled:opacity-40"
             disabled={busy || !attached}
-            onClick={() => run(() => makeInvite(null).then(setInvite))}
-          >
+            onClick={() => run(() => makeInvite(null).then(setInvite))} >
             生成配对链接
           </button>
         </div>
-        {!attached ? (
-          // Not an arbitrary rule: a machine does not know its own address on
-          // the network, so without a meeting point there is nothing to put in
-          // a link.
-          <p className="text-xs text-muted">先开启远程访问，配对链接才有地方可去。</p>
-        ) : null}
+        {!attached && <p className="text-xs text-muted">先开启远程访问，配对链接才有地方可去。</p>}
         {link ? (
           <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-start">
             <QrCode value={link} />
@@ -211,8 +185,7 @@ function ThisMachine({ client, origin }: { client: Client | null; origin: string
               <p className="text-xs text-muted">扫码，或者把这个链接复制到另一台设备上打开：</p>
               <code
                 className="block w-full break-all rounded border border-line bg-bg p-2 text-[11px]"
-                data-testid="pairing-link"
-              >
+                data-testid="pairing-link" >
                 {link}
               </code>
               <p className="text-xs text-faint">一次有效，24 小时内用掉。</p>
@@ -232,8 +205,7 @@ function ThisMachine({ client, origin }: { client: Client | null; origin: string
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                     device.connected ? "bg-ok" : "bg-faint"
                   }`}
-                  aria-hidden
-                />
+                  aria-hidden />
                 <span className="min-w-0 flex-1 truncate text-sm">{device.name || device.id}</span>
                 <span className="shrink-0 text-[11px] text-faint">
                   {device.connected ? "在线" : shortTime(device.lastSeenAt ?? device.pairedAt)}
@@ -244,8 +216,7 @@ function ThisMachine({ client, origin }: { client: Client | null; origin: string
                   onClick={() => {
                     setProblem(false);
                     void revoke({ deviceId: device.id }).catch(rejected);
-                  }}
-                >
+                  }} >
                   撤销
                 </button>
               </li>
@@ -257,20 +228,12 @@ function ThisMachine({ client, origin }: { client: Client | null; origin: string
   );
 }
 
-function MyMachines({
-  machines,
-  onForget,
-}: {
-  machines: PairedMachine[];
-  onForget(machineId: string): void;
-}) {
+function MyMachines({ machines, onForget, }: { machines: PairedMachine[]; onForget(machineId: string): void; }) {
   return (
     <section className="space-y-3">
       <header>
         <h2 className="text-sm font-medium">我的机器</h2>
-        <p className="text-xs text-muted">
-          这份列表只存在这个浏览器里。换一个浏览器要重新配对一次。
-        </p>
+        <p className="text-xs text-muted">这份列表只存在这个浏览器里。换一个浏览器要重新配对一次。</p>
       </header>
       <div className="rounded-lg border border-line bg-surface">
         {machines.length === 0 ? (
@@ -285,15 +248,13 @@ function MyMachines({
                 </div>
                 <a
                   className="shrink-0 rounded bg-accent px-3 py-1 text-xs text-white"
-                  href={`#endpoint=${encodeURIComponent(machine.endpoint)}`}
-                >
+                  href={`#endpoint=${encodeURIComponent(machine.endpoint)}`} >
                   连接
                 </a>
                 <button
                   type="button"
                   className="shrink-0 rounded border border-line px-2 py-1 text-xs hover:border-danger hover:text-danger"
-                  onClick={() => onForget(machine.machineId)}
-                >
+                  onClick={() => onForget(machine.machineId)} >
                   忘掉
                 </button>
               </li>

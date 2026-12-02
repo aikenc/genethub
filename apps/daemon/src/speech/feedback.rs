@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 use crate::dataplane::file_table::FileTableAdapter;
 use crate::state::Shared;
 
-use super::{FeedbackEvidence, FeedbackSubmission};
+use super::FeedbackEvidence;
+use genehub_proto::SpeechSelection;
 
 const PREFERENCES_PATH: &str = ".genethub/speech/preferences.jsonl";
 const LEARNED_TERMS_PATH: &str = ".genethub/speech/learned-terms.txt";
@@ -20,10 +21,10 @@ const PRIVATE_GITIGNORE_PATH: &str = ".genethub/speech/.gitignore";
 
 pub(super) async fn record(
     state: &Shared,
-    submission: FeedbackSubmission,
+    submission: SpeechSelection,
     evidence: FeedbackEvidence,
 ) -> Result<SpeechFeedbackReceipt> {
-    let FeedbackSubmission {
+    let SpeechSelection {
         workspace_id,
         request_id,
         selected_candidate_id,

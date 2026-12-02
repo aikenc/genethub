@@ -11,17 +11,18 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{ExchangeRequestHead, ExchangeResponseHead};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use super::authenticated_channel::AuthenticatedWriter;
 use super::authenticated_channel::{authenticated_channel, Role};
 use crate::channel_auth::SessionKey;
-use crate::dataplane::endpoint::Carrier;
+use crate::dataplane::endpoint::{
+    bounded_head, control_frame, encode_head, BufferedChunk, Carrier, MAX_REQUEST_BODY_BYTES,
+};
 use crate::dataplane::frame::{Frame, Kind, MAX_PAYLOAD_BYTES};
 
 const COMMAND_QUEUE: usize = 256;
 const STREAM_QUEUE: usize = 256;
-const MAX_REQUEST_BODY_BYTES: usize = 3 * 1024 * 1024;
 const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Consume an opaque continuation one bounded read at a time. Restarting a
@@ -84,7 +85,7 @@ enum ResponseTarget {
     },
     Streaming {
         head: Option<oneshot::Sender<Result<ExchangeResponseHead>>>,
-        chunks: mpsc::Sender<ClientChunk>,
+        chunks: mpsc::Sender<BufferedChunk>,
         terminal: Option<oneshot::Sender<Result<()>>>,
     },
 }
@@ -104,15 +105,9 @@ pub struct ClientEndpoint {
     commands: mpsc::Sender<Call>,
 }
 
-struct ClientChunk {
-    bytes: Vec<u8>,
-    _stream_budget: OwnedSemaphorePermit,
-    _endpoint_budget: OwnedSemaphorePermit,
-}
-
 pub struct ClientStream {
     head: oneshot::Receiver<Result<ExchangeResponseHead>>,
-    chunks: mpsc::Receiver<ClientChunk>,
+    chunks: mpsc::Receiver<BufferedChunk>,
     terminal: oneshot::Receiver<Result<()>>,
     ended: bool,
 }
@@ -129,13 +124,7 @@ impl ClientStream {
             return None;
         }
         if let Some(chunk) = self.chunks.recv().await {
-            let ClientChunk {
-                bytes,
-                _stream_budget,
-                _endpoint_budget,
-            } = chunk;
-            drop((_stream_budget, _endpoint_budget));
-            return Some(Ok(bytes));
+            return Some(Ok(chunk.into_bytes()));
         }
         self.ended = true;
         match (&mut self.terminal).await {
@@ -325,11 +314,10 @@ async fn run(
                         continue;
                     }
                 };
-                let payload = serde_json::to_vec(&call.head)?;
-                if payload.is_empty() || payload.len() > genehub_proto::MAX_EXCHANGE_HEAD_BYTES {
+                let Some(head) = encode_head(Kind::Open, stream_id, &call.head)? else {
                     call.target.fail("exchange head exceeds its bounded field");
                     continue;
-                }
+                };
                 streams.insert(stream_id, Stream {
                     receive_budget: Arc::new(Semaphore::new(MAX_REQUEST_BODY_BYTES)),
                     response_head: None,
@@ -337,15 +325,7 @@ async fn run(
                     remote_sequence: 0,
                     target: call.target,
                 });
-                send(
-                    &mut writer,
-                    Frame {
-                        kind: Kind::Open,
-                        stream_id,
-                        value: 0,
-                        payload,
-                    },
-                ).await?;
+                send(&mut writer, head).await?;
                 send_request(&mut writer, stream_id, call.body, call.head.body_length.is_some()).await?;
             }
             plaintext = reader.receive() => {
@@ -376,8 +356,7 @@ async fn run(
                     Kind::Head => {
                         if stream.response_head.is_some()
                             || frame.value != 0
-                            || frame.payload.is_empty()
-                            || frame.payload.len() > genehub_proto::MAX_EXCHANGE_HEAD_BYTES
+                            || !bounded_head(&frame.payload)
                         {
                             anyhow::bail!("invalid exchange response head");
                         }
@@ -490,25 +469,8 @@ impl ResponseTarget {
                 true
             }
             Self::Streaming { chunks, .. } => {
-                let Ok(stream_permit) = stream_budget
-                    .clone()
-                    .try_acquire_many_owned(bytes.len() as u32)
-                else {
-                    return false;
-                };
-                let Ok(endpoint_permit) = endpoint_budget
-                    .clone()
-                    .try_acquire_many_owned(bytes.len() as u32)
-                else {
-                    return false;
-                };
-                chunks
-                    .try_send(ClientChunk {
-                        bytes,
-                        _stream_budget: stream_permit,
-                        _endpoint_budget: endpoint_permit,
-                    })
-                    .is_ok()
+                BufferedChunk::reserve(bytes, stream_budget, endpoint_budget)
+                    .is_some_and(|chunk| chunks.try_send(chunk).is_ok())
             }
         }
     }
@@ -568,31 +530,13 @@ async fn send_request(
         .await?;
     }
     if finish {
-        send(
-            writer,
-            Frame {
-                kind: Kind::Fin,
-                stream_id,
-                value: 0,
-                payload: Vec::new(),
-            },
-        )
-        .await?;
+        send(writer, control_frame(Kind::Fin, stream_id, 0)).await?;
     }
     Ok(())
 }
 
 async fn send_reset(writer: &mut AuthenticatedWriter, stream_id: u32, code: u32) -> Result<()> {
-    send(
-        writer,
-        Frame {
-            kind: Kind::Reset,
-            stream_id,
-            value: code,
-            payload: Vec::new(),
-        },
-    )
-    .await
+    send(writer, control_frame(Kind::Reset, stream_id, code)).await
 }
 
 async fn send(writer: &mut AuthenticatedWriter, frame: Frame) -> Result<()> {

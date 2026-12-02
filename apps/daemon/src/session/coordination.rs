@@ -102,14 +102,8 @@ fn with_entry<T>(
     if now.duration_since(entry.checked) >= Duration::from_secs(2) {
         entry.checked = now;
         let observed = (|| -> anyhow::Result<bool> {
-            let meta = match std::fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(
-                        entry.snapshot.is_none() && !home.join("coordination-source.json").exists()
-                    );
-                }
-                Err(error) => return Err(error.into()),
+            let Some(meta) = crate::config::ignore_not_found(std::fs::symlink_metadata(&path))? else {
+                return Ok(entry.snapshot.is_none() && !home.join("coordination-source.json").exists());
             };
             anyhow::ensure!(
                 meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= 524288,

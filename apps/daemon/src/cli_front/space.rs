@@ -14,18 +14,18 @@ pub(super) enum Change {
 
 impl Change {
     pub(super) fn arguments(self, mut args: Map<String, Value>) -> Result<Value, CliFailure> {
-        if args.contains_key("plan")
-            && (args.contains_key("planDigest") || args.contains_key("actionId"))
-        {
-            return Err(CliFailure::invalid_args(
+        let (plan, digest, action) = ("plan", "planDigest", "actionId");
+        let (has_digest, has_action) = (args.contains_key(digest), args.contains_key(action));
+        super::generic::validate([
+            (
+                args.contains_key(plan) && (has_digest || has_action),
                 "--plan 不接受 --plan-digest 或 --action-id",
-            ));
-        }
-        if args.contains_key("planDigest") != args.contains_key("actionId") {
-            return Err(CliFailure::invalid_args(
+            ),
+            (
+                has_digest != has_action,
                 "AgentSpace apply 必须同时提供 --plan-digest 与 --action-id",
-            ));
-        }
+            ),
+        ])?;
         let mut text = |field| match args.remove(field) {
             Some(Value::String(value)) => Some(value),
             _ => None,

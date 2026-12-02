@@ -1,5 +1,6 @@
 //! Configuration and the on-disk layout.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,12 +8,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-// The on-disk layout and its owner-only hardening live in the native front door:
-// `genet daemon start|stop|status` creates and inspects the very same files this
-// daemon writes, and two definitions of that layout would be two products
-// sharing a name (`docs/cli-thin-forwarder.md` §6). What stays here is the
-// `Config` that only the guest reads, plus these names, because layout and
-// settings are answered together everywhere this crate asks.
+use crate::dataplane::file_table::FileTableAdapter;
+use crate::dataplane::sync::Projection;
+
+// The front door owns paths and permissions shared with the daemon.
 pub use genet_frontdoor::paths::{home_dir, Paths};
 #[cfg(windows)]
 pub(crate) use genet_frontdoor::perms::windows_acl;
@@ -39,11 +38,7 @@ pub struct Config {
     /// only prompt and local correction preferences; model installation and
     /// runtime configuration belong to the community adapter.
     pub speech: SpeechConfig,
-    /// Device-local, project-independent filesystem roots.
-    ///
-    /// Projects only reference these opaque handles. Keeping the mapping here
-    /// makes one physical directory keep the same locator when it is opened as
-    /// a folder or appears in any number of `.code-workspace` files.
+    /// Opaque root handles shared by all projects that reference the same directory.
     #[serde(default)]
     pub workspace_roots: Vec<WorkspaceRootEntry>,
     pub workspaces: Vec<WorkspaceEntry>,
@@ -55,21 +50,12 @@ pub struct Config {
     pub agent_spaces: Vec<AgentSpaceEntry>,
     #[serde(skip_serializing_if = "std::collections::VecDeque::is_empty")]
     pub(crate) agent_space_receipts: std::collections::VecDeque<AgentSpaceReceipt>,
-    /// Identifies one lifetime of the local workspace catalogue.
-    ///
-    /// This is deliberately unrelated to the machine identity and to any Hub
-    /// row id. If the local configuration is recreated, the new generation
-    /// cannot be mistaken for a delayed snapshot from the old one.
+    /// Identifies one catalogue lifetime even when the machine ID stays the same.
     pub workspace_catalog_generation: String,
     /// Monotonically increases whenever the safe, path-free catalogue changes.
     /// The Hub uses it to reject a delayed snapshot after a newer one.
     pub workspace_catalog_revision: u64,
-    /// Where to look when someone asks whether there is a newer build.
-    ///
-    /// Empty turns the check off, which is the setting for a deployment that
-    /// wants no outbound call at all — and the reason this is an address rather
-    /// than a flag is that a self-hosted copy can point it at its own file
-    /// instead of at somebody else's releases.
+    /// Release manifest URL. An empty address disables update checks.
     pub update_manifest_url: String,
 }
 
@@ -162,20 +148,13 @@ pub struct ProviderConfig {
     /// Never stored: it describes one attempt to reach a service, not a setting.
     #[serde(skip)]
     pub problem: Option<String>,
-    /// Models the user listed by hand.
-    ///
-    /// For an endpoint that does not implement a list call — a local llama.cpp,
-    /// a gateway that only proxies — this is the only way to have anything in
-    /// the picker. Non-empty means we do not ask.
+    /// A nonempty user-supplied model list bypasses model discovery.
     pub models: Vec<String>,
     /// Capabilities the user stated for every model of this provider; a
     /// per-model entry overrides it field by field.
     #[serde(skip_serializing_if = "genehub_proto::ModelCapabilities::is_empty")]
     pub model_defaults: genehub_proto::ModelCapabilities,
-    /// Capabilities the user stated per model. They win over discovery and
-    /// endpoint rules (`crate::capabilities`). A gateway that only proxies
-    /// reports nothing about the model behind it, so this is the only way to
-    /// name a requirement the id does not reveal.
+    /// User-declared capabilities per model take precedence over endpoint discovery.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub model_capabilities: std::collections::BTreeMap<String, genehub_proto::ModelCapabilities>,
     /// What the provider's own model list said, per model. Filled in by
@@ -198,13 +177,20 @@ impl ProviderConfig {
     /// Moves the pre-§3 fields into `model_defaults`/`model_capabilities`.
     /// An explicit new-style value wins over the legacy one it would replace.
     pub fn migrate(&mut self) {
+        let profiles = &mut self.model_capabilities;
         for (model, inputs) in std::mem::take(&mut self.legacy_model_inputs) {
-            let entry = self.model_capabilities.entry(model).or_default();
-            entry.inputs.get_or_insert(inputs);
+            profiles
+                .entry(model)
+                .or_default()
+                .inputs
+                .get_or_insert(inputs);
         }
         for (model, thinking) in std::mem::take(&mut self.legacy_model_thinking) {
-            let entry = self.model_capabilities.entry(model).or_default();
-            entry.thinking.get_or_insert(thinking);
+            profiles
+                .entry(model)
+                .or_default()
+                .thinking
+                .get_or_insert(thinking);
         }
         if let Some(thinking) = self.legacy_thinking_mode.take() {
             self.model_defaults.thinking.get_or_insert(thinking);
@@ -255,12 +241,7 @@ pub struct WorkspaceEntry {
     pub is_git_repo: bool,
 }
 
-/// Where one AgentSpace sits in the ownership tree, and what it is.
-///
-/// `revision` covers the parent, the lifecycle and the whole component set at
-/// once. One counter rather than one per field: callers reason about "the
-/// registration I read", and a component change can invalidate a parent
-/// decision just as much as a reparent can.
+/// One revision covers the AgentSpace parent, lifecycle and mounts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSpaceEntry {
@@ -309,7 +290,7 @@ impl Config {
         workspace: Option<(&Path, &str, &str)>,
         after: impl FnOnce(),
     ) -> Result<()> {
-        crate::dataplane::sync::Projection::commit_confirmed_many(
+        Projection::commit_confirmed_many(
             sources,
             || {
                 next.persist(path, workspace)?;
@@ -324,64 +305,62 @@ impl Config {
 
     pub fn load(path: &Path) -> Result<Self> {
         recover_workspace_bundle(path)?;
-        match fs::read_to_string(path) {
-            Ok(raw) => {
-                let mut value: serde_json::Value = serde_json::from_str(&raw)
-                    .with_context(|| format!("parsing {}", path.display()))?;
-                let remove_legacy_speech_provider = value
-                    .get_mut("speech")
-                    .and_then(serde_json::Value::as_object_mut)
-                    .is_some_and(|speech| {
-                        ["region", "dashscopeWorkspaceId", "apiKey"]
-                            .iter()
-                            .filter_map(|field| speech.remove(*field))
-                            .count()
-                            > 0
-                    });
-                // Defer every write until all legacy inputs have parsed and
-                // the Space tree is valid. A bad pipeSpaces entry must not
-                // rewrite a mixed old config just to remove Speech fields.
-                let speech_rewrite = remove_legacy_speech_provider
-                    .then(|| serde_json::to_vec_pretty(&value))
-                    .transpose()?;
-                let legacy = value
-                    .get("pipeSpaces")
-                    .cloned()
-                    .map(serde_json::from_value::<Vec<LegacyPipeSpaceEntry>>)
-                    .transpose()?;
-                let mut config: Self = serde_json::from_value(value)
-                    .with_context(|| format!("parsing {}", path.display()))?;
-                config.normalize_workspace_paths();
-                let migrate_spaces = legacy.is_some();
-                if let Some(legacy) = legacy {
-                    config.adopt_legacy_pipe_spaces(legacy);
-                    for entry in &config.agent_spaces {
-                        crate::agent_space::check_tree(&config.agent_spaces, entry)?;
-                    }
-                    let backup = path.with_extension(format!(
-                        "pre-agent-spaces-{}.json",
-                        uuid::Uuid::new_v4().simple()
-                    ));
-                    save_private(&backup, raw.as_bytes())?;
+        let Some(raw) = ignore_not_found(fs::read_to_string(path))
+            .with_context(|| format!("reading {}", path.display()))?
+        else {
+            return Ok(Self::default());
+        };
+        let parsing = || format!("parsing {}", path.display());
+        let mut value: serde_json::Value = serde_json::from_str(&raw).with_context(parsing)?;
+        let obsolete = value
+            .get_mut("speech")
+            .and_then(serde_json::Value::as_object_mut)
+            .is_some_and(|speech| {
+                let mut changed = false;
+                for field in ["region", "dashscopeWorkspaceId", "apiKey"] {
+                    changed |= speech.remove(field).is_some();
                 }
-                for provider in config.agents.providers.values_mut() {
-                    provider.migrate();
-                }
-                if migrate_spaces {
-                    config.save(path)?;
-                } else if let Some(rewritten) = speech_rewrite {
-                    save_private(path, &rewritten).with_context(|| {
-                        format!(
-                            "removing obsolete speech credentials from {}",
-                            path.display()
-                        )
-                    })?;
-                }
-                Ok(config)
+                changed
+            });
+        // Complete parsing and validation before rewriting a legacy file.
+        let speech_rewrite = obsolete
+            .then(|| serde_json::to_vec_pretty(&value))
+            .transpose()?;
+        let legacy = value
+            .get("pipeSpaces")
+            .cloned()
+            .map(serde_json::from_value::<Vec<LegacyPipeSpaceEntry>>)
+            .transpose()?;
+        let mut config: Self = serde_json::from_value(value).with_context(parsing)?;
+        config.normalize_workspace_paths();
+        let migrate_spaces = legacy.is_some();
+        if let Some(legacy) = legacy {
+            config.adopt_legacy_pipe_spaces(legacy);
+            for entry in &config.agent_spaces {
+                crate::agent_space::check_tree(&config.agent_spaces, entry)?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+            let backup = path.with_extension(format!(
+                "pre-agent-spaces-{}.json",
+                uuid::Uuid::new_v4().simple(),
+            ));
+            save_private(&backup, raw.as_bytes())?;
         }
+        config
+            .agents
+            .providers
+            .values_mut()
+            .for_each(ProviderConfig::migrate);
+        if migrate_spaces {
+            config.save(path)?;
+        } else if let Some(rewritten) = speech_rewrite {
+            save_private(path, &rewritten).with_context(|| {
+                format!(
+                    "removing obsolete speech credentials from {}",
+                    path.display()
+                )
+            })?;
+        }
+        Ok(config)
     }
 
     pub(crate) fn agent_space_receipt(
@@ -396,89 +375,80 @@ impl Config {
 
     fn persist(&self, path: &Path, workspace: Option<(&Path, &str, &str)>) -> Result<()> {
         recover_workspace_bundle(path)?;
-        if let Some((workspace_path, expected_workspace, next_workspace)) = workspace {
-            WorkspaceBundle {
-                workspace_path: workspace_path.to_path_buf(),
-                expected_workspace: expected_workspace.to_owned(),
-                next_workspace: next_workspace.to_owned(),
-                expected_config: read_optional(path)?,
-                next_config: serde_json::to_vec_pretty(self)?,
-            }
-            .commit(path)
-        } else {
-            crate::dataplane::file_table::FileTableAdapter(path).replace(self, true)
+        let Some((workspace_path, expected_workspace, next_workspace)) = workspace else {
+            return FileTableAdapter(path).replace(self, true);
+        };
+        WorkspaceBundle {
+            workspace_path: workspace_path.into(),
+            expected_workspace: expected_workspace.into(),
+            next_workspace: next_workspace.into(),
+            expected_config: read_optional(path)?,
+            next_config: serde_json::to_vec_pretty(self)?,
         }
+        .commit(path)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.persist(path, None)
     }
 
-    /// Reads the exclusive-role registrations an older build wrote and states
-    /// them as component mounts.
-    ///
-    /// Directional on purpose. The old shape cannot express a Space with two
-    /// responsibilities, so a round trip through it would silently drop one;
-    /// the legacy field is therefore never written back. An entry already
-    /// present in `agentSpaces` wins, which makes a partially upgraded config
-    /// converge instead of resurrecting a stale relationship.
+    /// Folds old single-role registrations into component mounts. Existing AgentSpaces win.
     fn adopt_legacy_pipe_spaces(&mut self, legacy: Vec<LegacyPipeSpaceEntry>) {
-        for legacy in legacy {
-            if self
-                .agent_spaces
-                .iter()
-                .any(|space| space.workspace_id == legacy.workspace_id)
-            {
-                continue;
-            }
-            use crate::agent_space::{
-                COMPONENT_EXECUTOR, COMPONENT_SCHEMA_VERSION, COMPONENT_WORKER,
-                LEGACY_EXECUTOR_ROLE,
-            };
-            let components = legacy
-                .worker_role
-                .map(|role| {
-                    let (component_id, role) = if role == LEGACY_EXECUTOR_ROLE {
-                        (COMPONENT_EXECUTOR, None)
-                    } else {
-                        (COMPONENT_WORKER, Some(role))
-                    };
-                    AgentComponentEntry {
-                        component_id: component_id.into(),
-                        schema_version: COMPONENT_SCHEMA_VERSION,
-                        enabled: true,
-                        role,
-                    }
+        use crate::agent_space::{
+            COMPONENT_EXECUTOR, COMPONENT_SCHEMA_VERSION, COMPONENT_WORKER, LEGACY_EXECUTOR_ROLE,
+        };
+        let mut registered: HashSet<_> = self
+            .agent_spaces
+            .iter()
+            .map(|space| space.workspace_id.clone())
+            .collect();
+        self.agent_spaces
+            .extend(legacy.into_iter().filter_map(|legacy| {
+                if !registered.insert(legacy.workspace_id.clone()) {
+                    return None;
+                }
+                let components = legacy
+                    .worker_role
+                    .into_iter()
+                    .map(|role| {
+                        let executor = role == LEGACY_EXECUTOR_ROLE;
+                        AgentComponentEntry {
+                            component_id: if executor {
+                                COMPONENT_EXECUTOR
+                            } else {
+                                COMPONENT_WORKER
+                            }
+                            .into(),
+                            schema_version: COMPONENT_SCHEMA_VERSION,
+                            enabled: true,
+                            role: (!executor).then_some(role),
+                        }
+                    })
+                    .collect();
+                Some(AgentSpaceEntry {
+                    workspace_id: legacy.workspace_id,
+                    parent_workspace_id: legacy.parent_workspace_id,
+                    revision: 1,
+                    lifecycle: legacy.lifecycle,
+                    components,
+                    guidance: Vec::new(),
                 })
-                .into_iter()
-                .collect();
-            self.agent_spaces.push(AgentSpaceEntry {
-                workspace_id: legacy.workspace_id,
-                parent_workspace_id: legacy.parent_workspace_id,
-                revision: 1,
-                lifecycle: legacy.lifecycle,
-                components,
-                guidance: Vec::new(),
-            });
-        }
+            }));
     }
 
-    /// Rewrites workspace roots from a Windows host's spelling into the
-    /// component's preopen namespace. Configs written by a pre-component
-    /// (native) daemon carry `F:\…` or the `\\?\` verbatim form, which no
-    /// WASI call can resolve; a no-op everywhere else.
+    /// Translates native Windows paths into guest volume paths.
     fn normalize_workspace_paths(&mut self) {
+        let normalize = |path: &mut PathBuf| *path = crate::guest_paths::guest_path(path);
         for mapping in &mut self.workspace_roots {
-            mapping.root = crate::guest_paths::guest_path(&mapping.root);
+            normalize(&mut mapping.root);
         }
         for workspace in &mut self.workspaces {
-            workspace.root = crate::guest_paths::guest_path(&workspace.root);
-            for folder in &mut workspace.folders {
-                folder.root = crate::guest_paths::guest_path(&folder.root);
-            }
-            if let Some(workspace_file) = &mut workspace.workspace_file {
-                *workspace_file = crate::guest_paths::guest_path(workspace_file);
-            }
+            normalize(&mut workspace.root);
+            workspace
+                .folders
+                .iter_mut()
+                .for_each(|folder| normalize(&mut folder.root));
+            workspace.workspace_file.iter_mut().for_each(normalize);
         }
     }
 
@@ -521,7 +491,7 @@ impl Config {
     }
 
     fn normalize_workspace_entries(&mut self) -> Result<(bool, u64)> {
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::new();
         let (mut repaired_folders, mut repaired_ids, mut changed_facts) = (false, false, false);
         for workspace in &mut self.workspaces {
             if workspace.folders.is_empty() {
@@ -536,12 +506,11 @@ impl Config {
                 });
                 repaired_folders = true;
             }
-            if workspace.folders.first().map(|folder| &folder.root) != Some(&workspace.root) {
-                anyhow::bail!(
-                    "workspace {} primary root does not match its first folder",
-                    workspace.id
-                );
-            }
+            anyhow::ensure!(
+                workspace.folders[0].root == workspace.root,
+                "workspace {} primary root does not match its first folder",
+                workspace.id
+            );
             if workspace.id.trim().is_empty() || !ids.insert(workspace.id.clone()) {
                 workspace.id = format!("w_{}", uuid::Uuid::new_v4().simple());
                 ids.insert(workspace.id.clone());
@@ -561,52 +530,41 @@ impl Config {
     /// A physical directory has one durable locator, independent of its projects.
     fn normalize_workspace_roots(&mut self) -> bool {
         let mut changed = false;
-        let mut handles = std::collections::HashMap::<String, PathBuf>::new();
-        let mut roots = std::collections::HashMap::<PathBuf, String>::new();
-        let mut normalized = Vec::with_capacity(self.workspace_roots.len());
-
-        for mut mapping in std::mem::take(&mut self.workspace_roots) {
-            if !valid_workspace_root_handle(&mapping.handle)
-                || handles
-                    .get(&mapping.handle)
-                    .is_some_and(|root| root != &mapping.root)
-            {
-                mapping.handle = new_workspace_root_handle(handles.keys().map(String::as_str));
-                changed = true;
-            }
+        let mut handles = HashSet::new();
+        let mut roots = std::collections::HashMap::new();
+        self.workspace_roots.retain_mut(|mapping| {
             if roots.contains_key(&mapping.root) {
                 changed = true;
-                continue;
+                return false;
             }
-            handles.insert(mapping.handle.clone(), mapping.root.clone());
+            if !valid_workspace_root_handle(&mapping.handle) || handles.contains(&mapping.handle) {
+                mapping.handle = new_workspace_root_handle(handles.iter().map(String::as_str));
+                changed = true;
+            }
+            handles.insert(mapping.handle.clone());
             roots.insert(mapping.root.clone(), mapping.handle.clone());
-            normalized.push(mapping);
-        }
-        self.workspace_roots = normalized;
-
-        for workspace in &mut self.workspaces {
-            for folder in &mut workspace.folders {
-                let handle = match roots.get(&folder.root) {
-                    Some(handle) => handle.clone(),
-                    None => {
-                        let handle = new_workspace_root_handle(handles.keys().map(String::as_str));
-                        roots.insert(folder.root.clone(), handle.clone());
-                        handles.insert(handle.clone(), folder.root.clone());
-                        self.workspace_roots.push(WorkspaceRootEntry {
-                            handle: handle.clone(),
-                            root: folder.root.clone(),
-                        });
-                        changed = true;
-                        handle
-                    }
-                };
-                if folder.root_handle != handle {
-                    folder.root_handle = handle;
-                    changed = true;
-                }
+            true
+        });
+        for folder in self
+            .workspaces
+            .iter_mut()
+            .flat_map(|entry| &mut entry.folders)
+        {
+            let handle = roots.entry(folder.root.clone()).or_insert_with(|| {
+                let handle = new_workspace_root_handle(handles.iter().map(String::as_str));
+                handles.insert(handle.clone());
+                self.workspace_roots.push(WorkspaceRootEntry {
+                    handle: handle.clone(),
+                    root: folder.root.clone(),
+                });
+                changed = true;
+                handle
+            });
+            if folder.root_handle != *handle {
+                folder.root_handle.clone_from(handle);
+                changed = true;
             }
         }
-
         changed
     }
 }
@@ -621,7 +579,7 @@ fn valid_workspace_root_handle(handle: &str) -> bool {
 }
 
 fn new_workspace_root_handle<'a>(existing: impl Iterator<Item = &'a str>) -> String {
-    let existing = existing.collect::<std::collections::HashSet<_>>();
+    let existing = existing.collect::<HashSet<_>>();
     loop {
         let candidate = format!("r_{}", uuid::Uuid::new_v4().simple());
         if !existing.contains(candidate.as_str()) {
@@ -668,12 +626,7 @@ pub struct Enrollment {
     /// admissions. Only its hash is persisted by the Hub, and the reusable
     /// value must never be sent to a Relay.
     pub secret: String,
-    /// Last workspace catalogue generation durably acknowledged by this Hub.
-    ///
-    /// This lives beside the enrollment rather than in `config.json`: if the
-    /// local workspace registry is recreated, the daemon must still be able to
-    /// name the generation it is replacing. Without that compare-and-swap an
-    /// old process could overwrite a newer registry snapshot.
+    /// Generation acknowledged by the Hub, used when replacing a recreated catalogue.
     pub workspace_catalog_generation: Option<String>,
 }
 
@@ -700,7 +653,7 @@ impl MachineState {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        crate::dataplane::file_table::FileTableAdapter(path).replace(self, true)
+        FileTableAdapter(path).replace(self, true)
     }
 
     /// Short, readable form of the machine identity for out-of-band comparison
@@ -733,17 +686,12 @@ pub(crate) fn copy_private(path: &Path, source: &mut impl std::io::Read) -> Resu
 /// Confirm a private replacement after an ambiguous filesystem error so callers
 /// publish state only when the complete intended bytes are durable.
 pub(crate) fn save_private_confirmed(path: &Path, body: &[u8]) -> Result<()> {
-    crate::dataplane::sync::Projection::confirm_write(
+    Projection::confirm_write(
         || save_private(path, body),
         |write_error| {
-            confirm_private_save(path, body)
-                .map(|confirmed| confirmed.then_some(()))
-                .with_context(|| {
-                    format!(
-                        "confirming {} after commit error: {write_error:#}",
-                        path.display()
-                    )
-                })
+            confirm_private_save(path, body).with_context(|| {
+                format!("confirming {} after commit error: {write_error:#}", path.display())
+            })
         },
     )
 }
@@ -767,7 +715,7 @@ impl WorkspaceBundle {
     fn commit(&self, config_path: &Path) -> Result<()> {
         let journal = workspace_bundle_journal(config_path);
         save_private_confirmed(&journal, &serde_json::to_vec(self)?)?;
-        crate::dataplane::sync::Projection::confirm_write(
+        Projection::confirm_write(
             || apply_workspace_bundle(config_path, self),
             |error| {
                 self.confirm_or_rollback(config_path).with_context(|| {
@@ -821,7 +769,7 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 pub(crate) fn read_optional_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    crate::dataplane::file_table::FileTableAdapter(path).read()
+    FileTableAdapter(path).read()
 }
 
 fn apply_workspace_bundle(config_path: &Path, record: &WorkspaceBundle) -> Result<()> {
@@ -851,31 +799,32 @@ fn apply_workspace_bundle(config_path: &Path, record: &WorkspaceBundle) -> Resul
 }
 
 fn recover_workspace_bundle(config_path: &Path) -> Result<()> {
-    let Some(record) = read_optional_json(&workspace_bundle_journal(config_path))? else {
-        return Ok(());
-    };
-    apply_workspace_bundle(config_path, &record)
+    read_optional_json(&workspace_bundle_journal(config_path))?.map_or(Ok(()), |record| {
+        apply_workspace_bundle(config_path, &record)
+    })
 }
 
 fn remove_workspace_bundle_journal(config_path: &Path) -> Result<()> {
     remove_file_confirmed(&workspace_bundle_journal(config_path))
 }
 
+macro_rules! fault_point {
+    ($path:ident, $step:ident) => {
+        #[cfg(test)]
+        tests::file_replace_test_hooks::fail_at(
+            $path,
+            tests::file_replace_test_hooks::Step::$step,
+        )?;
+    };
+}
+
 /// Confirm absence before publishing a change that removes a durable fact.
 pub(crate) fn remove_file_confirmed(path: &Path) -> Result<()> {
-    crate::dataplane::sync::Projection::confirm_write(
+    Projection::confirm_write(
         || {
-            #[cfg(test)]
-            tests::file_replace_test_hooks::fail_at(
-                path,
-                tests::file_replace_test_hooks::Step::BeforeReplace,
-            )?;
+            fault_point!(path, BeforeReplace);
             ignore_not_found(fs::remove_file(path))?;
-            #[cfg(test)]
-            tests::file_replace_test_hooks::fail_at(
-                path,
-                tests::file_replace_test_hooks::Step::Replaced,
-            )?;
+            fault_point!(path, Replaced);
             sync_parent(path)?;
             Ok(())
         },
@@ -933,52 +882,26 @@ fn replace_file(
     }
     let mut file = options.open(&tmp)?;
     let mut cleanup = ReplacementTemp(Some(&tmp));
-    #[cfg(test)]
-    crate::file_replace_fault_point!(
-        path,
-        tests::file_replace_test_hooks::Step::TempCreated,
-        private
-    );
+    fault_point!(path, TempCreated);
     if private {
         restrict_to_owner(&tmp)?;
-        #[cfg(test)]
-        crate::file_replace_fault_point!(
-            path,
-            tests::file_replace_test_hooks::Step::PermissionsSet,
-            private
-        );
+        fault_point!(path, PermissionsSet);
     }
     write(&mut file)?;
-    #[cfg(test)]
-    crate::file_replace_fault_point!(
-        path,
-        tests::file_replace_test_hooks::Step::BodyWritten,
-        private
-    );
+    fault_point!(path, BodyWritten);
     #[cfg(not(target_family = "wasm"))]
     if let Some(permissions) = permissions {
         file.set_permissions(permissions)?;
     }
     file.sync_all()?;
-    #[cfg(test)]
-    crate::file_replace_fault_point!(
-        path,
-        tests::file_replace_test_hooks::Step::FileSynced,
-        private
-    );
+    fault_point!(path, FileSynced);
     drop(file);
-    if let Some(expected) = expected {
-        anyhow::ensure!(
-            fs::read_to_string(path)? == expected,
-            "workspace file changed; reopen and retry"
-        );
-    }
-    #[cfg(test)]
-    crate::file_replace_fault_point!(
-        path,
-        tests::file_replace_test_hooks::Step::BeforeReplace,
-        private
+    let current = expected.map(|_| fs::read_to_string(path)).transpose()?;
+    anyhow::ensure!(
+        current.as_deref() == expected,
+        "workspace file changed; reopen and retry"
     );
+    fault_point!(path, BeforeReplace);
     replace_private(&tmp, path)?;
     cleanup.0 = None;
     if private {
@@ -986,32 +909,20 @@ fn replace_file(
         // Windows replacement can retain the destination ACL.
         restrict_to_owner(path)?;
     }
-    #[cfg(test)]
-    crate::file_replace_fault_point!(
-        path,
-        tests::file_replace_test_hooks::Step::Replaced,
-        private
-    );
+    fault_point!(path, Replaced);
     sync_directory(parent)?;
-    #[cfg(test)]
-    crate::file_replace_fault_point!(
-        path,
-        tests::file_replace_test_hooks::Step::DirectorySynced,
-        private
-    );
+    fault_point!(path, DirectorySynced);
     Ok(())
 }
 
-/// Confirms a private replacement after a caller observed an error. Callers
-/// publish only if the atomically replaced file contains the complete intended
-/// value and still satisfies the private-file checks.
-fn confirm_private_save(path: &Path, expected: &[u8]) -> Result<bool> {
+/// Accepts an ambiguous write only when the private file contains the intended bytes.
+fn confirm_private_save(path: &Path, expected: &[u8]) -> Result<Option<()>> {
     if read_optional(path)?.as_deref() != Some(expected) {
-        return Ok(false);
+        return Ok(None);
     }
     validate_published_private_file(path)?;
     sync_parent(path)?;
-    Ok(true)
+    Ok(Some(()))
 }
 
 fn validate_published_private_file(path: &Path) -> Result<()> {
@@ -1027,12 +938,10 @@ fn validate_published_private_file(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-static PRIVATE_SAVE_FAILURES: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
-> = std::sync::OnceLock::new();
+static PRIVATE_SAVE_FAILURES: std::sync::OnceLock<std::sync::Mutex<HashSet<PathBuf>>> =
+    std::sync::OnceLock::new();
 #[cfg(test)]
 pub(crate) fn fail_next_private_save(path: &Path) {
-    use std::collections::HashSet;
     use std::sync::Mutex;
 
     PRIVATE_SAVE_FAILURES
@@ -1044,7 +953,6 @@ pub(crate) fn fail_next_private_save(path: &Path) {
 
 #[cfg(test)]
 fn take_injected_save_failure(path: &Path) -> bool {
-    use std::collections::HashSet;
     use std::sync::Mutex;
 
     PRIVATE_SAVE_FAILURES

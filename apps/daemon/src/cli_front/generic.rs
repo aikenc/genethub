@@ -3,48 +3,54 @@ use serde_json::{json, Map, Value};
 
 use super::{
     output, query,
-    rpc::{JsonFrames, OpenStream, Rpc},
+    rpc::{JsonFrames, OpenStream, Rpc, JSON_CODEC},
     target::{Routing, Selection},
     EXIT_OK,
 };
 use output::CliFailure;
 
-pub(super) async fn run(verb: &str, args: &[String], selection: &Selection) -> i32 {
-    execute(verb, args, selection)
-        .await
-        .unwrap_or_else(output::fail)
+macro_rules! reject_args {
+    ($($invalid:expr => $message:expr);+ $(;)?) => {
+        $(if $invalid { return Err(super::output::CliFailure::invalid_args($message)); })+
+    };
+}
+pub(super) use reject_args;
+
+pub(super) fn validate<const N: usize>(checks: [(bool, &str); N]) -> Result<(), CliFailure> {
+    match checks.into_iter().find(|(invalid, _)| *invalid) {
+        Some((_, message)) => Err(CliFailure::invalid_args(message)),
+        None => Ok(()),
+    }
 }
 
-async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i32, CliFailure> {
+pub(super) async fn run(
+    verb: &str,
+    args: &[String],
+    selection: &Selection,
+) -> Result<i32, CliFailure> {
     let (name, flags) = args
         .split_first()
         .filter(|(name, _)| !name.starts_with('-'))
         .ok_or_else(|| CliFailure::invalid_args(format!("{verb} needs a name")))?;
-    let (watch, mut fields) = parse_flags(flags, verb == "sync")?;
-    let payload = fields.remove(if verb == "sync" { "query" } else { "args" });
-    let if_token = (verb == "call")
-        .then(|| fields.remove("if-token"))
-        .flatten();
-    let op_id = if verb == "call" {
-        fields
-            .remove("op-id")
-            .map(|id| id.as_str().unwrap_or("").to_owned())
+    let syncing = verb == "sync";
+    let (watch, mut fields) = parse_flags(flags, syncing)?;
+    let (if_token, op_id) = if verb == "call" {
+        (
+            fields.remove("if-token"),
+            fields
+                .remove("op-id")
+                .map(|value| value.as_str().unwrap_or("").to_owned()),
+        )
     } else {
-        None
+        (None, None)
     };
-    let payload = match (payload, fields.is_empty()) {
-        (None, false) => Some(Value::Object(fields)),
-        (value, true) => value,
-        _ => {
-            return Err(CliFailure::invalid_args(
-                "use JSON or individual argument flags",
-            ))
-        }
-    };
+    let payload = fields.remove(if syncing { "query" } else { "args" });
+    reject_args!(payload.is_some() && !fields.is_empty() => "use JSON or individual argument flags");
+    let payload = payload.or_else(|| nonempty(fields.into()));
     match verb {
-        "call" => execute_call(selection, name, payload, if_token, op_id).await,
+        "call" => execute_call(selection, Call::new(name.clone(), payload, if_token, op_id)).await,
         "sync" => {
-            let rpc = query::connect_target(selection, watch).await?;
+            let rpc = query::connect_target(selection.machine.as_deref(), watch).await?;
             if watch {
                 return frames(SYNC_METHOD, rpc.watch_scope(name, payload).await?).await;
             }
@@ -55,43 +61,32 @@ async fn execute(verb: &str, args: &[String], selection: &Selection) -> Result<i
             use crate::authz::StreamMethod::{
                 self, BlobRead, FileRead, ForkRead, Live, Pty, ShellRun,
             };
-            let (meta, body) = match StreamMethod::parse(name) {
-                Some(Live | BlobRead | ForkRead) => (
-                    Value::Null,
-                    serde_json::to_vec(&payload).map_err(invalid_json)?,
-                ),
-                Some(ShellRun) => (payload.unwrap_or(Value::Null), super::caller_stdin()),
-                Some(Pty) => (payload.unwrap_or(Value::Null), terminal_input()?),
-                Some(FileRead) => (payload.unwrap_or(Value::Null), Vec::new()),
+            let mut meta = payload.unwrap_or(Value::Null);
+            let body = match StreamMethod::parse(name) {
+                Some(Live | BlobRead | ForkRead) => {
+                    serde_json::to_vec(&meta.take()).map_err(invalid_json)?
+                }
+                Some(ShellRun) => super::caller_stdin(),
+                Some(Pty) => terminal_input()?,
+                Some(FileRead) => Vec::new(),
                 _ => return Err(CliFailure::invalid_args(
                     "stream needs live, shell.run, file.read, pty, blob.read or session.forkExport",
                 )),
             };
-            let rpc = query::connect_target(selection, true).await?;
+            let rpc = query::connect_target(selection.machine.as_deref(), true).await?;
             let (head, stream) = rpc.open_exchange(name, meta, body).await?;
             frames(name, (head, JsonFrames::new(stream))).await
         }
     }
 }
 
-async fn execute_call(
-    selection: &Selection,
-    name: &str,
-    args: Option<Value>,
-    if_token: Option<Value>,
-    op_id: Option<String>,
-) -> Result<i32, CliFailure> {
+async fn execute_call(selection: &Selection, call: Call) -> Result<i32, CliFailure> {
     // These exchanges issue transport credentials. Their dedicated commands
     // keep the credentials inside the pairing and account clients.
-    if matches!(
-        name,
-        "device.claim" | "hub.connect" | "hub.trial" | "hub.claimLink"
-    ) {
-        return Err(CliFailure::invalid_args(
-            "use the dedicated connection command",
-        ));
-    }
-    let call = Call::new(name.into(), args, if_token, op_id);
+    reject_args!(
+        matches!(call.name.as_str(), "device.claim" | "hub.connect" | "hub.trial" | "hub.claimLink")
+            => "use the dedicated connection command"
+    );
     let rpc = query::connect_selected(selection).await?;
     let reply = rpc.call_envelope(&call).await.map_err(|error| {
         let mut failure = CliFailure::from(error);
@@ -129,12 +124,7 @@ fn parse_flags(
                 CliFailure::invalid_args(format!("expected a named argument, got {raw}"))
             })?;
         if supports_watch && key == "watch" {
-            if watch {
-                return Err(CliFailure::invalid_args(
-                    "--watch may be supplied only once",
-                ));
-            }
-            watch = true;
+            reject_args!(std::mem::replace(&mut watch, true) => "--watch may be supplied only once");
             continue;
         }
         let value = args
@@ -145,11 +135,9 @@ fn parse_flags(
             "op-id" => Value::String(value.clone()),
             _ => serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.clone())),
         };
-        if values.insert(key.into(), datum).is_some() {
-            return Err(CliFailure::invalid_args(format!(
-                "{raw} may be supplied only once"
-            )));
-        }
+        reject_args!(values.insert(key.into(), datum).is_some() => format!(
+            "{raw} may be supplied only once"
+        ));
     }
     Ok((watch, values))
 }
@@ -164,11 +152,7 @@ fn terminal_input() -> Result<Vec<u8>, CliFailure> {
     for message in messages {
         let message = encode_message(&message.map_err(invalid_json)?)
             .map_err(|error| CliFailure::invalid_args(error.to_string()))?;
-        if message.len() > genehub_proto::MAX_PTY_MESSAGE_BYTES + MESSAGE_PREFIX_BYTES {
-            return Err(CliFailure::invalid_args(
-                "terminal control frame is too large",
-            ));
-        }
+        reject_args!(message.len() > genehub_proto::MAX_PTY_MESSAGE_BYTES + MESSAGE_PREFIX_BYTES => "terminal control frame is too large");
         body.extend(message);
     }
     Ok(body)
@@ -179,7 +163,7 @@ async fn frames(
     (head, mut stream): OpenStream<JsonFrames>,
 ) -> Result<i32, CliFailure> {
     use base64::Engine;
-    let framed = head.metadata["codec"] == "json-u32be";
+    let framed = head.metadata["codec"] == JSON_CODEC;
     let sink = super::flow_output()?;
     if method != SYNC_METHOD
         && !super::write_flow(
@@ -194,20 +178,20 @@ async fn frames(
         return Ok(EXIT_OK);
     }
     loop {
-        let line = tokio::select! {
+        let frame = tokio::select! {
             _ = sink.closed() => return Ok(EXIT_OK),
-            line = async {
+            frame = async {
                 if framed {
-                    stream.next::<Value>().await.map(|frame| frame.map(|frame| frame.to_string()))
+                    stream.next::<Value>().await
                 } else {
                     stream.chunk().await.map(|chunk| chunk.map(|chunk| {
-                        json!({"type": "bytes", "base64": base64::engine::general_purpose::STANDARD.encode(chunk)}).to_string()
+                        json!({"type": "bytes", "base64": base64::engine::general_purpose::STANDARD.encode(chunk)})
                     }))
                 }
-            } => line,
+            } => frame,
         }.map_err(|error| CliFailure::protocol(error.to_string()))?;
-        let Some(line) = line else { return Ok(EXIT_OK) };
-        if !super::write_flow(&sink, line).await {
+        let Some(frame) = frame else { return Ok(EXIT_OK) };
+        if !super::write_flow(&sink, frame.to_string()).await {
             return Ok(EXIT_OK);
         }
     }
@@ -275,40 +259,43 @@ impl CommandMetadata {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FieldKind {
-    Any,
-    Text,
-    RawText,
-    Description,
-    WorkspaceHandle,
-    MaybeText,
-    Number,
-    MaybeNumber,
-    Count,
-    Flag,
-    InvertedFlag,
-    Texts,
-    RestTexts,
-    Argv,
-    RawTexts,
-    Choices(&'static [&'static str]),
+macro_rules! field_kinds {
+    ($($($kind:ident)|+ => $schema:expr),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum FieldKind { $($($kind,)+)+ Choices(&'static [&'static str]) }
+
+        impl FieldKind {
+            fn schema(self) -> Value {
+                match self {
+                    $($(Self::$kind)|+ => $schema,)+
+                    Self::Choices(values) => json!({"enum": values}),
+                }
+            }
+        }
+    };
+}
+
+field_kinds! {
+    Any => json!({}),
+    Text | WorkspaceHandle => json!({"type": "string", "minLength": 1}),
+    RawText | Description => json!({"type": "string"}),
+    MaybeText => json!({"type": ["string", "null"], "minLength": 1}),
+    Number | Count => json!({"type": "integer", "minimum": 0}),
+    MaybeNumber => json!({"type": ["integer", "null"], "minimum": 0}),
+    Flag | InvertedFlag => json!({"type": "boolean"}),
+    Texts | RestTexts | RawTexts | Argv => json!({"type": "array", "items": {"type": "string"}}),
 }
 
 impl FieldKind {
-    fn schema(self) -> Value {
+    fn repeated(self) -> bool {
+        matches!(self, Self::Texts | Self::RestTexts | Self::RawTexts)
+    }
+
+    fn flag(self) -> Option<bool> {
         match self {
-            Self::Any => json!({}),
-            Self::Text | Self::WorkspaceHandle => json!({"type": "string", "minLength": 1}),
-            Self::RawText | Self::Description => json!({"type": "string"}),
-            Self::MaybeText => json!({"type": ["string", "null"], "minLength": 1}),
-            Self::Number | Self::Count => json!({"type": "integer", "minimum": 0}),
-            Self::MaybeNumber => json!({"type": ["integer", "null"], "minimum": 0}),
-            Self::Flag | Self::InvertedFlag => json!({"type": "boolean"}),
-            Self::Texts | Self::RestTexts | Self::RawTexts | Self::Argv => {
-                json!({"type": "array", "items": {"type": "string"}})
-            }
-            Self::Choices(values) => json!({"enum": values}),
+            Self::Flag => Some(true),
+            Self::InvertedFlag => Some(false),
+            _ => None,
         }
     }
 }
@@ -379,31 +366,21 @@ fn call_arguments(
     required: &[&str],
 ) -> Result<Value, CliFailure> {
     match (name, command) {
-        (_, "session.label") if args.len() == required.len() => {
-            return Err(CliFailure::invalid_args(command_synopsis(command)));
+        (_, "session.label") => {
+            reject_args!(args.len() == required.len() => command_synopsis(command))
         }
         ("client.debug", _) => return Ok(client_debug_args(&command["client.".len()..], args)),
-        ("agent.restart", _) => {
-            args.insert("reset".into(), json!(command == "agent.reset"));
-        }
         ("provider.operation", _) => return super::provider::operation_args(command, args),
-        ("workspace.lifecycle", _) => {
-            args.insert("operation".into(), json!(&command["workspace.".len()..]));
-        }
         ("session.ask", _) => {
-            let choices = args
-                .remove("choices")
-                .and_then(|choices| choices.as_array().cloned())
-                .unwrap_or_default();
+            let choices = match args.remove("choices") {
+                Some(Value::Array(choices)) => choices,
+                _ => Vec::new(),
+            };
             let freeform = args
                 .remove("freeform")
                 .and_then(|flag| flag.as_bool())
                 .unwrap_or(true);
-            if choices.len() > 8 || (!freeform && choices.is_empty()) {
-                return Err(CliFailure::invalid_args(
-                    "a question needs free text or up to eight choices",
-                ));
-            }
+            reject_args!(choices.len() > 8 || (!freeform && choices.is_empty()) => "a question needs free text or up to eight choices");
             let options: Vec<_> = choices
                 .into_iter()
                 .enumerate()
@@ -412,9 +389,7 @@ fn call_arguments(
             let request = args.remove("requestId").unwrap_or_else(|| {
                 json!(format!("cli-question-{}", uuid::Uuid::new_v4().simple()))
             });
-            let title = args
-                .remove("title")
-                .unwrap_or_else(|| json!("需要你的回答"));
+            let title = args.remove("title").unwrap_or_else(|| json!("需要你的回答"));
             return Ok(json!({
                 "sessionId": args["sessionId"], "requestId": request, "title": title,
                 "questions": [{
@@ -426,11 +401,16 @@ fn call_arguments(
         (_, "access.request") => {
             args.remove("all");
         }
-        (_, "file-access.configure") => {
-            args.entry("additionalDirectories")
-                .or_insert_with(|| json!([]));
-        }
         (_, "device.invite") => return Ok(Value::Null),
+        ("agent.restart", _) => {
+            args.insert("reset".into(), json!(command == "agent.reset"));
+        }
+        ("workspace.lifecycle", _) => {
+            args.insert("operation".into(), json!(&command["workspace.".len()..]));
+        }
+        (_, "file-access.configure") => {
+            args.entry("additionalDirectories").or_insert_with(|| json!([]));
+        }
         (_, "session.archive") => {
             args.entry("archived").or_insert(Value::Bool(true));
         }
@@ -448,28 +428,25 @@ async fn call_alias(
     let call = Call::from_arguments(name, args.clone()).map_err(invalid_json)?;
     let wrong_reply =
         (result == AliasResult::OpenSpace).then_some("workspace.open returned the wrong reply");
-    let data: Value = rpc.call_result(&call, wrong_reply).await?;
-    match result {
-        AliasResult::Data(field) => Ok(project_data(field, data)),
-        AliasResult::Echo => Ok(args),
+    let data: Value = super::rpc::action_data(rpc.call_envelope(&call).await?, wrong_reply)?;
+    Ok(match result {
+        AliasResult::Data(field) => project_data(field, data),
+        AliasResult::Echo => args,
         AliasResult::OpenSpace | AliasResult::SpaceConfigured => {
             let space: genehub_proto::WorkspaceInfo = serde_json::from_value(data)
                 .map_err(|error| CliFailure::protocol(error.to_string()))?;
-            Ok(if result == AliasResult::OpenSpace {
-                project_data("workspace", json!(space))
+            if result == AliasResult::OpenSpace {
+                json!({"workspace": space})
             } else {
                 json!({"workspaceId": space.id, "agentSpace": space.agent_space})
-            })
+            }
         }
-        AliasResult::EchoFlag(fields, flag, value) => {
-            let mut output = Map::from_iter(
-                fields
-                    .iter()
-                    .map(|&field| (field.into(), args[field].clone())),
-            );
-            output.insert(flag.into(), Value::Bool(value));
-            Ok(output.into())
-        }
+        AliasResult::EchoFlag(fields, flag, value) => Value::Object(
+            fields.iter()
+                .map(|&field| (field.into(), args[field].clone()))
+                .chain([(flag.into(), Value::Bool(value))])
+                .collect(),
+        ),
         AliasResult::Agent => {
             let mut output = args;
             let id = output["agentId"].as_str().expect("required Agent id");
@@ -477,23 +454,21 @@ async fn call_alias(
             if output.get("actionId").is_some() {
                 output["note"] = json!("如果这个动作需要人确认或输入，请在 GeneHub 工作台里完成");
             }
-            Ok(output)
+            output
         }
         AliasResult::AgentTest => {
             let genehub_proto::AgentTestResult { passed, output } = serde_json::from_value(data)
                 .map_err(|error| CliFailure::protocol(error.to_string()))?;
-            Ok(json!({"agentId": args["agentId"], "passed": passed, "output": output}))
+            json!({"agentId": args["agentId"], "passed": passed, "output": output})
         }
         AliasResult::Invite => {
             let next = data["rendezvousUrl"].as_str().map(|url| format!(
                     "on the other machine: genet machine pair {} --endpoint {url}",
                     data["code"].as_str().unwrap_or_default()
                 )).unwrap_or_else(|| "this machine is not reachable from outside yet; run `genet hub …` or attach it to a relay before pairing".into());
-            Ok(
-                json!({"code": data["code"], "expiresAt": data["expiresAt"], "endpoint": data["rendezvousUrl"], "next": next}),
-            )
+            json!({"code": data["code"], "expiresAt": data["expiresAt"], "endpoint": data["rendezvousUrl"], "next": next})
         }
-    }
+    })
 }
 
 async fn cli_agent_inventory(
@@ -521,46 +496,39 @@ async fn read_alias(
     projection: ReadProjection,
     args: Value,
 ) -> Result<Value, CliFailure> {
-    match projection {
+    Ok(match projection {
         ReadProjection::SelectedWorkspace => {
             let id = args["workspaceId"].as_str().or(args["workspace"].as_str());
-            let workspace = super::project::resolve_workspace(rpc, id).await?;
-            if field == "workspace" {
-                return Ok(project_data(field, json!(workspace)));
+            let space = super::project::resolve_workspace(rpc, id).await?;
+            match field {
+                "workspace" => json!({field: space}),
+                "" => space_summary(&space),
+                _ => {
+                    let children: Vec<genehub_proto::WorkspaceInfo> = rpc
+                        .read_data(scope, Some(json!({"workspaceId": space.id})))
+                        .await?;
+                    json!({"workspaceId": space.id, field: children.iter().map(space_summary).collect::<Vec<_>>()})
+                }
             }
-            let summary = |space: &genehub_proto::WorkspaceInfo| {
-                json!({
-                    "workspaceId": space.id, "name": space.name, "agentSpace": space.agent_space,
-                })
-            };
-            if field.is_empty() {
-                return Ok(summary(&workspace));
-            }
-            let children: Vec<genehub_proto::WorkspaceInfo> = rpc
-                .read_data(scope, Some(json!({"workspaceId": workspace.id})))
-                .await?;
-            return Ok(
-                json!({"workspaceId": workspace.id, field: children.iter().map(summary).collect::<Vec<_>>()}),
-            );
         }
         ReadProjection::Agent => {
             if let Some(id) = args["agentId"].as_str() {
                 let agent = agent_row(rpc, id).await?.ok_or_else(|| {
                     CliFailure::business("targetNotFound", format!("没有名为 {id} 的 Agent"), None)
                 })?;
-                return Ok(project_data(field, json!(agent)));
+                project_data(field, json!(agent))
+            } else {
+                let agents = cli_agent_inventory(rpc, scope).await?;
+                let tags = serde_json::from_value(args["routeTags"].clone()).map_err(invalid_json)?;
+                match tags {
+                    Some(tags) => super::converse::routes_of(&agents, tags),
+                    None => project_data(field, json!(agents)),
+                }
             }
-            let agents = cli_agent_inventory(rpc, scope).await?;
-            let tags = serde_json::from_value::<Option<Vec<String>>>(args["routeTags"].clone())
-                .map_err(invalid_json)?;
-            return Ok(match tags {
-                Some(tags) => super::converse::routes_of(&agents, tags),
-                None => project_data(field, json!(agents)),
-            });
         }
         ReadProjection::Blob => {
             let item = first_result(rpc.read_content(scope, args).await?.into_iter().next())?;
-            return Ok(project_data(field, item));
+            project_data(field, item)
         }
         ReadProjection::Trunk => {
             let args = json!({
@@ -572,20 +540,22 @@ async fn read_alias(
             let trunk = serde::Deserialize::deserialize(&row).map_err(invalid_json)?;
             let mut result = project_data(field, row);
             result["blobRefs"] = json!(query::encoded_blob_refs(&trunk));
-            return Ok(result);
+            result
         }
-        _ => {}
-    }
-    let echo = match projection {
-        ReadProjection::Echo(field) => Some((field, args[field].clone())),
-        _ => None,
-    };
-    let data = rpc.read_object(scope, nonempty(args)).await?;
-    let mut output = project_data(field, data);
-    if let Some((field, value)) = echo {
-        output[field] = value;
-    }
-    Ok(output)
+        ReadProjection::Echo(key) => {
+            let value = args[key].clone();
+            let mut result = project_data(field, rpc.read_object(scope, nonempty(args)).await?);
+            result[key] = value;
+            result
+        }
+        ReadProjection::Data | ReadProjection::SessionList => {
+            project_data(field, rpc.read_object(scope, nonempty(args)).await?)
+        }
+    })
+}
+
+fn space_summary(space: &genehub_proto::WorkspaceInfo) -> Value {
+    json!({"workspaceId": space.id, "name": space.name, "agentSpace": space.agent_space})
 }
 
 fn client_debug_args(verb: &str, mut args: Map<String, Value>) -> Value {
@@ -671,8 +641,7 @@ impl CommandMetadata {
             Some(Alias::Call(action, _)) => call_arguments(name, action, args, self.required),
             Some(Alias::Read(_, _, ReadProjection::Blob)) => {
                 let reference = args.remove("ref").expect("required blob reference");
-                let blob =
-                    query::decode_blob_ref(reference.as_str().expect("blob reference text"))?;
+                let blob = query::decode_blob_ref(reference.as_str().expect("blob reference text"))?;
                 args.insert("blobs".into(), json!([blob]));
                 Ok(args.into())
             }
@@ -682,21 +651,15 @@ impl CommandMetadata {
             Some(Alias::Read(scope, _, _)) => {
                 if scope == "session.summary" {
                     args.remove("summaryOnly");
-                }
-                if scope == "session.history" {
+                } else if scope == "session.history" {
                     args.insert("layer".into(), json!(name.strip_prefix("session.")));
                 }
-                if args.contains_key("itemId") && args.contains_key("cursor") {
-                    return Err(CliFailure::invalid_args(
-                        "--item and --cursor are mutually exclusive",
-                    ));
-                }
+                reject_args!(args.contains_key("itemId") && args.contains_key("cursor") => "--item and --cursor are mutually exclusive");
                 Ok(args.into())
             }
             Some(Alias::Change(_, _, change)) => change.arguments(args),
             Some(Alias::LocalWorkspace(_)) if name == "preview.add" => {
-                super::preview::normalize_add_arguments(&mut args)?;
-                Ok(args.into())
+                super::preview::normalize_add_arguments(&mut args).map(|()| args.into())
             }
             Some(Alias::Discovery(_) | Alias::LocalWorkspace(_)) | None => Ok(args.into()),
         }
@@ -727,12 +690,8 @@ pub(super) async fn run_alias(
         }
         let mut args = command.parse_alias(name, words)?;
         if let Alias::Read(scope, _, ReadProjection::SessionList) = alias {
-            return query::session_list(
-                scope,
-                serde_json::from_value(args).map_err(invalid_json)?,
-                selection,
-            )
-            .await;
+            let args = serde_json::from_value(args).map_err(invalid_json)?;
+            return query::session_list(scope, args, selection).await;
         }
         let rpc = query::connect_selected(selection).await?;
         match alias {
@@ -746,18 +705,14 @@ pub(super) async fn run_alias(
             Alias::Change(plan_scope, action, _) => {
                 let space =
                     super::project::resolve_workspace(&rpc, args["workspace"].as_str()).await?;
-                if args["expectedRevision"].is_null() {
-                    args["expectedRevision"] =
-                        json!(space.agent_space.map_or(0, |space| space.revision));
+                let fields = args.as_object_mut().expect("registered change arguments");
+                let revision = fields.entry("expectedRevision").or_insert(Value::Null);
+                if revision.is_null() {
+                    *revision = json!(space.agent_space.map_or(0, |space| space.revision));
                 }
-                let args = args.as_object_mut().expect("registered change arguments");
-                args.remove("workspace");
-                args.insert("workspaceId".into(), json!(space.id));
-                let plan = args
-                    .remove("plan")
-                    .and_then(|value| value.as_bool())
-                    .unwrap_or(false);
-                let args = Value::Object(std::mem::take(args));
+                fields.remove("workspace");
+                fields.insert("workspaceId".into(), json!(space.id));
+                let plan = fields.remove("plan").is_some_and(|value| value == true);
                 if plan {
                     kind = "space.change-plan";
                     read_alias(&rpc, plan_scope, "", ReadProjection::Data, args).await
@@ -775,18 +730,15 @@ pub(super) async fn run_alias(
     if name == "process.killAll" {
         kind = "process.kill-all";
     }
-    Some(match result {
-        Ok(data) => {
-            let failed_test = kind == "agent.test" && data["passed"] == false;
-            let exit = super::output::succeed(kind, data);
-            if failed_test {
-                super::EXIT_FAILED
-            } else {
-                exit
-            }
+    Some(result.map_or_else(output::fail, |data| {
+        let failed_test = kind == "agent.test" && data["passed"] == false;
+        let exit = output::succeed(kind, data);
+        if failed_test {
+            super::EXIT_FAILED
+        } else {
+            exit
         }
-        Err(error) => super::output::fail(error),
-    })
+    }))
 }
 
 pub(super) fn required_session_id<'a>(
@@ -804,7 +756,7 @@ fn alias_args(
 ) -> Result<Map<String, Value>, CliFailure> {
     let (fields, required) = (command.fields, command.required);
     let usage = || CliFailure::invalid_args(command.synopsis);
-    let mut words = words.iter().peekable();
+    let mut words = words.iter();
     let mut positionals = fields.iter().filter(|field| {
         field.flag.is_none()
             && (required.contains(&field.name) || field.kind == FieldKind::RestTexts)
@@ -836,61 +788,42 @@ fn alias_args(
             args.insert(field.into(), json!(tail));
             break;
         }
-        let repeatable = matches!(
-            kind,
-            FieldKind::Texts | FieldKind::RestTexts | FieldKind::RawTexts
-        );
-        if !repeatable && args.contains_key(field) {
-            return Err(CliFailure::invalid_args(format!(
-                "{name} may be supplied only once"
-            )));
-        }
-        let value = match kind {
-            FieldKind::Flag | FieldKind::InvertedFlag => {
-                if inline.is_some() {
-                    return Err(usage());
+        let repeatable = kind.repeated();
+        reject_args!(!repeatable && args.contains_key(field) => format!("{name} may be supplied only once"));
+        let value = if let Some(flag) = kind.flag() {
+            reject_args!(inline.is_some() => command.synopsis);
+            Value::Bool(flag)
+        } else {
+            let raw = if option {
+                inline.or_else(|| words.next().map(String::as_str))
+            } else {
+                Some(word.as_str())
+            };
+            let text = match kind {
+                _ if repeatable && !option => word.as_str(),
+                FieldKind::RawTexts => raw.filter(|word| !word.is_empty()).ok_or_else(usage)?,
+                FieldKind::Texts | FieldKind::RestTexts => alias_value(raw, name)?,
+                FieldKind::Description => {
+                    let text = raw.ok_or_else(usage)?;
+                    crate::session::store::normalize_session_description(text)
+                        .map_err(CliFailure::invalid_args)?;
+                    text
                 }
-                Value::Bool(kind != FieldKind::InvertedFlag)
-            }
-            _ => {
-                let raw = if option {
-                    inline.or_else(|| words.next().map(String::as_str))
-                } else {
-                    Some(word.as_str())
-                };
-                let value = match kind {
-                    _ if repeatable && !option => word.as_str(),
-                    FieldKind::RawTexts => raw.filter(|word| !word.is_empty()).ok_or_else(usage)?,
-                    FieldKind::Texts | FieldKind::RestTexts => alias_value(raw, name)?,
-                    FieldKind::Description => {
-                        let text = raw.ok_or_else(usage)?;
-                        crate::session::store::normalize_session_description(text)
-                            .map_err(CliFailure::invalid_args)?;
-                        text
-                    }
-                    FieldKind::RawText => raw
-                        .filter(|text| !required.contains(&field) || !text.is_empty())
-                        .ok_or_else(usage)?,
-                    _ => alias_value(raw, field)?,
-                };
-                match kind {
-                    FieldKind::WorkspaceHandle if !value.starts_with("w_") => return Err(usage()),
-                    FieldKind::Count => json!(number::<u64>(value, field)?),
-                    FieldKind::Number | FieldKind::MaybeNumber => {
-                        json!(number::<u32>(value, field)?)
-                    }
-                    FieldKind::Choices(choices) => {
-                        let value = value.trim();
-                        if !choices.contains(&value) {
-                            return Err(CliFailure::invalid_args(format!(
-                                "{name} takes {}",
-                                choices.join(" or ")
-                            )));
-                        }
-                        json!(value)
-                    }
-                    _ => json!(value),
+                FieldKind::RawText => raw
+                    .filter(|text| !required.contains(&field) || !text.is_empty())
+                    .ok_or_else(usage)?,
+                _ => alias_value(raw, field)?,
+            };
+            match kind {
+                FieldKind::WorkspaceHandle if !text.starts_with("w_") => return Err(usage()),
+                FieldKind::Count => json!(number::<u64>(text, field)?),
+                FieldKind::Number | FieldKind::MaybeNumber => json!(number::<u32>(text, field)?),
+                FieldKind::Choices(choices) => {
+                    let text = text.trim();
+                    reject_args!(!choices.contains(&text) => format!("{name} takes {}", choices.join(" or ")));
+                    json!(text)
                 }
+                _ => json!(text),
             }
         };
         if repeatable {
@@ -903,9 +836,7 @@ fn alias_args(
             args.insert(field.into(), value);
         }
     }
-    if required.iter().any(|key| !args.contains_key(*key)) {
-        return Err(usage());
-    }
+    reject_args!(required.iter().any(|key| !args.contains_key(*key)) => command.synopsis);
     Ok(args)
 }
 

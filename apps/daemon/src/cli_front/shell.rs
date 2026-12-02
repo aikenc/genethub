@@ -1,25 +1,5 @@
-//! Running one command on a machine, from here.
-//!
-//! The same command means the same thing locally and remotely, which is the
-//! property the whole remote surface rests on (`genet-remote-execution.md`
-//! §2). So this always goes through a daemon, even without `--machine`: a
-//! local shortcut that ran the command in this process would be a second
-//! implementation with its own working directory rules, its own idea of which
-//! workspace it is in, and its own bugs.
-//!
-//! Two things about the output are deliberate.
-//!
-//! **The two streams stay apart.** Every line of stdout and stderr is its own
-//! JSON Lines record naming which stream it came from. A caller that has to
-//! tell a diagnostic from a result cannot un-merge them afterwards, and this
-//! is the difference between this and a terminal.
-//!
-//! **The exit code of this process is not the exit code of the command.** The
-//! CLI's codes are frozen and mean something about the CLI (`genethub-cli.md`
-//! §3.2): 4 is "the command could not be run". If a command exiting 4 also
-//! produced 4 here, no caller could tell "the build failed" from "the machine
-//! refused me". So this exits 0 whenever the command *ran*, and what the
-//! command itself returned is in the final record.
+//! Run a command through the selected daemon and preserve separate stdout/stderr records.
+//! The command status appears in shell.exit; the CLI exit reports delivery.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -32,14 +12,7 @@ use super::rpc::Rpc;
 use super::target::Selection;
 use super::{EXIT_FAILED, EXIT_OK};
 
-/// How much of a command's output is repeated here by default.
-///
-/// There is a reader on the other end of this whose attention is finite and
-/// which cannot skim: an agent is handed the whole of what this prints. A
-/// build that fails after ten thousand lines of progress bars would spend all
-/// of that budget on the progress bars, so what does not fit is dropped from
-/// the middle — the beginning says what was run and the end says what went
-/// wrong, and it is the middle that is filler.
+/// Default retained output budget, split between the beginning and the end.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub async fn shell(args: &[String], selection: &Selection) -> i32 {
@@ -51,50 +24,44 @@ pub async fn shell(args: &[String], selection: &Selection) -> i32 {
     result.await.unwrap_or_else(output::fail)
 }
 
-/// What was asked for, before a workspace has been resolved for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Ask {
+/// Both parsing stages share the same options. Only the environment changes
+/// from ordered flags to a map, preserving last-value-wins behavior.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Options<E> {
     workspace_id: Option<String>,
+    #[serde(default)]
     argv: Vec<String>,
-    env: BTreeMap<String, String>,
+    #[serde(default)]
+    env: E,
+    #[serde(rename = "timeout")]
     timeout_seconds: Option<u64>,
     /// Zero means all of it.
+    #[serde(rename = "maxOutput", default = "default_output_bytes")]
     max_output_bytes: usize,
 }
 
-/// Reads the leading options, then treats everything left as the command.
-///
-/// Scanning stops at the first token that is not one of ours, so the command
-/// keeps its own flags without needing to be quoted: `--machine` and `--cwd`
-/// were already taken off by `target::split`, and a bare `--` before the
-/// command line makes the boundary explicit when the program name itself could
-/// be mistaken for an option.
+type Ask = Options<BTreeMap<String, String>>;
+
+fn default_output_bytes() -> usize {
+    DEFAULT_MAX_OUTPUT_BYTES
+}
+
 fn parse(args: &[String]) -> Result<Ask, CliFailure> {
-    #[derive(Default, serde::Deserialize)]
-    #[serde(default, rename_all = "camelCase")]
-    struct Options {
-        workspace_id: Option<String>,
-        env: Vec<String>,
-        timeout: Option<u64>,
-        max_output: Option<usize>,
-        argv: Vec<String>,
-    }
-    let Options {
-        workspace_id,
-        env,
-        timeout,
-        max_output,
-        argv,
-    } = super::generic::command_arguments("shell", args)?;
-    if argv.is_empty() || timeout == Some(0) {
-        return Err(CliFailure::invalid_args(if argv.is_empty() {
-            "nothing to run; genet shell -- <command> [args...]"
-        } else {
-            "--timeout takes a whole number of seconds greater than zero"
-        }));
-    }
-    let environment = env
-        .iter()
+    let options: Options<Vec<String>> = super::generic::command_arguments("shell", args)?;
+    super::generic::validate([
+        (
+            options.argv.is_empty(),
+            "nothing to run; genet shell -- <command> [args...]",
+        ),
+        (
+            options.timeout_seconds == Some(0),
+            "--timeout takes a whole number of seconds greater than zero",
+        ),
+    ])?;
+    let env = options
+        .env
+        .into_iter()
         .map(|item| {
             item.split_once('=')
                 .filter(|(key, _)| !key.is_empty())
@@ -102,12 +69,12 @@ fn parse(args: &[String]) -> Result<Ask, CliFailure> {
                 .ok_or_else(|| CliFailure::invalid_args("--env takes NAME=VALUE"))
         })
         .collect::<Result<_, _>>()?;
-    Ok(Ask {
-        workspace_id,
-        argv,
-        env: environment,
-        timeout_seconds: timeout,
-        max_output_bytes: max_output.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
+    Ok(Options {
+        env,
+        workspace_id: options.workspace_id,
+        argv: options.argv,
+        timeout_seconds: options.timeout_seconds,
+        max_output_bytes: options.max_output_bytes,
     })
 }
 
@@ -116,20 +83,12 @@ async fn run(rpc: &Rpc, ask: Ask, selection: &Selection) -> Result<i32, CliFailu
     let located =
         super::place::locate(rpc, ask.workspace_id, selection.cwd.as_deref(), here).await?;
     let (workspace_id, cwd) = match located {
-        super::place::Located::In { workspace_id, cwd } => (workspace_id, cwd),
-        // Deliberately not opening one on the caller's behalf. Registering a
-        // workspace is a lasting change to that machine, and it should not be
-        // a side effect of running `ls` in the wrong directory.
+        super::place::Located::In(workspace_id, cwd) => (workspace_id, cwd),
         super::place::Located::Uncovered(path) => {
-            return Err(CliFailure::business(
-                "targetNotFound",
-                format!(
-                    "no workspace on the machine that answered contains {}; a command runs inside \
-                     a workspace, so open it there first or pass --workspace <id>",
-                    path.display()
-                ),
-                json!({"cwd": path.to_string_lossy()}).into(),
-            ))
+            return Err(super::place::uncovered(
+                &path,
+                "a command runs inside a workspace, so open it there first or pass --workspace <id>",
+            ));
         }
     };
 
@@ -200,19 +159,7 @@ async fn run(rpc: &Rpc, ask: Ask, selection: &Selection) -> Result<i32, CliFailu
     })
 }
 
-/// Prints the beginning of a command's output as it arrives, and holds on to
-/// the end in case there turns out to be too much.
-///
-/// Truncating a stream means deciding what to keep before knowing how much
-/// there will be. Keeping the beginning is free — print it and move on. The
-/// end cannot be known until it is the end, so once the head is spent
-/// everything after it is held back, oldest dropped first, and what survives
-/// is printed when the command finishes.
-///
-/// Chunks are kept whole. A limit is a budget, not a promise, and cutting a
-/// chunk in the middle to honour it exactly would mean cutting through a
-/// character, a line, or an escape sequence — an overshoot bounded by one
-/// chunk costs nothing and reads correctly.
+/// Print the head immediately and retain whole chunks from the tail.
 struct Budget {
     head_remaining: usize,
     tail_limit: usize,
@@ -225,9 +172,6 @@ struct Budget {
 impl Budget {
     fn of(bytes: usize) -> Self {
         Budget {
-            // Split evenly: what was run and what it went wrong on are worth
-            // the same, and any other ratio would be a guess dressed up as a
-            // decision.
             head_remaining: bytes / 2,
             tail_limit: bytes - bytes / 2,
             tail: VecDeque::new(),
@@ -254,25 +198,17 @@ impl Budget {
         None
     }
 
-    /// What was kept back, in the order it should be printed: the notice
-    /// first, so that a reader meeting the output mid-way knows it is mid-way.
-    ///
-    /// Separated from the printing so that the decision — which is the part
-    /// with a rule in it — can be checked without capturing a process's
-    /// standard output.
-    fn held_back(&mut self) -> Vec<Held> {
-        let mut records = Vec::new();
-        if self.dropped_bytes > 0 {
-            records.push(Held::Truncated(self.dropped_bytes));
-        }
-        records.extend(
-            std::mem::take(&mut self.tail)
-                .into_iter()
-                .map(|(stream, data)| Held::Output(stream, data)),
-        );
-        self.dropped_bytes = 0;
+    fn held_back(&mut self) -> impl Iterator<Item = Held> + '_ {
+        let dropped = std::mem::take(&mut self.dropped_bytes);
         self.tail_bytes = 0;
-        records
+        (dropped > 0)
+            .then_some(Held::Truncated(dropped))
+            .into_iter()
+            .chain(
+                self.tail
+                    .drain(..)
+                    .map(|(stream, data)| Held::Output(stream, data)),
+            )
     }
 }
 
@@ -411,7 +347,7 @@ mod tests {
         assert!(budget.take("stderr", "the-error!".into()).is_none());
 
         assert_eq!(
-            budget.held_back(),
+            budget.held_back().collect::<Vec<_>>(),
             vec![
                 Held::Truncated(10),
                 Held::Output("stdout", "filler-two".into()),
@@ -429,7 +365,7 @@ mod tests {
             Some(Held::Output("stdout", "all of it".into()))
         );
         assert!(
-            budget.held_back().is_empty(),
+            budget.held_back().next().is_none(),
             "output that fitted was delayed to the end anyway"
         );
     }
@@ -441,7 +377,7 @@ mod tests {
             assert!(budget.take("stdout", "x".repeat(1000)).is_some());
         }
         assert!(
-            budget.held_back().is_empty(),
+            budget.held_back().next().is_none(),
             "output was dropped despite the limit being off"
         );
     }

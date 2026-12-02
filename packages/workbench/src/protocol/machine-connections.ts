@@ -123,7 +123,7 @@ export class MachineConnections {
   retain(client: Client, holder: MachineHolder): (() => void) | undefined {
     const entry = [...this.entries].find(entry => entry.client === client && !entry.removed);
     if (!entry) return undefined;
-    if (entry.timer) clearTimeout(entry.timer);
+    clearTimeout(entry.timer);
     entry.timer = undefined;
     entry.holders.add(holder);
     return () => {
@@ -137,8 +137,6 @@ export class MachineConnections {
     /** false: never close another holder's client to make room. */
     displace?: boolean;
   } = {}): Promise<MachineLease> {
-    if (this.disposed) throw new Error("machine connections are closed");
-    options.signal?.throwIfAborted();
     const deadlineAt = Date.now() + (this.options.timeoutMs ?? 10_000);
     const displace = options.foreground || options.displace !== false;
     let entry: Entry | undefined;
@@ -161,7 +159,7 @@ export class MachineConnections {
       this.entries.add(entry);
       entry.ready = this.open(entry, options.endpoint, options.redial);
     }
-    if (entry.timer) clearTimeout(entry.timer);
+    clearTimeout(entry.timer);
     entry.timer = undefined;
     entry.users++;
     if (options.foreground) entry.foreground++;
@@ -198,10 +196,8 @@ export class MachineConnections {
       signal?.throwIfAborted();
       try { return await action(lease.client); }
       catch (error) {
-        if (accessDenied(error)) {
-          const owner = [...this.entries].find(entry => entry.client === lease.client);
-          if (owner) this.remove(owner, true);
-        }
+        const owner = [...this.entries].find(entry => entry.client === lease.client);
+        if (owner && accessDenied(error)) this.remove(owner, true);
         throw error;
       }
     };
@@ -281,18 +277,17 @@ export class MachineConnections {
     }
   }
   private rtc(entry: Entry): void {
-    if (!entry.removed) {
-      entry.client?.setDataChannelEnabled(entry.foreground > 0);
-      // Promotion retires the relay carrier. A background lease must retain
-      // that healthy RTC connection rather than close its only live path.
-      // After a real loss activePath is null, so background redials use relay.
-      entry.client?.setRtcEnabled((entry.foreground > 0 || entry.client.activePath === "rtc") && (typeof this.options.rtcEnabled === "function" ? this.options.rtcEnabled() : this.options.rtcEnabled !== false));
-    }
+    const { client, foreground, removed } = entry;
+    if (removed || !client) return;
+    client.setDataChannelEnabled(foreground > 0);
+    // Keep the adopted RTC path warm for background leases.
+    const preference = this.options.rtcEnabled;
+    client.setRtcEnabled((foreground > 0 || client.activePath === "rtc") &&
+      (typeof preference === "function" ? preference() : preference !== false));
   }
   /** An unused entry stays only while held; a held client recovers itself. */
   private settle(entry: Entry): void {
-    if (entry.users || entry.removed || entry.timer) return;
-    if (entry.holders.size) return;
+    if (entry.users || entry.removed || entry.timer || entry.holders.size) return;
     if (!entry.client || entry.client.connectionState !== "ready") { this.remove(entry); return; }
     entry.timer = setTimeout(() => this.remove(entry, false, "idle"), this.options.idleMs ?? 60_000);
   }

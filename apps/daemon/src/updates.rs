@@ -1,19 +1,5 @@
-//! Whether a newer build has been published.
-//!
-//! What gets asked is a plain file at a fixed address, not an API. The GitHub API
-//! counts sixty requests an hour against the *address* they come from, and
-//! everyone behind one office router shares that address — a limit worth avoiding
-//! even for something a person triggers by hand. The release workflow publishes
-//! the file under a name with no version in it, which is what makes the address
-//! stay put (`.github/workflows/release.yml`).
-//!
-//! It lives in the daemon rather than in the desktop shell for two reasons: the
-//! shell exists on Windows and macOS only (the stable macOS artifact still
-//! depends on signing/notarization), while Linux reaches the same workbench in a
-//! browser; and this way the outbound call needs no exception beyond what a
-//! released shell already opens for Hub WSS (`scripts/channel.mjs` stamps
-//! `https: wss:` into the shipping CSP — the tree's loopback-only CSP is the
-//! dev column).
+//! Discovers newer builds from the channel's release manifest.
+//! This runs in the daemon so native clients and Linux browsers use the same check.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -71,30 +57,21 @@ struct Platform {
 /// here ends up as one line under a button: not reaching the release host is
 /// something to say out loud, not something to log and then render "up to date".
 pub async fn check(manifest_url: &str, current: &str) -> UpdateStatus {
-    // A dev build has no manifest to ask: it is not on the update scale at
-    // all, and an empty URL failing to fetch would read as a network problem
-    // rather than as "nothing to compare against".
-    if manifest_url.is_empty() {
-        return UpdateStatus {
-            current: current.to_string(),
-            latest: None,
-            newer: false,
-            url: None,
-            download_url: None,
-            problem: None,
-        };
+    let mut report = UpdateStatus {
+        current: current.to_string(),
+        latest: None,
+        newer: false,
+        url: None,
+        download_url: None,
+        problem: None,
+    };
+    if !manifest_url.is_empty() {
+        match fetch(manifest_url).await {
+            Ok(manifest) => return status(current, &manifest),
+            Err(error) => report.problem = Some(format!("{error:#}")),
+        }
     }
-    match fetch(manifest_url).await {
-        Ok(manifest) => status(current, &manifest),
-        Err(error) => UpdateStatus {
-            current: current.to_string(),
-            latest: None,
-            newer: false,
-            url: None,
-            download_url: None,
-            problem: Some(format!("{error:#}")),
-        },
-    }
+    report
 }
 
 async fn fetch(url: &str) -> Result<Manifest> {
@@ -174,9 +151,6 @@ fn status(current: &str, manifest: &Manifest) -> UpdateStatus {
         // manifest never gets to put an executable URL into an API response.
         url: manifest.page.clone(),
         download_url: None,
-        // A reached manifest is a healthy check: `problem` is reserved for
-        // "we could not find out", and the UI carries the manual-download
-        // guidance on the `newer` branch instead.
         problem: None,
     }
 }

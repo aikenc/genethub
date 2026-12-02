@@ -52,28 +52,22 @@ pub enum ClientDebugRequest {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts")]
-pub enum ClientDebugAction {
-    Inspect,
-    Eval {
-        script: String,
-    },
-    Screenshot,
-    Act {
-        selector: String,
-        value: Option<String>,
-    },
-    Events,
-    Reload,
-}
-
 wire_types! {
+    #[wire_tag("kind")]
+    pub enum ClientDebugAction {
+        Inspect,
+        Eval {
+            script: String,
+        },
+        Screenshot,
+        Act {
+            selector: String,
+            value: Option<String>,
+        },
+        Events,
+        Reload,
+    }
+
     #[serde(untagged, rename_all_fields = "camelCase")]
     pub enum ClientDebugValue {
         Registered {

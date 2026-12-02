@@ -1,8 +1,4 @@
-//! Session lifecycle: create, run and persist.
-//!
-//! Everything here is agent-agnostic. The manager holds a `dyn AgentSession`
-//! and never learns which adapter produced it. Sessions persist across
-//! reloads, so a Live update swaps the binary under a running conversation.
+//! Adapter-agnostic session lifecycle and persistence.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -13,7 +9,7 @@ use std::time::Duration;
 
 use crate::dataplane::live::{LiveDelta, LiveFeed, LiveReader, SessionPublication};
 use crate::dataplane::object_versions::{object_version, ObjectRows, ObjectView};
-use crate::dataplane::sync::{Projection, Snapshot, SourceRead};
+use crate::dataplane::sync::{before_page, Projection, Snapshot, SourceRead};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
 use genehub_proto::{
@@ -50,7 +46,7 @@ use crate::adapter::usage::{self as token_usage};
 use crate::adapter::{
     AgentAdapter, AgentSession, PersistHandle, PromptInput, ProviderMap, SessionConfig,
 };
-use crate::diagnostics::Diagnostics;
+use crate::diagnostics::{read as read_diagnostics, Diagnostics};
 
 #[path = "activity.rs"]
 mod activity;
@@ -72,17 +68,12 @@ const DIRECTORY_ACTIVITY: &[SessionStatus] = &[
     SessionStatus::Failed,
 ];
 
-/// A session id that matches nothing in memory or on disk. The router maps
-/// this typed error to `notFound`; the Display text is user-facing and free
-/// to change without touching the wire classification.
+/// The router maps this error to `notFound`.
 #[derive(Debug, thiserror::Error)]
 #[error("会话不存在：{0}")]
 pub struct SessionMissing(pub String);
 
-/// The user terminated the project this would run in (`workspace.terminate`),
-/// or the project it belongs to. The router maps it to `conflict`. The person
-/// and the Agent that hit it read the same words: retrying cannot help, and
-/// lifting it is the user's call.
+/// A terminated project or ancestor prevents execution until the user resumes it.
 #[derive(Debug)]
 pub struct ProjectTerminated {
     pub workspace_id: String,
@@ -162,31 +153,15 @@ struct Live {
     store: Store,
     meta: Mutex<LiveMetadata>,
     execution_facts: Mutex<ExecutionFacts>,
-    /// The session narrative, plus the work items of the trunk currently being
-    /// built. Bounded on both counts: narrative grows with what was said, and
-    /// a trunk rolls over at a semantic batch boundary after its tool-call
-    /// threshold. Work items are dropped as soon
-    /// as their trunk is written, which is what keeps a round that runs for a
-    /// day from keeping a day of tool output resident
-    /// (`docs/session-storage.md` §4).
+    /// Narrative and open-trunk items. Confirmed trunk work is evicted from memory.
     items: ObjectView<String, u64, Arc<TimelineItem>>,
     /// Confirmed round records and pending writes share one ledger.
     rounds: Mutex<RoundLedger>,
-    /// When this session last published anything.
-    ///
-    /// Reported to clients while a turn is running, and only then, so that a
-    /// person waiting can see how long it has been quiet. Nothing in the daemon
-    /// reads it: silence is not evidence of death, and the only party who can
-    /// tell a long thought from a wedged process is the one who asked.
+    /// Last output timestamp, exposed while running, and its publication throttle.
     last_activity_ms: AtomicI64,
-    /// When activity was last reported to the change log.
     activity_noted_ms: AtomicI64,
     events: LiveFeed<LiveDelta>,
-    /// Shared rather than owned so a caller can take a handle to the agent and
-    /// let go of the lock before awaiting it. Everything that reaches an agent
-    /// crosses a process boundary, and holding this across one of those awaits
-    /// is what turns "the agent stopped answering" into "the session stopped
-    /// answering": stop, close, and every read of the session queue behind it.
+    /// Clone the handle before awaiting process I/O to keep session reads responsive.
     agent: Mutex<Option<Arc<dyn AgentSession>>>,
     /// Built-in Skills already pointed at in this process (proposal §6.4).
     reminded_skills: Mutex<HashSet<String>>,
@@ -225,6 +200,12 @@ struct Execution {
 }
 
 impl Execution {
+    fn turn_id_or_empty(execution: Option<&Self>) -> String {
+        execution
+            .and_then(|execution| execution.turn_id.clone())
+            .unwrap_or_default()
+    }
+
     fn new(id: u64) -> Self {
         Self {
             id,
@@ -252,17 +233,15 @@ struct Handover {
 }
 
 impl Handover {
-    async fn run<T>(
-        mut self,
-        action: impl Future<Output = Result<T>>,
-        stopped: &str,
-        expired: impl FnOnce() -> String,
-    ) -> Result<T> {
+    async fn run<T>(mut self, action: impl Future<Output = Result<T>>) -> Result<T> {
         let result = tokio::select! {
             biased;
-            _ = self.cancel.wait_for(|canceled| *canceled) => Err(anyhow!("{stopped}")),
-            result = tokio::time::timeout(HANDOVER_BUDGET, action) =>
-                result.unwrap_or_else(|_| Err(anyhow!(expired()))),
+            _ = self.cancel.wait_for(|canceled| *canceled) =>
+                Err(anyhow!("the execution was stopped during handover")),
+            result = tokio::time::timeout(HANDOVER_BUDGET, action) => result.unwrap_or_else(|_| {
+                Err(anyhow!("the agent did not take this message within {}s; delivery may be unknown",
+                    HANDOVER_BUDGET.as_secs()))
+            }),
         };
         if let Err(error) = &result {
             retire_execution(
@@ -300,18 +279,7 @@ impl Drop for Handover {
     }
 }
 
-/// One user request's lifecycle, possibly spanning several adapter turns.
-///
-/// `round_id` is minted by the daemon before the first adapter turn starts
-/// and never changes across an auto-stitched interruption (approval,
-/// guidance) or an explicitly continued one (`continuesRound`). Adapter turn
-/// ids are upstream labels only — see §3.2's "今天的 turn 不等于 round".
-///
-/// Deliberately narrower than the proposal's full shape: `contended` and
-/// `workspaceStart` need the workspace-observation step (§8 step 5) to mean
-/// anything, and adding fields nobody populates yet would be exactly the
-/// "看起来完整却是假的" mistake the proposal itself warns against (rule D).
-/// Who is ending a round, and therefore whether the turn id has to match.
+/// Whether settlement must match the current adapter turn.
 #[derive(Clone, Copy, Debug)]
 enum Settling<'a> {
     /// A terminal event from the agent. It must name the turn still running.
@@ -328,11 +296,7 @@ struct ActiveRound {
     /// The current and completed Human waits are tracked while the round runs.
     blocked_since_ms: Option<i64>,
     blocked_intervals: Vec<(i64, i64)>,
-    /// This round's still-open trunk — a bounded slice of its tool-call-
-    /// and-thinking stream (`docs/agent-analysis-substrate-proposal.md`
-    /// §3.2 direction three, §8 step 3). Exists because a round can run
-    /// long enough that "every item carries an overview" alone re-blows the
-    /// byte budget the round layer itself exists to avoid.
+    /// Bounded work for the open trunk.
     current_trunk: TrunkBuilder,
     /// The LLM round delta attributed to each recorded item, so the open
     /// trunk's rebuild reports the same rounds the builder counted while
@@ -355,6 +319,7 @@ impl RoundView {
         record: &RoundRecord,
         owner: &Arc<CatalogSessionRef>,
         inherited: Option<Projection>,
+        active_trunks: Option<u32>,
     ) -> Self {
         Self {
             owner: owner.clone(),
@@ -366,13 +331,14 @@ impl RoundView {
                 started_at_ms: record.started_at_ms,
                 ended_at_ms: record.ended_at_ms,
                 // Only an active in-memory round can confirm an unfinished record.
-                outcome: match record.outcome {
-                    Some(RoundOutcome::Completed) => RoundLayerOutcome::Completed,
-                    Some(RoundOutcome::Canceled) => RoundLayerOutcome::Canceled,
-                    Some(RoundOutcome::Superseded) => RoundLayerOutcome::Superseded,
+                outcome: match (active_trunks, record.outcome) {
+                    (Some(_), _) => RoundLayerOutcome::Running,
+                    (_, Some(RoundOutcome::Completed)) => RoundLayerOutcome::Completed,
+                    (_, Some(RoundOutcome::Canceled)) => RoundLayerOutcome::Canceled,
+                    (_, Some(RoundOutcome::Superseded)) => RoundLayerOutcome::Superseded,
                     _ => RoundLayerOutcome::Failed,
                 },
-                trunk_count: record.trunk_count,
+                trunk_count: active_trunks.unwrap_or(record.trunk_count),
             },
         }
     }
@@ -384,9 +350,11 @@ impl RoundView {
 
 #[derive(Default)]
 struct RoundLedger {
-    confirmed: Option<(Option<store::ChatVersion>, Arc<Vec<RoundRecord>>)>,
+    confirmed: Option<ConfirmedRounds>,
     pending: Option<(RoundRecord, Vec<Arc<TimelineItem>>)>,
 }
+
+type ConfirmedRounds = (Option<store::ChatVersion>, Arc<Vec<RoundRecord>>);
 
 impl RoundLedger {
     fn confirmed(
@@ -394,15 +362,13 @@ impl RoundLedger {
         store: &Store,
         owner: &CatalogSessionRef,
     ) -> Result<Arc<Vec<RoundRecord>>> {
-        let version = || store.chat_version(&owner.workspace_id, &owner.id);
+        let version = || store.chat_version(owner);
         loop {
             let tag = version();
-            if let Some((known, rows)) = &self.confirmed {
-                if *known == tag {
-                    return Ok(rows.clone());
-                }
+            if let Some((_, rows)) = self.confirmed.as_ref().filter(|(known, _)| *known == tag) {
+                return Ok(rows.clone());
             }
-            let rows = Arc::new(store.load_round_records(&owner.workspace_id, &owner.id)?);
+            let rows = Arc::new(store.load_round_records(owner)?);
             if version() == tag {
                 self.confirmed = Some((tag, rows.clone()));
                 return Ok(rows);
@@ -410,27 +376,21 @@ impl RoundLedger {
         }
     }
 
-    fn flush(
-        &mut self,
-        live: &Live,
-        owner: &CatalogSessionRef,
-        items: &[TimelineItem],
-    ) -> Result<()> {
-        if items.is_empty() && self.pending.is_none() {
-            return Ok(());
-        }
-        let store = &live.store;
-        let version = || store.chat_version(&owner.workspace_id, &owner.id);
-        // A local writer can incorporate a committed frame into the rows it
-        // already knows. A first write following a rebind has to reread disk.
-        let before = version();
-        let can_install = store.writes_session(&owner.workspace_id, &owner.id)
+    fn can_refresh(&self, live: &Live) -> bool {
+        live.store.writes_session(&live.owner)
             && self
                 .confirmed
                 .as_ref()
-                .is_some_and(|(tag, _)| tag == &before);
-        // A closing frame carries the prompt and transcript for the round.
-        // Earlier receipt frames keep their original insertion order on replay.
+                .is_some_and(|(tag, _)| *tag == live.chat_version())
+    }
+
+    fn flush(&mut self, live: &Live, items: &[TimelineItem]) -> Result<()> {
+        if items.is_empty() && self.pending.is_none() {
+            return Ok(());
+        }
+        let CatalogSessionRef { workspace_id, id } = &live.owner;
+        let can_refresh = self.can_refresh(live);
+        // A closing frame carries the prompt and transcript in replay order.
         let mut ids = HashSet::new();
         let narrative = self
             .pending
@@ -439,10 +399,9 @@ impl RoundLedger {
             .map(Arc::as_ref)
             .chain(items)
             .filter(|item| ids.insert(item.id()));
-        store.append_history_confirmed(
+        live.store.append_history_confirmed(
             Some(&live.projection),
-            &owner.workspace_id,
-            &owner.id,
+            (workspace_id, id),
             self.pending
                 .iter()
                 .map(|(round, _)| store::ChatRow::Round { round })
@@ -450,9 +409,9 @@ impl RoundLedger {
             || {},
         )?;
         let pending = self.pending.take();
-        if can_install {
+        if can_refresh {
             let (tag, confirmed) = self.confirmed.as_mut().expect("confirmed cut");
-            *tag = version();
+            *tag = live.chat_version();
             if let Some((record, _)) = pending {
                 let rows = Arc::make_mut(confirmed);
                 if let Some(row) = rows.iter_mut().find(|row| row.round_id == record.round_id) {
@@ -593,8 +552,7 @@ pub(crate) enum HistoryRead {
 struct ForkCut {
     meta: Arc<SessionMeta>,
     busy: bool,
-    round_id: Option<String>,
-    items: Vec<TimelineItem>,
+    transfer: ForkTransfer,
     checkpoint: Option<String>,
 }
 
@@ -659,16 +617,11 @@ impl ActiveRound {
     }
 }
 
-/// Opens the file `asset.preview` already resolved.
-///
-/// The workbench path is `<root handle>/<relative>`. Looking that string up
-/// under the primary folder reports the file missing even though preview
-/// itself succeeded. A resolver failure falls back to the plain relative
-/// path used by single-folder tests.
+/// Resolve the same root handle used by previews, with a plain-path fallback.
 async fn open_annotation_source(
     workspaces: Option<&crate::workspace::Workspaces>,
     workspace_id: &str,
-    fallback_root: &std::path::Path,
+    fallback_root: &Path,
     virtual_path: &str,
 ) -> std::result::Result<crate::files::PreviewFile, crate::files::PreviewFailure> {
     if let Some(workspaces) = workspaces {
@@ -695,10 +648,7 @@ pub struct SessionManager {
     diagnostics: Arc<Diagnostics>,
     sessions: RwLock<HashMap<String, Arc<Live>>>,
     creation_gate: Mutex<()>,
-    /// What each session's agent has left running. Owned here because that is
-    /// where the ownership is: a stray process belongs to the conversation
-    /// whose agent started it, and there is no such thing as one without a
-    /// session to answer for it (`crate::processes`).
+    /// Process attribution is scoped to the Agent's session.
     processes: Arc<crate::processes::Processes>,
     import_candidates: Mutex<HashMap<String, CachedImportCandidate>>,
     /// Daemon data-dir Skills root. Absent in unit tests that only need
@@ -707,13 +657,15 @@ pub struct SessionManager {
     /// Exact channel front door supplied by the launcher. This is a runtime
     /// binding, never inferred from a product or channel name.
     front_door_cli: Option<PathBuf>,
-    /// Ephemeral daemon secret for session-bound controller proofs. Reopened
-    /// Agent processes receive a fresh proof, so it never becomes project
-    /// source or durable user data.
+    /// Per-daemon secret for session-bound controller proofs.
     controller_secret: String,
-    /// The workspace registry's config, read for project ancestry; the
-    /// termination itself is the project's own marker. Unset in unit tests.
+    /// Registry used to resolve project ancestry for termination checks.
     workspace_config: std::sync::OnceLock<Arc<tokio::sync::RwLock<crate::config::Config>>>,
+}
+
+fn validate_content_batch(count: usize, kind: &str) -> Result<()> {
+    ensure!(count <= MAX_BATCH_GET, "batch too large: {count} {kind} (max {MAX_BATCH_GET})");
+    Ok(())
 }
 
 fn require_openable(meta: &SessionMeta) -> Result<()> {
@@ -728,10 +680,8 @@ fn require_openable(meta: &SessionMeta) -> Result<()> {
 }
 
 fn summary_is_active(s: &SessionSummary) -> bool {
-    matches!(
-        s.status,
-        SessionStatus::Running | SessionStatus::Waiting | SessionStatus::Failed
-    ) || s.interaction_summary.as_ref().is_some_and(|i| i.count > 0)
+    DIRECTORY_ACTIVITY.contains(&s.status)
+        || s.interaction_summary.as_ref().is_some_and(|i| i.count > 0)
         || s.coordination
             .as_ref()
             .is_some_and(|c| c.active || c.pending > 0 || c.ready > 0 || c.unknown > 0 || c.stale)
@@ -845,9 +795,7 @@ impl SessionManager {
         operation: &str,
         parameters: &serde_json::Value,
     ) -> Result<Option<SessionSummary>> {
-        let meta = self
-            .store
-            .committed_creation(workspace_id, operation, parameters)?;
+        let (_, meta) = self.store.resolve_creation(workspace_id, operation, parameters, false)?;
         match meta {
             Some(meta) => Ok(Some(self.project_meta(&meta, false).await)),
             None => Ok(None),
@@ -866,26 +814,21 @@ impl SessionManager {
         // Fail before creating anything if the agent is not real.
         self.registry.require(&target.agent_id)?;
 
-        let _creation = if context.receipt.is_some() {
-            Some(self.creation_gate.lock().await)
-        } else {
-            None
-        };
+        let _creation;
         let id = if let Some((operation, parameters)) = context.receipt {
+            _creation = self.creation_gate.lock().await;
             let (id, existing) =
                 self.store
-                    .reserve_creation(workspace_id, operation, parameters)?;
+                    .resolve_creation(workspace_id, operation, parameters, true)?;
             if let Some(meta) = existing {
                 return Ok(self.project_meta(&meta, false).await);
             }
-            id
+            Some(id)
         } else {
-            format!("s_{}", uuid::Uuid::new_v4().simple())
+            None
         };
-        let (tag_routing, routing_tags, media_tags) = match routing {
-            Some((tags, media)) => (true, tags, media),
-            None => (false, Vec::new(), Vec::new()),
-        };
+        let tag_routing = routing.is_some();
+        let (routing_tags, media_tags) = routing.unwrap_or_default();
         let now = now_ms();
         let meta = SessionMeta {
             tag_routing,
@@ -969,8 +912,7 @@ impl SessionManager {
         let ForkCut {
             meta: source_meta,
             busy,
-            round_id: source_round_id,
-            items,
+            transfer,
             checkpoint,
         } = source
             .read_history(None, || source.fork_cut(turn_id))
@@ -985,8 +927,7 @@ impl SessionManager {
             runtime: source_meta.agent_target(),
         });
         let same_agent = target.agent_id == source_meta.agent_id;
-        // A live turn still has usable history, but the agent is mid-prompt.
-        // Reconstruct from the selected boundary instead of asking it to fork.
+        // A busy adapter can be reconstructed from visible history only.
         let native_candidate = !source_meta.history_only
             && !busy
             && same_agent
@@ -1017,15 +958,12 @@ impl SessionManager {
         } else {
             false
         };
-        if !explicit_target && !source_adapter.capabilities().fork {
-            anyhow::bail!(
-                "the {} agent does not support forking",
-                source_meta.agent_id
-            );
-        }
-        if !explicit_target && checkpoint.is_none() {
-            anyhow::bail!("that turn has no Agent fork checkpoint");
-        }
+        ensure!(explicit_target || source_adapter.capabilities().fork, "the {} agent does not support forking",
+                source_meta.agent_id);
+        ensure!(
+            explicit_target || checkpoint.is_some(),
+            "that turn has no Agent fork checkpoint"
+        );
 
         let target_adapter = self.registry.require(&target.agent_id)?;
         if !native {
@@ -1039,7 +977,7 @@ impl SessionManager {
         }
         target.fast = target.fast.or(source_meta.fast);
 
-        let (persist, method, context_seed, context) = if native {
+        let (persist, window) = if native {
             self.ensure_started(&source, providers, false).await?;
             let checkpoint = checkpoint.expect("native was selected only with a checkpoint");
             let persist = source
@@ -1047,38 +985,14 @@ impl SessionManager {
                 .lock()
                 .await
                 .as_ref()
-                .ok_or_else(|| anyhow!("the source session has no running agent"))?
+                .context("the source session has no running agent")?
                 .fork(&checkpoint)
                 .await?;
-            (Some(persist), ForkMethod::NativeCheckpoint, None, None)
+            (Some(persist), None)
         } else {
             let catalog = target_adapter.catalog(providers).await;
-            let window = seed_window(
-                &catalog,
-                [target.model_id.as_deref(), catalog.default_model.as_deref()],
-            );
-            let built = build_context_seed(
-                session_id,
-                turn_id,
-                source_round_id.as_deref(),
-                &source_meta.agent_id,
-                &items,
-                seed_token_budget(window),
-                coverage_for_meta(&source_meta, items.len()).into(),
-            );
-            (
-                None,
-                ForkMethod::ReconstructedContext,
-                Some(built.seed),
-                Some(built.stats),
-            )
+            (None, runtime_window(&catalog, target.model_id.as_deref()))
         };
-
-        let now = now_ms();
-        let title = source_meta
-            .title
-            .as_deref()
-            .and_then(|title| title_from(&format!("{title} · 分支")));
         let (tag_routing, routing_tags, media_tags) = match routing {
             Some((routing_tags, media_tags)) => (true, routing_tags, media_tags),
             None if explicit_target => (false, Vec::new(), source_meta.media_tags.clone()),
@@ -1088,87 +1002,44 @@ impl SessionManager {
                 source_meta.media_tags.clone(),
             ),
         };
-        let meta = SessionMeta {
-            tag_routing,
-            routing_tags,
-            media_tags,
-            title,
-            title_locked: source_meta.title_locked,
-            checkpoint: SessionCheckpoint {
-                persist,
-                ..Default::default()
-            },
-            lineage: Some(SessionLineage {
-                source_session_id: session_id.to_string(),
-                source_turn_id: turn_id.to_string(),
-                source_agent_id: source_meta.agent_id.clone(),
-                method,
-                context,
-            }),
-            ..SessionMeta::initial(
-                format!("s_{}", uuid::Uuid::new_v4().simple()),
-                workspace_id.unwrap_or_else(|| source_meta.workspace_id.clone()),
-                target,
-                source_meta.cwd.clone(),
-                now,
-            )
-        };
-        self.commit_restored_session(meta, items, context_seed.as_ref(), &[])
-            .await
+        let mut meta = SessionMeta::initial(
+            None,
+            workspace_id.unwrap_or_else(|| source_meta.workspace_id.clone()),
+            target,
+            source_meta.cwd.clone(),
+            now_ms(),
+        );
+        meta.tag_routing = tag_routing;
+        meta.routing_tags = routing_tags;
+        meta.media_tags = media_tags;
+        meta.title_locked = source_meta.title_locked;
+        meta.persist = persist;
+        self.commit_fork(meta, transfer, true, window).await
     }
 
     pub async fn fork_export(&self, session_id: &str, turn_id: &str) -> Result<ForkTransfer> {
         let source = self.live(session_id).await?;
-        let (
-            ForkCut {
-                meta,
-                round_id,
-                items,
-                ..
-            },
-            refs,
-        ) = source
+        let (ForkCut { mut transfer, .. }, refs) = source
             .read_history(None, || async {
                 let cut = source.fork_cut(turn_id).await?;
                 Ok::<_, anyhow::Error>((cut, source.round_state.lock().await.open.refs.clone()))
             })
             .await?;
-        let through_boundary = items.len();
-        let portable = items.into_iter().map(portable_fork_item).collect();
-        let (selected, omitted, altered) = bound_imported_items(portable);
-        let mut coverage = coverage_for_meta(&meta, through_boundary);
-        let prior_omitted = coverage.omitted_item_count;
-        coverage.retained_item_count =
-            u64::try_from(through_boundary.saturating_sub(omitted)).unwrap_or(u64::MAX);
-        coverage.omitted_item_count =
-            prior_omitted.saturating_add(u64::try_from(omitted).unwrap_or(u64::MAX));
-        coverage.source_item_count = Some(
-            coverage
-                .retained_item_count
-                .saturating_add(coverage.omitted_item_count),
-        );
+        let (omitted, altered) = bound_fork_source(&mut transfer, false);
         if omitted > 0 || altered > 0 {
-            coverage.reason =
+            transfer.coverage.reason =
                 Some("the portable fork retained a bounded recent visible-history window".into());
         }
-        // Thumbnails and blob references cross; payloads never do. A produced
-        // image's original stays in the source session's blob layer and is
-        // drilled into through its ref while the source remains reachable.
-        let mut blob_appendix: Vec<BlobOverview> =
-            selected.iter().flat_map(rounds::blob_overviews).collect();
-        for row in &mut blob_appendix {
-            row.blob = refs.get(&row.item_id).cloned();
-        }
-        Ok(ForkTransfer {
-            source_session_id: session_id.to_string(),
-            source_turn_id: turn_id.to_string(),
-            source_agent_id: meta.agent_id.clone(),
-            source_round_id: round_id,
-            title: meta.title.clone(),
-            coverage,
-            items: selected,
-            blob_appendix,
-        })
+        transfer.blob_appendix = transfer
+            .items
+            .iter()
+            .flat_map(rounds::blob_overviews)
+            .map(|mut row| {
+                row.blob = refs.get(&row.item_id).cloned();
+                row
+            })
+            .collect();
+        Ok(transfer)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1182,90 +1053,82 @@ impl SessionManager {
         source_accessible: bool,
         routing: Option<(Vec<String>, Vec<String>)>,
     ) -> Result<SessionSummary> {
-        let blob_appendix = std::mem::take(&mut transfer.blob_appendix);
-        if target.workspace_id.as_deref() != Some(workspace_id) {
-            anyhow::bail!("the fork target workspace does not match the validated workspace");
-        }
+        ensure!(
+            target.workspace_id.as_deref() == Some(workspace_id),
+            "the fork target workspace does not match the validated workspace"
+        );
         let mut target = target.runtime;
         if !matches!(
             transfer.items.last(),
             Some(TimelineItem::TurnSummary { stats, .. })
                 if stats.turn_id == transfer.source_turn_id
         ) {
-            anyhow::bail!("the portable fork does not end at its declared completed turn");
+            bail!("the portable fork does not end at its declared completed turn");
         }
-        let raw_count = transfer.items.len();
-        let portable = transfer.items.into_iter().map(portable_fork_item).collect();
-        let (items, omitted, altered) = bound_imported_items(portable);
-        let mut coverage = transfer.coverage;
+        let (omitted, altered) = bound_fork_source(&mut transfer, true);
         if omitted > 0 || altered > 0 {
-            coverage.retained_item_count = coverage
-                .retained_item_count
-                .min(u64::try_from(raw_count.saturating_sub(omitted)).unwrap_or(u64::MAX));
-            coverage.omitted_item_count = coverage
-                .omitted_item_count
-                .saturating_add(u64::try_from(omitted).unwrap_or(u64::MAX));
-            coverage.source_item_count = Some(
-                coverage.source_item_count.unwrap_or(0).max(
-                    coverage
-                        .retained_item_count
-                        .saturating_add(coverage.omitted_item_count),
-                ),
-            );
-            coverage.reason =
+            transfer.coverage.reason =
                 Some("the destination bounded the portable fork before reconstruction".into());
         }
         if !source_accessible {
+            let coverage = &mut transfer.coverage;
             coverage.retrieval = RetrievalCapability::Unavailable;
-            if coverage.reason.is_none() {
-                coverage.reason =
-                    Some("the source session remains on another machine after this fork".into());
-            }
+            coverage.reason.get_or_insert_with(|| {
+                "the source session remains on another machine after this fork".into()
+            });
         }
         let adapter = self.registry.require(&target.agent_id)?;
         require_available_agent(adapter.as_ref(), &target.agent_id).await?;
         let catalog = adapter.catalog(providers).await;
         target.model_id = target.model_id.or_else(|| catalog.default_model.clone());
         let window = seed_window(&catalog, [target.model_id.as_deref()]);
-        let built = build_context_seed(
-            &transfer.source_session_id,
-            &transfer.source_turn_id,
-            transfer.source_round_id.as_deref(),
-            &transfer.source_agent_id,
-            &items,
-            seed_token_budget(window),
-            ContextSeedOptions {
-                base_coverage: coverage,
-                source_accessible,
-            },
-        );
-        let now = now_ms();
-        let tag_routing = routing.is_some();
-        let (routing_tags, media_tags) = routing.unwrap_or_default();
-        let meta = SessionMeta {
-            tag_routing,
-            routing_tags,
-            media_tags,
-            title: transfer
-                .title
-                .as_deref()
-                .and_then(|title| title_from(&format!("{title} · 分支"))),
-            lineage: Some(SessionLineage {
-                source_session_id: transfer.source_session_id,
-                source_turn_id: transfer.source_turn_id,
-                source_agent_id: transfer.source_agent_id,
-                method: ForkMethod::ReconstructedContext,
-                context: Some(built.stats),
-            }),
-            ..SessionMeta::initial(
-                format!("s_{}", uuid::Uuid::new_v4().simple()),
-                workspace_id.to_string(),
-                target,
-                cwd,
-                now,
+        let mut meta = SessionMeta::initial(None, workspace_id.to_owned(), target, cwd, now_ms());
+        meta.tag_routing = routing.is_some();
+        (meta.routing_tags, meta.media_tags) = routing.unwrap_or_default();
+        self.commit_fork(meta, transfer, source_accessible, window)
+            .await
+    }
+
+    async fn commit_fork(
+        &self,
+        mut meta: SessionMeta,
+        transfer: ForkTransfer,
+        source_accessible: bool,
+        window: Option<u64>,
+    ) -> Result<SessionSummary> {
+        let built = meta.persist.is_none().then(|| {
+            build_context_seed(
+                &transfer.source_session_id,
+                &transfer.source_turn_id,
+                transfer.source_round_id.as_deref(),
+                &transfer.source_agent_id,
+                &transfer.items,
+                seed_token_budget(window),
+                ContextSeedOptions {
+                    base_coverage: transfer.coverage,
+                    source_accessible,
+                },
             )
+        });
+        let (method, context, seed) = match built {
+            Some(built) => (
+                ForkMethod::ReconstructedContext,
+                Some(built.stats),
+                Some(built.seed),
+            ),
+            None => (ForkMethod::NativeCheckpoint, None, None),
         };
-        self.commit_restored_session(meta, items, Some(&built.seed), &blob_appendix)
+        meta.created_at_ms = now_ms();
+        meta.updated_at_ms = meta.created_at_ms;
+        meta.title = fork_title(transfer.title.as_deref());
+        meta.lineage = Some(SessionLineage {
+            source_session_id: transfer.source_session_id,
+            source_turn_id: transfer.source_turn_id,
+            source_agent_id: transfer.source_agent_id,
+            method,
+            context,
+        });
+        self.commit_restored_session(meta, transfer.items, seed.as_ref(), &transfer.blob_appendix)
             .await
     }
 
@@ -1289,65 +1152,54 @@ impl SessionManager {
         });
         let mut sources = Vec::new();
         for (agent_id, label, result) in discovered {
-            match result {
-                Ok(Some(candidates)) => {
-                    let mut public = Vec::new();
-                    for candidate in candidates {
-                        let source_key = import_source_key(&agent_id, &cwd, &candidate.source_id);
-                        if duplicate_keys.contains(&source_key) {
-                            filtered_duplicates = filtered_duplicates.saturating_add(1);
-                            continue;
-                        }
-                        let candidate_id = format!("ic_{}", uuid::Uuid::new_v4().simple());
-                        cached.insert(
-                            candidate_id.clone(),
-                            CachedImportCandidate {
-                                workspace_id: workspace_id.to_string(),
-                                cwd: cwd.clone(),
-                                agent_id: agent_id.clone(),
-                                source_id: candidate.source_id,
-                                source_key,
-                                title: candidate.title.clone(),
-                                expires_at_ms,
-                            },
-                        );
-                        public.push(SessionImportCandidate {
-                            candidate_id,
-                            agent_id: agent_id.clone(),
-                            title: candidate.title,
-                            preview: candidate.preview,
-                            updated_at_ms: candidate.updated_at_ms,
-                            continuation: candidate.continuation,
-                        });
-                    }
-                    sources.push(SessionImportSource {
-                        agent_id,
-                        label,
-                        supported: true,
-                        candidates: public,
-                        error: None,
-                    });
+            let mut source = SessionImportSource {
+                agent_id,
+                label,
+                supported: true,
+                candidates: Vec::new(),
+                error: None,
+            };
+            let candidates = match result {
+                Ok(Some(candidates)) => candidates,
+                Ok(None) => {
+                    source.supported = false;
+                    Vec::new()
                 }
-                Ok(None) => sources.push(SessionImportSource {
-                    agent_id,
-                    label,
-                    supported: false,
-                    candidates: Vec::new(),
-                    error: None,
-                }),
                 Err(error) => {
-                    tracing::warn!(agent = %agent_id, %error, "session import discovery failed");
-                    sources.push(SessionImportSource {
-                        agent_id,
-                        label,
-                        supported: true,
-                        candidates: Vec::new(),
-                        // Provider paths and native handles stay out of RPC
-                        // errors; the daemon log retains the detailed cause.
-                        error: Some("读取失败，请查看日志".into()),
-                    });
+                    tracing::warn!(agent = %source.agent_id, %error, "session import discovery failed");
+                    source.error = Some("读取失败，请查看日志".into());
+                    Vec::new()
                 }
+            };
+            for candidate in candidates {
+                let source_key = import_source_key(&source.agent_id, &cwd, &candidate.source_id);
+                if duplicate_keys.contains(&source_key) {
+                    filtered_duplicates = filtered_duplicates.saturating_add(1);
+                    continue;
+                }
+                let candidate_id = format!("ic_{}", uuid::Uuid::new_v4().simple());
+                cached.insert(
+                    candidate_id.clone(),
+                    CachedImportCandidate {
+                        workspace_id: workspace_id.to_owned(),
+                        cwd: cwd.clone(),
+                        agent_id: source.agent_id.clone(),
+                        source_id: candidate.source_id,
+                        source_key,
+                        title: candidate.title.clone(),
+                        expires_at_ms,
+                    },
+                );
+                source.candidates.push(SessionImportCandidate {
+                    candidate_id,
+                    agent_id: source.agent_id.clone(),
+                    title: candidate.title,
+                    preview: candidate.preview,
+                    updated_at_ms: candidate.updated_at_ms,
+                    continuation: candidate.continuation,
+                });
             }
+            sources.push(source);
         }
         Ok(SessionImportListing {
             sources,
@@ -1356,9 +1208,7 @@ impl SessionManager {
         })
     }
 
-    /// Full-history pass for exactly one expiring candidate. The candidate is
-    /// consumed before provider I/O, so a retry always starts with a fresh
-    /// discovery result rather than accidentally importing twice.
+    /// Consume a candidate before provider I/O to prevent duplicate imports.
     pub async fn import(
         &self,
         workspace_id: &str,
@@ -1375,7 +1225,7 @@ impl SessionManager {
             || candidate.workspace_id != workspace_id
             || candidate.cwd != cwd
         {
-            anyhow::bail!("that import candidate expired; refresh the list");
+            bail!("that import candidate expired; refresh the list");
         }
         if self
             .store
@@ -1383,20 +1233,19 @@ impl SessionManager {
             .await?
             .contains(&candidate.source_key)
         {
-            anyhow::bail!("that Agent session has already been imported");
+            bail!("that Agent session has already been imported");
         }
         let mut history = self
             .registry
             .import_history(&candidate.agent_id, &cwd, &candidate.source_id)
             .await?;
         let source_item_count = history.items.len();
-        let (bounded_items, omitted_items, altered_items) = bound_imported_items(history.items);
-        history.items = bounded_items;
+        let (items, omitted_items, altered_items) = bound_imported_items(history.items);
         let unavailable_items = omitted_items.saturating_add(altered_items);
+        let retained = source_item_count.saturating_sub(unavailable_items);
         if unavailable_items > 0 {
             history.warnings.push(format!(
-                "历史过长：GeneHub 完整保留 {} 项，省略或裁剪 {unavailable_items} 项；原 Agent 会话可能仍保留完整上下文",
-                source_item_count.saturating_sub(unavailable_items)
+                "历史过长：GeneHub 完整保留 {retained} 项，省略或裁剪 {unavailable_items} 项；原 Agent 会话可能仍保留完整上下文"
             ));
         }
         let mut continuation = history.continuation;
@@ -1407,21 +1256,12 @@ impl SessionManager {
                 .push("Agent 没有返回可恢复句柄，已按只读历史导入".into());
         }
         let now = now_ms();
-        let created_at_ms = if history.created_at_ms > 0 {
-            history.created_at_ms
-        } else {
-            now
-        };
-        let updated_at_ms = if history.updated_at_ms > 0 {
-            history.updated_at_ms
-        } else {
-            now
-        };
+        let recorded_at = |at| if at > 0 { at } else { now };
         let agent_id = candidate.agent_id.clone();
         let meta = SessionMeta {
             title: history.title.or(Some(candidate.title)),
-            created_at_ms,
-            updated_at_ms,
+            created_at_ms: recorded_at(history.created_at_ms),
+            updated_at_ms: recorded_at(history.updated_at_ms),
             checkpoint: SessionCheckpoint { persist: history.persist, ..Default::default() },
             imported: Some(ImportedSessionMeta {
                 source_key: candidate.source_key,
@@ -1430,10 +1270,7 @@ impl SessionManager {
                 warnings: history.warnings,
                 coverage: Some(HistoryCoverage {
                     source_item_count: Some(u64::try_from(source_item_count).unwrap_or(u64::MAX)),
-                    retained_item_count: u64::try_from(
-                        source_item_count.saturating_sub(unavailable_items),
-                    )
-                    .unwrap_or(u64::MAX),
+                    retained_item_count: u64::try_from(retained).unwrap_or(u64::MAX),
                     omitted_item_count: u64::try_from(unavailable_items).unwrap_or(u64::MAX),
                     retrieval: if unavailable_items == 0 {
                         RetrievalCapability::Genehub
@@ -1448,15 +1285,14 @@ impl SessionManager {
                 }),
             }),
             ..SessionMeta::initial(
-                format!("s_{}", uuid::Uuid::new_v4().simple()),
+                None,
                 workspace_id.to_string(),
-                SessionMeta::unconfigured_agent(agent_id),
+                crate::agent_routing::target_with_model(agent_id, None),
                 cwd,
                 now,
             )
         };
-        self.commit_restored_session(meta, history.items, None, &[])
-            .await
+        self.commit_restored_session(meta, items, None, &[]).await
     }
 
     async fn commit_restored_session(
@@ -1470,8 +1306,9 @@ impl SessionManager {
         let mut sessions = self.sessions.write().await;
         let owner = meta.catalog_ref();
         let result = (|| {
-            self.store
-                .append_chat_items(None, &owner.workspace_id, &owner.id, &items)?;
+            self.store.append_history_confirmed(
+                None, (&owner.workspace_id, &owner.id), store::narrative_rows(&items), || {},
+            )?;
             if let Some(seed) = seed {
                 self.store.save_seed(&owner, seed)?;
             }
@@ -1487,8 +1324,7 @@ impl SessionManager {
         result
     }
 
-    /// The caller holds the session map write guard through publication,
-    /// fencing concurrent rehydration against the new in-memory session.
+    /// Hold the session map guard through publication to fence concurrent opens.
     fn commit_new_session(
         &self,
         sessions: &mut HashMap<String, Arc<Live>>,
@@ -1522,48 +1358,37 @@ impl SessionManager {
         if let Some(live) = self.resident(session_id).await {
             return self.check_live_binding(live, bound);
         }
-        // Not in memory: rehydrate from disk so a restart does not lose access
-        // to past conversations.
         let mut meta = match bound {
             Some(key) => self.store.find_bound_meta(key).await,
             None => self.store.find_meta(session_id).await,
         }
         .ok_or_else(|| SessionMissing(session_id.to_string()))?;
         require_openable(&meta)?;
-        let observed = self.store.chat_version(&meta.workspace_id, &meta.id);
-        let mut chat = self.store.load_chat(&meta.workspace_id, &meta.id)?;
+        let owner = meta.catalog_ref();
+        let observed = self.store.chat_version(&owner);
+        let mut chat = self.store.load_chat(&owner.workspace_id, &owner.id)?;
         if let Some(repaired) = self.store.repair_catalog_noise_title(&meta, Some(&chat)) {
             meta = repaired;
         }
-        let restored_round = if meta.has_pending_interaction()
+        let pending_interaction = meta.has_pending_interaction()
             && meta
                 .interaction
                 .decision()
-                .is_none_or(|decision| !decision.completed_in(&chat))
-        {
-            chat.rounds
-                .last()
-                .map(|record| -> Result<ActiveRound> {
-                    let mut record = record.clone();
-                    record.outcome = None;
-                    record.trunk_count = self
-                        .store
-                        .load_trunk_index(&meta.workspace_id, &meta.id, record.ord)?
-                        .len() as u32;
-                    Ok(ActiveRound::new(record, Some(meta.updated_at_ms)))
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        // Reuse the decoded rounds only if the log and its append marker still
-        // match the version seen before opening the chat.
-        let version = observed.filter(|tag| {
-            self.store
-                .chat_version(&meta.workspace_id, &meta.id)
-                .as_ref()
-                == Some(tag)
-        });
+                .is_none_or(|decision| !decision.completed_in(&chat));
+        let restored_round =
+            if let Some(record) = chat.rounds.last().filter(|_| pending_interaction) {
+                let mut record = record.clone();
+                record.outcome = None;
+                record.trunk_count = self
+                    .store
+                    .load_trunk_index(&meta.workspace_id, &meta.id, record.ord)?
+                    .len() as u32;
+                Some(ActiveRound::new(record, Some(meta.updated_at_ms)))
+            } else {
+                None
+            };
+        // Reuse decoded rounds only for the version that produced them.
+        let version = observed.filter(|tag| self.store.chat_version(&owner).as_ref() == Some(tag));
         let unsaved = chat.add_checkpoint(self.store.load_open_turn(&meta.workspace_id, &meta.id)?);
         let live = Arc::new(Live::new_with_history(
             meta,
@@ -1625,20 +1450,15 @@ impl SessionManager {
     ) -> Result<(Option<Arc<Live>>, Arc<SessionMeta>)> {
         let loaded = self.resident(session_id).await;
         let owner = bound.or(loaded.as_ref().map(|live| &live.owner));
-        if let Some(key) = owner {
+        let meta = if let Some(key) = owner {
             self.require_bound_workspace(key)?;
-        }
-        let meta = match owner {
-            Some(key) => match self.store.confirmed_metadata(key) {
+            match self.store.confirmed_metadata(key) {
                 Some(meta) => Some(meta),
                 None if bound.is_some() => self.store.find_bound_meta(key).await.map(Arc::new),
-                None => self
-                    .store
-                    .load_meta(&key.workspace_id, &key.id)
-                    .ok()
-                    .map(Arc::new),
-            },
-            None => self.store.find_meta(session_id).await.map(Arc::new),
+                None => self.store.load_meta(&key.workspace_id, &key.id).ok().map(Arc::new),
+            }
+        } else {
+            self.store.find_meta(session_id).await.map(Arc::new)
         }
         .ok_or_else(|| SessionMissing(session_id.to_string()))?;
         let live = loaded.filter(|live| bound.is_none_or(|bound| bound == &live.owner));
@@ -1666,9 +1486,7 @@ impl SessionManager {
             .map(|meta| meta.workspace_id)
     }
 
-    /// Returns the durable Human tags plus media requirements observed anywhere
-    /// in the visible history. Scanning also upgrades sessions written before
-    /// `mediaTags` existed without a migration pass over every workspace.
+    /// Include media observed before durable routing tags were introduced.
     pub(crate) async fn routing_requirements(
         &self,
         session_id: &str,
@@ -1746,17 +1564,8 @@ impl SessionManager {
         }
     }
 
-    /// Ends every session of these projects. Called once the registry has
-    /// recorded the termination, so from here on every way a turn starts
-    /// refuses, whoever asks. Each session is closed
-    /// as `session.close` does: its turn and the processes it left are
-    /// stopped, a question it is waiting on is canceled and queued input stays
-    /// paused. A session loaded only to be stopped is let go again, so another
-    /// channel can continue it after a resume. Returns how many sessions were
-    /// closed.
-    ///
-    /// One wedged Agent must not leave the others running, so every session
-    /// is tried and the first failure is returned afterwards.
+    /// Stop all terminated-project sessions and report the first failure after the drain.
+    /// Release writers acquired for this stop so another channel can resume them.
     pub async fn stop_workspaces(&self, workspace_ids: &[String]) -> Result<usize> {
         let mut targets: std::collections::BTreeSet<_> = self
             .sessions
@@ -1778,7 +1587,7 @@ impl SessionManager {
             let result = match self.live(&session_id).await {
                 Ok(live) => {
                     let workspace_id = &live.owner.workspace_id;
-                    let held = self.store.writes_session(&workspace_id, &session_id);
+                    let held = self.store.writes_session(&live.owner);
                     match self.close(&session_id).await {
                         Ok(()) if !held => self.store.release_session(&workspace_id, &session_id),
                         result => result,
@@ -1921,24 +1730,21 @@ impl SessionManager {
     ) -> Result<Snapshot> {
         let mut known = Vec::new();
         for (raw, version) in keys {
-            let parts: Vec<String> = serde_json::from_str(raw)?;
-            match parts.as_slice() {
+            let mut parts: Vec<String> = serde_json::from_str(raw)?;
+            match parts.as_mut_slice() {
                 [kind, workspace_id, id]
                     if kind == "session" && id.len() <= 200 && workspace_id.len() <= 200 =>
                 {
                     let key = CatalogSessionRef {
-                        workspace_id: workspace_id.clone(),
-                        id: id.clone(),
+                        workspace_id: std::mem::take(workspace_id),
+                        id: std::mem::take(id),
                     };
-                    known.push((
-                        raw.as_str(),
-                        key,
-                        version.version().is_some_and(|value| value.ends_with(":1")),
-                    ));
+                    let active = version.version().is_some_and(|value| value.ends_with(":1"));
+                    known.push((raw.as_str(), key, active));
                 }
                 [kind, id] if kind == "workspace" && id.len() <= 200 => {}
                 [kind] if kind == "errors" || kind == "page" => {}
-                _ => anyhow::bail!("invalid directory cache reference"),
+                _ => bail!("invalid directory cache reference"),
             }
         }
         const HEAD_LIMIT: usize = 100;
@@ -1959,7 +1765,7 @@ impl SessionManager {
         }
         if history.is_some() {
             let cursor = cursor.map(|raw| read.encode(&raw));
-            selected.put("[\"page\"]".into(), &cursor, object_version(&cursor)?)?;
+            selected.put("[\"page\"]", &cursor, object_version(&cursor)?)?;
         }
         let mut budget = crate::blocking::WorkBudget::new();
         for meta in rows.rows {
@@ -1969,13 +1775,9 @@ impl SessionManager {
                 self.project_catalog_summary(&meta, head.contains(&key))
                     .await,
             )?;
-            selected.put(key, &row, row.version.clone())?;
+            selected.put(key, &row, row.version.as_str())?;
         }
-        selected.put(
-            serde_json::to_string(&["errors"])?,
-            &errors,
-            object_version(&errors)?,
-        )?;
+        selected.put("[\"errors\"]", &errors, object_version(&errors)?)?;
         Ok(selected)
     }
 
@@ -1992,7 +1794,7 @@ impl SessionManager {
         let workspace = request.workspace_id.as_deref();
         let limit = request.limit as usize;
         let (metadata, next_cursor) =
-            crate::diagnostics::read::observe("page_metadata", workspace, None, async {
+            read_diagnostics::observe("page_metadata", workspace, None, async {
                 let live = if active_only {
                     Some(self.live_session_refs(DIRECTORY_ACTIVITY).await)
                 } else {
@@ -2179,9 +1981,7 @@ impl SessionManager {
         Ok((workspace_id.clone(), space_home, session_dir))
     }
 
-    /// A bounded-reader view frozen at an optional round boundary. This is the
-    /// single source for the CLI pages below, so inspect/narrative/rounds agree
-    /// on both the digest and what "through round" means.
+    /// Share one history cut and digest across bounded CLI views.
     async fn read_view(
         &self,
         session_id: &str,
@@ -2192,16 +1992,11 @@ impl SessionManager {
         let key = serde_json::to_string(&("session.history-facts", through_round_id))?;
         let read = || async {
             let views = self.round_views(&live).await?;
-            let through = through_round_id
-                .map(|id| {
-                    views
-                        .iter()
-                        .position(|view| view.summary.round_id == id)
-                        .map(|index| index + 1)
-                        .ok_or_else(|| anyhow!("no such round: {id}"))
-                })
-                .transpose()?
-                .unwrap_or(views.len());
+            let through = match through_round_id {
+                None => views.len(),
+                Some(id) => views.iter().position(|view| view.summary.round_id == id)
+                    .with_context(|| format!("no such round: {id}"))? + 1,
+            };
             let rounds: Vec<_> = views[..through]
                 .iter()
                 .map(|view| view.summary.clone())
@@ -2289,7 +2084,7 @@ impl SessionManager {
                         .ok_or_else(|| anyhow!("no such narrative item: {item_id}"))?;
                     (vec![item], None)
                 } else {
-                    crate::dataplane::sync::before_page(&view.items, cursor, limit)?
+                    before_page(&view.items, cursor, limit)?
                 };
                 HistoryRead::Narrative(SessionNarrativePage {
                     source,
@@ -2299,8 +2094,7 @@ impl SessionManager {
             }
             Rounds => {
                 let source = view.source().await?;
-                let (rounds, next_cursor) =
-                    crate::dataplane::sync::before_page(&view.rounds, cursor, limit)?;
+                let (rounds, next_cursor) = before_page(&view.rounds, cursor, limit)?;
                 HistoryRead::Rounds(SessionRoundPage {
                     source,
                     rounds,
@@ -2344,15 +2138,10 @@ impl SessionManager {
             records
                 .iter()
                 .map(|record| {
-                    let mut view = RoundView::from_record(record, &owner, None);
-                    if let Some(round) =
-                        running.filter(|round| round.record.round_id == record.round_id)
-                    {
-                        view.summary.outcome = RoundLayerOutcome::Running;
-                        view.summary.trunk_count =
-                            round.record.trunk_count + u32::from(has_open_trunk);
-                    }
-                    view
+                    let active_trunks = running
+                        .filter(|round| round.record.round_id == record.round_id)
+                        .map(|round| round.record.trunk_count + u32::from(has_open_trunk));
+                    RoundView::from_record(record, &owner, None, active_trunks)
                 })
                 .collect::<Vec<_>>()
         };
@@ -2390,13 +2179,10 @@ impl SessionManager {
                         else {
                             return Ok((inherited, false));
                         };
-                        let Ok(rounds) = self
-                            .store
-                            .load_round_records(&parent.workspace_id, &parent.id)
-                        else {
+                        let parent_owner = Arc::new(parent.catalog_ref());
+                        let Ok(rounds) = self.store.load_round_records(&parent_owner) else {
                             return Ok((inherited, false));
                         };
-                        let parent_owner = Arc::new(parent.catalog_ref());
                         let source = self.store.metadata_source((*parent_owner).clone());
                         inherited.extend(
                             rounds
@@ -2415,6 +2201,7 @@ impl SessionManager {
                                         record,
                                         &parent_owner,
                                         Some(source.clone()),
+                                        None,
                                     )
                                 }),
                         );
@@ -2450,10 +2237,7 @@ impl SessionManager {
                 None => summaries.push(summary.clone()),
             }
         }
-        // Codex builds that emitted both the started and completed
-        // `contextCompaction` item could persist the same marker twice. The
-        // first marker closed the real trunk; the second became a marker-only
-        // trunk. Keep old sessions readable without rewriting their ledger.
+        // Older Codex builds could persist a duplicate marker-only trunk.
         let mut marker_ids = HashSet::new();
         summaries.retain(|summary| {
             let duplicate_marker_only = summary.blob_count == 0
@@ -2483,50 +2267,36 @@ impl SessionManager {
         let mut trunk = match open.filter(|open| open.summary.index == summary.index) {
             Some(open) => open.clone(),
             None => {
-                // Inherited trunk rows refer to the physical owner's dialogue IDs.
-                // Reuse that owner's confirmed text across the visible rounds and
-                // forks; a child adapter can reuse the same ID for a new item.
-                let inherited = match &view.inherited {
-                    Some(source) => source
+                // Resolve dialogue against its physical owner because forks can reuse IDs.
+                let live = live.filter(|_| view.inherited.is_none());
+                let inherited = if let Some(source) = &view.inherited {
+                    source
                         .snapshot_if(
                             "session.inherited-message-text",
-                            || async { self.store.chat_version(workspace_id, id) },
+                            || async { self.store.chat_version(&view.owner) },
                             || async {
-                                let texts: HashMap<_, _> = self
-                                    .store
-                                    .load_chat(workspace_id, id)?
-                                    .items
-                                    .into_iter()
-                                    .filter_map(|item| match item {
-                                        TimelineItem::AssistantMessage { id, text, .. } => {
-                                            Some((id, text))
-                                        }
-                                        _ => None,
-                                    })
-                                    .collect();
+                                let texts =
+                                    self.store.load_message_text(&view.owner, false)?;
                                 Ok::<_, anyhow::Error>((texts, true))
                             },
                         )
                         .await
-                        .ok(),
-                    None => None,
+                        .ok()
+                } else {
+                    None
                 };
                 self.store.read_trunk(
-                    workspace_id,
-                    id,
+                    &view.owner,
                     view.ord,
-                    summary,
-                    |id| {
-                        if let Some(text) = inherited.as_ref().and_then(|texts| texts.get(id)) {
-                            return Some(text.clone());
-                        }
-                        let item = live.filter(|_| view.inherited.is_none())?.items.get(id)?;
-                        match item.as_ref() {
-                            TimelineItem::AssistantMessage { text, .. } => Some(text.clone()),
-                            _ => None,
-                        }
-                    },
-                    true,
+                    summary.index,
+                    Some(&|id| {
+                        inherited.as_ref().and_then(|texts| texts.get(id)).cloned().or_else(|| {
+                            match live?.items.get(id)?.as_ref() {
+                                TimelineItem::AssistantMessage { text, .. } => Some(text.clone()),
+                                _ => None,
+                            }
+                        })
+                    }),
                 )?
             }
         };
@@ -2548,8 +2318,7 @@ impl SessionManager {
         let (_, meta) = self.session_metadata(session_id, None).await?;
         require_openable(&meta)?;
         let key = meta.catalog_ref();
-        let source = self.store.metadata_source(key.clone());
-        Ok((key, source))
+        Ok((key.clone(), self.store.metadata_source(key)))
     }
 
     pub(crate) async fn read_round_layer(
@@ -2580,8 +2349,7 @@ impl SessionManager {
             let (index, open) = self.trunk_index(&live, view).await?;
             let mut round = view.summary.clone();
             round.trunk_count = index.len() as u32;
-            let (mut trunks, next_cursor) =
-                crate::dataplane::sync::before_page(&index, cursor, limit.unwrap_or(20))?;
+            let (mut trunks, next_cursor) = before_page(&index, cursor, limit.unwrap_or(20))?;
             let expanded_trunk = match (expand, trunks.last_mut()) {
                 (true, Some(summary)) => {
                     let trunk = self
@@ -2608,9 +2376,7 @@ impl SessionManager {
         session_id: &str,
         refs: &[TrunkLocator],
     ) -> Result<Vec<RoundTrunk>> {
-        if refs.len() > MAX_BATCH_GET {
-            bail!("batch too large: {} refs (max {MAX_BATCH_GET})", refs.len());
-        }
+        validate_content_batch(refs.len(), "refs")?;
         if refs.is_empty() {
             return Ok(Vec::new());
         }
@@ -2646,11 +2412,7 @@ impl SessionManager {
 
     /// Resolves an ordered set of locators through the session's visible object window.
     pub async fn blobs(&self, session_id: &str, blobs: &[BlobRef]) -> Result<Vec<BlobPayload>> {
-        ensure!(
-            blobs.len() <= MAX_BATCH_GET,
-            "batch too large: {} blobs (max {MAX_BATCH_GET})",
-            blobs.len()
-        );
+        validate_content_batch(blobs.len(), "blobs")?;
         if blobs.is_empty() {
             return Ok(Vec::new());
         }
@@ -2662,43 +2424,28 @@ impl SessionManager {
                 .iter()
                 .map(|blob| self.store.get_blob(&workspace, session_id, blob))
                 .collect::<Result<_>>()?;
-            let mut missing = payloads.iter().filter(|payload| payload.is_none()).count();
-            if missing != 0 {
-                // A parent's blob bucket can only supply references in captured rounds.
-                'views: for view in self
-                    .round_views(&live)
-                    .await?
-                    .iter()
-                    .filter(|view| view.inherited.is_some())
-                {
+            let mut missing: Vec<_> = payloads.iter().enumerate()
+                .filter_map(|(index, payload)| payload.is_none().then_some(index))
+                .collect();
+            if !missing.is_empty() {
+                // Only addresses from captured ancestor trunks can supply a fallback read.
+                let views = self.round_views(&live).await?;
+                'views: for view in views.iter().filter(|view| view.inherited.is_some()) {
                     let CatalogSessionRef { workspace_id, id } = &*view.owner;
                     for summary in view.load_index(&self.store)? {
-                        let trunk = self.store.read_trunk(
-                            workspace_id,
-                            id,
-                            view.ord,
-                            &summary,
-                            |_| None,
-                            false,
-                        )?;
-                        for visible in trunk
-                            .batches
-                            .iter()
-                            .flat_map(|batch| &batch.blobs)
-                            .filter_map(|row| row.blob.as_ref())
-                        {
-                            for (requested, payload) in blobs.iter().zip(&mut payloads) {
-                                if payload.is_some() || visible != requested {
-                                    continue;
-                                }
-                                *payload = Some(
-                                    self.store
-                                        .get_blob(workspace_id, id, visible)?
-                                        .ok_or_else(|| anyhow!("no such blob: {}", visible.id))?,
-                                );
-                                missing -= 1;
+                        let trunk = self.store.read_trunk(&view.owner, view.ord, summary.index, None)?;
+                        let addresses = trunk.batches.iter().flat_map(|batch| &batch.blobs)
+                            .filter_map(|row| row.blob.as_ref());
+                        for blob in addresses {
+                            let mut matching = missing.extract_if(.., |slot| blobs[*slot] == *blob);
+                            let Some(first) = matching.next() else { continue };
+                            let payload = self.store.get_blob(workspace_id, id, blob)?
+                                .with_context(|| format!("no such blob: {}", blob.id))?;
+                            for slot in matching {
+                                payloads[slot] = Some(payload.clone());
                             }
-                            if missing == 0 {
+                            payloads[first] = Some(payload);
+                            if missing.is_empty() {
                                 break 'views;
                             }
                         }
@@ -2754,19 +2501,7 @@ impl SessionManager {
         let workspace_id = &live.owner.workspace_id;
         self.refuse_if_terminated(&workspace_id).await?;
         let meta = live.meta.lock().await.clone();
-        anyhow::ensure!(
-            !meta.history_only,
-            "this is retired execution history; fork to continue"
-        );
-        if meta
-            .imported
-            .as_ref()
-            .is_some_and(|imported| imported.continuation == ImportContinuation::ReadOnly)
-        {
-            anyhow::bail!(
-                "this imported conversation is read-only because its Agent cannot resume it"
-            );
-        }
+        meta.require_resumable("this imported conversation is read-only because its Agent cannot resume it")?;
         let input_ids = prepared
             .as_ref()
             .and_then(|turn| turn.anchor.as_ref().map(|_| turn.inputs.clone()));
@@ -2778,229 +2513,169 @@ impl SessionManager {
             .claim_execution(prepared.is_some(), input_ids, human_request_id)
             .await?;
         let execution_id = handover.id;
-        let start = self.start_turn(
-            &live,
-            session_id,
-            text,
-            attachments,
-            providers,
-            continues_round,
-            execution_id,
-            prepared,
-            origin,
-        );
-        handover
-            .run(start, "the execution was stopped during handover", || {
-                format!(
-                    "the agent did not take this message within {}s; delivery may be unknown",
-                    HANDOVER_BUDGET.as_secs()
-                )
-            })
-            .await
-    }
+        let start = async {
+            let standalone = prepared.as_ref().is_some_and(|turn| turn.anchor.is_none());
+            let elevated = prepared
+                .as_ref()
+                .and_then(|turn| turn.decision.as_ref())
+                .is_some_and(|(_, decision)| decision.elevated);
+            self.ensure_started(&live, providers, elevated).await?;
 
-    // These are the already-separated protocol fields for one handoff; wrapping
-    // them again would add a second request shape inside the session manager.
-    #[allow(clippy::too_many_arguments)]
-    async fn start_turn(
-        &self,
-        live: &Arc<Live>,
-        session_id: &str,
-        text: String,
-        attachments: Vec<Attachment>,
-        providers: &ProviderMap,
-        continues_round: Option<String>,
-        execution_id: u64,
-        prepared: Option<DeferredTurn>,
-        origin: Option<InputOrigin>,
-    ) -> Result<String> {
-        let standalone = prepared.as_ref().is_some_and(|turn| turn.anchor.is_none());
-        let elevated = prepared
-            .as_ref()
-            .and_then(|turn| turn.decision.as_ref())
-            .is_some_and(|(_, decision)| decision.elevated);
-        self.ensure_started(live, providers, elevated).await?;
-
-        // Use the running session's binding for its seed, route and files.
-        let (owner, agent_id, model_id, cwd, seed) = {
+            // Use the running session's binding for its seed, route and files.
+            let owner = &live.owner;
+            let session_id = &owner.id;
             let meta = live.meta.lock().await;
-            (
-                meta.catalog_ref(),
+            let seed = if standalone {
+                None
+            } else {
+                self.store.context_seed(&meta)?
+            };
+            let (agent_id, model_id, cwd) = (
                 meta.agent_id.clone(),
                 meta.model_id.clone(),
                 meta.cwd.clone(),
-                if standalone {
+            );
+            drop(meta);
+            let host_paths = self.host_form_payloads(&agent_id);
+            let mut applying_seed = match seed {
+                Some(seed) if !context_seed_targets_route(&seed, &agent_id, &model_id) => {
+                    tracing::warn!(
+                        session = %session_id,
+                        target_agent = ?seed.target_agent_id,
+                        "ignored an uncommitted Agent migration context seed"
+                    );
                     None
-                } else {
-                    self.store.context_seed(&meta)?
-                },
-            )
-        };
-        let host_paths = self.host_form_payloads(&agent_id);
-        let mut applying_seed = match seed {
-            Some(seed) if !context_seed_targets_route(&seed, &agent_id, &model_id) => {
-                tracing::warn!(
-                    session = %session_id,
-                    target_agent = ?seed.target_agent_id,
-                    "ignored an uncommitted Agent migration context seed"
-                );
-                None
-            }
-            Some(mut seed) if seed.state == ContextSeedState::Pending => {
-                seed.state = ContextSeedState::Applying;
-                self.store.save_seed(&owner, &seed)?;
-                Some(seed)
-            }
-            Some(seed) if seed.state == ContextSeedState::Applying => {
-                anyhow::bail!(
-                    "the reconstructed history may already have been handed to the Agent; \
-                     create a new Fork instead of sending it twice"
-                )
-            }
-            Some(_) | None => None,
-        };
-        let attributed = origin
-            .as_ref()
-            .map(|origin| format!("{}{text}", agent_input_preamble(origin)));
-        let text_for_agent = attributed.as_ref().unwrap_or(&text);
-        let mut agent_text = applying_seed
-            .as_ref()
-            .map(|seed| prompt_with_seed(&seed.text, text_for_agent))
-            .unwrap_or_else(|| text_for_agent.clone());
-        // §6.4: imported history counts, which is why this reads the text
-        // with its seed. Only what reaches the Agent carries it; the timeline
-        // keeps what the person wrote.
-        if !standalone {
-            if let Some(reminder) = self.skill_reminder(live, &agent_text, host_paths).await {
-                agent_text.push_str("\n\n");
-                agent_text.push_str(&reminder);
-            }
-        }
-        // Media attachments keep the provider's native path. Everything else
-        // is a stored file: the Agent gets a bounded manifest instead, so a
-        // non-media MIME can never reach a provider converter that rejects it.
-        let (agent_attachments, file_attachments) =
-            super::chat_files::split_for_agent(&attachments);
-        if !file_attachments.is_empty() {
-            let workspace_root = self.store.workspace_root(&owner.workspace_id)?;
-            agent_text.push_str(&super::chat_files::manifest_block(
-                &file_attachments,
-                &cwd,
-                &workspace_root,
-                host_paths,
-            ));
-        }
-
-        let immediate = prepared.is_none();
-        let item = if let Some(turn) = prepared {
-            if !turn.inputs.is_empty() {
-                live.mark_inputs(&turn.inputs, inbox::InputDelivery::Starting)
-                    .await?;
-            }
-            turn.anchor
-        } else {
-            // Record the prompt before handing it over: if the agent dies on the
-            // next line, the user's question is still in the log.
-            let item = TimelineItem::UserMessage {
-                id: format!("u_{}", uuid::Uuid::new_v4().simple()),
-                text: text.clone(),
-                attachments: attachments.clone(),
-                origin: origin.clone(),
+                }
+                Some(mut seed) if seed.state == ContextSeedState::Pending => {
+                    seed.state = ContextSeedState::Applying;
+                    self.store.save_seed(owner, &seed)?;
+                    Some(seed)
+                }
+                Some(seed) if seed.state == ContextSeedState::Applying => {
+                    bail!(
+                        "the reconstructed history may already have been handed to the Agent; \
+                         create a new Fork instead of sending it twice"
+                    )
+                }
+                Some(_) | None => None,
             };
-            live.commit_prompt(&item, Some(&live.projection), false, |next| {
-                let title = match next.title.as_deref() {
-                    Some(current) if next.title_locked || !is_catalog_noise_title(current) => None,
-                    _ => prompt_title(&text),
-                };
-                if let Some(title) = title {
-                    next.title = Some(title);
-                    next.updated_at_ms = now_ms();
+            let mut agent_text = origin.as_ref().map_or_else(
+                || text.clone(),
+                |origin| format!("{}{text}", agent_input_preamble(origin)),
+            );
+            if let Some(seed) = &applying_seed {
+                agent_text = prompt_with_seed(&seed.text, &agent_text);
+            }
+            // Find Skill mentions in the history seed as well as the current message.
+            if !standalone {
+                if let Some(reminder) = self.skill_reminder(&live, &agent_text, host_paths).await {
+                    agent_text.push_str("\n\n");
+                    agent_text.push_str(&reminder);
                 }
-            })
-            .await?;
-            Some(item)
-        };
+            }
+            // Send media natively and provide stored files through the manifest.
+            let (agent_attachments, file_attachments) =
+                super::chat_files::split_for_agent(&attachments);
+            if !file_attachments.is_empty() {
+                let workspace_root = self.store.workspace_root(&owner.workspace_id)?;
+                agent_text.push_str(&super::chat_files::manifest_block(
+                    &file_attachments,
+                    &cwd,
+                    &workspace_root,
+                    host_paths,
+                ));
+            }
 
-        if !standalone && !immediate && live.meta.lock().await.inbox.paused {
-            bail!("PM continuation was explicitly paused before handover");
-        }
-        let agent = live
-            .agent()
-            .await
-            .ok_or_else(|| anyhow!("the session has no running agent"))?;
-        let turn_id = agent
-            .send(PromptInput {
-                text: agent_text,
-                attachments: agent_attachments,
-            })
-            .await;
-        let turn_id = match turn_id {
-            Ok(turn_id) => {
-                if let Some(seed) = &mut applying_seed {
-                    seed.state = ContextSeedState::Applied;
-                    self.store
-                        .save_seed(&owner, seed)
-                        .context("marking reconstructed history as applied")?;
+            let immediate = prepared.is_none();
+            let item = if let Some(turn) = prepared {
+                if !turn.inputs.is_empty() {
+                    live.mark_inputs(&turn.inputs, inbox::InputDelivery::Starting)
+                        .await?;
                 }
-                turn_id
+                turn.anchor
+            } else {
+                // Record the prompt before handing it over: if the agent dies on the
+                // next line, the user's question is still in the log.
+                let item = TimelineItem::UserMessage {
+                    id: format!("u_{}", uuid::Uuid::new_v4().simple()),
+                    text: text.clone(),
+                    attachments: attachments.clone(),
+                    origin: origin.clone(),
+                };
+                live.commit_prompt(&item, Some(&live.projection), false, |next| {
+                    let title = match next.title.as_deref() {
+                        Some(current) if next.title_locked || !is_catalog_noise_title(current) => None,
+                        _ => prompt_title(&text),
+                    };
+                    if let Some(title) = title {
+                        next.title = Some(title);
+                        next.updated_at_ms = now_ms();
+                    }
+                })
+                .await?;
+                Some(item)
+            };
+
+            if !standalone && !immediate && live.meta.lock().await.inbox.paused {
+                bail!("PM continuation was explicitly paused before handover");
             }
-            Err(error) => {
-                // An IO error can happen after the CLI accepted the bytes.
-                // Keep Applying: an explicit retry must not duplicate context
-                // on an outcome we could not observe.
-                return Err(error).context("handing the prompt to the agent");
+            let agent = live
+                .agent()
+                .await
+                .ok_or_else(|| anyhow!("the session has no running agent"))?;
+            // On unknown delivery, keep Applying to prevent duplicate context.
+            let turn_id = agent
+                .send(PromptInput {
+                    text: agent_text,
+                    attachments: agent_attachments,
+                })
+                .await
+                .context("handing the prompt to the agent")?;
+            if let Some(seed) = &mut applying_seed {
+                seed.state = ContextSeedState::Applied;
+                self.store
+                    .save_seed(owner, seed)
+                    .context("marking reconstructed history as applied")?;
             }
+            // The pump waits for the round commit, including for synchronous terminals.
+            let mut owner = live.execution.lock().await;
+            let execution = owner
+                .as_mut()
+                .filter(|execution| execution.id == execution_id)
+                .ok_or_else(|| anyhow!("this handover no longer owns the session"))?;
+            execution.turn_id = Some(turn_id.clone());
+            execution.phase = ExecutionPhase::Running;
+            if execution.consultation || execution.human_request_id.is_some() {
+                live.continue_round(&turn_id, standalone).await?;
+            } else {
+                live.begin_round(
+                    continues_round.as_deref(),
+                    &turn_id,
+                    item.as_ref().expect("ordinary prompt").id(),
+                )
+                .await?;
+            }
+            if !execution.input_ids.is_empty() || execution.human_request_id.is_some() {
+                live.mark_inputs(
+                    &execution.input_ids,
+                    inbox::InputDelivery::HandedOver(
+                        Some(&turn_id),
+                        execution.human_request_id.as_deref(),
+                    ),
+                )
+                .await?;
+            }
+            if let Some(item) = item {
+                live.publish(SessionEvent::Item {
+                    turn_id: turn_id.clone(),
+                    item,
+                })
+                .await;
+            }
+            execution.ready.send_replace(true);
+            Ok(turn_id)
         };
-        // The pump waits until both the handover and its round are bound.
-        // A terminal emitted synchronously by send cannot outrun this commit.
-        let mut owner = live.execution.lock().await;
-        let execution = owner
-            .as_mut()
-            .filter(|execution| execution.id == execution_id)
-            .ok_or_else(|| anyhow!("this handover no longer owns the session"))?;
-        execution.turn_id = Some(turn_id.clone());
-        execution.phase = ExecutionPhase::Running;
-        if execution.consultation || execution.human_request_id.is_some() {
-            live.continue_round(&turn_id).await;
-            if standalone {
-                let record = live
-                    .round_state
-                    .lock()
-                    .await
-                    .active
-                    .as_ref()
-                    .map(|round| round.record.clone());
-                if let Some(record) = record {
-                    live.record_round(record).await?;
-                }
-            }
-        } else {
-            live.begin_round(
-                continues_round.as_deref(),
-                &turn_id,
-                item.as_ref().expect("ordinary prompt").id(),
-            )
-            .await?;
-        }
-        if !execution.input_ids.is_empty() || execution.human_request_id.is_some() {
-            live.mark_inputs(
-                &execution.input_ids,
-                inbox::InputDelivery::HandedOver(
-                    Some(&turn_id),
-                    execution.human_request_id.as_deref(),
-                ),
-            )
-            .await?;
-        }
-        if let Some(item) = item {
-            live.publish(SessionEvent::Item {
-                turn_id: turn_id.clone(),
-                item,
-            })
-            .await;
-        }
-        execution.ready.send_replace(true);
-        Ok(turn_id)
+        handover.run(start).await
     }
 
     /// A stopped Agent may need its default mode to resume a Human-approved
@@ -3014,19 +2689,14 @@ impl SessionManager {
         if live.agent.lock().await.is_some() {
             return Ok(());
         }
-        let mut meta = live.meta.lock().await.clone();
-        anyhow::ensure!(
-            !meta.history_only,
-            "this is retired execution history; fork to continue"
-        );
-        let adapter = self.registry.require(&meta.agent_id)?;
-        let offered = adapter.catalog(providers).await;
-        let mode_override = if elevated {
-            offered.default_mode.clone()
-        } else {
-            None
+        let adapter = {
+            let meta = live.meta.lock().await;
+            meta.require_execution_history()?;
+            self.registry.require(&meta.agent_id)?
         };
-        {
+        let offered = adapter.catalog(providers).await;
+        let mode_override = offered.default_mode.clone().filter(|_| elevated);
+        let mut meta = {
             // Pin the selected default unless a seed requires the original binding.
             let mut shared = live.meta.lock().await;
             let pin = !self.has_pending_migration_seed(&shared)?;
@@ -3039,8 +2709,8 @@ impl SessionManager {
                 }
                 Ok(((), pinned || normalized))
             })?;
-            meta = shared.clone();
-        }
+            shared.clone()
+        };
         if meta
             .persist
             .as_ref()
@@ -3071,7 +2741,7 @@ impl SessionManager {
                 .clone()
         };
         let Ok(_starting) = tokio::time::timeout(START_GATE_BUDGET, gate.lock()).await else {
-            anyhow::bail!(
+            bail!(
                 "another {} session is still starting up; try again in a moment",
                 meta.agent_id
             );
@@ -3115,16 +2785,13 @@ impl SessionManager {
             );
         }
         // An accepted delivery still depends on the original native context.
+        let start_error = || format!("starting the {} agent", meta.agent_id);
         let mut abandoned_handle = false;
         let session = match adapter.start(config(meta.persist.clone())).await {
             Ok(session) => session,
             Err(error) if meta.persist.is_some() => {
-                if meta
-                    .inbox
-                    .entries
-                    .iter()
-                    .any(|entry| entry.state != "handled")
-                    || meta.interaction.decision().is_some_and(|c| !c.completed)
+                if meta.inbox.pending().next().is_some()
+                    || meta.interaction.awaiting_delivery().is_some()
                 {
                     return Err(error).context("cannot resume approved Session history; restore the Agent session before continuing");
                 }
@@ -3138,25 +2805,14 @@ impl SessionManager {
                 let session = adapter
                     .start(config(None))
                     .await
-                    .with_context(|| format!("starting the {} agent", meta.agent_id))?;
-                let notice = SessionEvent::Item {
-                    // Belongs to the session, not to a turn: nothing has been
-                    // sent yet when the agent is started.
-                    turn_id: String::new(),
-                    item: TimelineItem::Error {
-                        id: format!("resume-lost-{}", now_ms()),
-                        message: format!(
-                            "{} 找不到这个会话之前的线程了，已新开一个继续。上面的内容它不再记得，需要的话请重新说明。",
-                            adapter.label()
-                        ),
-                    },
-                };
-                live.apply_update(notice).await;
+                    .with_context(start_error)?;
+                live.execution_notice(None, format!("resume-lost-{}", now_ms()), format!(
+                    "{} 找不到这个会话之前的线程了，已新开一个继续。上面的内容它不再记得，需要的话请重新说明。",
+                    adapter.label()
+                ), true).await;
                 session
             }
-            Err(error) => {
-                return Err(error).with_context(|| format!("starting the {} agent", meta.agent_id));
-            }
+            Err(error) => return Err(error).with_context(start_error),
         };
 
         let receiver = session.events();
@@ -3181,27 +2837,21 @@ impl SessionManager {
         let _interaction = live.interaction_lock.lock().await;
         // Fieldless clients retain their historical stop-waiting contract.
         // A durable-input PM instead preserves the Human card during a stop.
-        let provider_interaction = {
+        let cancel_wait = {
             let meta = live.meta.lock().await;
-            meta.interaction
-                .request()
-                .is_some_and(|request| request.kind == PermissionRequestKind::ProviderConfiguration)
-                || meta.interaction.decision().is_some_and(|decision| {
-                    !decision.completed
-                        && decision.request.kind == PermissionRequestKind::ProviderConfiguration
-                })
+            meta.interaction.pending().is_some_and(|request| {
+                meta.inbox.entries.is_empty()
+                    || request.kind == PermissionRequestKind::ProviderConfiguration
+            })
         };
-        if provider_interaction || live.meta.lock().await.inbox.entries.is_empty() {
-            let had_interaction = live.meta.lock().await.has_pending_interaction();
-            if had_interaction {
-                cancel_human_continuation(&live).await?;
-                let owner = live.execution.lock().await;
-                if owner.is_none() {
-                    live.commit_round_outcome(Settling::Kernel, RoundOutcome::Canceled)
-                        .await?;
-                    live.change_status(SessionStatus::Idle).await;
-                    return Ok(());
-                }
+        if cancel_wait {
+            cancel_human_continuation(&live).await?;
+            let owner = live.execution.lock().await;
+            if owner.is_none() {
+                live.record_round_outcome(Settling::Kernel, RoundOutcome::Canceled, None, true)
+                    .await?;
+                live.change_status(SessionStatus::Idle).await;
+                return Ok(());
             }
         }
         self.interrupt_execution(&live).await
@@ -3252,12 +2902,7 @@ impl SessionManager {
         Ok(())
     }
 
-    /// What this session's agent says it offers, for checking a choice against
-    /// when there is no process to ask.
-    ///
-    /// Before the first prompt there is no agent running — the ordinary case, not
-    /// an edge one — and without this a value nobody ever offered was stored, and
-    /// then announced, as if it had taken.
+    /// Idle sessions validate runtime controls against the adapter catalog.
     async fn offered(&self, live: &Arc<Live>, providers: &ProviderMap) -> Result<Catalog> {
         let agent_id = live.meta.lock().await.agent_id.clone();
         let adapter = self.registry.require(&agent_id)?;
@@ -3374,14 +3019,14 @@ impl SessionManager {
                 )
                 .await
                 .map_err(|error| anyhow!("无法核对预览源文件：{error}"))?;
-                anyhow::ensure!(
+                ensure!(
                     preview.metadata.version == annotation.source.content_version,
                     "源文件版本已变化，请重新打开预览后再批注"
                 );
                 super::preview_review::ensure_kind(&annotation, preview.metadata.kind)?;
                 let (_metadata, mut source, _) = preview.into_parts();
                 self.commit_preview_edit(&live, |meta, dir, stored| {
-                    anyhow::ensure!(
+                    ensure!(
                         &meta.workspace_id == workspace_id,
                         "工作区已变化，请重新打开预览后再批注"
                     );
@@ -3456,24 +3101,7 @@ impl SessionManager {
             .await
     }
 
-    pub(crate) async fn switch_agent_routed(
-        &self,
-        session_id: &str,
-        target: SessionAgentTarget,
-        providers: &ProviderMap,
-        routing_tags: Vec<String>,
-        media_tags: Vec<String>,
-    ) -> Result<SessionSummary> {
-        self.switch_agent_with_routing(
-            session_id,
-            target,
-            providers,
-            Some((routing_tags, media_tags)),
-        )
-        .await
-    }
-
-    async fn switch_agent_with_routing(
+    pub(crate) async fn switch_agent_with_routing(
         &self,
         session_id: &str,
         target: SessionAgentTarget,
@@ -3486,7 +3114,7 @@ impl SessionManager {
 
         {
             let mut execution = live.execution.lock().await;
-            live.retry_execution_save(&mut execution).await?;
+            live.finish_execution(&mut execution, None).await?;
             if execution.is_some() {
                 bail!("wait for the current Agent turn to finish before switching Agent");
             }
@@ -3497,17 +3125,7 @@ impl SessionManager {
         }
 
         let source_meta = live.meta.lock().await.clone();
-        anyhow::ensure!(
-            !source_meta.history_only,
-            "this is retired execution history; fork to continue"
-        );
-        if source_meta
-            .imported
-            .as_ref()
-            .is_some_and(|imported| imported.continuation == ImportContinuation::ReadOnly)
-        {
-            bail!("this imported conversation is read-only and cannot switch Agent");
-        }
+        source_meta.require_resumable("this imported conversation is read-only and cannot switch Agent")?;
         let (tag_routing, routing_tags, media_tags) = match routing {
             Some((routing_tags, media_tags)) => (true, routing_tags, media_tags),
             None => (false, Vec::new(), source_meta.media_tags.clone()),
@@ -3537,10 +3155,7 @@ impl SessionManager {
             bail!("the selected Agent runtime is no longer available; refresh the Agent list");
         }
 
-        let window = seed_window(
-            &catalog,
-            [target.model_id.as_deref(), catalog.default_model.as_deref()],
-        );
+        let window = runtime_window(&catalog, target.model_id.as_deref());
         let (target_seed, _) = live
             .binding_seed(
                 &source_meta,
@@ -3550,9 +3165,7 @@ impl SessionManager {
             )
             .await?;
 
-        // Stop the event pump before closing the old process so its channel
-        // closure cannot be mistaken for a failed turn after the new binding
-        // has been committed.
+        // Stop the pump before intentional process closure to avoid a false failure.
         live.stop_pump().await?;
         close_current_agent(&live).await?;
 
@@ -3561,9 +3174,7 @@ impl SessionManager {
             .context("persisting the new Agent binding")
     }
 
-    /// Apply an accepted selection to durable metadata before announcing it.
-    /// A running Agent can refuse its native controls. For an idle Session
-    /// the catalog supplies the allowable selections before first prompt.
+    /// Persist accepted native controls and validate idle controls against the catalog.
     pub async fn configure_runtime(
         &self,
         session_id: &str,
@@ -3585,6 +3196,14 @@ impl SessionManager {
             Some(self.offered(&live, providers).await?)
         };
         let offered = || catalog.as_ref().expect("catalog required for this control");
+        macro_rules! apply_control {
+            ($setter:ident($($arg:expr),+), $variant:ident { $($field:ident),+ }) => {{
+                if let Some(agent) = &agent {
+                    agent.$setter($($arg),+).await?;
+                }
+                SessionEvent::$variant { $($field),+ }
+            }};
+        }
         let event = match change {
             Model { model_id } => {
                 listed(
@@ -3592,29 +3211,22 @@ impl SessionManager {
                     &model_id,
                     offered().models.iter().map(|model| model.id.as_str()),
                 )?;
-                if let Some(agent) = &agent {
-                    agent.set_model(&model_id).await?;
-                }
-                SessionEvent::ModelChanged { model_id }
+                apply_control!(set_model(&model_id), ModelChanged { model_id })
             }
             Mode { mode_id } => {
-                if let Some(agent) = &agent {
-                    agent.set_mode(&mode_id).await?;
-                } else {
+                if agent.is_none() {
                     listed(
                         "mode",
                         &mode_id,
                         offered().modes.iter().map(|mode| mode.id.as_str()),
                     )?;
                 }
-                SessionEvent::ModeChanged { mode_id }
+                apply_control!(set_mode(&mode_id), ModeChanged { mode_id })
             }
             Effort { effort_id } => {
                 let current = live.meta.lock().await.model_id.clone();
-                let model = current
-                    .as_deref()
-                    .or(offered().default_model.as_deref())
-                    .and_then(|id| offered().models.iter().find(|model| model.id == id));
+                let model = current.as_deref().or(offered().default_model.as_deref());
+                let model = catalog_model(offered(), model);
                 let models = model.map(std::slice::from_ref).unwrap_or(&offered().models);
                 listed(
                     "effort level",
@@ -3623,10 +3235,7 @@ impl SessionManager {
                         .iter()
                         .flat_map(|model| model.efforts.iter().map(String::as_str)),
                 )?;
-                if let Some(agent) = &agent {
-                    agent.set_effort(&effort_id).await?;
-                }
-                SessionEvent::EffortChanged { effort_id }
+                apply_control!(set_effort(&effort_id), EffortChanged { effort_id })
             }
             Fast { fast } => {
                 let meta = live.meta.lock().await;
@@ -3636,11 +3245,7 @@ impl SessionManager {
                     "the {} agent does not support fast mode",
                     adapter.label()
                 );
-                if let Some(model) = offered()
-                    .models
-                    .iter()
-                    .find(|m| Some(m.id.as_str()) == meta.model_id.as_deref())
-                {
+                if let Some(model) = catalog_model(offered(), meta.model_id.as_deref()) {
                     ensure!(
                         !fast || model.supports_fast,
                         "the selected model '{}' does not support fast mode",
@@ -3648,10 +3253,7 @@ impl SessionManager {
                     );
                 }
                 drop(meta);
-                if let Some(agent) = &agent {
-                    agent.set_fast(fast).await?;
-                }
-                SessionEvent::FastChanged { fast }
+                apply_control!(set_fast(fast), FastChanged { fast })
             }
             Axis { axis_id, value_id } => {
                 let axis = offered()
@@ -3666,10 +3268,7 @@ impl SessionManager {
                     &value_id,
                     axis.values.iter().map(|value| value.id.as_str()),
                 )?;
-                if let Some(agent) = &agent {
-                    agent.set_runtime_axis(&axis_id, &value_id).await?;
-                }
-                SessionEvent::RuntimeAxisChanged { axis_id, value_id }
+                apply_control!(set_runtime_axis(&axis_id, &value_id), RuntimeAxisChanged { axis_id, value_id })
             }
         };
         let confirmed = live
@@ -3687,30 +3286,22 @@ impl SessionManager {
     ) -> Result<()> {
         let live = self.live(session_id).await?;
         let _interaction = live.interaction_lock.lock().await;
-        let previous = live.meta.lock().await.interaction.decision().cloned();
-        if let Some(previous) = previous {
-            if previous.request.id == request_id {
-                if previous.outcome != outcome
-                    && !(is_expired_plan_refresh(&previous.outcome)
-                        && is_plan_approval_selection(&previous.request, &outcome))
-                {
-                    bail!("this interaction already has a different Human decision");
-                }
-                self.record_human_response(
-                    &live,
-                    human_response(&previous.request, &previous.outcome)?.0,
-                )
-                .await?;
-                if !previous.completed && live.status().await == SessionStatus::Failed {
-                    live.edit_meta(None, |next| {
-                        next.inbox.paused = false;
-                        next.inbox.error = None;
-                    })
-                    .await?;
-                    live.execution_facts.lock().await.status = SessionStatus::Waiting;
-                }
-                return Ok(());
+        if let Some(previous) = live.decision_for(request_id, Clone::clone).await {
+            if previous.outcome != outcome
+                && !(is_expired_plan_refresh(&previous.outcome)
+                    && is_plan_approval_selection(&previous.request, &outcome))
+            {
+                bail!("this interaction already has a different Human decision");
             }
+            self.confirm_human_receipt(&live, &previous).await?;
+            if !previous.completed && live.status().await == SessionStatus::Failed {
+                live.edit_meta(None, |next| {
+                    next.inbox.resume();
+                })
+                .await?;
+                live.execution_facts.lock().await.status = SessionStatus::Waiting;
+            }
+            return Ok(());
         }
         let request = live
             .pending_request()
@@ -3732,17 +3323,9 @@ impl SessionManager {
             turn_id: None,
         };
         let (receipt, continuation) = human_response(&decision.request, &outcome)?;
-        let canceled = continuation.is_none();
         live.edit_meta(None, |next| {
-            if canceled {
-                for entry in next
-                    .inbox
-                    .entries
-                    .iter_mut()
-                    .filter(|entry| entry.state == "sent")
-                {
-                    entry.state = "handled".into();
-                }
+            if continuation.is_none() {
+                next.inbox.handle_matching(|entry| entry.state == "sent");
             }
             next.interaction = HumanInteraction::Decided(decision);
             if !deferred {
@@ -3784,13 +3367,19 @@ impl SessionManager {
             .confirm_narrative(&item, Some(&live.projection), true)
             .await?
         {
-            live.publish(SessionEvent::Item {
-                turn_id: String::new(),
-                item,
-            })
-            .await;
+            live.publish_message(item).await;
         }
         Ok(())
+    }
+
+    async fn confirm_human_receipt(
+        &self,
+        live: &Live,
+        decision: &HumanContinuation,
+    ) -> Result<Option<Continuation>> {
+        let (item, continuation) = human_response(&decision.request, &decision.outcome)?;
+        self.record_human_response(live, item).await?;
+        Ok(continuation)
     }
 
     /// Persist and stop before exposing the Human card. The CLI is a submission,
@@ -3801,46 +3390,45 @@ impl SessionManager {
         request: PermissionRequest,
     ) -> Result<()> {
         let label = |s: &str| !s.trim().is_empty() && s.chars().count() <= 200;
-        anyhow::ensure!(
+        ensure!(
             label(&request.id) && label(&request.title),
             "问题标识或标题不合规"
         );
         let questions = request.questions.as_deref().unwrap_or_default();
-        anyhow::ensure!(
+        ensure!(
             !questions.is_empty() && questions.len() <= 8,
             "需要1到8个问题"
         );
         let mut ids = std::collections::BTreeSet::new();
         for question in questions {
-            anyhow::ensure!(
+            ensure!(
                 label(&question.id) && ids.insert(&question.id),
                 "问题标识无效或重复"
             );
-            anyhow::ensure!(
+            ensure!(
                 !question.prompt.trim().is_empty() && question.prompt.chars().count() <= 2048,
                 "问题内容不合规"
             );
-            anyhow::ensure!(
+            ensure!(
                 question.options.len() <= 8
                     && (question.allow_freeform || !question.options.is_empty()),
                 "问题没有可用的回答方式"
             );
             let mut options = std::collections::BTreeSet::new();
             for option in &question.options {
-                anyhow::ensure!(
+                ensure!(
                     label(&option.id) && label(&option.label) && options.insert(&option.id),
                     "问题选项无效或重复"
                 );
             }
         }
-        self.request_question(session_id, request, true).await
+        self.request_human_interaction(session_id, request).await
     }
 
-    async fn request_question(
+    pub(crate) async fn request_human_interaction(
         &self,
         session_id: &str,
         request: PermissionRequest,
-        require_running: bool,
     ) -> Result<()> {
         if !matches!(
             request.kind,
@@ -3854,26 +3442,21 @@ impl SessionManager {
             !live.closing.load(Ordering::SeqCst),
             "the session is closing"
         );
-        if let Some(existing) = live.pending_request().await {
+        let existing = if let Some(existing) = live.pending_request().await {
             ensure!(
                 existing.id == request.id,
                 "answer the current Human interaction before asking another question"
             );
+            Some(existing)
+        } else {
+            live.decision_for(&request.id, |decision| decision.request.clone())
+                .await
+        };
+        if let Some(existing) = existing {
             ensure!(existing == request, "同一请求标识不能改写问题");
             return Ok(());
         }
-        if let Some(decision) = live
-            .meta
-            .lock()
-            .await
-            .interaction
-            .decision()
-            .filter(|decision| decision.request.id == request.id)
-        {
-            ensure!(decision.request == request, "同一请求标识不能改写问题");
-            return Ok(());
-        }
-        if require_running && live.execution.lock().await.is_none() {
+        if request.kind == PermissionRequestKind::Question && live.execution.lock().await.is_none() {
             bail!("只能在当前执行中发起会话提问");
         }
         pause_for_human(&live, request, live.stop_pump()).await
@@ -3891,16 +3474,15 @@ impl SessionManager {
         let Some(decision) = decision else {
             return Ok(None);
         };
-        let (receipt, continuation) = human_response(&decision.request, &decision.outcome)?;
-        self.record_human_response(live, receipt).await?;
-        let id = decision.request.id.clone();
+        let continuation = self.confirm_human_receipt(live, &decision).await?;
+        let id = decision.request.id;
         if let Some(continuation) = continuation {
             return Ok(Some((id, continuation)));
         }
         let _owner = live.execution.lock().await;
-        live.commit_round_outcome(Settling::Kernel, RoundOutcome::Canceled)
+        live.record_round_outcome(Settling::Kernel, RoundOutcome::Canceled, None, true)
             .await?;
-        live.edit_meta(None, |meta| meta.interaction.record_delivery(&id, None))
+        live.mark_inputs(&[], inbox::InputDelivery::Handled(Some(&id)))
             .await?;
         live.execution_facts.lock().await.status = SessionStatus::Idle;
         Ok(None)
@@ -3936,19 +3518,16 @@ impl SessionManager {
     ) -> Result<T> {
         let live = self.live(session_id).await?;
         let _interaction = live.interaction_lock.lock().await;
-        anyhow::ensure!(
+        ensure!(
             !live.closing.load(Ordering::SeqCst),
             "original Session is closing"
         );
-        anyhow::ensure!(
+        ensure!(
             !live.meta.lock().await.inbox.paused,
             "original Session was explicitly stopped; submit a new goal before configuring it"
         );
-        anyhow::ensure!(
-            live.pending_request()
-                .await
-                .is_some_and(|request| request.id == request_id
-                    && request.kind == PermissionRequestKind::ProviderConfiguration),
+        ensure!(
+            live.is_provider_request(request_id).await,
             "original Session stopped or no longer holds this configuration request"
         );
         operation.await
@@ -3960,7 +3539,7 @@ impl SessionManager {
         action_id: &str,
     ) -> Result<std::path::PathBuf> {
         let summary = self.metadata_summary(session_id, None).await?;
-        anyhow::ensure!(
+        ensure!(
             summary.history_only != Some(true),
             "retired execution history cannot configure providers; fork to continue"
         );
@@ -3971,23 +3550,13 @@ impl SessionManager {
             .join(format!("{action_id}.json")))
     }
 
-    pub(crate) async fn request_provider_configuration(
-        &self,
-        session_id: &str,
-        request: PermissionRequest,
-    ) -> Result<()> {
-        self.request_question(session_id, request, false).await
-    }
-
     pub(crate) async fn has_provider_request(
         &self,
         session_id: &str,
         request_id: &str,
     ) -> Result<bool> {
         let live = self.live(session_id).await?;
-        Ok(live.pending_request().await.is_some_and(|request| {
-            request.kind == PermissionRequestKind::ProviderConfiguration && request.id == request_id
-        }))
+        Ok(live.is_provider_request(request_id).await)
     }
 
     pub async fn pending_permission_kind(
@@ -4001,15 +3570,13 @@ impl SessionManager {
             .await
             .filter(|request| request.id == request_id)
             .map(|request| request.kind);
-        let answer = kind.or(live
-            .meta
-            .lock()
-            .await
-            .interaction
-            .decision()
-            .filter(|c| c.request.id == request_id)
-            .map(|c| c.request.kind));
-        Ok(answer)
+        Ok(match kind {
+            Some(_) => kind,
+            None => {
+                live.decision_for(request_id, |decision| decision.request.kind)
+                    .await
+            }
+        })
     }
 
     pub async fn update_meta(
@@ -4221,7 +3788,7 @@ async fn require_available_agent(adapter: &dyn AgentAdapter, agent_id: &str) -> 
     }
 }
 
-fn import_source_key(agent_id: &str, cwd: &std::path::Path, source_id: &str) -> String {
+fn import_source_key(agent_id: &str, cwd: &Path, source_id: &str) -> String {
     let canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let mut digest = Sha256::new();
     digest.update(agent_id.as_bytes());
@@ -4230,6 +3797,39 @@ fn import_source_key(agent_id: &str, cwd: &std::path::Path, source_id: &str) -> 
     digest.update([0]);
     digest.update(source_id.as_bytes());
     format!("{:x}", digest.finalize())
+}
+
+fn bound_fork_source(transfer: &mut ForkTransfer, imported: bool) -> (usize, usize) {
+    let original = transfer.items.len();
+    let items = std::mem::take(&mut transfer.items);
+    let (items, omitted, altered) =
+        bound_imported_items(items.into_iter().map(portable_fork_item).collect());
+    transfer.items = items;
+    if !imported || omitted > 0 || altered > 0 {
+        let coverage = &mut transfer.coverage;
+        let retained = u64::try_from(original - omitted).unwrap_or(u64::MAX);
+        coverage.retained_item_count = if imported {
+            coverage.retained_item_count.min(retained)
+        } else {
+            retained
+        };
+        coverage.omitted_item_count = coverage
+            .omitted_item_count
+            .saturating_add(u64::try_from(omitted).unwrap_or(u64::MAX));
+        let counted = coverage
+            .retained_item_count
+            .saturating_add(coverage.omitted_item_count);
+        coverage.source_item_count = Some(if imported {
+            counted.max(coverage.source_item_count.unwrap_or(0))
+        } else {
+            counted
+        });
+    }
+    (omitted, altered)
+}
+
+fn fork_title(title: Option<&str>) -> Option<String> {
+    title.and_then(|title| title_from(&format!("{title} · 分支")))
 }
 
 fn fork_history<'a>(
@@ -4280,22 +3880,23 @@ fn bound_imported_items(items: Vec<TimelineItem>) -> (Vec<TimelineItem>, usize, 
     let mut kept = Vec::new();
     let mut bytes = 0_usize;
     let mut altered = 0_usize;
+    let size = |item: &TimelineItem| {
+        serde_json::to_vec(item)
+            .map(|encoded| encoded.len().saturating_add(1))
+            .unwrap_or(IMPORT_VISIBLE_BYTES)
+    };
     for mut item in items.into_iter().rev() {
         if kept.len() >= IMPORT_VISIBLE_ITEMS {
             break;
         }
-        let mut item_bytes = serde_json::to_vec(&item)
-            .map(|encoded| encoded.len().saturating_add(1))
-            .unwrap_or(IMPORT_VISIBLE_BYTES);
+        let mut item_bytes = size(&item);
         if item_bytes > IMPORT_VISIBLE_BYTES {
             let original = item.clone();
             item = truncate_import_item(item, IMPORT_VISIBLE_BYTES / 2);
             if item != original {
                 altered = altered.saturating_add(1);
             }
-            item_bytes = serde_json::to_vec(&item)
-                .map(|encoded| encoded.len().saturating_add(1))
-                .unwrap_or(IMPORT_VISIBLE_BYTES);
+            item_bytes = size(&item);
         }
         if !kept.is_empty() && bytes.saturating_add(item_bytes) > IMPORT_VISIBLE_BYTES {
             break;
@@ -4330,11 +3931,7 @@ fn truncate_import_item(mut item: TimelineItem, max_bytes: usize) -> TimelineIte
     };
     if let Some(text) = text {
         if text.len() > max_bytes {
-            let mut boundary = max_bytes.min(text.len());
-            while boundary > 0 && !text.is_char_boundary(boundary) {
-                boundary -= 1;
-            }
-            text.truncate(boundary);
+            text.truncate(text.floor_char_boundary(max_bytes));
             text.push_str("\n\n[单条消息过长，导入时已截断]");
         }
     }
@@ -4358,12 +3955,9 @@ fn context_seed_targets_route(
     agent_id: &str,
     model_id: &Option<String>,
 ) -> bool {
-    match seed.target_agent_id.as_deref() {
-        None => true,
-        Some(target_agent) => {
-            target_agent == agent_id && seed.target_model_id.as_deref() == model_id.as_deref()
-        }
-    }
+    seed.target_agent_id
+        .as_deref()
+        .is_none_or(|target| target == agent_id && seed.target_model_id == *model_id)
 }
 
 /// Durable inbox messages are already visible in `items`, but they have not
@@ -4375,9 +3969,7 @@ fn migration_seed_history<'a, T: std::borrow::Borrow<TimelineItem> + Clone + 'a>
 ) -> Vec<T> {
     let pending = meta
         .inbox
-        .entries
-        .iter()
-        .filter(|entry| entry.state != "handled")
+        .pending()
         .map(|entry| entry.message_id.as_str())
         .collect::<HashSet<_>>();
     items
@@ -4387,6 +3979,18 @@ fn migration_seed_history<'a, T: std::borrow::Borrow<TimelineItem> + Clone + 'a>
         .collect()
 }
 
+fn runtime_window(catalog: &Catalog, model: Option<&str>) -> Option<u64> {
+    seed_window(catalog, [model, catalog.default_model.as_deref()])
+}
+
+fn catalog_model<'a>(
+    catalog: &'a Catalog,
+    id: Option<&str>,
+) -> Option<&'a genehub_proto::ModelInfo> {
+    let id = id?;
+    catalog.models.iter().find(|model| model.id == id)
+}
+
 fn seed_window<'a>(
     catalog: &Catalog,
     choices: impl IntoIterator<Item = Option<&'a str>>,
@@ -4394,7 +3998,7 @@ fn seed_window<'a>(
     choices
         .into_iter()
         .flatten()
-        .find_map(|id| catalog.models.iter().find(|model| model.id == id))
+        .find_map(|id| catalog_model(catalog, Some(id)))
         .and_then(|model| model.context_window)
 }
 
@@ -4430,10 +4034,29 @@ fn draft_title(drafts: &[SessionDraft]) -> Option<String> {
 }
 
 impl Live {
+    fn checkpoint_pending(&self, current: &mut LiveMetadata) -> Result<()> {
+        if current.needs_checkpoint() {
+            self.checkpoint_meta(current)?;
+        }
+        Ok(())
+    }
+
     fn checkpoint_meta(&self, current: &mut LiveMetadata) -> Result<()> {
+        self.commit_edit(current, |_| ())
+    }
+
+    fn commit_edit<T>(
+        &self,
+        current: &mut LiveMetadata,
+        edit: impl FnOnce(&mut SessionMeta) -> T,
+    ) -> Result<T> {
         self.store
-            .commit_live_metadata(current, &self.projection, |_, _| Ok(((), true)))
-            .map(drop)
+            .commit_live_metadata(current, &self.projection, |_, next| Ok((edit(next), true)))
+            .map(|(_, result)| result)
+    }
+
+    fn chat_version(&self) -> Option<store::ChatVersion> {
+        self.store.chat_version(&self.owner)
     }
 
     /// Install the confirmed row once and preserve the current round cut when
@@ -4444,30 +4067,19 @@ impl Live {
         source: Option<&Projection>,
         retry: bool,
     ) -> Result<bool> {
-        let owner = &self.owner;
         let mut ledger = self.rounds.lock().await;
         let newly_visible = self.items.get(item.id()).is_none();
         if !newly_visible && !retry {
             return Ok(false);
         }
-        let version = || self.store.chat_version(&owner.workspace_id, &owner.id);
-        let current = ledger.confirmed.as_mut().filter(|(tag, _)| {
-            self.store.writes_session(&owner.workspace_id, &owner.id) && *tag == version()
-        });
-        self.store.confirm_chat_item(
-            &owner.workspace_id,
-            &owner.id,
-            item,
-            source,
-            retry,
-            || {
-                if newly_visible {
-                    self.items.append(item.id().into(), Arc::new(item.clone()));
-                }
-            },
-        )?;
-        if let Some((tag, _)) = current {
-            *tag = version();
+        let can_refresh = ledger.can_refresh(self);
+        self.store.confirm_chat_item(&self.owner, item, source, retry, || {
+            if newly_visible {
+                self.items.append(item.id().into(), Arc::new(item.clone()));
+            }
+        })?;
+        if can_refresh {
+            ledger.confirmed.as_mut().expect("confirmed cut").0 = self.chat_version();
         }
         Ok(newly_visible)
     }
@@ -4481,17 +4093,14 @@ impl Live {
     ) -> Result<()> {
         let mut meta = self.meta.lock().await;
         self.confirm_narrative(item, fresh_source, retry).await?;
-        // The prompt remains durable when the later title or receipt write fails.
-        self.store
-            .commit_live_metadata(&mut meta, &self.projection, |_, next| {
-                next.message_preview = visible_message_preview(std::slice::from_ref(item));
-                update(next);
-                Ok(((), true))
-            })
-            .map(drop)
+        // A receipt/title failure must leave the confirmed prompt recoverable.
+        self.commit_edit(&mut meta, |next| {
+            next.message_preview = visible_message_preview(std::slice::from_ref(item));
+            update(next);
+        })
     }
 
-    /// The staged execution facts and an optional new seed commit as one row.
+    /// Install an optional staged seed with its confirmed binding.
     async fn edit_meta<T>(
         &self,
         seed: Option<ContextSeed>,
@@ -4501,14 +4110,12 @@ impl Live {
         let generation = seed
             .map(|seed| self.store.stage_context_seed(&current, seed))
             .transpose()?;
-        self.store
-            .commit_live_metadata(&mut current, &self.projection, |_, next| {
-                if let Some(generation) = generation {
-                    next.context_seed_generation = Some(generation);
-                }
-                Ok((edit(next), true))
-            })
-            .map(|(_, result)| result)
+        self.commit_edit(&mut current, |next| {
+            if generation.is_some() {
+                next.context_seed_generation = generation;
+            }
+            edit(next)
+        })
     }
 
     /// Publish edits against the confirmed user facts and the current execution state.
@@ -4540,22 +4147,9 @@ impl Live {
             match event {
                 SessionEvent::ModelChanged { model_id } => {
                     next.model_id = Some(model_id.clone());
-                    if let Some((catalog, model)) = catalog.and_then(|catalog| {
-                        catalog
-                            .models
-                            .iter()
-                            .find(|model| &model.id == model_id)
-                            .map(|model| (catalog, model))
-                    }) {
-                        if !model.supports_fast && next.fast == Some(true) {
-                            next.fast = Some(false);
-                        }
-                        if next
-                            .effort_id
-                            .as_ref()
-                            .is_some_and(|level| !model.efforts.contains(level))
-                        {
-                            next.effort_id.clone_from(&catalog.default_effort);
+                    if let Some(catalog) = catalog {
+                        if let Some(model) = catalog_model(catalog, Some(model_id)) {
+                            repair_model_controls(next, Some(model), catalog.default_effort.as_ref());
                         }
                     }
                 }
@@ -4595,11 +4189,7 @@ impl Live {
         if let Some(pid) = new_pid {
             meta.stage_execution().agent_pid = Some(pid);
         }
-        let saved = if meta.needs_checkpoint() {
-            self.checkpoint_meta(&mut meta)
-        } else {
-            Ok(())
-        };
+        let saved = self.checkpoint_pending(&mut meta);
         drop(meta);
         if let Some(pid) = new_pid {
             processes
@@ -4633,6 +4223,10 @@ impl Live {
         .await
     }
 
+    fn allocate_execution(&self) -> Execution {
+        Execution::new(self.next_execution.fetch_add(1, Ordering::SeqCst))
+    }
+
     async fn claim_execution(
         self: &Arc<Self>,
         resume: bool,
@@ -4643,7 +4237,7 @@ impl Live {
         if self.closing.load(Ordering::SeqCst) {
             bail!("this session is closing");
         }
-        self.retry_execution_save(&mut owner).await?;
+        self.finish_execution(&mut owner, None).await?;
         let waiting = if resume {
             false
         } else {
@@ -4656,7 +4250,7 @@ impl Live {
         }
         // Recovered data must reach the log before a new turn can replace its checkpoint.
         flush_turn(self, true).await?;
-        let mut execution = Execution::new(self.next_execution.fetch_add(1, Ordering::SeqCst));
+        let mut execution = self.allocate_execution();
         if let Some(ids) = input_ids {
             execution.consultation = self.has_pending_permission().await;
             execution.input_ids = ids;
@@ -4673,30 +4267,22 @@ impl Live {
         Ok(handover)
     }
 
-    async fn retry_execution_save(&self, owner: &mut Option<Execution>) -> Result<()> {
-        if let Some((event, closed)) = owner
-            .as_ref()
-            .and_then(|execution| execution.pending_finish.clone())
-        {
-            self.finish_execution(owner, event, closed).await?;
-        }
-        Ok(())
-    }
-
-    /// Called with the execution lock after event admission or resource
-    /// retirement. This is the common commit for terminal paths.
+    /// Commit a terminal under the execution lock. An earlier failed commit
+    /// takes precedence over any new terminal, including a subsequent close.
     async fn finish_execution(
         &self,
         owner: &mut Option<Execution>,
-        event: SessionEvent,
-        closed: bool,
+        terminal: Option<(SessionEvent, bool)>,
     ) -> Result<()> {
-        let (event, closed) = owner
+        let close = terminal.as_ref().is_some_and(|(_, close)| *close);
+        let Some((event, prior_close)) = owner
             .as_ref()
             .and_then(|execution| execution.pending_finish.clone())
-            .map_or((event, closed), |(event, prior_close)| {
-                (event, prior_close || closed)
-            });
+            .or(terminal)
+        else {
+            return Ok(());
+        };
+        let closed = close || prior_close;
         if let Some(execution) = owner.as_mut() {
             execution.phase = ExecutionPhase::Saving;
             execution.ready.send_replace(true);
@@ -4707,58 +4293,43 @@ impl Live {
         let consultation = owner
             .as_ref()
             .is_some_and(|execution| execution.consultation);
-        let outcome = match &event {
-            _ if consultation && !closed => None,
-            SessionEvent::TurnCompleted { .. } => Some(RoundOutcome::Completed),
-            SessionEvent::TurnFailed { .. } => Some(RoundOutcome::Failed),
-            _ if closed => Some(RoundOutcome::Canceled),
-            _ => None, // A user can explicitly continue an interrupted round.
+        let outcome = match (terminal_outcome(&event), closed) {
+            (_, false) if consultation => None,
+            (Some(TurnOutcome::Completed), _) => Some(RoundOutcome::Completed),
+            (Some(TurnOutcome::Failed), _) => Some(RoundOutcome::Failed),
+            (_, closed) => closed.then_some(RoundOutcome::Canceled),
         };
         let saved = async {
             if let Some(outcome) = outcome {
-                let by = if closed {
-                    Settling::Kernel
-                } else {
-                    event_turn_id(&event)
-                        .map(Settling::Turn)
-                        .unwrap_or(Settling::Kernel)
-                };
-                if let Some(round) = self.settle_round(by, outcome).await? {
-                    self.stage_round(round, None).await?;
-                }
+                let by = (!closed)
+                    .then(|| event_turn_id(&event))
+                    .flatten()
+                    .map_or(Settling::Kernel, Settling::Turn);
+                self.record_round_outcome(by, outcome, None, false).await?;
             }
             flush_turn(self, true).await?;
             inbox::settle_delivery(self, owner.as_ref(), &event).await
         }
         .await;
         if let Err(error) = saved {
-            let notice = SessionEvent::Item {
-                turn_id: owner
-                    .as_ref()
-                    .and_then(|execution| execution.turn_id.clone())
-                    .unwrap_or_default(),
-                item: TimelineItem::Error {
-                    id: format!(
-                        "save-error-{}",
-                        owner.as_ref().map(|execution| execution.id).unwrap_or(0)
-                    ),
-                    message: format!(
-                        "保存回答失败，当前内容仍保留在会话中；下次发送会先重试保存：{error}"
-                    ),
-                },
-            };
-            self.apply_update(notice).await;
+            let id = owner.as_ref().map_or(0, |execution| execution.id);
+            self.execution_notice(
+                owner.as_ref(),
+                format!("save-error-{id}"),
+                format!("保存回答失败，当前内容仍保留在会话中；下次发送会先重试保存：{error}"),
+                true,
+            )
+            .await;
             self.change_status(SessionStatus::Failed).await;
             return Err(error)
                 .context("the answer remains pending on disk; a new send will retry saving it");
         }
         self.apply_update(event).await;
-        if consultation && self.has_pending_permission().await && !closed {
-            self.round_blocked().await;
-            self.change_status(SessionStatus::Waiting).await;
-        }
         if closed {
             self.change_status(SessionStatus::Closed).await;
+        } else if consultation && self.has_pending_permission().await {
+            self.round_blocked().await;
+            self.change_status(SessionStatus::Waiting).await;
         }
         owner.take();
         Ok(())
@@ -4820,11 +4391,7 @@ impl Live {
         }
     }
 
-    /// The running turn's last sign of life, for whoever is waiting on it.
-    ///
-    /// Reported only while a turn is running: a session that is idle is not
-    /// quiet, it is finished, and an age on a finished session reads as a
-    /// problem where there is none.
+    /// Report last output only until the current turn ends.
     fn activity_of(&self, status: SessionStatus) -> Option<i64> {
         if status != SessionStatus::Running {
             return None;
@@ -4834,14 +4401,11 @@ impl Live {
     }
 
     /// Read an execution cut without exposing an in-flight history commit.
-    async fn read_history<T, Fut: std::future::Future<Output = Result<T>>>(
+    async fn read_history<T: Clone + Send + Sync + 'static, Fut: Future<Output = Result<T>>>(
         &self,
         key: Option<&str>,
         read: impl Fn() -> Fut,
-    ) -> Result<T>
-    where
-        T: Clone + Send + Sync + 'static,
-    {
+    ) -> Result<T> {
         self.projection
             .query(key, |_| async {
                 let _owner = self.execution.lock().await;
@@ -4891,6 +4455,24 @@ impl Live {
         self.execution_facts.lock().await.permission(&meta).cloned()
     }
 
+    async fn decision_for<T>(
+        &self,
+        request_id: &str,
+        project: impl FnOnce(&HumanContinuation) -> T,
+    ) -> Option<T> {
+        let meta = self.meta.lock().await;
+        meta.interaction
+            .decision()
+            .filter(|decision| decision.request.id == request_id)
+            .map(project)
+    }
+
+    async fn is_provider_request(&self, id: &str) -> bool {
+        self.pending_request().await.is_some_and(|request| {
+            request.id == id && request.kind == PermissionRequestKind::ProviderConfiguration
+        })
+    }
+
     async fn has_pending_permission(&self) -> bool {
         self.execution_facts.lock().await.visible_request.is_some()
     }
@@ -4898,6 +4480,32 @@ impl Live {
     async fn change_status(&self, status: SessionStatus) {
         self.apply_update(SessionEvent::SessionStatusChanged { status })
             .await;
+    }
+
+    async fn publish_message(&self, item: TimelineItem) {
+        self.publish(SessionEvent::Item {
+            turn_id: String::new(),
+            item,
+        })
+        .await;
+    }
+
+    async fn execution_notice(
+        &self,
+        execution: Option<&Execution>,
+        id: String,
+        message: String,
+        durable: bool,
+    ) {
+        let event = SessionEvent::Item {
+            turn_id: Execution::turn_id_or_empty(execution),
+            item: TimelineItem::Error { id, message },
+        };
+        if durable {
+            self.apply_update(event).await;
+        } else {
+            self.publish(event).await;
+        }
     }
 
     async fn apply_update(&self, event: SessionEvent) {
@@ -4980,9 +4588,7 @@ impl Live {
                 .map(|round| round.record_trunk_item(item.id(), kind))
         };
         if boundary == Some(Boundary::TrunkBefore) {
-            if let Err(error) = self.finish_trunk(None).await {
-                tracing::error!(%error, "could not write closed trunk; retaining it for retry");
-            }
+            self.finish_trunk_boundary().await;
         }
         self.round_state
             .lock()
@@ -4991,9 +4597,13 @@ impl Live {
             .items
             .push(item.id().to_owned());
         if boundary == Some(Boundary::TrunkAfter) {
-            if let Err(error) = self.finish_trunk(None).await {
-                tracing::error!(%error, "could not write closed trunk; retaining it for retry");
-            }
+            self.finish_trunk_boundary().await;
+        }
+    }
+
+    async fn finish_trunk_boundary(&self) {
+        if let Err(error) = self.finish_trunk(None).await {
+            tracing::error!(%error, "could not write closed trunk; retaining it for retry");
         }
     }
 
@@ -5042,12 +4652,7 @@ impl Live {
         Some((trunks, hints))
     }
 
-    /// Writes the trunk that just closed and lets go of it.
-    ///
-    /// This is where a long round stops costing memory: once a trunk is on
-    /// disk it is addressable by path, so its work items and their blob
-    /// references are dropped. What stays behind is one summary line per
-    /// closed trunk, which is what the round layer pages over.
+    /// Evict work items and refs only after their trunk is confirmed on disk.
     async fn finish_trunk(&self, finished_at_ms: Option<i64>) -> Result<()> {
         let saved = self.write_current_trunk(finished_at_ms).await?;
         if saved == 0 {
@@ -5080,12 +4685,7 @@ impl Live {
         Ok(())
     }
 
-    /// What this turn has said so far, in the order it was said.
-    ///
-    /// The prompt is left out because it was written when it arrived, and work
-    /// items because they belong to the round's trunk. Shared by the write
-    /// that happens while the turn runs and the one that ends it, so the two
-    /// cannot disagree about what a turn's narrative is.
+    /// Narrative shared by checkpoints and terminal writes. Prompts are already committed.
     fn turn_narrative(&self, ids: &[String]) -> Vec<TimelineItem> {
         let selected = self.items.select(ids, |item| !store::is_work_item(item));
         selected.into_iter().map(Arc::unwrap_or_clone).collect()
@@ -5134,19 +4734,14 @@ impl Live {
                 return Ok(0);
             };
             let meta = self.meta.lock().await;
-            let key = meta.catalog_ref();
+            let key = &self.owner;
+            let writing = |index| format!("writing trunk {index} of session {}", key.id);
             let dir = self
                 .store
                 .prepare_round_trunk(&key.workspace_id, &key.id, ord)
-                .with_context(|| {
-                    format!(
-                        "writing trunk {} of session {}",
-                        first.summary.index, key.id
-                    )
-                })?;
+                .with_context(|| writing(first.summary.index))?;
             drop(meta);
-            // Work rows link to the one durable dialogue item. Checkpoint any
-            // text that has not reached the confirmed archive before exposing its link.
+            // Persist text before exposing the work rows that link to it.
             if trunks
                 .iter()
                 .flat_map(|trunk| &trunk.batches)
@@ -5158,14 +4753,8 @@ impl Live {
                 let Some(committed) = self.projection.commit_if_current(
                     revision,
                     || {
-                        Store::write_trunk(&dir, Some(&round_id), &hints, trunk).with_context(
-                            || {
-                                format!(
-                                    "writing trunk {} of session {}",
-                                    trunk.summary.index, key.id
-                                )
-                            },
-                        )
+                        Store::write_trunk(&dir, Some(&round_id), &hints, trunk)
+                            .with_context(|| writing(trunk.summary.index))
                     },
                     |_| {},
                 )?
@@ -5179,12 +4768,7 @@ impl Live {
         }
     }
 
-    /// Rewrites the open trunk at most every thirty seconds.
-    ///
-    /// The flat narrative checkpoint cannot carry tool calls; without this a
-    /// crash loses everything since the last closed trunk. Thirty seconds is
-    /// long enough that the rewrite stays cheap and short enough that the
-    /// lost window is visible rather than a whole round.
+    /// Limit the crash-loss window for work items to a 30-second checkpoint cadence.
     async fn persist_open_trunk_if_due(&self) {
         {
             let mut state = self.round_state.lock().await;
@@ -5216,13 +4800,15 @@ impl Live {
                 }
             }
         }
-        if let Some(superseded) = self
-            .settle_round(Settling::Kernel, RoundOutcome::Superseded)
+        if !self
+            .record_round_outcome(
+                Settling::Kernel,
+                RoundOutcome::Superseded,
+                Some(user_item_id),
+                true,
+            )
             .await?
         {
-            self.stage_round(superseded, Some(user_item_id)).await?;
-            self.rounds.lock().await.flush(self, &self.owner, &[])?;
-        } else {
             self.round_state.lock().await.open = OpenTrunk::default();
         }
         let next_ordinal = self
@@ -5256,30 +4842,29 @@ impl Live {
         );
         // Recorded before the agent runs, so a daemon that dies mid-request
         // still leaves proof the request happened.
-        self.record_round(round.record.clone()).await?;
+        self.save_round(round.record.clone(), None, true).await?;
         self.round_state.lock().await.active = Some(round);
         Ok(())
     }
 
-    async fn record_round(&self, record: RoundRecord) -> Result<()> {
-        self.stage_round(record, None).await?;
-        let owner = &self.owner;
-        self.rounds.lock().await.flush(self, owner, &[])
-    }
-
     /// A closing round and its narrative share the next confirmed append.
-    async fn stage_round(&self, mut record: RoundRecord, before: Option<&str>) -> Result<()> {
-        let user_preview = if let Some(user_id) = record.user_item_id.as_deref() {
-            match self.items.get(user_id).as_deref() {
-                Some(TimelineItem::UserMessage { text, .. }) => {
+    async fn save_round(
+        &self,
+        mut record: RoundRecord,
+        before: Option<&str>,
+        confirm: bool,
+    ) -> Result<()> {
+        let user_preview = record
+            .user_item_id
+            .as_deref()
+            .and_then(|id| self.items.get(id))
+            .and_then(|item| match item.as_ref() {
+                TimelineItem::UserMessage { text, .. } => {
                     let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
                     (!single.is_empty()).then(|| overview::clip(&single, 100))
                 }
                 _ => None,
-            }
-        } else {
-            None
-        };
+            });
         record.schema_version = rounds::SCHEMA_VERSION;
         record.synthesized = false;
         record.ended_at_ms = if record.outcome.is_some() {
@@ -5306,6 +4891,9 @@ impl Live {
             Vec::new()
         };
         ledger.pending = Some((record, transcript));
+        if confirm {
+            ledger.flush(self, &[])?;
+        }
         Ok(())
     }
 
@@ -5334,11 +4922,20 @@ impl Live {
         let (items, checkpoint) = self
             .items
             .read(|rows| fork_history(rows.ordered().map(Arc::as_ref), turn_id, busy))?;
+        let transfer = ForkTransfer {
+            source_session_id: meta.id.clone(),
+            source_turn_id: turn_id.to_owned(),
+            source_agent_id: meta.agent_id.clone(),
+            source_round_id: round_id,
+            title: meta.title.clone(),
+            coverage: coverage_for_meta(&meta, items.len()),
+            items,
+            blob_appendix: Vec::new(),
+        };
         Ok(ForkCut {
             meta,
             busy,
-            round_id,
-            items,
+            transfer,
             checkpoint,
         })
     }
@@ -5378,29 +4975,25 @@ impl Live {
         Ok((Some(seed), items.len()))
     }
 
-    /// Folds a daemon-initiated continuation (approval granted, guidance
-    /// answered) onto the round that was already open when the interaction
-    /// started — never mints a new round, since the daemon itself decided to
-    /// resume rather than being told to by the client.
-    async fn continue_round(&self, turn_id: &str) {
-        if let Some(round) = self
-            .round_state
-            .lock()
-            .await
-            .active
-            .as_mut()
-            .filter(|round| round.record.outcome.is_none())
-        {
-            round.resume_clock();
-            round.include_turn(turn_id);
+    /// Continue the open round and persist its turn binding for a standalone decision.
+    async fn continue_round(&self, turn_id: &str, persist: bool) -> Result<()> {
+        let record = {
+            let mut state = self.round_state.lock().await;
+            state.active.as_mut().and_then(|round| {
+                if round.record.outcome.is_none() {
+                    round.resume_clock();
+                    round.include_turn(turn_id);
+                }
+                persist.then(|| round.record.clone())
+            })
+        };
+        if let Some(record) = record {
+            self.save_round(record, None, true).await?;
         }
+        Ok(())
     }
 
-    /// A handle to the running agent, if there is one, with the lock released
-    /// before the caller does anything with it.
-    ///
-    /// The awaits that follow all end at a process the daemon does not
-    /// control, so none of them may be made while holding this.
+    /// Release the handle lock before performing Agent I/O.
     async fn agent(&self) -> Option<Arc<dyn AgentSession>> {
         self.agent.lock().await.clone()
     }
@@ -5417,26 +5010,22 @@ impl Live {
         }
     }
 
-    /// Confirm a terminal round before its caller publishes the outcome.
-    async fn commit_round_outcome(&self, by: Settling<'_>, outcome: RoundOutcome) -> Result<()> {
-        if let Some(round) = self.settle_round(by, outcome).await? {
-            self.record_round(round).await?;
-        }
-        Ok(())
+    /// Stage a terminal round and optionally confirm it before publication.
+    async fn record_round_outcome(
+        &self,
+        by: Settling<'_>,
+        outcome: RoundOutcome,
+        before: Option<&str>,
+        confirm: bool,
+    ) -> Result<bool> {
+        let Some(round) = self.settle_round(by, outcome).await? else {
+            return Ok(false);
+        };
+        self.save_round(round, before, confirm).await?;
+        Ok(true)
     }
 
-    /// Ends the open round under the execution lock after its last trunk is durable.
-    ///
-    /// A round folds several adapter turns, and only the last of them is the
-    /// one still running. A terminal naming an earlier turn is a straggler from
-    /// work that has already been superseded, and acting on it would end the
-    /// turn the user is watching on the strength of one they cancelled.
-    ///
-    /// The check belongs here rather than in each adapter because two of the
-    /// four cannot make it: claude's `result` frame carries no turn id at all,
-    /// so the adapter stamps whichever turn is current when the frame arrives,
-    /// and genet's `agent_end` does the same. Whatever they stamp, the kernel
-    /// knows which turn it is actually waiting on.
+    /// End the current round after its last trunk is durable. Ignore stale adapter turn IDs.
     async fn settle_round(
         &self,
         by: Settling<'_>,
@@ -5444,12 +5033,9 @@ impl Live {
     ) -> Result<Option<RoundRecord>> {
         let round_id = {
             let mut state = self.round_state.lock().await;
-            let Some(round) = state.active.as_mut() else {
+            let Some(round) = state.active.as_mut().filter(|round| round.record.outcome.is_none()) else {
                 return Ok(None);
             };
-            if round.record.outcome.is_some() {
-                return Ok(None);
-            }
             if let Settling::Turn(turn_id) = by {
                 let running = round.record.adapter_turn_ids.last().map(String::as_str);
                 if running != Some(turn_id) {
@@ -5499,7 +5085,7 @@ impl Live {
                     // so a wedged writer cannot keep the session alive.
                     task.abort();
                     held.take();
-                    anyhow::bail!("the timeline writer has not finished; it was aborted");
+                    bail!("the timeline writer has not finished; it was aborted");
                 }
             }
         }
@@ -5508,13 +5094,13 @@ impl Live {
 
     async fn shutdown(self: &Arc<Self>) -> Result<()> {
         self.closing.store(true, Ordering::SeqCst);
-        let starting = {
-            let owner = self.execution.lock().await;
-            owner
-                .as_ref()
-                .filter(|execution| execution.phase == ExecutionPhase::Starting)
-                .cloned()
-        };
+        let starting = self
+            .execution
+            .lock()
+            .await
+            .as_ref()
+            .filter(|execution| execution.phase == ExecutionPhase::Starting)
+            .cloned();
         if let Some(starting) = starting {
             let mut terminal = starting.terminal.subscribe();
             starting.cancel.send_replace(true);
@@ -5525,40 +5111,20 @@ impl Live {
         self.cleanup.stop().await;
         let id = {
             let mut owner = self.execution.lock().await;
-            owner
-                .get_or_insert_with(|| {
-                    Execution::new(self.next_execution.fetch_add(1, Ordering::SeqCst))
-                })
-                .id
+            owner.get_or_insert_with(|| self.allocate_execution()).id
         };
         retire_execution(self, Retirement::Requested(id, None, true)).await
     }
 }
 
-/// One first start at a time, per kind of agent, for the whole process.
-///
-/// Scoped to the process rather than to a manager because what it protects is
-/// not ours: the state a third-party CLI sets up on first run belongs to the
-/// machine, not to whoever asked it to start. See `ensure_started`.
+/// Serialize each adapter’s machine-wide first-run migrations.
 static STARTING: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// How long a session waits for another session's first start of the same kind.
-///
-/// Bounded, and inside the handover budget below: whoever is waiting here has
-/// already told every client that a turn is running, and being told "another
-/// one is still starting, try again" is a better answer than silence.
+/// Limit the wait for another session’s first start inside the handover budget.
 const START_GATE_BUDGET: Duration = Duration::from_secs(40);
 
-/// How long the whole handover gets before the claim behind it is withdrawn.
-///
-/// Under the sixty seconds a client waits for any request, deliberately. A
-/// handover that takes longer than the caller is prepared to wait is the freeze
-/// itself: the client gives up and reports a timeout, the daemon carries on
-/// holding a running status with no round behind it, and every prompt in
-/// between is refused as a conflict with a turn that never began. Whatever goes
-/// wrong in here, the answer and the withdrawal have to arrive while someone is
-/// still listening.
+/// Withdraw stalled handovers before the client’s 60-second request timeout.
 const HANDOVER_BUDGET: Duration = Duration::from_secs(55);
 const REFRESH_EXPIRED_PLAN: &str = "refreshPlan";
 
@@ -5706,12 +5272,11 @@ fn question_answer(
         if request.options.is_empty() {
             let questions = request.questions.as_deref().unwrap_or_default();
             if let [question] = questions {
-                let matches = question
+                let mut matches = question
                     .options
                     .iter()
-                    .filter(|option| option.id == *option_id || option.label == *option_id)
-                    .collect::<Vec<_>>();
-                if let [option] = matches.as_slice() {
+                    .filter(|option| option.id == *option_id || option.label == *option_id);
+                if let (Some(option), None) = (matches.next(), matches.next()) {
                     return Ok(Some(format!("- {}: {}", question.prompt, option.label)));
                 }
             }
@@ -5725,17 +5290,16 @@ fn question_answer(
         return Ok(None);
     };
     let mut lines = Vec::new();
-    for question in request.questions.as_deref().unwrap_or_default() {
+    for question in request.questions.iter().flatten() {
         let answer = answers
             .iter()
             .find(|answer| answer.question_id == question.id)
             .ok_or_else(|| anyhow!("question '{}' was not answered", question.id))?;
-        if !question.allow_multiple && answer.selected_option_ids.len() > 1 {
-            return Err(anyhow!(
-                "question '{}' accepts only one option",
-                question.id
-            ));
-        }
+        ensure!(
+            question.allow_multiple || answer.selected_option_ids.len() <= 1,
+            "question '{}' accepts only one option",
+            question.id
+        );
         let mut labels = Vec::new();
         for option_id in &answer.selected_option_ids {
             let option = question
@@ -5748,55 +5312,46 @@ fn question_answer(
                         question.id
                     )
                 })?;
-            labels.push(option.label.clone());
+            labels.push(option.label.as_str());
         }
         let freeform = answer
             .freeform_text
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty());
-        if freeform.is_some() && !question.allow_freeform {
-            return Err(anyhow!(
-                "question '{}' does not accept a free-form answer",
-                question.id
-            ));
-        }
-        // Three answer shapes, kept distinguishable: an option was picked, an
-        // option was picked and the person added their own words, or nothing was
-        // picked and everything below is what they typed. Joining them with a
-        // comma made the offered wording indistinguishable from the Human's own.
+        ensure!(
+            freeform.is_none() || question.allow_freeform,
+            "question '{}' does not accept a free-form answer",
+            question.id
+        );
+        ensure!(
+            freeform.is_some() || !labels.is_empty(),
+            "question '{}' has no answer",
+            question.id
+        );
         if question.options.is_empty() {
-            let Some(text) = freeform else {
-                return Err(anyhow!("question '{}' has no answer", question.id));
-            };
-            lines.push(format!("- {}: {}", question.prompt, text));
+            let text =
+                freeform.context("a question without options requires a free-form answer")?;
+            lines.push(format!("- {}: {text}", question.prompt));
             continue;
         }
-        let Some(text) = freeform else {
-            if labels.is_empty() {
-                return Err(anyhow!("question '{}' has no answer", question.id));
-            }
-            lines.push(format!("- {}", question.prompt));
-            lines.push(format!("  selected: {}", labels.join("、")));
-            continue;
-        };
         lines.push(format!("- {}", question.prompt));
-        if labels.is_empty() {
-            lines.push(format!(
-                "  no option selected; typed by the user (verbatim): {text}"
-            ));
-        } else {
+        if !labels.is_empty() {
             lines.push(format!("  selected: {}", labels.join("、")));
-            lines.push(format!("  added note (verbatim): {text}"));
+        }
+        if let Some(text) = freeform {
+            let label = if labels.is_empty() {
+                "no option selected; typed by the user"
+            } else {
+                "added note"
+            };
+            lines.push(format!("  {label} (verbatim): {text}"));
         }
     }
     Ok((!lines.is_empty()).then(|| lines.join("\n")))
 }
 
-/// How long the agent has to accept a cancel before the ask is abandoned.
-///
-/// Generous, because a healthy agent answers this in microseconds and the only
-/// thing a longer wait buys is a longer freeze.
+/// Time allowed for the Agent to acknowledge interruption.
 const INTERRUPT_ASK: Duration = Duration::from_secs(3);
 
 /// How long a cancelled turn has to end before the agent is stopped outright.
@@ -5810,51 +5365,44 @@ enum Retirement {
 /// Retire the producer before releasing the execution claim. A failed close
 /// keeps both the handle and the claim so Stop can retry.
 async fn retire_execution(live: &Live, reason: Retirement) -> Result<()> {
-    let from_pump = matches!(reason, Retirement::EventChannel);
-    let (id, idle, closed, failure) = {
+    let (requested, closed, error) = match reason {
+        Retirement::Requested(id, message, closed) => (
+            Some(id),
+            closed,
+            message.map(|message| genehub_proto::TurnError {
+                code: TurnErrorCode::Internal,
+                message,
+            }),
+        ),
+        Retirement::EventChannel => (
+            None,
+            false,
+            Some(genehub_proto::TurnError {
+                code: TurnErrorCode::AgentCrashed,
+                message: "the agent event channel closed".into(),
+            }),
+        ),
+    };
+    let (id, idle) = {
         let mut owner = live.execution.lock().await;
         let idle = owner.is_none();
-        let (id, closed, failure) = match reason {
-            Retirement::Requested(id, message, closed) => {
-                if owner.as_ref().is_none_or(|execution| execution.id != id) {
-                    return Ok(());
-                }
-                (
-                    id,
-                    closed,
-                    message.map(|message| (TurnErrorCode::Internal, message)),
-                )
-            }
-            Retirement::EventChannel => {
-                if live.closing.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-                let execution = owner.get_or_insert_with(|| {
-                    Execution::new(live.next_execution.fetch_add(1, Ordering::SeqCst))
-                });
-                if execution.phase == ExecutionPhase::Stopping {
-                    execution.terminal.send_replace(true);
-                    return Ok(());
-                }
-                (
-                    execution.id,
-                    false,
-                    Some((
-                        TurnErrorCode::AgentCrashed,
-                        "the agent event channel closed".into(),
-                    )),
-                )
-            }
-        };
-        let execution = owner.as_mut().expect("retiring execution");
+        match requested {
+            Some(id) if owner.as_ref().is_none_or(|execution| execution.id != id) => return Ok(()),
+            None if live.closing.load(Ordering::SeqCst) => return Ok(()),
+            _ => {}
+        }
+        let execution = owner.get_or_insert_with(|| live.allocate_execution());
+        if requested.is_none() && execution.phase == ExecutionPhase::Stopping {
+            execution.terminal.send_replace(true);
+            return Ok(());
+        }
         execution.phase = ExecutionPhase::Stopping;
         execution.cancel.send_replace(true);
         execution.ready.send_replace(true);
-        (id, idle, closed, failure)
+        (execution.id, idle)
     };
-    // The pump cannot join itself. A caller joins it before taking retirement,
-    // since an admitted terminal event may be trying to acquire that lock.
-    if !from_pump {
+    // Join before taking retirement, which the pump may need for terminal handling.
+    if requested.is_some() {
         if let Err(error) = live.stop_pump().await {
             report_cleanup_failure(live, &error).await;
             return Err(error);
@@ -5867,7 +5415,8 @@ async fn retire_execution(live: &Live, reason: Retirement) -> Result<()> {
             let event = SessionEvent::SessionStatusChanged {
                 status: SessionStatus::Closed,
             };
-            live.finish_execution(&mut owner, event, true).await?;
+            live.finish_execution(&mut owner, Some((event, true)))
+                .await?;
         }
         return Ok(());
     }
@@ -5882,15 +5431,13 @@ async fn retire_execution(live: &Live, reason: Retirement) -> Result<()> {
         owner.take();
         return Ok(());
     }
-    let turn_id = execution.turn_id.clone().unwrap_or_default();
-    let event = match failure {
-        Some((code, message)) => SessionEvent::TurnFailed {
-            turn_id,
-            error: genehub_proto::TurnError { code, message },
-        },
+    let turn_id = Execution::turn_id_or_empty(Some(execution));
+    let event = match error {
+        Some(error) => SessionEvent::TurnFailed { turn_id, error },
         None => SessionEvent::TurnCanceled { turn_id },
     };
-    live.finish_execution(&mut owner, event, closed).await
+    live.finish_execution(&mut owner, Some((event, closed)))
+        .await
 }
 
 /// The caller holds retirement, never the execution lock, during agent IO.
@@ -5917,16 +5464,12 @@ async fn report_cleanup_failure(live: &Live, error: &anyhow::Error) {
     // Keep Stop available. A cleanup error is not permission to send
     // another prompt into an execution whose process is still owned.
     live.change_status(SessionStatus::Running).await;
-    live.publish(SessionEvent::Item {
-        turn_id: owner
-            .as_ref()
-            .and_then(|execution| execution.turn_id.clone())
-            .unwrap_or_default(),
-        item: TimelineItem::Error {
-            id: format!("cleanup-{}", now_ms()),
-            message: format!("无法确认停止，请重试停止：{error}"),
-        },
-    })
+    live.execution_notice(
+        owner.as_ref(),
+        format!("cleanup-{}", now_ms()),
+        format!("无法确认停止，请重试停止：{error}"),
+        false,
+    )
     .await;
 }
 
@@ -5975,7 +5518,6 @@ async fn stop_agent_for_interaction(live: &Arc<Live>, request: &PermissionReques
         if let Some(persist) = persist {
             next.persist = Some(persist);
         }
-        next.format = SESSION_FORMAT;
         next.interaction = HumanInteraction::Waiting(request.clone());
         next.updated_at_ms = now_ms();
     })
@@ -6029,19 +5571,21 @@ async fn pause_for_human(
     }
     drain.await?;
     let mut owner = live.execution.lock().await;
-    if let Some(execution) = owner.as_mut() {
-        if let Some(turn_id) = execution.turn_id.clone() {
-            let canceled = SessionEvent::TurnCanceled { turn_id };
-            if execution.turn_observation.start.is_some() {
-                publish_turn_summary(live, &canceled, execution).await;
-            }
-            live.publish(canceled).await;
+    if let Some(execution) = owner
+        .as_mut()
+        .filter(|execution| execution.turn_id.is_some())
+    {
+        let canceled = SessionEvent::TurnCanceled {
+            turn_id: Execution::turn_id_or_empty(Some(execution)),
+        };
+        if execution.turn_observation.start.is_some() {
+            publish_turn_summary(live, &canceled, execution).await;
         }
+        live.publish(canceled).await;
     }
     live.finish_execution(
         &mut owner,
-        SessionEvent::PermissionRequested { request },
-        false,
+        Some((SessionEvent::PermissionRequested { request }, false)),
     )
     .await
 }
@@ -6054,18 +5598,16 @@ async fn fail_human_pause(live: &Arc<Live>, error: &anyhow::Error) {
     }
     cancel_open_tools(live).await;
     let mut owner = live.execution.lock().await;
-    let turn_id = owner
-        .as_ref()
-        .and_then(|execution| execution.turn_id.clone())
-        .unwrap_or_default();
-    let event = SessionEvent::TurnFailed {
-        turn_id,
-        error: genehub_proto::TurnError {
-            code: TurnErrorCode::Internal,
-            message: format!("无法完成待确认暂停，请检查请求与恢复状态：{error:#}"),
-        },
+    let turn_id = Execution::turn_id_or_empty(owner.as_ref());
+    let error = genehub_proto::TurnError {
+        code: TurnErrorCode::Internal,
+        message: format!("无法完成待确认暂停，请检查请求与恢复状态：{error:#}"),
     };
-    if let Err(save_error) = live.finish_execution(&mut owner, event, false).await {
+    let event = SessionEvent::TurnFailed { turn_id, error };
+    if let Err(save_error) = live
+        .finish_execution(&mut owner, Some((event, false)))
+        .await
+    {
         tracing::error!(%save_error, "could not commit failed Human pause");
     }
 }
@@ -6202,6 +5744,20 @@ fn event_turn_id(event: &SessionEvent) -> Option<&str> {
     Some(turn_id.as_str())
 }
 
+fn terminal_outcome(event: &SessionEvent) -> Option<TurnOutcome> {
+    use SessionEvent::*;
+    Some(match event {
+        TurnCompleted { .. } => TurnOutcome::Completed,
+        TurnFailed { .. } => TurnOutcome::Failed,
+        TurnCanceled { .. } => TurnOutcome::Canceled,
+        _ => return None,
+    })
+}
+
+async fn wait_for_pump_stop(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
 /// Folds adapter events into session state, then republishes them.
 ///
 /// Everything passes through `overview` first: the daemon's answer to "what
@@ -6214,35 +5770,23 @@ async fn pump_events(
     processes: Arc<crate::processes::Processes>,
     diagnostics: Arc<Diagnostics>,
 ) {
-    let (workspace_id, session_id) = {
-        let meta = live.meta.lock().await;
-        (meta.workspace_id.clone(), meta.id.clone())
-    };
     let (blob_sender, mut blob_receiver) = mpsc::unbounded_channel::<BlobWrite>();
-    let blob_store = live.store.clone();
-    let blob_home = (workspace_id.clone(), session_id.clone());
     let blob_live = live.clone();
-    // One writer preserves append order. Idle sessions hold no blocking
-    // threads. A flush waits for every preceding payload address.
+    // Flush requests acknowledge every preceding append.
     let blob_writer = tokio::spawn(async move {
         while let Some(write) = blob_receiver.recv().await {
             match write {
                 BlobWrite::Put(BlobPut { item_id, value }) => {
-                    let store = blob_store.clone();
-                    let (workspace_id, session_id) = blob_home.clone();
-                    let put = move || store.put_blob(&workspace_id, &session_id, value);
+                    let store = blob_live.store.clone();
+                    let owner = blob_live.owner.clone();
+                    let put = move || store.put_blob(&owner.workspace_id, &owner.id, value);
                     match crate::blocking::run(put)
                         .await
                         .and_then(std::convert::identity)
                     {
                         Ok(blob) => {
-                            blob_live
-                                .round_state
-                                .lock()
-                                .await
-                                .open
-                                .refs
-                                .insert(item_id, blob);
+                            let mut round = blob_live.round_state.lock().await;
+                            round.open.refs.insert(item_id, blob);
                         }
                         Err(error) => tracing::warn!("could not preserve blob {item_id}: {error}"),
                     }
@@ -6259,14 +5803,13 @@ async fn pump_events(
     let mut raw_thinking: HashMap<String, String> = HashMap::new();
     let mut raw_tools: HashMap<String, TimelineItem> = HashMap::new();
     let mut counted_tools: HashSet<String> = HashSet::new();
-    let mut channel_closed = false;
     let mut stopping = live.pump_stop.subscribe();
     let mut checkpoint = tokio::time::interval(Duration::from_secs(1));
     checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    'events: loop {
+    let channel_closed = 'events: loop {
         let received = tokio::select! {
             biased;
-            _ = async { let _ = stopping.wait_for(|stop| *stop).await; } => break,
+            _ = wait_for_pump_stop(&mut stopping) => break false,
             event = receiver.recv() => event,
             _ = checkpoint.tick() => {
                 let _owner = live.execution.lock().await;
@@ -6285,32 +5828,29 @@ async fn pump_events(
                 diagnostics.record("agent", "event-stream", "error", Some("closed"));
                 // The producer may have exited or exceeded the reader budget.
                 // Flush admitted content and retire the producer before settlement.
-                channel_closed = true;
-                break;
+                break true;
             }
         };
 
-        // Wait for the send result to bind the execution before accepting
-        // anything it emitted. Re-check after waiting, before ALL side effects.
-        loop {
-            let ready = {
-                let owner = live.execution.lock().await;
-                owner
-                    .as_ref()
-                    .filter(|execution| execution.phase == ExecutionPhase::Starting)
-                    .map(|execution| execution.ready.subscribe())
+        // Admission and the wait check use the same execution guard.
+        let mut owner = loop {
+            let owner = live.execution.lock().await;
+            let Some(mut ready) = owner
+                .as_ref()
+                .filter(|execution| {
+                    execution.phase == ExecutionPhase::Starting && !*execution.ready.borrow()
+                })
+                .map(|execution| execution.ready.subscribe())
+            else {
+                break owner;
             };
-            let Some(mut ready) = ready else { break };
-            if *ready.borrow() {
-                break;
-            }
+            drop(owner);
             tokio::select! {
                 biased;
-                _ = async { let _ = stopping.wait_for(|stop| *stop).await; } => break 'events,
-                _ = async { let _ = ready.wait_for(|ready| *ready).await; } => {}
+                _ = wait_for_pump_stop(&mut stopping) => break 'events false,
+                _ = ready.wait_for(|ready| *ready) => {}
             }
-        }
-        let mut owner = live.execution.lock().await;
+        };
         if owner.as_ref().is_some_and(|execution| {
             matches!(
                 execution.phase,
@@ -6336,9 +5876,7 @@ async fn pump_events(
             continue;
         }
 
-        // Registry shutdown deliberately ends script hosts. Preserve accepted
-        // inputs for restart instead of treating that expected exit as a failed
-        // business turn; Live::shutdown owns the actual retirement and flush.
+        // A closing host's expected exit must preserve accepted inputs for restart.
         if live.closing.load(Ordering::SeqCst)
             && matches!(&event, SessionEvent::TurnFailed { error, .. }
                 if error.code == TurnErrorCode::AgentCrashed)
@@ -6379,15 +5917,13 @@ async fn pump_events(
                 SessionEvent::Item {
                     item: TimelineItem::ToolCall { id, images, .. },
                     ..
-                } if images.iter().any(|image| image.data_base64.is_some()) => {
-                    Some((id.clone(), images))
                 }
-                SessionEvent::ItemDelta {
-                    item_id,
+                | SessionEvent::ItemDelta {
+                    item_id: id,
                     delta: ItemDelta::ToolStatus { images, .. },
                     ..
                 } if images.iter().any(|image| image.data_base64.is_some()) => {
-                    Some((item_id.clone(), images))
+                    Some((id.clone(), images))
                 }
                 _ => None,
             };
@@ -6395,19 +5931,17 @@ async fn pump_events(
                 let cwd = live.meta.lock().await.cwd.clone();
                 let workspace_root = live
                     .store
-                    .workspace_root(&workspace_id)
+                    .workspace_root(&live.owner.workspace_id)
                     .unwrap_or_else(|_| cwd.clone());
                 let mut taken = std::mem::take(images);
                 let shed_id = item_id.clone();
-                let shed_cwd = cwd.clone();
-                let shed_root = workspace_root.clone();
-                let shed_session = session_id.clone();
+                let shed_session = live.owner.id.clone();
                 let shed = crate::blocking::run(move || {
                     let puts = images::shed_tool_images(
                         &shed_id,
                         &mut taken,
-                        &shed_cwd,
-                        &shed_root,
+                        &cwd,
+                        &workspace_root,
                         &shed_session,
                     );
                     (taken, puts)
@@ -6427,101 +5961,77 @@ async fn pump_events(
             }
         }
 
-        let terminal = match &mut event {
-            SessionEvent::TurnStarted {
+        let (turn_state, reason) = match &event {
+            SessionEvent::TurnStarted { .. } => ("started", None),
+            SessionEvent::TurnCompleted { .. } => ("ok", None),
+            SessionEvent::TurnFailed { error, .. } => ("error", Some(turn_error_code(error.code))),
+            SessionEvent::TurnCanceled { .. } => ("canceled", None),
+            _ => ("", None),
+        };
+        if !turn_state.is_empty() {
+            diagnostics.record("agent", "turn", turn_state, reason);
+        }
+        let terminal = terminal_outcome(&event).is_some();
+        if !terminal && event_turn_id(&event).is_some() {
+            let mut meta = live.meta.lock().await;
+            let tracked = tracked.as_deref_mut().expect("admitted turn");
+            let marker_changed = if let SessionEvent::TurnStarted {
                 turn_id,
                 started_at_ms,
-            } => {
-                diagnostics.record("agent", "turn", "started", None);
+            } = &mut event
+            {
                 if *started_at_ms <= 0 {
                     *started_at_ms = now_ms();
                 }
-                let mut meta = live.meta.lock().await;
-                let marker = tracked.as_deref_mut().expect("admitted turn").start(
-                    turn_id,
-                    *started_at_ms,
-                    &meta,
-                );
-                meta.stage_execution().open_turn = Some(marker.clone());
-                if let Err(error) = live.checkpoint_meta(&mut meta) {
-                    tracing::warn!("could not record the open turn {turn_id}: {error}");
+                let marker = tracked.start(turn_id, *started_at_ms, &meta).clone();
+                meta.stage_execution().open_turn = Some(marker);
+                true
+            } else {
+                let first_output = meta.execution().open_turn.as_ref().is_some_and(|open| {
+                    event_turn_id(&event) == Some(open.turn_id.as_str())
+                        && open.first_event_at_ms.is_none()
+                });
+                if first_output {
+                    meta.stage_execution()
+                        .open_turn
+                        .as_mut()
+                        .expect("open turn")
+                        .first_event_at_ms = Some(now_ms());
                 }
-                false
-            }
-            SessionEvent::TurnCompleted { .. } => {
-                diagnostics.record("agent", "turn", "ok", None);
-                true
-            }
-            SessionEvent::TurnFailed { error, .. } => {
-                diagnostics.record("agent", "turn", "error", Some(turn_error_code(error.code)));
-                true
-            }
-            SessionEvent::TurnCanceled { .. } => {
-                diagnostics.record("agent", "turn", "canceled", None);
-                true
-            }
-            _ => false,
-        };
-        let responds = matches!(
-            event,
-            SessionEvent::Item { .. }
-                | SessionEvent::ItemDelta { .. }
-                | SessionEvent::TurnProgress { .. }
-        );
-        if let Some(turn_id) = event_turn_id(&event).filter(|_| responds) {
-            let mut meta = live.meta.lock().await;
-            if meta
-                .execution()
-                .open_turn
-                .as_ref()
-                .is_some_and(|open| open.turn_id == turn_id && open.first_event_at_ms.is_none())
-            {
-                meta.stage_execution()
-                    .open_turn
-                    .as_mut()
-                    .expect("matching open turn")
-                    .first_event_at_ms = Some(now_ms());
+                first_output
+            };
+            if marker_changed {
                 if let Err(error) = live.checkpoint_meta(&mut meta) {
-                    tracing::warn!("could not record the first response of {turn_id}: {error}");
+                    tracing::warn!(%error, "could not record the turn checkpoint");
                 }
             }
-        }
-        if let SessionEvent::Item { item, turn_id } = &event {
-            let tracked = tracked.as_deref_mut().expect("admitted item");
-            if tracked.start.is_none() {
-                let meta = live.meta.lock().await;
-                tracked.start(turn_id, now_ms(), &meta);
+            if let SessionEvent::Item { item, turn_id } = &event {
+                if tracked.start.is_none() {
+                    tracked.start(turn_id, now_ms(), &meta);
+                }
+                collect_tool_ids(item, &mut tracked.tools);
             }
-            collect_tool_ids(item, &mut tracked.tools);
         }
 
-        let mut event = match event {
+        match &mut event {
             SessionEvent::Item {
-                turn_id,
                 item:
                     TimelineItem::Reasoning {
                         id,
                         text,
                         received_at_ms,
                     },
+                ..
             } => {
                 if received_at_ms.is_none() {
-                    live.remember_reasoning(&id, &text).await;
+                    live.remember_reasoning(id, text).await;
                     raw_thinking.insert(id.clone(), text.clone());
                 } else {
                     flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
                 }
-                let text = overview::shorten(&text, overview::REASONING_CHARS);
+                *text = overview::shorten(text, overview::REASONING_CHARS);
                 if text.is_empty() {
                     continue;
-                }
-                SessionEvent::Item {
-                    turn_id,
-                    item: TimelineItem::Reasoning {
-                        id,
-                        text,
-                        received_at_ms,
-                    },
                 }
             }
             SessionEvent::ItemDelta {
@@ -6529,14 +6039,14 @@ async fn pump_events(
                 item_id,
                 delta: ItemDelta::Text { delta },
             } => {
-                let prior = live.items.get(&item_id);
+                let prior = live.items.get(item_id);
                 let shown = match prior.as_deref() {
                     Some(TimelineItem::Reasoning { text, .. }) => Some(text.as_str()),
                     _ => None,
                 };
-                let reasoning = if let Some(text) = raw_thinking.get_mut(&item_id) {
-                    text.push_str(&delta);
-                    live.remember_reasoning(&item_id, text).await;
+                let preview = if let Some(text) = raw_thinking.get_mut(item_id) {
+                    text.push_str(delta);
+                    live.remember_reasoning(item_id, text).await;
                     Some(overview::shorten(text, overview::REASONING_CHARS))
                 } else {
                     flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
@@ -6544,33 +6054,27 @@ async fn pump_events(
                         overview::shorten(&format!("{text}{delta}"), overview::REASONING_CHARS)
                     })
                 };
-                if let Some(preview) = reasoning {
-                    if preview.is_empty()
-                        || shown.is_some_and(|text| {
-                            text == preview
-                                || text.ends_with('…')
-                                || text.chars().count() >= overview::REASONING_CHARS
+                if let Some(text) = preview {
+                    if text.is_empty()
+                        || shown.is_some_and(|shown| {
+                            shown == text
+                                || shown.ends_with('…')
+                                || shown.chars().count() >= overview::REASONING_CHARS
                         })
                     {
                         continue;
                     }
-                    SessionEvent::Item {
-                        turn_id,
+                    event = SessionEvent::Item {
+                        turn_id: std::mem::take(turn_id),
                         item: TimelineItem::Reasoning {
-                            id: item_id,
-                            text: preview,
+                            id: std::mem::take(item_id),
+                            text,
                             received_at_ms: None,
                         },
-                    }
-                } else {
-                    overview::condense_event(SessionEvent::ItemDelta {
-                        turn_id,
-                        item_id,
-                        delta: ItemDelta::Text { delta },
-                    })
+                    };
                 }
             }
-            event => {
+            _ => {
                 flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
                 match &event {
                     SessionEvent::Item {
@@ -6595,9 +6099,9 @@ async fn pump_events(
                     }
                     _ => {}
                 }
-                overview::condense_event(event)
+                event = overview::condense_event(event);
             }
-        };
+        }
         if terminal
             || matches!(
                 event,
@@ -6622,7 +6126,7 @@ async fn pump_events(
             // A CLI pause can retire this pump while holding interaction.
             let _interaction = tokio::select! {
                 biased;
-                _ = async { let _ = stopping.wait_for(|stop| *stop).await; } => break 'events,
+                _ = wait_for_pump_stop(&mut stopping) => break 'events false,
                 guard = live.interaction_lock.lock() => guard,
             };
             if let Err(error) = pause_for_human(&live, request.clone(), async {
@@ -6633,56 +6137,42 @@ async fn pump_events(
             {
                 tracing::error!(%error, "could not commit waiting execution");
             }
-            break;
+            break false;
         }
 
-        // Closing an Agent at a durable Human pause may surface as an
-        // adapter crash. The user-requested pause is the authoritative cause.
-        let consultation = owner
-            .as_ref()
-            .is_some_and(|execution| execution.consultation);
-        if terminal && !consultation && live.meta.lock().await.interaction.request().is_some() {
-            event = match event {
-                SessionEvent::TurnCompleted { turn_id, .. }
-                | SessionEvent::TurnFailed { turn_id, .. } => {
-                    SessionEvent::TurnCanceled { turn_id }
-                }
-                other => other,
-            };
-        }
-        // A consultation stays open across the events of its turn. Retiring on
-        // the first of them (turnStarted) drops the rest, including the
-        // terminal, so the Session CLI is never closed and the pause never
-        // returns to Waiting. Only a terminal ends this execution.
-        let retire = terminal
-            && (consultation
-                || matches!(
-                    event,
-                    SessionEvent::TurnCanceled { .. } | SessionEvent::TurnFailed { .. }
-                ));
+        let mut retire = false;
         if terminal {
-            if let Some(execution) = owner
-                .as_mut()
-                .filter(|execution| execution.phase == ExecutionPhase::Stopping)
-            {
+            // A Human pause remains authoritative when adapter shutdown emits a terminal.
+            let consultation = owner
+                .as_ref()
+                .is_some_and(|execution| execution.consultation);
+            if !consultation && live.meta.lock().await.interaction.request().is_some() {
+                event = SessionEvent::TurnCanceled {
+                    turn_id: event_turn_id(&event).expect("terminal turn").to_owned(),
+                };
+            }
+            let execution = owner.as_mut().expect("admitted terminal turn");
+            if execution.phase == ExecutionPhase::Stopping {
                 publish_turn_summary(&live, &event, execution).await;
                 execution.terminal.send_replace(true);
                 continue;
             }
+            retire = consultation || terminal_outcome(&event) != Some(TurnOutcome::Completed);
             if retire {
-                if let Some(execution) = owner.as_mut() {
-                    execution.phase = ExecutionPhase::Stopping;
-                }
+                execution.phase = ExecutionPhase::Stopping;
                 drop(owner);
                 let retirement = live.retirement.lock().await;
                 if let Err(error) = close_current_agent(&live).await {
                     tracing::error!(%error, "could not retire terminal agent");
-                    break;
+                    break false;
                 }
                 drop(retirement);
                 owner = live.execution.lock().await;
             }
-            if let Err(error) = live.finish_execution(&mut owner, event, false).await {
+            if let Err(error) = live
+                .finish_execution(&mut owner, Some((event, false)))
+                .await
+            {
                 tracing::error!(%error, "could not commit execution completion");
             }
         } else {
@@ -6694,15 +6184,13 @@ async fn pump_events(
 
         drop(owner);
         if retire {
-            break;
+            break false;
         }
         if terminal {
-            // The end of a turn is when "what is still running" starts to mean
-            // something. Until then everything the agent started is running
-            // because the agent is still working.
+            // Once the turn ends, refresh its remaining process attribution.
             processes.projection.invalidate();
         }
-    }
+    };
     flush_reasoning_blobs(&blob_sender, &mut raw_thinking);
     flush_blob_writer(&blob_sender).await;
     drop(blob_sender);
@@ -6782,20 +6270,15 @@ fn turn_summary<'a>(
     fallback_agent_id: Option<String>,
     fallback_model_id: Option<String>,
 ) -> Option<TurnStats> {
-    let (turn_id, outcome, reported, fork_checkpoint) = match event {
+    let outcome = terminal_outcome(event)?;
+    let turn_id = event_turn_id(event)?;
+    let (reported, fork_checkpoint) = match event {
         SessionEvent::TurnCompleted {
-            turn_id,
             usage,
             fork_checkpoint,
-        } => (
-            turn_id,
-            TurnOutcome::Completed,
-            Some(usage),
-            fork_checkpoint.clone(),
-        ),
-        SessionEvent::TurnFailed { turn_id, .. } => (turn_id, TurnOutcome::Failed, None, None),
-        SessionEvent::TurnCanceled { turn_id } => (turn_id, TurnOutcome::Canceled, None, None),
-        _ => return None,
+            ..
+        } => (Some(usage), fork_checkpoint.clone()),
+        _ => (None, None),
     };
     let TrackedTurn {
         start,
@@ -6825,12 +6308,8 @@ fn turn_summary<'a>(
             // stats, but a provider that reports usage only in a trailing
             // event can replace the usage wholesale and drop them; backfill
             // from the live track so the footer does not lose TTFT/rate.
-            if usage.avg_ttft_ms.is_none() {
-                usage.avg_ttft_ms = tracked.avg_ttft_ms;
-            }
-            if usage.avg_output_rate_tps.is_none() {
-                usage.avg_output_rate_tps = tracked.avg_output_rate_tps;
-            }
+            usage.avg_ttft_ms = usage.avg_ttft_ms.or(tracked.avg_ttft_ms);
+            usage.avg_output_rate_tps = usage.avg_output_rate_tps.or(tracked.avg_output_rate_tps);
         }
         usage
     } else {
@@ -6858,7 +6337,7 @@ fn turn_summary<'a>(
         |start| (start.started_at_ms, Some(start.agent_id), start.model_id),
     );
     Some(TurnStats {
-        turn_id: turn_id.clone(),
+        turn_id: turn_id.to_owned(),
         outcome,
         started_at_ms,
         finished_at_ms,
@@ -6891,7 +6370,6 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
                 }
             }
             live.record_round_item(item).await;
-            live.persist_open_turn_if_due().await;
         }
         SessionEvent::ItemDelta { item_id, delta, .. } => {
             let Some(()) = live.items.edit(item_id, |item| {
@@ -6908,7 +6386,6 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             if matches!(delta, ItemDelta::Text { .. }) {
                 live.round_state.lock().await.note_dialogue();
             }
-            live.persist_open_turn_if_due().await;
         }
         SessionEvent::PermissionRequested { request } => {
             live.execution_facts
@@ -6984,6 +6461,12 @@ async fn apply(live: &Live, mut event: SessionEvent) -> Option<SessionEvent> {
             return None;
         }
     }
+    if matches!(
+        event,
+        SessionEvent::Item { .. } | SessionEvent::ItemDelta { .. }
+    ) {
+        live.persist_open_turn_if_due().await;
+    }
     Some(event)
 }
 
@@ -7040,7 +6523,7 @@ async fn flush_turn(live: &Live, close_marker: bool) -> Result<()> {
     if !ids.is_empty() {
         live.write_current_trunk(None).await?;
     }
-    live.rounds.lock().await.flush(live, owner, &settled)?;
+    live.rounds.lock().await.flush(live, &settled)?;
     {
         let mut state = live.round_state.lock().await;
         if state.dialogue_generation == generation {
@@ -7049,8 +6532,7 @@ async fn flush_turn(live: &Live, close_marker: bool) -> Result<()> {
     }
     let mut meta = live.meta.lock().await;
     if !ids.is_empty() {
-        meta.mark_advanced(now_ms());
-        let next = meta.stage_execution();
+        let next = meta.stage_advanced_execution(now_ms());
         if let Some(preview) = visible_message_preview(&settled) {
             next.message_preview = Some(preview);
         }
@@ -7061,9 +6543,7 @@ async fn flush_turn(live: &Live, close_marker: bool) -> Result<()> {
     if close_marker && meta.execution().open_turn.is_some() {
         meta.stage_execution().open_turn = None;
     }
-    if meta.needs_checkpoint() {
-        live.checkpoint_meta(&mut meta)?;
-    }
+    live.checkpoint_pending(&mut meta)?;
     let mut state = live.round_state.lock().await;
     if state.dialogue_generation == generation && state.turn_items.is_empty() {
         if state.dialogue_written_at != 0 || !ids.is_empty() {
@@ -7075,26 +6555,19 @@ async fn flush_turn(live: &Live, close_marker: bool) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a value the agent never offered.
-///
-/// An empty list means the agent named nothing on that axis — not that everything
-/// is allowed — but there is then no picker to have chosen from either, so the
-/// value is left to whoever sent it rather than guessed at here.
+/// Validate a runtime choice when the Agent declares choices for that axis.
 fn listed<'a>(axis: &str, value: &str, offered: impl Iterator<Item = &'a str>) -> Result<()> {
     let offered: Vec<&str> = offered.collect();
     if offered.is_empty() || offered.contains(&value) {
         return Ok(());
     }
-    anyhow::bail!(
+    bail!(
         "'{value}' is not a {axis} this agent offers ({})",
         offered.join(", ")
     )
 }
 
-/// Records the catalog's default model on a session that named none. Only a
-/// model the catalog actually lists is recorded; an Agent that reports no
-/// default (or none it lists) keeps the session unpinned. Returns whether
-/// anything changed.
+/// Record a default only if no model was chosen and the catalog permits it.
 fn pin_default_model(meta: &mut SessionMeta, catalog: &Catalog) -> bool {
     if meta.model_id.is_some() {
         return false;
@@ -7124,6 +6597,23 @@ fn repair_runtime_choice<'a>(
     true
 }
 
+fn repair_model_controls(
+    meta: &mut SessionMeta,
+    model: Option<&genehub_proto::ModelInfo>,
+    fallback_effort: Option<&String>,
+) -> bool {
+    let efforts = model.map_or(&[][..], |model| model.efforts.as_slice());
+    let repair_effort = meta.effort_id.as_ref().is_some_and(|id| !efforts.contains(id));
+    let disable_fast = meta.fast == Some(true) && model.is_some_and(|model| !model.supports_fast);
+    if repair_effort {
+        meta.effort_id = fallback_effort.cloned();
+    }
+    if disable_fast {
+        meta.fast = Some(false);
+    }
+    repair_effort || disable_fast
+}
+
 /// Reconcile durable choices with what this Agent offers now.
 /// Catalog-less Agents remain opaque; declared catalogs are authoritative.
 fn normalize_runtime_selection(meta: &mut SessionMeta, catalog: &Catalog) -> bool {
@@ -7139,30 +6629,16 @@ fn normalize_runtime_selection(meta: &mut SessionMeta, catalog: &Catalog) -> boo
     );
 
     if !catalog.models.is_empty() {
-        let model = meta
-            .model_id
-            .as_ref()
-            .or(catalog.default_model.as_ref())
-            .and_then(|id| catalog.models.iter().find(|model| &model.id == id));
-        let efforts = model.map(|model| model.efforts.as_slice()).unwrap_or(&[]);
-        if meta
-            .effort_id
-            .as_ref()
-            .is_some_and(|id| !efforts.contains(id))
-        {
-            changed = true;
-            meta.effort_id = catalog
-                .default_effort
-                .as_ref()
-                .filter(|id| efforts.contains(id))
-                .cloned();
-        }
-        if let Some(model) = model {
-            if !model.supports_fast && meta.fast == Some(true) {
-                changed = true;
-                meta.fast = Some(false);
-            }
-        }
+        let model = catalog_model(
+            catalog,
+            meta.model_id
+                .as_deref()
+                .or(catalog.default_model.as_deref()),
+        );
+        let fallback = catalog.default_effort.as_ref().filter(|id| {
+            model.is_some_and(|model| model.efforts.contains(id))
+        });
+        changed |= repair_model_controls(meta, model, fallback);
     }
 
     if let Some(axes) = catalog.runtime_axes.as_deref() {
@@ -7353,14 +6829,7 @@ mod tests {
     }
 
     fn test_target(agent_id: &str, model_id: Option<String>) -> SessionAgentTarget {
-        SessionAgentTarget {
-            agent_id: agent_id.into(),
-            model_id,
-            mode_id: None,
-            effort_id: None,
-            fast: None,
-            runtime_values: Default::default(),
-        }
+        crate::agent_routing::target_with_model(agent_id.into(), model_id)
     }
 
     /// A store whose single workspace, `w1`, is a throwaway directory.
@@ -7381,7 +6850,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(dir.path());
         let meta = SessionMeta::initial(
-            "s_restored".into(),
+            Some("s_restored".into()),
             "w1".into(),
             test_target("genet", None),
             dir.path().into(),
@@ -7423,7 +6892,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(dir.path());
         let meta = SessionMeta::initial(
-            "s_restored".into(),
+            Some("s_restored".into()),
             "w1".into(),
             test_target("genet", None),
             dir.path().into(),
@@ -8940,7 +8409,7 @@ mod tests {
             .replace_all(timeline_rows(completed_turn(None)));
 
         let updated = sessions
-            .switch_agent_routed(
+            .switch_agent_with_routing(
                 &created.id,
                 SessionAgentTarget {
                     agent_id: "source".into(),
@@ -8951,8 +8420,7 @@ mod tests {
                     runtime_values: Default::default(),
                 },
                 &ProviderMap::new(),
-                vec!["Pro".into()],
-                vec![crate::agent_routing::TAG_IMAGE.into()],
+                Some((vec!["Pro".into()], vec![crate::agent_routing::TAG_IMAGE.into()])),
             )
             .await
             .unwrap();
@@ -9260,7 +8728,7 @@ mod tests {
             .replace_all(timeline_rows(inherited.clone()));
         sessions
             .store
-            .append_chat_items(None, "w1", &source.id, &inherited)
+            .append_history_confirmed(None, ("w1", &source.id), store::narrative_rows(&inherited), || {})
             .unwrap();
 
         let HistoryRead::Inspection(inspection) = sessions
@@ -9415,12 +8883,14 @@ mod tests {
         fork_live
             .finish_execution(
                 &mut owner,
-                SessionEvent::TurnCompleted {
-                    turn_id: "turn-1".into(),
-                    usage: Usage::default(),
-                    fork_checkpoint: None,
-                },
-                false,
+                Some((
+                    SessionEvent::TurnCompleted {
+                        turn_id: "turn-1".into(),
+                        usage: Usage::default(),
+                        fork_checkpoint: None,
+                    },
+                    false,
+                )),
             )
             .await
             .unwrap();
@@ -9657,7 +9127,7 @@ mod tests {
         let inherited = completed_turn(Some("native-checkpoint"));
         holder
             .store
-            .append_chat_items(None, "w1", &source.id, &inherited)
+            .append_history_confirmed(None, ("w1", &source.id), store::narrative_rows(&inherited), || {})
             .unwrap();
 
         let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -10205,7 +9675,7 @@ mod tests {
         live.checkpoint_meta(&mut current).unwrap();
         drop(current);
         live.store
-            .append_chat_items(Some(&live.projection), "w1", "s1", &completed_turn(None))
+            .append_history_confirmed(Some(&live.projection), ("w1", "s1"), store::narrative_rows(&completed_turn(None)), || {})
             .unwrap();
         let revision = live.projection.revision();
 
@@ -10582,16 +10052,16 @@ mod tests {
         sessions.store.save_meta(&session).unwrap();
         sessions
             .store
-            .append_chat_items(
+            .append_history_confirmed(
                 None,
-                "w1",
-                "s1",
-                &[TimelineItem::UserMessage {
+                ("w1", "s1"),
+                store::narrative_rows(&[TimelineItem::UserMessage {
                     origin: None,
                     id: "u1".into(),
                     text: "genet-beta 更新到最新".into(),
                     attachments: vec![],
-                }],
+                }]),
+                || {},
             )
             .unwrap();
 
@@ -10713,7 +10183,7 @@ mod tests {
         sessions.store.save_meta(&meta()).unwrap();
         sessions
             .store
-            .append_chat_items(None, "w1", "s1", &[item("a", "hi")])
+            .append_history_confirmed(None, ("w1", "s1"), store::narrative_rows(&[item("a", "hi")]), || {})
             .unwrap();
         let scratch = sessions.store.scratch_dir("w1", "s1").unwrap();
         std::fs::create_dir_all(&scratch).unwrap();
@@ -11695,12 +11165,14 @@ mod tests {
             let result = live
                 .finish_execution(
                     &mut owner,
-                    SessionEvent::TurnCompleted {
-                        turn_id: "terminal".into(),
-                        usage: Usage::default(),
-                        fork_checkpoint: None,
-                    },
-                    false,
+                    Some((
+                        SessionEvent::TurnCompleted {
+                            turn_id: "terminal".into(),
+                            usage: Usage::default(),
+                            fork_checkpoint: None,
+                        },
+                        false,
+                    )),
                 )
                 .await;
             assert!(
@@ -12000,7 +11472,7 @@ mod tests {
                 &ProviderMap::new(),
                 None,
                 None,
-                None
+                None,
             )
             .await
             .unwrap_err();
@@ -12043,7 +11515,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        live.record_round(round).await.unwrap();
+        live.save_round(round, None, true).await.unwrap();
         let path = live.store.session_dir("w1", "s1").unwrap();
         fail_next_file_replace_at(&history_frame(&path, 2), Step::Replaced);
 
@@ -12457,7 +11929,7 @@ mod tests {
     async fn a_terminal_from_a_superseded_turn_does_not_end_the_one_running() {
         let (live, _store_dir) = live_session(meta());
         live.begin_round(None, "t0", "u0").await.unwrap();
-        live.continue_round("t1").await;
+        live.continue_round("t1", false).await.unwrap();
 
         assert!(
             live.settle_round(Settling::Turn("t0"), RoundOutcome::Completed)
@@ -12529,7 +12001,7 @@ mod tests {
         live.begin_round(None, "t0", "u0").await.unwrap();
         live.round_blocked().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        live.continue_round("t1").await;
+        live.continue_round("t1", false).await.unwrap();
 
         let round = live
             .round_state
@@ -13677,7 +13149,7 @@ mod tests {
         };
         store.save_meta(&child).unwrap();
         store
-            .append_chat_items(None, &child.workspace_id, &child.id, &completed_turn(None))
+            .append_history_confirmed(None, (&child.workspace_id, &child.id), store::narrative_rows(&completed_turn(None)), || {})
             .unwrap();
         let local = store
             .put_blob(
@@ -14298,7 +13770,7 @@ mod tests {
         sessions.store.save_meta(&meta()).unwrap();
         sessions
             .store
-            .append_chat_items(None, "w1", "s1", &[item("a", "hi")])
+            .append_history_confirmed(None, ("w1", "s1"), store::narrative_rows(&[item("a", "hi")]), || {})
             .unwrap();
 
         let home = workspace.path().join(".genethub");
@@ -14336,7 +13808,7 @@ mod tests {
         let beta = manager(workspace.path());
         beta.store.save_meta(&meta()).unwrap();
         beta.store
-            .append_chat_items(None, "w1", "s1", &[item("a", "hi")])
+            .append_history_confirmed(None, ("w1", "s1"), store::narrative_rows(&[item("a", "hi")]), || {})
             .unwrap();
 
         let written = std::fs::read_to_string(
@@ -14825,7 +14297,7 @@ mod tests {
         }
 
         let migrated = sessions
-            .switch_agent_routed(
+            .switch_agent_with_routing(
                 &created.id,
                 SessionAgentTarget {
                     agent_id: "target".into(),
@@ -14836,8 +14308,7 @@ mod tests {
                     runtime_values: Default::default(),
                 },
                 &ProviderMap::new(),
-                vec!["Pro".into()],
-                Vec::new(),
+                Some((vec!["Pro".into()], Vec::new())),
             )
             .await
             .unwrap();
@@ -14920,7 +14391,7 @@ mod tests {
         }
 
         let migrated = sessions
-            .switch_agent_routed(
+            .switch_agent_with_routing(
                 &created.id,
                 SessionAgentTarget {
                     agent_id: "source".into(),
@@ -14931,8 +14402,7 @@ mod tests {
                     runtime_values: Default::default(),
                 },
                 &ProviderMap::new(),
-                vec!["Pro".into()],
-                Vec::new(),
+                Some((vec!["Pro".into()], Vec::new())),
             )
             .await
             .unwrap();

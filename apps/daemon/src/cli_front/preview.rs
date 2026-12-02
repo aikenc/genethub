@@ -13,6 +13,7 @@ use crate::workspace::{
     PREVIEW_ENTRIES_FILE,
 };
 
+use super::generic::reject_args;
 use super::output::CliFailure;
 
 const USAGE: &str = "usage: genet preview list [--workspace <id>] | \
@@ -46,16 +47,17 @@ fn read_entries(path: &Path) -> Result<Vec<Value>, CliFailure> {
         |error| business(format!("入口清单不是有效 JSON：{error}")),
     )?
     .unwrap_or_default();
-    Ok(match value.get_mut("entries").map(Value::take) {
-        Some(Value::Array(entries)) => entries,
-        _ => Vec::new(),
-    })
+    Ok(value
+        .get_mut("entries")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default())
 }
 
 fn edit_entries<T>(
     path: &Path,
     edit: impl FnOnce(&mut Vec<Value>) -> Result<T, CliFailure>,
-) -> Result<T, CliFailure> {
+) -> Result<(T, usize), CliFailure> {
     let state = super::local_state().map_err(CliFailure::protocol)?;
     state.workspaces.projection.commit_confirmed(
         || {
@@ -78,7 +80,7 @@ fn edit_entries<T>(
                 .map_err(|error| business(format!("创建 .genethub 失败：{error}")))?;
             crate::config::save_private_confirmed(path, body.as_bytes())
                 .map_err(|error| business(format!("写入入口清单失败：{error}")))?;
-            Ok(result)
+            Ok((result, count))
         },
         std::convert::identity,
     )
@@ -96,9 +98,7 @@ pub(super) fn list(info: &WorkspaceInfo, _: Value) -> Result<Value, CliFailure> 
 
 pub(super) fn normalize_add_arguments(args: &mut Map<String, Value>) -> Result<(), CliFailure> {
     let title = args["title"].as_str().expect("required title").trim();
-    if title.is_empty() || title.chars().count() > 120 {
-        return Err(CliFailure::invalid_args("--title must be 1-120 characters"));
-    }
+    reject_args!(title.is_empty() || title.chars().count() > 120 => "--title must be 1-120 characters");
     let entry = args["entry"].as_str().expect("required entry");
     let relative = crate::workspace::preview_entry_path(entry)
         .ok_or_else(|| CliFailure::invalid_args("--entry must remain inside the project folder"))?;
@@ -135,39 +135,22 @@ pub(super) fn add(info: &WorkspaceInfo, args: Value) -> Result<Value, CliFailure
             .iter()
             .filter_map(|existing| existing.get("id").and_then(Value::as_str))
             .collect();
-        let id = match args["id"].as_str() {
-            Some(id) => {
-                if id.is_empty()
-                    || id.len() > 64
-                    || !id
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-                    || !id.chars().all(|c| {
-                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
-                    })
-                {
-                    return Err(CliFailure::invalid_args(
-                        "--id must match [a-z0-9][a-z0-9._-]{0,63}",
-                    ));
-                }
-                id.to_owned()
-            }
-            None => {
-                let base = slug(title);
-                let base = if base.is_empty() {
-                    "entry".to_string()
-                } else {
-                    base
-                };
-                let mut candidate = base.clone();
-                let mut suffix = 2;
-                while used.contains(candidate.as_str()) {
-                    candidate = format!("{base}-{suffix}");
-                    suffix += 1;
-                }
-                candidate
-            }
+        let id = if let Some(id) = args["id"].as_str() {
+            let alphanumeric = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+            let valid = id.len() <= 64
+                && id.chars().next().is_some_and(alphanumeric)
+                && id
+                    .chars()
+                    .all(|c| alphanumeric(c) || matches!(c, '.' | '_' | '-'));
+            reject_args!(!valid => "--id must match [a-z0-9][a-z0-9._-]{0,63}");
+            id.to_owned()
+        } else {
+            let slug = slug(title);
+            let base = if slug.is_empty() { "entry" } else { &slug };
+            std::iter::once(base.to_owned())
+                .chain((2..).map(|n| format!("{base}-{n}")))
+                .find(|candidate| !used.contains(candidate.as_str()))
+                .expect("finite set of used ids")
         };
         if used.contains(id.as_str()) {
             return Err(business("这个入口 id 已经存在"));
@@ -180,7 +163,7 @@ pub(super) fn add(info: &WorkspaceInfo, args: Value) -> Result<Value, CliFailure
             "kind": kind,
         });
         entries.push(pin.clone());
-        Ok((pin, entries.len()))
+        Ok(pin)
     })?;
     Ok(json!({
             "workspaceId": info.id,
@@ -193,13 +176,13 @@ pub(super) fn add(info: &WorkspaceInfo, args: Value) -> Result<Value, CliFailure
 pub(super) fn remove(info: &WorkspaceInfo, args: Value) -> Result<Value, CliFailure> {
     let id = args["id"].as_str().expect("required preview id");
     let path = project_root(info).join(PREVIEW_ENTRIES_FILE);
-    let total = edit_entries(&path, |entries| {
+    let (_, total) = edit_entries(&path, |entries| {
         let before = entries.len();
         entries.retain(|entry| entry.get("id").and_then(Value::as_str) != Some(id));
         if entries.len() == before {
             return Err(CliFailure::target_not_found("preview entry", id));
         }
-        Ok(entries.len())
+        Ok(())
     })?;
     Ok(json!({
             "workspaceId": info.id,

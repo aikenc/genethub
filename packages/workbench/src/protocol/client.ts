@@ -3,54 +3,30 @@ import { cachedRecovery, memoScopeProjection, retainScopeObservation, retryScope
 import { historyPrefix, confirmLiveHistory, confirmLiveUpdate, type TimelineExecution } from "./history-cache";
 import { accessDenied } from "./target";
 import type {
-  BlobPayload,
-  BlobRead,
-  ExchangeRequestHead,
-  ForkRead,
-  ForkTransfer,
-  HelloResult,
-  LiveOpen,
-  SessionSnapshot,
-  ProtocolError,
-  NativeAction,
-  SessionEvent,
-  SyncRead,
-  SyncBatch,
+  BlobPayload, BlobRead, ExchangeRequestHead, ForkRead, ForkTransfer, HelloResult, LiveOpen,
+  SessionSnapshot, ProtocolError, NativeAction, SessionEvent, SyncRead, SyncBatch,
 } from "@genehub/proto";
 import type { RegisteredActionResults, RegisteredRawScope, RegisteredViews } from "@genehub/proto/sync-types";
 import registry from "@genehub/proto/sync-registry" with { type: "json" };
 
 import {
-  DATA_PLANE_VERSION,
-  DataEndpoint,
-  DataPlaneError,
-  DataReset,
-  DataStreamResetError,
-  openFabricDataLink,
-  WebSocketRecordCarrier,
-  binaryMessage,
-  collectBody,
-  finishRequest,
-  readMessages,
-  openRtcDataLink,
-  decodePeerWelcome,
-  preparePeerHandshake,
-  type DataStream,
-  type FabricDataLink,
-  type PeerCredential,
-  type RtcDataLink,
-  type RtcPhase,
+  DATA_PLANE_VERSION, DataEndpoint, DataPlaneError, DataReset, DataStreamResetError, openFabricDataLink,
+  WebSocketRecordCarrier, binaryMessage, collectBody, finishRequest, readMessages, openRtcDataLink,
+  decodePeerWelcome, preparePeerHandshake, type DataStream, type FabricDataLink, type PeerCredential,
+  type RtcDataLink, type RtcPhase,
 } from "../dataplane";
 import { deferred, raceDeadline } from "../dataplane/deferred";
 import type { BinaryWebSocketLike } from "../dataplane/websocket";
 import { applySyncPart, confirmSyncBase, decodeSyncBatch, isBulkRead, MAX_SYNC_MESSAGE_BYTES, scopeValue } from "./sync";
 import {
-  CALL_METHOD,
-  actionCall,
-  UnsupportedBusinessProtocolError,
-  decodeReply,
-  requireProtocolVersion,
+  CALL_METHOD, actionCall, UnsupportedBusinessProtocolError, decodeReply, requireProtocolVersion,
 } from "./codec";
+
+function openRequest(
+  endpoint: DataEndpoint, method: string, bodyLength: number, metadata: ExchangeRequestHead["metadata"] = null, timeoutMs?: number,
+) {
+  return endpoint.open({ version: DATA_PLANE_VERSION, method, metadata, bodyLength, timeoutMs });
+}
 
 export { WEB_PROTOCOL_VERSION } from "./codec";
 export const MAX_RPC_BODY_BYTES = 2_900_000;
@@ -64,33 +40,21 @@ const scopeReadBody = (scope: string, query: unknown, watch?: Pick<SyncRead, "kn
 const STABLE_AFTER_MS = 30_000;
 /** A carrier lost this soon after the page returns ended with the suspension. */
 const REVIVE_GRACE_MS = 10_000;
-/**
- * How often an idle ready connection is asked to prove it is still alive.
- * Mobile browsers — iOS Safari above all — suspend the page and let the
- * carrier die without ever firing close, so without this the workbench only
- * learns the connection is gone when the next user request times out.
- */
+// Idle probes detect carrier loss across mobile browser suspension.
 const HEARTBEAT_MS = 25_000;
 /** A heartbeat that takes this long is a dead carrier, not a slow peer. */
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 /** Renewal must still finish on the old grant, including a redial on a slow network. */
 const RENEW_BEFORE_EXPIRY_MS = 15_000;
 
-/**
- * Every renewal replaces the fabric carrier and renegotiates RTC, so it runs
- * once half the remaining grant has elapsed instead of on a fixed cadence:
- * a 60s grant renews every 30s, a 24h grant after 12h.
- */
+// Renew after half the remaining grant, with time for the replacement dial.
 export function authorizationRenewalDelay(expiresAt: string | undefined, now = Date.now()): number {
   const remaining = Date.parse(expiresAt ?? "") - now;
   if (!Number.isFinite(remaining)) return 30_000;
   return Math.max(1000, Math.min(remaining / 2, remaining - RENEW_BEFORE_EXPIRY_MS));
 }
 
-export interface HostedChannelCredential {
-  capabilityId: string;
-  secret: string;
-}
+export interface HostedChannelCredential { capabilityId: string; secret: string }
 
 export interface LocalServerProof {
   proof: string;
@@ -101,10 +65,7 @@ export interface LocalServerProof {
   expiresAt: number;
 }
 
-export interface InviteChannelCredential {
-  inviteId: string;
-  secret: string;
-}
+export interface InviteChannelCredential { inviteId: string; secret: string }
 
 export interface ProtocolDial {
   /** Independently admitted body carrier, advertised by the endpoint owner. */
@@ -117,13 +78,7 @@ export interface ProtocolDial {
 }
 
 export type ConnectionState = "connecting" | "ready" | "reconnecting" | "closed";
-export type RtcState =
-  | "disabled"
-  | "unavailable"
-  | "standby"
-  | "connecting"
-  | "connected"
-  | "failed";
+export type RtcState = "disabled" | "unavailable" | "standby" | "connecting" | "connected" | "failed";
 
 export interface RtcFailure {
   phase: RtcPhase | "identity" | "upgrade";
@@ -141,18 +96,12 @@ export interface ClientDiagnosticEvent {
   detail: ClientDiagnosticDetail;
 }
 
-export interface ClientOptions {
+export interface ClientOptions extends ProtocolDial {
   /** Opt out when a deployment intentionally budgets one physical carrier. */
   separateDataChannel?: boolean;
-  bulk?: ProtocolDial;
-  url: string;
   redial?: (signal?: AbortSignal) => Promise<string | ProtocolDial>;
   clientName?: string;
   credential?: { deviceId: string; secret: string };
-  channelCredential?: HostedChannelCredential;
-  fabricRouteTicket?: string;
-  fabricAuthorizationExpiresAt?: string;
-  localServerProof?: LocalServerProof;
   inviteCredential?: InviteChannelCredential;
   rtcEnabled?: boolean;
   /** Test/embedding seam; production uses the browser WebRTC implementation. */
@@ -183,10 +132,7 @@ export interface ClientOptions {
 
 export interface WebSocketLike extends BinaryWebSocketLike {}
 
-export interface CloseReason {
-  code?: number;
-  reason?: string;
-}
+export interface CloseReason { code?: number; reason?: string }
 
 export class ProtocolError_ extends Error {
   constructor(public readonly detail: ProtocolError) {
@@ -265,11 +211,7 @@ type SyncBase = {
   recovering: boolean;
   objects(initial: boolean): Iterable<readonly [string, unknown]>;
 };
-type SyncWatch = {
-  ready: Promise<void>;
-  refresh(): Promise<void>;
-  stop(): void;
-};
+type SyncWatch = { ready: Promise<void>; refresh(): Promise<void>; stop(): void };
 
 interface Subscription {
   owned(): boolean;
@@ -318,10 +260,7 @@ interface PendingCall {
   deadline?: number;
 }
 
-/**
- * Business client over protocol v3. WebSocket/Fabric/RTC are only carriers;
- * RPC, events and Preview each use independent E2EE logical streams.
- */
+// Separate E2EE streams carry business RPCs, events and Preview.
 export class Client {
   private requiredMachine?: Pick<HelloResult, "machineId" | "fingerprint">;
   private bulkDial: ProtocolDial | undefined;
@@ -383,27 +322,14 @@ export class Client {
     this.rtcState_ = this.rtcEnabled ? "standby" : "disabled";
   }
 
-  get connectionState(): ConnectionState {
-    return this.state;
-  }
-
-  /** Stable diagnostic identity across carrier changes; never a recovery credential. */
+  get connectionState(): ConnectionState { return this.state; }
+  /** Stable diagnostic identity across carrier changes. */
   get logicalConnectionId(): string | null { return this.endpoint?.logicalId ?? null; }
-
-  /** The adopted carrier, including while its activation is finishing. */
+  /** The adopted carrier, including during activation. */
   get activePath() { return this.endpoint?.activePath ?? null; }
-
-  get lastCloseReason(): CloseReason | undefined {
-    return this.lastClose;
-  }
-
-  get rtcState(): RtcState {
-    return this.rtcState_;
-  }
-
-  get rtcFailure(): RtcFailure | null {
-    return this.rtcFailure_;
-  }
+  get lastCloseReason() { return this.lastClose; }
+  get rtcState() { return this.rtcState_; }
+  get rtcFailure() { return this.rtcFailure_; }
 
   onStateChange(listener: (state: ConnectionState) => void): () => void {
     this.stateListeners.add(listener);
@@ -540,10 +466,9 @@ export class Client {
   }
 
   private runScope(scope: string, entry: ScopeWatch, options?: ScopeOptions): SyncWatch {
-    const operation = options?.operation ?? "sync.watch";
-    const retireContinuation = () => {
-      if (options?.queryCursor) retireScopeReads(entry.cache, options.queryCursor.key);
-    };
+    const { cache, key } = entry;
+    const { operation = "sync.watch", queryCursor, query, recoverObjects, onPublication } = options ?? {};
+    const retireContinuation = () => { if (queryCursor) retireScopeReads(cache, queryCursor.key); };
     const unavailable = (error?: unknown) => {
       retireContinuation();
       entry.confirmed = false;
@@ -591,7 +516,7 @@ export class Client {
       active = attempt;
       this.callListener(unavailable);
       if (active !== attempt) return;
-      const current = scopeReadFence(entry.cache, entry.key, undefined,
+      const current = scopeReadFence(cache, key, undefined,
         () => active === attempt ? this.epoch ?? false : false);
       const admit = () => {
         controller.signal.throwIfAborted();
@@ -601,28 +526,23 @@ export class Client {
         if (!entry.valid()) {
           entry.keys = new Set();
           entry.version = null;
-          entry.valid = scopeReadFence(entry.cache, "");
+          entry.valid = scopeReadFence(cache, "");
         }
         const known = entry.version;
         const cached = this.selectScopeView(scope, entry).rows;
-        // Recovery hints describe a query's source cache policy; they are not
-        // inherited by other views that share the canonical object map.
-        const recovery = options?.recoverObjects ? cachedRecovery(cached, scope === "directory" ? directoryRow : undefined) : undefined;
-        const body = scopeReadBody(scope, options?.query, { known: recovery ? null : known, knownItems: recovery?.known });
+        // Each query supplies its own recovery policy, even in a shared cache.
+        const recovery = recoverObjects ? cachedRecovery(cached, scope === "directory" ? directoryRow : undefined) : undefined;
+        const body = scopeReadBody(scope, query, { known: recovery ? null : known, knownItems: recovery?.known });
         if (body.byteLength > MAX_SYNC_MESSAGE_BYTES) throw new ClientRequestTooLargeError();
-        const stream = this.requireReadyEndpoint().open({
-          version: DATA_PLANE_VERSION, method: "sync", metadata: { watch: true }, bodyLength: body.byteLength,
-        });
+        const stream = openRequest(this.requireReadyEndpoint(), "sync", body.byteLength, { watch: true });
         const cancel = () => stream.reset(DataReset.Cancelled);
         controller.signal.addEventListener("abort", cancel, { once: true });
         const base = { version: known, recovering: !!recovery, objects: (initial: boolean) =>
           initial ? recovery?.rows() ?? cached : this.selectScopeView(scope, entry).rows };
-        const expire = (reason: string) => {
-          const error = new ClientRequestTimeoutError(reason);
-          controller.abort(error);
-        };
+        const expire = (reason: string) => controller.abort(new ClientRequestTimeoutError(reason));
         let idle: ReturnType<typeof setTimeout> | undefined;
         const total = setTimeout(() => expire("sync snapshot exceeded total budget"), 180_000);
+        const clearDeadlines = () => { clearTimeout(idle); clearTimeout(total); };
         const progress = () => {
           clearTimeout(idle);
           idle = setTimeout(() => expire("sync snapshot stopped making progress"), 45_000);
@@ -636,21 +556,17 @@ export class Client {
             admit();
             const { batch, bytes, confirmed, initial } = part;
             if (initial) progress();
-            if (part.first && options?.queryCursor) {
-              expectedCursor = scopeQueryCursor(entry.cache, options.queryCursor.key) ?? null;
-            }
-            const trace = options?.onPublication?.(part, initial, requestId);
+            if (part.first && queryCursor) expectedCursor = scopeQueryCursor(cache, queryCursor.key) ?? null;
+            const trace = onPublication?.(part, initial, requestId);
             if (trace) this.diagnostic("operation", trace);
             else if (operation === "sync.watch") this.diagnostic("operation", {
               operation: "sync.receive", phase: "finish", scope, version: batch.version,
               baseVersion: batch.baseVersion ?? null, complete: batch.complete, responseBytes: bytes,
             });
             if (confirmed) {
-              const cache = entry.cache;
-              const query = options?.queryCursor;
-              const next = query && confirmed.get(query.objectKey);
-              const cursor = query && (part.first || expectedCursor === (scopeQueryCursor(cache, query.key) ?? null))
-                ? { key: query.key, nextCursor: typeof next === "string" ? next : null } : undefined;
+              const next = queryCursor && confirmed.get(queryCursor.objectKey);
+              const cursor = queryCursor && (part.first || expectedCursor === (scopeQueryCursor(cache, queryCursor.key) ?? null))
+                ? { key: queryCursor.key, nextCursor: typeof next === "string" ? next : null } : undefined;
               const keys = new Set(confirmed.keys()), removals = [];
               for (const key of entry.keys) {
                 if (keys.has(key)) continue;
@@ -661,10 +577,10 @@ export class Client {
                 )) removals.push(stored);
               }
               admit();
-              const versionChanged = query && cache.version !== batch.version;
+              const versionChanged = queryCursor && cache.version !== batch.version;
               entry.keys = keys;
               entry.version = batch.version;
-              if (query) cache.version = batch.version;
+              if (queryCursor) cache.version = batch.version;
               confirmScopeOps(cache, [...confirmed].map(([key, value]) => [scopedKey(entry, scope, key), value]),
                 Number(batch.version), "watch", removals, cursor, versionChanged);
               admit();
@@ -674,8 +590,7 @@ export class Client {
             }
             admit();
             if (initial && confirmed) {
-              clearTimeout(idle);
-              clearTimeout(total);
+              clearDeadlines();
               retry.confirmed();
               attempt.pending = null;
               finish("ok");
@@ -685,8 +600,7 @@ export class Client {
           }
           throw new DataPlaneError("sync stream ended");
         } finally {
-          clearTimeout(idle);
-          clearTimeout(total);
+          clearDeadlines();
           controller.signal.removeEventListener("abort", cancel);
           stream.reset(DataReset.Cancelled);
         }
@@ -699,11 +613,8 @@ export class Client {
         finish(errorName(error));
         const retryable = !(error instanceof ClientRequestTooLargeError) &&
           (!(error instanceof ProtocolError_) || error.detail.code === "internal");
-        if (retryable && !this.stopped && !this.failure && this.state === "ready") {
-          retry.schedule();
-        } else {
-          ready.reject(error);
-        }
+        if (retryable && !this.stopped && !this.failure && this.state === "ready") retry.schedule();
+        else ready.reject(error);
         this.callListener(() => unavailable(error));
       });
     };
@@ -738,14 +649,9 @@ export class Client {
     if (this.stopped || this.epoch || this.routeAdmission) return;
     this.attachLifecycle();
     this.reconnect.cancel();
-    // `attempt` is reset after a healthy grace period, so it cannot tell an
-    // initial dial from a later carrier loss. A restarted local daemon needs
-    // a newly issued endpoint proof on its very first reconnect too.
-    if (this.connectionEpoch === 0 || !this.options.redial) {
-      this.dial(this.admission);
-      return;
-    }
-    void this.redial();
+    // Reconnect with fresh admission even if backoff was reset.
+    if (this.connectionEpoch > 0 && this.options.redial) void this.redial();
+    else this.dial(this.admission);
   }
 
   close(reason?: "denied"): void {
@@ -793,16 +699,10 @@ export class Client {
       this.diagnostic("operation", { ...request, phase: "rejected", outcome });
       throw error;
     };
-    if (bytes > MAX_RPC_BODY_BYTES) {
-      refuse("too-large", new ClientRequestTooLargeError());
-    }
-    if (
-      this.queue.length + this.active.size >= (this.options.maxPendingRequests ?? 128) ||
-      this.pendingBytes + bytes > (this.options.maxPendingBytes ?? 16 * 1024 * 1024) ||
-      (!this.endpoint && this.queue.length >= (this.options.maxQueuedRequests ?? 128))
-    ) {
-      refuse("queue-full", new ClientQueueFullError());
-    }
+    if (bytes > MAX_RPC_BODY_BYTES) refuse("too-large", new ClientRequestTooLargeError());
+    const { maxPendingRequests = 128, maxPendingBytes = 16 * 1024 * 1024, maxQueuedRequests = 128 } = this.options;
+    if (this.queue.length + this.active.size >= maxPendingRequests || this.pendingBytes + bytes > maxPendingBytes ||
+        (!this.endpoint && this.queue.length >= maxQueuedRequests)) refuse("queue-full", new ClientQueueFullError());
     return new Promise<T>((resolve, reject) => {
       const pending: PendingCall = {
         queuedAt,
@@ -814,10 +714,10 @@ export class Client {
         deadline: options.timeoutMs === undefined ? undefined : queuedAt + options.timeoutMs,
       };
       this.pendingBytes += bytes;
-      const endpoint = this.state === "ready" ? this.requestEndpoint() : null;
+      const endpoint = this.readyEndpoint();
       const epoch = endpoint ? this.epoch : null;
       if (endpoint && epoch) {
-        this.startCall(pending, endpoint, epoch);
+        void this.startCall(pending, endpoint, epoch);
       } else {
         pending.queueTimer = setTimeout(() => {
           const index = this.queue.indexOf(pending);
@@ -825,10 +725,7 @@ export class Client {
           this.queue.splice(index, 1);
           this.release(pending);
           this.diagnostic("operation", {
-            ...request,
-            phase: "finish",
-            outcome: "queue-timeout",
-            queueMs: Math.round(this.now() - queuedAt),
+            ...request, phase: "finish", outcome: "queue-timeout", queueMs: Math.round(this.now() - queuedAt),
           });
           reject(new ClientRequestTimeoutError("the request waited too long for admission"));
         }, Math.min(options.timeoutMs ?? Infinity, this.options.maxQueueAgeMs ?? 30_000));
@@ -856,9 +753,8 @@ export class Client {
     const endpoint = route === "direct" && this.identity?.transport !== "loopback"
       ? this.rtcLink?.endpoint
       : client.requireReadyEndpoint();
-    if (endpoint?.state !== "open" || (route === "direct" && this.state !== "ready")) {
+    if (endpoint?.state !== "open" || route === "direct" && this.state !== "ready")
       throw new DataPlaneError("the service requires an available direct connection");
-    }
     observe?.({
       transport: this.transportFor(endpoint),
       now: () => this.now(),
@@ -869,8 +765,7 @@ export class Client {
 
   private async transfer(request: FiniteTransfer): Promise<unknown> {
     // Freeze queued input and transport metadata before handing over.
-    const { method, response, timeoutMs } = request;
-    const body = request.body;
+    const { method, response, timeoutMs, body } = request;
     const metadata = JSON.stringify(request.metadata);
     const frozen = metadata === undefined ? undefined : JSON.parse(metadata);
     const client = !response && this.dataChannelEnabled && this.bulkDial
@@ -950,8 +845,7 @@ export class Client {
     if (!this.dataChannelEnabled || this.stopped || this.state !== "ready" || !this.identity || !this.bulkDial || this.options.separateDataChannel === false) return this;
     if (this.bulkClient?.connectionState === "ready") return this.bulkClient;
     if (this.bulkReady) return (await this.bulkReady) ?? this;
-    // Reuse a live data companion. It owns its own reconnect and reports lost
-    // in-flight operations; do not start another companion during admission.
+    // A companion owns its reconnect and outstanding calls.
     if (this.bulkClient || this.now() < this.bulkRetryAt) return this;
     const dial = this.bulkDial;
     let dataAttempt = 0;
@@ -961,9 +855,7 @@ export class Client {
         const next = this.options.redial ? await this.options.redial(signal) : { url: this.options.url };
         const fresh = typeof next === "string" ? { url: next } : next;
         if (fresh.bulk) return { ...fresh.bulk, bulk: undefined };
-        // Authenticate a fresh endpoint without replaying any old stream.
-        // Preserve the admission credential returned by the route provider.
-        // Paired routes alternate so a removed tail cannot strand the body.
+        // Alternate paired routes so losing one route cannot strand the body lane.
         if (dial.fabricRouteTicket || ++dataAttempt % 2 === 1) {
           this.diagnostic("transport", { phase: "data-node-fallback", cause: "preferred-node-unavailable" });
           return { ...fresh, bulk: undefined };
@@ -998,13 +890,9 @@ export class Client {
     this.connectionEpoch += 1;
     this.connectionAttemptId = diagnosticId("conn");
     this.carrier = dial.fabricRouteTicket ? "fabric" : "websocket";
-    this.diagnostic("transport", {
-      phase: "dial",
-      transport: this.carrier,
-      attempt: this.attempt,
-    });
+    this.diagnostic("transport", { phase: "dial", transport: this.carrier, attempt: this.attempt, });
     if (dial.fabricRouteTicket) {
-      this.dialFabric(dial, epoch);
+      void this.dialFabric(dial, epoch);
       return;
     }
     let socket: WebSocketLike;
@@ -1024,16 +912,10 @@ export class Client {
       }
       return;
     }
-    if (!this.isCurrentEpoch(epoch)) {
-      socket.close();
-      return;
-    }
+    if (!this.isCurrentEpoch(epoch)) return socket.close();
     if ("binaryType" in socket) socket.binaryType = "arraybuffer";
     this.releaseCarrier = (code, reason) => socket.close(code, reason);
-    this.connectTimer = setTimeout(
-      () => this.droppedTransport(epoch),
-      this.options.connectTimeoutMs ?? 5_000,
-    );
+    this.connectTimer = setTimeout(() => this.droppedTransport(epoch), this.options.connectTimeoutMs ?? 5_000);
     socket.onopen = () => {
       if (!this.isCurrentEpoch(epoch)) return;
       this.clearConnectTimer();
@@ -1043,63 +925,44 @@ export class Client {
     socket.onerror = () => this.droppedTransport(epoch);
   }
 
-  private dialFabric(dial: ProtocolDial, epoch: symbol): void {
-    let credential: PeerCredential;
+  private async dialFabric(dial: ProtocolDial, epoch: symbol): Promise<void> {
+    let opening = false;
     try {
-      credential = this.peerCredential();
+      const credential = this.peerCredential();
+      opening = true;
+      const link = await this.openFabric(dial, credential);
+      opening = false;
+      if (!this.isCurrentEpoch(epoch)) return link.close();
+      this.ownFabric(link);
+      await this.admitEndpoint(link.endpoint, epoch);
     } catch (error) {
-      if (error instanceof PeerAuthenticationError) {
-        this.failClosed(error.message);
-      } else {
+      if (!this.isCurrentEpoch(epoch)) return;
+      // A refused route may be refreshed. An unauthenticated peer closes the client.
+      if (opening) {
         this.report(error);
         this.droppedTransport(epoch);
-      }
-      return;
+      } else this.failedAdmission(epoch, error);
     }
-    void this.openFabric(dial, credential).then(
-      async (link) => {
-        if (!this.isCurrentEpoch(epoch)) {
-          link.close();
-          return;
-        }
-        this.ownFabric(link);
-        await this.admitEndpoint(link.endpoint, epoch).catch(error => this.failedAdmission(epoch, error));
-      },
-      (error: unknown) => {
-        if (!this.isCurrentEpoch(epoch)) return;
-        this.report(error);
-        // No stream exists yet; report the admission failure and redial.
-        this.droppedTransport(epoch);
-      },
-    );
   }
 
   private openFabric(dial: ProtocolDial, credential: PeerCredential, signal?: AbortSignal) {
     return openFabricDataLink({
-      url: dial.url,
-      routeTicket: dial.fabricRouteTicket!,
-      credential,
-      clientName: this.options.clientName,
-      rtcSupported: this.rtcEnabled && rtcAvailableHere(),
-      ...(this.options.socketFactory
-        ? { socketFactory: this.options.socketFactory as unknown as (url: string) => import("../fabric").FabricSocketLike }
-        : {}),
-      onError: (error) => this.report(error),
-      signal,
+      url: dial.url, routeTicket: dial.fabricRouteTicket!, credential, ...this.peerCapabilities(),
+      socketFactory: this.options.socketFactory as Parameters<typeof openFabricDataLink>[0]["socketFactory"],
+      onError: error => this.report(error), signal,
       onDiagnostic: !signal && this.options.onDiagnostic ? detail => this.diagnostic("transport", detail) : undefined,
     });
   }
 
+  private peerCapabilities() {
+    return { clientName: this.options.clientName, rtcSupported: this.rtcEnabled && rtcAvailableHere() };
+  }
+
   private async establish(socket: WebSocketLike, epoch: symbol): Promise<void> {
-    const credential = this.peerCredential();
-    const prepared = await preparePeerHandshake(credential, {
-      clientName: this.options.clientName,
-      rtcSupported: this.rtcEnabled && rtcAvailableHere(),
-    });
-    const welcomeBytes = nextBinaryMessage(
-      socket,
-      this.options.helloTimeoutMs ?? 10_000,
-    );
+    const prepared = await preparePeerHandshake(this.peerCredential(), this.peerCapabilities());
+    const welcomeBytes = nextBinaryMessage(socket, this.options.helloTimeoutMs ?? 10_000);
+    // A synchronous send failure also abandons the pending welcome.
+    void welcomeBytes.catch(() => {});
     socket.send(prepared.helloBytes);
     const welcomeWire = await welcomeBytes;
     let welcome: ReturnType<typeof decodePeerWelcome>;
@@ -1118,11 +981,8 @@ export class Client {
 
     const carrier = new WebSocketRecordCarrier(socket);
     const endpoint = new DataEndpoint({
-      role: "client",
-      carrier,
-      key: handshake.key,
-      maxReceiveBytesPerStream: 64 * 1024 * 1024,
-      onError: (error) => this.report(error),
+      role: "client", carrier, key: handshake.key, maxReceiveBytesPerStream: MAX_SYNC_READ_BYTES,
+      onError: error => this.report(error),
       onDiagnostic: this.options.onDiagnostic ? detail => this.diagnostic("transport", detail) : undefined,
     });
     await this.admitEndpoint(endpoint, epoch);
@@ -1137,11 +997,9 @@ export class Client {
 
   private failedAdmission(epoch: symbol, error: unknown): void {
     if (!this.isCurrentEpoch(epoch)) return;
-    if (fatalConnectionError(error)) this.failClosed(error.message);
-    else {
-      this.report(error);
-      this.droppedTransport(epoch);
-    }
+    if (fatalConnectionError(error)) return this.failClosed(error.message);
+    this.report(error);
+    this.droppedTransport(epoch);
   }
 
   private bindEndpoint(endpoint: DataEndpoint, epoch: symbol): void {
@@ -1154,10 +1012,7 @@ export class Client {
   }
 
   private async activateEndpoint(endpoint: DataEndpoint, epoch: symbol, verified?: HelloResult): Promise<void> {
-    // Pairing is a deliberately tiny bootstrap session. The daemon permits
-    // exactly one encrypted device.claim RPC and reveals identity in that
-    // reply, so opening the normal identity stream here would widen
-    // the invitation's authority for no product benefit.
+    // An invitation allows only device.claim, which returns the daemon identity.
     if (this.options.inviteCredential) {
       this.failure = null;
       this.attempt = 0;
@@ -1174,9 +1029,7 @@ export class Client {
       this.bulkDial = { url: identity.dataChannelUrl };
     }
     this.failure = null;
-    // Completing E2EE proves identity, but not that the carrier is healthy.
-    // A relay that kills every fresh channel must keep escalating backoff
-    // instead of returning to a one-second reconnect loop after each Hello.
+    // A flapping carrier keeps its reconnect backoff after authentication.
     this.readyAt = this.now();
     this.setState("ready");
     void this.prepareDataChannel();
@@ -1187,108 +1040,72 @@ export class Client {
   }
 
   private peerCredential(): PeerCredential {
+    const { credential, inviteCredential } = this.options;
+    const { channelCredential, localServerProof } = this.admission;
+    if (localServerProof && !validLocalServerProof(localServerProof, this.now())) {
+      throw new PeerAuthenticationError("本地 daemon 的一次性连接凭证已失效");
+    }
     const candidates: PeerCredential[] = [];
-    if (this.options.credential) {
-      candidates.push({ kind: "device", ...this.options.credential });
-    }
-    if (this.admission.channelCredential) {
-      candidates.push({ kind: "hosted", ...this.admission.channelCredential });
-    }
-    if (this.admission.localServerProof) {
-      if (!validLocalServerProof(this.admission.localServerProof, this.options.now?.() ?? Date.now())) {
-        throw new PeerAuthenticationError("本地 daemon 的一次性连接凭证已失效");
-      }
-      candidates.push({ kind: "loopback", secret: this.admission.localServerProof.proof });
-    }
-    if (this.options.inviteCredential) {
-      candidates.push({ kind: "invite", ...this.options.inviteCredential });
-    }
-    if (candidates.length !== 1 || !validPeerCredential(candidates[0]!)) {
+    if (credential) candidates.push({ kind: "device", ...credential });
+    if (channelCredential) candidates.push({ kind: "hosted", ...channelCredential });
+    if (localServerProof) candidates.push({ kind: "loopback", secret: localServerProof.proof });
+    if (inviteCredential) candidates.push({ kind: "invite", ...inviteCredential });
+    const [candidate] = candidates;
+    if (candidates.length !== 1 || !candidate || !validPeerCredential(candidate)) {
       throw new PeerAuthenticationError("this endpoint requires exactly one valid E2EE credential");
     }
-    return candidates[0]!;
+    return candidate;
   }
 
   private verifyIdentity(identity: HelloResult): void {
-    if (typeof identity.daemonInstanceId !== "string" || !identity.daemonInstanceId) {
+    if (typeof identity.daemonInstanceId !== "string" || !identity.daemonInstanceId)
       throw new PeerAuthenticationError("daemon identity is missing its run identifier");
-    }
     const expected = this.admission.localServerProof;
-    if (
-      expected &&
-      (identity.transport !== "loopback" ||
-        identity.machineId !== expected.machineId ||
-        identity.fingerprint !== expected.fingerprint)
-    ) {
+    if (expected && (identity.transport !== "loopback" || !samePeer(identity, expected))) {
       throw new PeerAuthenticationError("本地端口返回了不匹配的 daemon 身份");
     }
     const admitted = this.requiredMachine ?? this.identity;
-    if (admitted && (identity.machineId !== admitted.machineId || identity.fingerprint !== admitted.fingerprint)) {
-      throw new PeerAuthenticationError("replacement connection identity mismatch");
-    }
+    if (admitted && !samePeer(identity, admitted)) throw new PeerAuthenticationError("replacement connection identity mismatch");
   }
 
-  private startCall(pending: PendingCall, endpoint: DataEndpoint, epoch: symbol): void {
-    if (pending.queueTimer !== null) clearTimeout(pending.queueTimer);
+  private async startCall(pending: PendingCall, endpoint: DataEndpoint, epoch: symbol): Promise<void> {
+    clearTimeout(pending.queueTimer ?? undefined);
     pending.queueTimer = null;
     this.active.add(pending);
     const started = this.now();
     const context = { ...pending.context, transport: this.transportFor(endpoint) };
-    this.diagnostic("operation", {
-      ...context,
-      phase: "start",
-      queueMs: Math.round(started - pending.queuedAt),
-    });
+    this.diagnostic("operation", { ...context, phase: "start", queueMs: Math.round(started - pending.queuedAt) });
     const budget = pending.deadline === undefined ? this.options.requestTimeoutMs ?? 60_000
       : Math.max(1, pending.deadline - started);
-    void (async () => pending.execute(endpoint, budget, context.requestId))().then((reply) => {
-        const pages = context.operation === "session.page"
-          ? reply as import("@genehub/proto").SessionPageResult[] : undefined;
-        this.diagnostic("operation", {
-          ...context,
-          phase: "finish",
-          outcome: "ok",
-          ...(Array.isArray(pages) ? {
-            summaryRows: pages.reduce((count, page) => count + page.rows.length, 0),
-            unchangedPages: pages.filter(page => page.notModified).length,
-          } : {}),
-          durationMs: Math.round(this.now() - started),
-        });
-        pending.resolve(reply);
-      }, (error: unknown) => {
-        const rejected =
-          error instanceof ProtocolError_ ||
-          error instanceof ClientRequestTimeoutError ||
-          this.stopped
-            ? error
-            : this.epoch !== epoch || endpoint.state === "closed"
-              ? new ConnectionOutcomeUnknownError(this.lastClose)
-              : error;
-        this.diagnostic("operation", {
-          ...context,
-          phase: "finish",
-          outcome: errorName(rejected),
-          ...(rejected instanceof DataStreamResetError ? { streamResetCode: rejected.code } : {}),
-          durationMs: Math.round(this.now() - started),
-          closeCode: this.lastClose?.code ?? null,
-          hasCloseReason: Boolean(this.lastClose?.reason),
-        });
-        if (rejected instanceof ConnectionOutcomeUnknownError) {
-          this.diagnostic("error", {
-            errorName: errorName(rejected),
-            operation: context.operation,
-            requestId: context.requestId,
-            closeCode: this.lastClose?.code ?? null,
-            hasCloseReason: Boolean(this.lastClose?.reason),
-          });
-        }
-        pending.reject(rejected);
-      })
-      .finally(() => {
-        this.active.delete(pending);
-        this.release(pending);
-        if (this.epoch) this.flushQueue(this.epoch);
+    const finish = (outcome: string, detail: ClientDiagnosticDetail) => this.diagnostic("operation", {
+      ...context, ...detail, phase: "finish", outcome, durationMs: Math.round(this.now() - started),
+    });
+    try {
+      const execute = async () => pending.execute(endpoint, budget, context.requestId);
+      const reply = await execute();
+      const pages = context.operation === "session.page" && Array.isArray(reply)
+        ? reply as import("@genehub/proto").SessionPageResult[] : undefined;
+      finish("ok", pages ? {
+        summaryRows: pages.reduce((count, page) => count + page.rows.length, 0),
+        unchangedPages: pages.filter(page => page.notModified).length,
+      } : {});
+      pending.resolve(reply);
+    } catch (error) {
+      const lost = this.epoch !== epoch || endpoint.state === "closed";
+      const admittedError = error instanceof ProtocolError_ || error instanceof ClientRequestTimeoutError;
+      const rejected = lost && !this.stopped && !admittedError ? new ConnectionOutcomeUnknownError(this.lastClose) : error;
+      const close = { closeCode: this.lastClose?.code ?? null, hasCloseReason: Boolean(this.lastClose?.reason) };
+      const name = errorName(rejected);
+      finish(name, rejected instanceof DataStreamResetError ? { ...close, streamResetCode: rejected.code } : close);
+      if (rejected instanceof ConnectionOutcomeUnknownError) this.diagnostic("error", {
+        ...close, errorName: name, operation: context.operation, requestId: context.requestId,
       });
+      pending.reject(rejected);
+    } finally {
+      this.active.delete(pending);
+      this.release(pending);
+      if (this.epoch) this.flushQueue(this.epoch);
+    }
   }
 
   private async responseHead(stream: DataStream, body: Uint8Array) {
@@ -1346,10 +1163,7 @@ export class Client {
     return this.submit(operation, body.byteLength + metadataBytes, context, options, () => {
       const payload = borrowBody ? Uint8Array.from(body) : body;
       return (endpoint, budget, diagnosticId) => {
-        const stream = endpoint.open({
-          version: DATA_PLANE_VERSION, method, metadata: { ...asRecord(metadata), diagnosticId, operation },
-          bodyLength: payload.byteLength, timeoutMs: budget,
-        });
+        const stream = openRequest(endpoint, method, payload.byteLength, { ...asRecord(metadata), diagnosticId, operation }, budget);
         return withTimeout(read(stream, payload), budget, "the daemon did not answer the request before its deadline",
           () => stream.reset(DataReset.Timeout));
       };
@@ -1367,38 +1181,20 @@ export class Client {
   }
 
   private async identityOn(endpoint: DataEndpoint, timeoutMs = 10_000): Promise<HelloResult> {
-    const stream = endpoint.open({
-      version: DATA_PLANE_VERSION,
-      method: "protocol.identity",
-      metadata: null,
-      bodyLength: 0,
-      timeoutMs,
-    });
+    const stream = openRequest(endpoint, "protocol.identity", 0, null, timeoutMs);
     const operation = (async () => {
       const head = await finishRequest(stream);
-      if (head.status === 404) {
-        throw new PeerAuthenticationError("目标 daemon 不支持当前业务协议，请升级后重连");
-      }
+      if (head.status === 404) throw new PeerAuthenticationError("目标 daemon 不支持当前业务协议，请升级后重连");
       if (head.error) throw new ProtocolError_(head.error);
-      if (head.status !== 200) {
-        throw new PeerAuthenticationError(`protocol.identity failed (${head.status})`);
-      }
+      if (head.status !== 200) throw new PeerAuthenticationError("protocol.identity failed (" + head.status + ")");
       const value = await collectBody(stream.body(), 8 * 1024);
       const identity = JSON.parse(decoder.decode(value)) as HelloResult;
-      if (
-        typeof identity.webProtocol !== "number" ||
-        !Number.isSafeInteger(identity.webProtocol) ||
-        identity.webProtocol <= 0
-      ) {
-        throw new PeerAuthenticationError("daemon 返回了无效的业务协议版本");
-      }
+      if (!Number.isSafeInteger(identity.webProtocol) || identity.webProtocol <= 0) throw new PeerAuthenticationError("daemon 返回了无效的业务协议版本");
       requireProtocolVersion(identity.webProtocol);
       this.verifyIdentity(identity);
       return identity;
     })();
-    return withTimeout(operation, timeoutMs, "protocol.identity 超时", () =>
-      stream.reset(DataReset.Timeout),
-    );
+    return withTimeout(operation, timeoutMs, "protocol.identity 超时", () => stream.reset(DataReset.Timeout), );
   }
 
   private closeLive(subscription: Subscription): void {
@@ -1426,14 +1222,9 @@ export class Client {
         this.closeLive(subscription);
         const full = () => new ProtocolError_({ code: "conflict", message: "live stream capacity reached" });
         if (!endpoint.hasStreamCapacity(2)) throw full();
-        const stream = endpoint.open({
-          version: DATA_PLANE_VERSION, method: "live", metadata: null, bodyLength: body.byteLength,
-        });
-        // Claim both slots before yielding. The sync body waits for live
-        // admission so history cannot miss an update between the two opens.
-        const snapshotStream = endpoint.open({
-          version: DATA_PLANE_VERSION, method: "sync", metadata: null, bodyLength: history.byteLength, timeoutMs: budget,
-        });
+        // Claim both slots before sending either body. History waits for live admission.
+        const stream = openRequest(endpoint, "live", body.byteLength);
+        const snapshotStream = openRequest(endpoint, "sync", history.byteLength, null, budget);
         const ownsStream = () => !this.stopped && subscription.streams?.updates === stream;
         const current = () => ownsStream() && sourceCurrent();
         subscription.streams = { updates: stream, history: snapshotStream, current };
@@ -1499,26 +1290,17 @@ export class Client {
 
   private flushQueue(epoch: symbol): void {
     while (this.queue.length && this.state === "ready" && this.epoch === epoch) {
-      const endpoint = this.requestEndpoint();
+      const endpoint = this.readyEndpoint();
       if (!endpoint) return;
-      this.startCall(this.queue.shift()!, endpoint, epoch);
+      void this.startCall(this.queue.shift()!, endpoint, epoch);
     }
   }
 
   private droppedTransport(epoch: symbol, close?: CloseReason): void {
     if (!this.isCurrentEpoch(epoch)) return;
     this.lastClose = close;
-    // An invite is a one-use bootstrap opportunity, not a reconnectable
-    // credential. Replaying the same URL after a timeout/close is both futile
-    // and misleading, so pairing terminates on the first carrier loss.
-    if (this.options.inviteCredential) {
-      this.failure = {
-        code: "unauthorized",
-        message: "连接这台机器超时，或配对链接已过期",
-      };
-      this.close();
-      return;
-    }
+    // Pairing terminates on carrier loss because the invitation is single-use.
+    if (this.options.inviteCredential) return this.failClosed("连接这台机器超时，或配对链接已过期");
     this.discardLogicalPeer("carrier ended; in-flight outcomes may be unknown");
     if (this.rtcEnabled) this.setRtcState("standby");
     this.setState("reconnecting");
@@ -1526,10 +1308,7 @@ export class Client {
   }
 
   private ownFabric(link: FabricDataLink): void {
-    this.releaseCarrier = code => {
-      if (code === undefined) link.fabric.close();
-      else link.close();
-    };
+    this.releaseCarrier = code => code === undefined ? link.fabric.close() : link.close();
   }
 
   private takeCarrier() {
@@ -1583,60 +1362,41 @@ export class Client {
     const redial = this.options.redial;
     if (!redial) return;
     const { signal, finish } = this.beginRouteAdmission();
-    const result = await this.refreshRoute(redial, signal).then(
-      dial => ({ dial }), error => ({ error: error as unknown }),
-    );
-    if (!finish() || this.stopped) return;
-    if ("error" in result) {
-      if (accessDenied(result.error)) this.failClosed("the control plane denied renewed access");
+    let dial: ProtocolDial | null;
+    try {
+      dial = await this.refreshRoute(redial, signal);
+    } catch (error) {
+      if (!finish() || this.stopped) return;
+      if (accessDenied(error)) this.failClosed("the control plane denied renewed access");
       else this.scheduleReconnect();
       return;
     }
-    const { dial } = result;
-    if (!dial) {
-      this.failClosed("the control plane returned an invalid peer route");
-      return;
-    }
-    if (
-      (this.admission.channelCredential && !dial.channelCredential) ||
-      (this.admission.localServerProof && !dial.localServerProof) ||
-      (this.admission.fabricRouteTicket && !dial.fabricRouteTicket)
-    ) {
-      this.failClosed("the refreshed route omitted its one-use E2EE credential");
-      return;
+    if (!finish() || this.stopped) return;
+    if (!dial) return this.failClosed("the control plane returned an invalid peer route");
+    const { channelCredential, localServerProof, fabricRouteTicket } = this.admission;
+    if ((channelCredential && !dial.channelCredential) || (localServerProof && !dial.localServerProof) ||
+        (fabricRouteTicket && !dial.fabricRouteTicket)) {
+      return this.failClosed("the refreshed route omitted its one-use E2EE credential");
     }
     this.dial(dial);
   }
 
   private scheduleReconnect(): void {
-    if (
-      this.stopped ||
-      this.epoch ||
-      this.reconnect.pending() ||
-      this.routeAdmission
-    ) return;
+    if (this.stopped || this.epoch || this.reconnect.pending() || this.routeAdmission) return;
     if (!this.endpoint) this.setState("reconnecting");
     const now = this.now();
-    if (
-      (this.readyAt !== null && now - this.readyAt >= STABLE_AFTER_MS) ||
-      (this.revivedAt !== null && now - this.revivedAt <= REVIVE_GRACE_MS)
-    ) {
-      this.attempt = 0;
-    }
+    const stable = this.readyAt !== null && now - this.readyAt >= STABLE_AFTER_MS;
+    const resumed = this.revivedAt !== null && now - this.revivedAt <= REVIVE_GRACE_MS;
+    if (stable || resumed) this.attempt = 0;
     this.readyAt = null;
     this.revivedAt = null;
     const backoff =
       this.options.backoffMs ?? ((attempt: number) => Math.min(1000 * 2 ** attempt, 15_000));
     const base = backoff(this.attempt++);
     // A shared relay restart should not bring every browser back in lockstep.
-    const delay = this.options.backoffMs
-      ? base
-      : Math.round(base * (0.75 + Math.random() * 0.5));
+    const delay = this.options.backoffMs ? base : Math.round(base * (0.75 + Math.random() * 0.5));
     this.diagnostic("connection", {
-      state: "reconnecting",
-      phase: "retry-scheduled",
-      delayMs: delay,
-      attempt: Math.max(0, this.attempt - 1),
+      state: "reconnecting", phase: "retry-scheduled", delayMs: delay, attempt: Math.max(0, this.attempt - 1),
     });
     this.reconnect.schedule(delay);
   }
@@ -1644,85 +1404,54 @@ export class Client {
   private scheduleHeartbeat(): void {
     this.clearHeartbeat();
     const interval = this.options.heartbeatMs ?? HEARTBEAT_MS;
-    if (interval <= 0) return;
-    this.heartbeatTimer = setTimeout(() => {
+    if (interval > 0) this.heartbeatTimer = setTimeout(() => {
       this.heartbeatTimer = null;
       void this.heartbeat();
     }, interval);
   }
 
   private clearHeartbeat(): void {
-    if (this.heartbeatTimer !== null) clearTimeout(this.heartbeatTimer);
+    clearTimeout(this.heartbeatTimer ?? undefined);
     this.heartbeatTimer = null;
   }
 
-  /**
-   * One cheap authenticated round trip. A suspended-then-resumed page keeps
-   * its JavaScript state but loses the carrier underneath it, often without a
-   * close frame; this is the only way that loss is noticed while the page is
-   * otherwise idle.
-   */
+  // Probe the application request path; transport liveness is monitored separately.
   private async heartbeat(): Promise<void> {
-    if (this.heartbeatInFlight) return;
-    if (this.stopped || this.state !== "ready") return;
-    const epoch = this.epoch;
-    // Each v4 channel now probes itself independently. This application RPC
-    // checks responsiveness on the normal request path.
-    const endpoint = this.requestEndpoint();
+    if (this.heartbeatInFlight || this.stopped || this.state !== "ready") return;
+    const epoch = this.epoch, endpoint = this.readyEndpoint();
     if (!epoch || !endpoint) return;
     this.heartbeatInFlight = true;
     try {
       await this.identityOn(endpoint, this.options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS);
-      if (this.epoch === epoch && this.state === "ready" && !this.stopped) {
-        this.scheduleHeartbeat();
-      }
     } catch (error) {
       if (this.epoch !== epoch || this.stopped) return;
       this.report(error);
       if (error instanceof ClientRequestTimeoutError) {
-        // An application response can wait behind DATA or receive custody.
-        // Authenticated per-channel probes own physical liveness; an RPC
-        // deadline alone must not dismantle a carrier that still progresses.
+        // An RPC may wait behind DATA while authenticated path probes still succeed.
         this.diagnostic("connection", { state: this.state, phase: "application-heartbeat-delayed" });
-        if (this.state === "ready") this.scheduleHeartbeat();
-        return;
-      }
-      // Fail this endpoint. A later dial authenticates a new connection;
-      // the framework does not replay pending calls.
-      endpoint.failActivePath(error);
-      if (this.state === "ready") this.scheduleHeartbeat();
+      } else endpoint.failActivePath(error);
     } finally {
       this.heartbeatInFlight = false;
+      if ((this.epoch === epoch || this.endpoint === endpoint) && !this.stopped && this.state === "ready") {
+        this.scheduleHeartbeat();
+      }
     }
   }
 
 
-  /**
-   * Browsers tell us directly when the page comes back from suspension or the
-   * radio comes back: the right response is an immediate liveness check or
-   * redial, not whatever remained of a backoff schedule computed before sleep.
-   */
   private attachLifecycle(): void {
     if (this.lifecycleCleanup) return;
-    const cleanups: Array<() => void> = [];
-    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-      const onVisible = () => {
-        if (document.visibilityState === "visible") this.revive();
-      };
-      document.addEventListener("visibilitychange", onVisible);
-      cleanups.push(() => document.removeEventListener("visibilitychange", onVisible));
-    }
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      const onOnline = () => this.revive();
-      window.addEventListener("online", onOnline);
-      window.addEventListener("pageshow", onOnline);
-      cleanups.push(() => {
-        window.removeEventListener("online", onOnline);
-        window.removeEventListener("pageshow", onOnline);
-      });
-    }
+    const onVisible = () => { if (document.visibilityState === "visible") this.revive(); };
+    const onOnline = () => this.revive();
+    const page = typeof document !== "undefined" && typeof document.addEventListener === "function" ? document : null;
+    const view = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : null;
+    page?.addEventListener("visibilitychange", onVisible);
+    view?.addEventListener("online", onOnline);
+    view?.addEventListener("pageshow", onOnline);
     this.lifecycleCleanup = () => {
-      for (const cleanup of cleanups) cleanup();
+      page?.removeEventListener("visibilitychange", onVisible);
+      view?.removeEventListener("online", onOnline);
+      view?.removeEventListener("pageshow", onOnline);
     };
   }
 
@@ -1756,21 +1485,19 @@ export class Client {
   }
 
   private requireReadyEndpoint(): DataEndpoint {
-    const endpoint = this.state === "ready" ? this.requestEndpoint() : null;
-    if (!endpoint) {
-      throw new DataPlaneError("the peer is not ready");
-    }
+    const endpoint = this.readyEndpoint();
+    if (!endpoint) throw new DataPlaneError("the peer is not ready");
     return endpoint;
   }
 
-  private requestEndpoint(): DataEndpoint | null {
-    return this.endpoint?.state === "open" ? this.endpoint : null;
+  private readyEndpoint(): DataEndpoint | null {
+    return this.state === "ready" && this.endpoint?.state === "open" ? this.endpoint : null;
   }
 
   private async switchEndpoint(
     link: Pick<RtcDataLink, "endpoint" | "close">, base: DataEndpoint, epoch: symbol, wanted: () => boolean,
   ): Promise<boolean> {
-    const next = link.endpoint;
+    const { endpoint: next } = link;
     if (next === base || next === this.endpoint) throw new DataPlaneError("RTC provider must create a fresh endpoint");
     const current = () => this.isCurrentEpoch(epoch) && this.endpoint === base && wanted();
     try {
@@ -1799,10 +1526,10 @@ export class Client {
 
   private async startRtc(base: DataEndpoint, epoch: symbol): Promise<void> {
     if (this.rtcNegotiating || this.rtcPaused || this.stopped) return;
-    if (!this.rtcEnabled) { this.setRtcState("disabled"); return; }
-    if (!this.identity?.rtcSupported || !rtcAvailableHere()) { this.setRtcState("unavailable"); return; }
-    if (base.activePath === "rtc") { this.setRtcState("connected"); return; }
-    if (this.identity.transport === "loopback") { this.setRtcState("standby"); return; }
+    if (!this.rtcEnabled) return this.setRtcState("disabled");
+    if (!this.identity?.rtcSupported || !rtcAvailableHere()) return this.setRtcState("unavailable");
+    if (base.activePath === "rtc") return this.setRtcState("connected");
+    if (this.identity.transport === "loopback") return this.setRtcState("standby");
     const generation = ++this.rtcGeneration;
     this.rtcNegotiating = true; this.setRtcState("connecting");
     const started = this.now(), requestId = diagnosticId("rtc");
@@ -1840,9 +1567,7 @@ export class Client {
 
   private retryRtc(): void {
     if (!this.rtcEnabled || this.stopped || this.state !== "ready" || !this.endpoint || !this.epoch) return;
-    if (this.routeAdmission || this.rtcNegotiating) {
-      this.scheduleRtcRetry(); return;
-    }
+    if (this.routeAdmission || this.rtcNegotiating) return this.scheduleRtcRetry();
     if (this.endpoint.activePath === "rtc" && this.rtcLink?.endpoint.state === "open") return;
     void this.startRtc(this.endpoint, this.epoch);
   }
@@ -1866,7 +1591,7 @@ export class Client {
 
   private rejectQueued(error: Error): void {
     for (const pending of this.queue.splice(0)) {
-      if (pending.queueTimer !== null) clearTimeout(pending.queueTimer);
+      clearTimeout(pending.queueTimer ?? undefined);
       this.release(pending);
       pending.reject(error);
     }
@@ -1877,15 +1602,12 @@ export class Client {
     this.close();
   }
 
-  private isCurrentEpoch(epoch: symbol): boolean {
-    return !this.stopped && this.epoch === epoch;
-  }
+  private isCurrentEpoch(epoch: symbol): boolean { return !this.stopped && this.epoch === epoch; }
 
   private scheduleAuthorizationRenewal(retryMs?: number): void {
     this.authorizationRenewal.cancel();
     if (this.stopped || this.state !== "ready" || !this.admission.channelCredential || !this.options.redial) return;
-    const delay = retryMs ?? authorizationRenewalDelay(this.admission.fabricAuthorizationExpiresAt);
-    this.authorizationRenewal.schedule(delay);
+    this.authorizationRenewal.schedule(retryMs ?? authorizationRenewalDelay(this.admission.fabricAuthorizationExpiresAt));
   }
 
   /** Prepare authenticated replacement admission while the current path keeps serving.
@@ -1894,20 +1616,16 @@ export class Client {
     const endpoint = this.endpoint, epoch = this.epoch, redial = this.options.redial;
     if (!endpoint || !epoch || !redial || this.stopped || this.state !== "ready") return;
     // Renew one physical connection at a time; do not race an RTC upgrade.
-    if (this.routeAdmission || this.rtcNegotiating) {
-      this.scheduleAuthorizationRenewal(1000); return;
-    }
+    if (this.routeAdmission || this.rtcNegotiating) return this.scheduleAuthorizationRenewal(1000);
     const { signal, finish } = this.beginRouteAdmission(new Error("authorization renewal timed out or was cancelled"));
     const current = () => this.isCurrentEpoch(epoch) && this.endpoint === endpoint && !signal.aborted;
     try {
       const dial = await this.refreshRoute(redial, signal);
       if (!current()) return;
       if (!dial?.channelCredential || !dial.fabricRouteTicket) {
-        this.failClosed("the renewed Hosted route omitted valid admission"); return;
+        return this.failClosed("the renewed Hosted route omitted valid admission");
       }
-      const link = await this.openFabric(
-        dial, { kind: "hosted", ...dial.channelCredential }, signal,
-      );
+      const link = await this.openFabric(dial, { kind: "hosted", ...dial.channelCredential }, signal);
       if (!await this.switchEndpoint(link, endpoint, epoch, () => !signal.aborted)) {
         // Keep serving busy work under its original server-enforced lease.
         // No credential/expiry mutation until the replacement is accepted.
@@ -1921,9 +1639,7 @@ export class Client {
       this.scheduleAuthorizationRenewal();
     } catch (error) {
       if (this.stopped || this.endpoint !== endpoint || this.epoch !== epoch) return;
-      if (accessDenied(error) || fatalConnectionError(error)) {
-        this.failClosed("the control plane denied renewed access"); return;
-      }
+      if (accessDenied(error) || fatalConnectionError(error)) return this.failClosed("the control plane denied renewed access");
       this.report(error);
       // The server still enforces the original lease while admission is unavailable.
       if (this.state === "ready") this.scheduleAuthorizationRenewal(2000);
@@ -1937,11 +1653,7 @@ export class Client {
     this.state = state;
     if (state === "ready") this.scheduleAuthorizationRenewal();
     else this.authorizationRenewal.cancel();
-    this.diagnostic("connection", {
-      state,
-      closeCode: this.lastClose?.code ?? null,
-      closeReason: this.reconnectCause,
-    });
+    this.diagnostic("connection", { state, closeCode: this.lastClose?.code ?? null, closeReason: this.reconnectCause });
     for (const listener of this.stateListeners) this.callListener(() => listener(state));
   }
 
@@ -1953,11 +1665,8 @@ export class Client {
   }
 
   private callListener(listener: () => void): void {
-    try {
-      listener();
-    } catch (error) {
-      this.report(error);
-    }
+    try { listener(); }
+    catch (error) { this.report(error); }
   }
 
   private report(error: unknown): void {
@@ -1966,11 +1675,8 @@ export class Client {
       closeCode: this.lastClose?.code ?? null,
       hasCloseReason: Boolean(this.lastClose?.reason),
     });
-    try {
-      this.options.onError?.(error);
-    } catch {
-      // Observability never owns transport state.
-    }
+    try { this.options.onError?.(error); }
+    catch { /* Observers cannot interrupt transport state. */ }
   }
 
   private diagnostic(kind: ClientDiagnosticKind, detail: ClientDiagnosticDetail): void {
@@ -1978,41 +1684,29 @@ export class Client {
       this.options.onDiagnostic?.({
         at: new Date(this.now()).toISOString(),
         kind,
-        detail: {
-          connectionEpoch: this.connectionEpoch,
-          connectionAttemptId: this.connectionAttemptId,
-          carrier: this.carrier,
-          ...detail,
-        },
+        detail: { connectionEpoch: this.connectionEpoch, connectionAttemptId: this.connectionAttemptId,
+          carrier: this.carrier, ...detail },
       });
-    } catch {
-      // Diagnostics are one-way evidence and never own client state.
-    }
+    } catch { /* Observers cannot interrupt transport state. */ }
   }
 
-  private transportFor(endpoint: DataEndpoint): "websocket" | "fabric" | "rtc" {
-    if (endpoint.activePath === "rtc" || this.rtcLink?.endpoint === endpoint) return "rtc";
-    return this.carrier ?? "websocket";
+  private transportFor(endpoint: DataEndpoint): StreamObservation["transport"] {
+    return endpoint.activePath === "rtc" || this.rtcLink?.endpoint === endpoint ? "rtc" : this.carrier ?? "websocket";
   }
 
-  private now(): number {
-    return this.options.now?.() ?? Date.now();
-  }
+  private now(): number { return this.options.now?.() ?? Date.now(); }
 
   private clearConnectTimer(): void {
-    if (this.connectTimer !== null) clearTimeout(this.connectTimer);
+    clearTimeout(this.connectTimer ?? undefined);
     this.connectTimer = null;
   }
 }
 
-/** Self-hosted pairing links carry their reusable opaque route beside the
- * endpoint admission so a freshly paired browser needs no server directory.
- * Hosted routes remain explicit, short-lived fields returned by Control. */
+// Self-hosted pairing can carry its route in the URL. Hosted routes arrive from Control.
 function embeddedFabricRoute(value: string): string | undefined {
   try {
-    const url = new URL(value);
-    if (url.pathname !== "/fabric/v2") return undefined;
-    const route = url.searchParams.get("route");
+    const { pathname, searchParams } = new URL(value);
+    const route = pathname === "/fabric/v2" ? searchParams.get("route") : null;
     return route && route.length <= 4096 ? route : undefined;
   } catch {
     return undefined;
@@ -2026,41 +1720,23 @@ class PeerAuthenticationError extends Error {
   }
 }
 
-function fatalConnectionError(
-  error: unknown,
-): error is PeerAuthenticationError | UnsupportedBusinessProtocolError {
-  return (
-    error instanceof PeerAuthenticationError ||
-    error instanceof UnsupportedBusinessProtocolError
-  );
+function fatalConnectionError(error: unknown): error is PeerAuthenticationError | UnsupportedBusinessProtocolError {
+  return error instanceof PeerAuthenticationError || error instanceof UnsupportedBusinessProtocolError;
 }
 
 function nextBinaryMessage(socket: WebSocketLike, timeoutMs: number): Promise<Uint8Array> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (action: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      action();
-    };
-    const timer = setTimeout(
-      () => finish(() => reject(new ClientRequestTimeoutError("peer handshake timed out"))),
-      timeoutMs,
-    );
-    socket.onmessage = (event) => {
-      void binaryMessage(event.data).then(
-        (bytes) =>
-          finish(() => {
-            if (bytes.byteLength > 8 * 1024) reject(new Error("peer welcome is too large"));
-            else resolve(bytes);
-          }),
-        (error: unknown) => finish(() => reject(error)),
-      );
-    };
-    socket.onerror = (error) => finish(() => reject(error));
-    socket.onclose = (event) => finish(() => reject(new Error(`peer closed during handshake${describeClose(asCloseReason(event))}`)));
-  });
+  const welcome = deferred<Uint8Array>();
+  socket.onmessage = ({ data }) => {
+    void binaryMessage(data).then(bytes => {
+      if (bytes.byteLength > 8 * 1024) welcome.reject(new Error("peer welcome is too large"));
+      else welcome.resolve(bytes);
+    }, welcome.reject);
+  };
+  socket.onerror = welcome.reject;
+  socket.onclose = event => welcome.reject(
+    new Error("peer closed during handshake" + describeClose(asCloseReason(event))),
+  );
+  return withTimeout(welcome.promise, timeoutMs, "peer handshake timed out");
 }
 
 /** Await admission without extending the lifetime of the connection. */
@@ -2090,12 +1766,7 @@ export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise
   });
 }
 
-export function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  message: string,
-  expired?: () => void,
-): Promise<T> {
+export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string, expired?: () => void): Promise<T> {
   return raceDeadline(promise, timeoutMs, () => new ClientRequestTimeoutError(message), expired);
 }
 
@@ -2108,24 +1779,14 @@ export function diagnosticId(prefix: string): string {
 }
 
 function rtcPhaseOf(error: unknown): RtcFailure["phase"] {
-  if (error && typeof error === "object" && "phase" in error) {
-    const phase = (error as { phase?: unknown }).phase;
-    if (
-      phase === "gather" ||
-      phase === "signal" ||
-      phase === "channel" ||
-      phase === "handshake" ||
-      phase === "identity"
-    ) {
-      return phase;
-    }
-  }
+  const { phase } = asRecord(error);
+  if (phase === "gather" || phase === "signal" || phase === "channel" || phase === "handshake" || phase === "identity")
+    return phase;
   return "upgrade";
 }
 
 async function readContent(client: Client, method: string, args: BlobRead | ForkRead): Promise<unknown> {
-  const body = encoder.encode(JSON.stringify(args));
-  return client.stream({ method, metadata: null, body, response: "json" });
+  return client.stream({ method, metadata: null, body: encoder.encode(JSON.stringify(args)), response: "json" });
 }
 
 export async function exportFork(client: Client, args: ForkRead): Promise<ForkTransfer> {
@@ -2157,6 +1818,10 @@ function objectContext(value: unknown): ClientDiagnosticDetail {
   };
 }
 
+function samePeer(left: Pick<HelloResult, "machineId" | "fingerprint">, right: typeof left): boolean {
+  return left.machineId === right.machineId && left.fingerprint === right.fingerprint;
+}
+
 function validLocalServerProof(value: LocalServerProof, now: number): boolean {
   return (
     /^[0-9a-f]{64}$/.test(value.proof) &&
@@ -2174,39 +1839,30 @@ function validLocalServerProof(value: LocalServerProof, now: number): boolean {
 
 function validPeerCredential(value: PeerCredential): boolean {
   if (!value.secret || value.secret.length > 512) return false;
-  switch (value.kind) {
-    case "loopback":
-      return /^[0-9a-f]{64}$/.test(value.secret);
-    case "device":
-      return value.deviceId.length > 0 && value.deviceId.length <= 256;
-    case "hosted":
-      return value.capabilityId.length > 0 && value.capabilityId.length <= 256;
-    case "invite":
-      return /^inv_[0-9a-f]{32}$/.test(value.inviteId);
-  }
+  if (value.kind === "loopback") return /^[0-9a-f]{64}$/.test(value.secret);
+  if (value.kind === "invite") return /^inv_[0-9a-f]{32}$/.test(value.inviteId);
+  const id = value.kind === "device" ? value.deviceId : value.capabilityId;
+  return id.length > 0 && id.length <= 256;
 }
 
 function validDial(value: unknown): value is ProtocolDial {
-  if (!value || typeof value !== "object") return false;
-  const dial = value as ProtocolDial;
-  return typeof dial.url === "string" && dial.url.length > 0 && dial.url.length <= 8192;
+  const { url } = asRecord(value);
+  return typeof url === "string" && url.length > 0 && url.length <= 8192;
 }
 
 function asCloseReason(event: unknown): CloseReason | undefined {
   if (!event || typeof event !== "object") return undefined;
-  const value = event as { code?: unknown; reason?: unknown };
+  const { code, reason } = event as { code?: unknown; reason?: unknown };
   return {
-    ...(typeof value.code === "number" ? { code: value.code } : {}),
-    ...(typeof value.reason === "string" ? { reason: value.reason.slice(0, 200) } : {}),
+    ...(typeof code === "number" ? { code } : {}),
+    ...(typeof reason === "string" ? { reason: reason.slice(0, 200) } : {}),
   };
 }
 
 function closeReasonFromUnknown(value: unknown, depth = 0): CloseReason | undefined {
-  if (!value || typeof value !== "object" || depth > 4) return undefined;
-  const record = value as { code?: unknown; reason?: unknown; cause?: unknown };
-  if (typeof record.code === "number" || typeof record.reason === "string") {
-    return asCloseReason(record);
-  }
+  if (depth > 4) return undefined;
+  const record = asRecord(value);
+  if (typeof record.code === "number" || typeof record.reason === "string") return asCloseReason(record);
   return closeReasonFromUnknown(record.cause, depth + 1);
 }
 
@@ -2216,11 +1872,6 @@ function describeClose(close?: CloseReason): string {
 }
 
 export function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
-
-function rtcAvailableHere(): boolean {
-  return typeof globalThis.RTCPeerConnection === "function";
-}
+const rtcAvailableHere = () => typeof globalThis.RTCPeerConnection === "function";

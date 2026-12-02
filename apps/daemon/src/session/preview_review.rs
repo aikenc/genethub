@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::io::Seek;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use genehub_proto::{
     AssetPreviewKind, PreviewAnnotation, PreviewAnnotationRoot, PreviewAnnotationTarget,
     PreviewReviewDraft,
@@ -48,35 +48,33 @@ impl StoredReview {
     }
 }
 
-pub fn group_key(path: &str, version: &str) -> String {
-    format!("{path}\n{version}")
+fn group_key(annotation: &PreviewAnnotation) -> String {
+    let source = &annotation.source;
+    format!("{}\n{}", source.relative_path, source.content_version)
 }
 
 pub fn validate_shape(annotation: &PreviewAnnotation) -> Result<()> {
-    if !valid_id(&annotation.id) {
-        bail!("批注编号无效");
-    }
-    if annotation.comment.trim().is_empty() {
-        bail!("请填写批注");
-    }
-    if annotation.comment.len() > MAX_COMMENT_BYTES {
-        bail!("单条批注不能超过 1 KiB");
-    }
+    ensure!(valid_id(&annotation.id), "批注编号无效");
+    ensure!(!annotation.comment.trim().is_empty(), "请填写批注");
+    ensure!(
+        annotation.comment.len() <= MAX_COMMENT_BYTES,
+        "单条批注不能超过 1 KiB"
+    );
     if annotation.source.relative_path.is_empty() || annotation.source.relative_path.contains('\0')
     {
         bail!("预览路径无效");
     }
-    if !is_content_version(&annotation.source.content_version) {
-        bail!("预览内容版本无效");
-    }
-    if !matches!(annotation.source.root, PreviewAnnotationRoot::Primary) {
-        bail!("多根工作区的预览批注尚未开放，请使用主目录中的文件");
-    }
+    ensure!(
+        is_content_version(&annotation.source.content_version),
+        "预览内容版本无效"
+    );
+    ensure!(
+        matches!(annotation.source.root, PreviewAnnotationRoot::Primary),
+        "多根工作区的预览批注尚未开放，请使用主目录中的文件"
+    );
     match &annotation.target {
         PreviewAnnotationTarget::VideoTime { time_ms } => {
-            if *time_ms > 86_400_000 {
-                bail!("视频时间点无效");
-            }
+            ensure!(*time_ms <= 86_400_000, "视频时间点无效");
         }
         PreviewAnnotationTarget::MarkdownLines {
             start_line,
@@ -84,15 +82,15 @@ pub fn validate_shape(annotation: &PreviewAnnotation) -> Result<()> {
             column,
             excerpt,
         } => {
-            if *start_line == 0 || *end_line < *start_line {
-                bail!("Markdown 行号无效");
-            }
-            if column.is_some_and(|column| column == 0 || start_line != end_line) {
-                bail!("Markdown 表格列号无效");
-            }
-            if excerpt.chars().count() > MAX_EXCERPT_CHARS {
-                bail!("摘录过长");
-            }
+            ensure!(
+                *start_line > 0 && end_line >= start_line,
+                "Markdown 行号无效"
+            );
+            ensure!(
+                column.is_none_or(|column| column > 0 && start_line == end_line),
+                "Markdown 表格列号无效"
+            );
+            ensure!(excerpt.chars().count() <= MAX_EXCERPT_CHARS, "摘录过长");
         }
         PreviewAnnotationTarget::HtmlElement {
             selector,
@@ -111,12 +109,11 @@ pub fn validate_shape(annotation: &PreviewAnnotation) -> Result<()> {
             {
                 bail!("HTML 标签无效");
             }
-            if excerpt.chars().count() > MAX_EXCERPT_CHARS || dom_fingerprint.len() > 128 {
-                bail!("HTML 摘录过长");
-            }
-            if dom_fingerprint.is_empty() {
-                bail!("HTML 元素指纹无效");
-            }
+            ensure!(
+                excerpt.chars().count() <= MAX_EXCERPT_CHARS && dom_fingerprint.len() <= 128,
+                "HTML 摘录过长"
+            );
+            ensure!(!dom_fingerprint.is_empty(), "HTML 元素指纹无效");
         }
         PreviewAnnotationTarget::ImageRect {
             x,
@@ -126,14 +123,18 @@ pub fn validate_shape(annotation: &PreviewAnnotation) -> Result<()> {
             natural_width,
             natural_height,
         } => {
-            if *natural_width == 0 || *natural_height == 0 || *width == 0 || *height == 0 {
-                bail!("图片区域无效");
-            }
+            ensure!(
+                [*natural_width, *natural_height, *width, *height]
+                    .into_iter()
+                    .all(|n| n > 0),
+                "图片区域无效"
+            );
             let right = x.checked_add(*width).context("图片区域越界")?;
             let bottom = y.checked_add(*height).context("图片区域越界")?;
-            if right > *natural_width || bottom > *natural_height {
-                bail!("图片区域越界");
-            }
+            ensure!(
+                right <= *natural_width && bottom <= *natural_height,
+                "图片区域越界"
+            );
         }
     }
     Ok(())
@@ -156,11 +157,8 @@ pub fn ensure_kind(annotation: &PreviewAnnotation, kind: AssetPreviewKind) -> Re
             AssetPreviewKind::Video
         )
     );
-    if ok {
-        Ok(())
-    } else {
-        bail!("批注锚点与文件类型不一致")
-    }
+    ensure!(ok, "批注锚点与文件类型不一致");
+    Ok(())
 }
 
 pub fn load(dir: &Path) -> Result<StoredReview> {
@@ -178,9 +176,10 @@ pub fn load(dir: &Path) -> Result<StoredReview> {
 
 pub(super) fn save(dir: &Path, stored: &StoredReview) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(stored)?;
-    if bytes.len() > MAX_DRAFT_BYTES {
-        bail!("这份预览批注草稿已超过 64 KiB，请删除几条后再保存");
-    }
+    ensure!(
+        bytes.len() <= MAX_DRAFT_BYTES,
+        "这份预览批注草稿已超过 64 KiB，请删除几条后再保存"
+    );
     crate::config::save_private_confirmed(&dir.join(FILE_NAME), &bytes)
 }
 
@@ -195,10 +194,7 @@ pub fn ensure_image_snapshot(
     let PreviewAnnotationTarget::ImageRect { .. } = &annotation.target else {
         return Ok(None);
     };
-    let key = group_key(
-        &annotation.source.relative_path,
-        &annotation.source.content_version,
-    );
+    let key = group_key(annotation);
     let file_name = stored.snapshots.get(&key).cloned().unwrap_or_else(|| {
         format!(
             "{}-{}",
@@ -231,41 +227,41 @@ pub fn apply_upsert(
         .iter()
         .position(|item| item.id == annotation.id);
     if let Some(prior) = existing.map(|index| &stored.annotations[index]) {
-        if prior.source != annotation.source || prior.target != annotation.target {
-            bail!("已保存的位置不能改；请删除后重新选择");
-        }
+        ensure!(
+            prior.source == annotation.source && prior.target == annotation.target,
+            "已保存的位置不能改；请删除后重新选择"
+        );
         if prior.comment == annotation.comment {
             evidence(stored, &annotation)?;
             return Ok(false);
         }
     }
-    if stored.revision != expected_revision {
-        bail!("preview annotation revision 冲突：请重新读取后再保存");
-    }
-    if existing.is_none() && stored.annotations.len() >= MAX_ANNOTATIONS {
-        bail!("一份预览批注草稿最多 40 条，请删除或先发送");
-    }
+    ensure!(
+        stored.revision == expected_revision,
+        "preview annotation revision 冲突：请重新读取后再保存"
+    );
+    ensure!(
+        existing.is_some() || stored.annotations.len() < MAX_ANNOTATIONS,
+        "一份预览批注草稿最多 40 条，请删除或先发送"
+    );
     note_write(stored, now_ms)?;
-    if let Some(index) = existing {
-        evidence(stored, &annotation)?;
-        stored.annotations[index].comment = annotation.comment;
-    } else {
-        let mut created = annotation;
-        created.marker_no = None;
-        if matches!(created.target, PreviewAnnotationTarget::ImageRect { .. }) {
-            let key = group_key(
-                &created.source.relative_path,
-                &created.source.content_version,
-            );
+    let mut annotation = annotation;
+    if existing.is_none() {
+        annotation.marker_no = None;
+        if matches!(annotation.target, PreviewAnnotationTarget::ImageRect { .. }) {
+            let key = group_key(&annotation);
             let next = stored.next_marker.get(&key).copied().unwrap_or(1);
-            if next == 0 || next > 10_000 {
-                bail!("这张图片的区域编号已用完");
-            }
-            created.marker_no = Some(next);
+            ensure!((1..=10_000).contains(&next), "这张图片的区域编号已用完");
+            annotation.marker_no = Some(next);
             stored.next_marker.insert(key, next.saturating_add(1));
         }
-        created.evidence_path = evidence(stored, &created)?;
-        stored.annotations.push(created);
+    }
+    let evidence_path = evidence(stored, &annotation)?;
+    if let Some(index) = existing {
+        stored.annotations[index].comment = annotation.comment;
+    } else {
+        annotation.evidence_path = evidence_path;
+        stored.annotations.push(annotation);
     }
     stored.revision = stored.revision.saturating_add(1);
     Ok(true)
@@ -277,21 +273,20 @@ pub fn apply_remove(
     expected_revision: Option<u64>,
     now_ms: i64,
 ) -> Result<(bool, Vec<PathBuf>)> {
-    if ids.is_empty() || ids.len() > MAX_ANNOTATIONS {
-        bail!("要移除的批注无效");
-    }
-    if ids.iter().any(|id| !valid_id(id)) {
-        bail!("批注编号无效");
-    }
+    ensure!(
+        (1..=MAX_ANNOTATIONS).contains(&ids.len()),
+        "要移除的批注无效"
+    );
+    ensure!(ids.iter().all(|id| valid_id(id)), "批注编号无效");
     let selected = |item: &PreviewAnnotation| ids.contains(&item.id);
     if !stored.annotations.iter().any(selected) {
         return Ok((false, Vec::new()));
     }
-    if let Some(expected) = expected_revision {
-        if stored.revision != expected {
-            bail!("preview annotation revision 冲突：请重新读取后再删除");
-        }
-    }
+    ensure!(
+        expected_revision.is_none_or(|expected| stored.revision == expected),
+        "preview annotation revision 冲突：请重新读取后再删除"
+    );
+
     note_write(stored, now_ms)?;
     stored.annotations.retain(|item| !selected(item));
     stored.revision = stored.revision.saturating_add(1);
@@ -299,7 +294,7 @@ pub fn apply_remove(
     stored.snapshots.retain(|key, file_name| {
         let still_used = stored.annotations.iter().any(|item| {
             matches!(item.target, PreviewAnnotationTarget::ImageRect { .. })
-                && group_key(&item.source.relative_path, &item.source.content_version) == *key
+                && group_key(item) == *key
         });
         if !still_used {
             released.push(PathBuf::from("preview-review-images").join(file_name));
@@ -317,9 +312,10 @@ fn note_write(stored: &mut StoredReview, now_ms: i64) -> Result<()> {
     stored
         .write_times
         .retain(|stamp| now_ms.saturating_sub(*stamp) < 1000);
-    if stored.write_times.len() >= MAX_WRITES_PER_SECOND {
-        bail!("同一会话每秒最多写入 4 次预览批注");
-    }
+    ensure!(
+        stored.write_times.len() < MAX_WRITES_PER_SECOND,
+        "同一会话每秒最多写入 4 次预览批注"
+    );
     stored.write_times.push(now_ms);
     Ok(())
 }

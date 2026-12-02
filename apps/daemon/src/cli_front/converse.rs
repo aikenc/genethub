@@ -1,13 +1,4 @@
-//! Talking to an agent from the command line.
-//!
-//! This is the mutating half of the session surface, kept out of `query.rs` so
-//! that module's read-only guarantee stays a guarantee. What it drives is the
-//! ordinary session machinery — create, subscribe, send, resume — so a
-//! conversation started here is a real session: it persists, it appears in the
-//! workbench, another device can take it over, and a dropped connection can
-//! read its persisted rounds. There is deliberately no one-shot stateless chat path, because a
-//! second kind of session is a second set of rules for everything that reads
-//! one (`genet-remote-execution.md` §6.2).
+//! CLI conversations drive persisted sessions, with live events and resumable history.
 
 use std::time::Duration;
 
@@ -20,7 +11,8 @@ use serde_json::{json, Value};
 
 use crate::agent_routing::missing_tags;
 
-use super::generic::{command_arguments, required_session_id};
+use super::generic::reject_args;
+use super::generic::{command_arguments, required_session_id, validate};
 use super::output::{self, CliFailure};
 use super::query;
 use super::rpc::{JsonFrames, Rpc};
@@ -38,9 +30,7 @@ enum Outcome {
         turn_id: String,
         error: TurnError,
     },
-    Canceled {
-        turn_id: String,
-    },
+    Canceled(String),
     /// The turn stopped at a question the CLI must not answer on the user's
     /// behalf (`genet-remote-execution.md` §6.4).
     Waiting(Box<PermissionRequest>),
@@ -114,82 +104,67 @@ struct ModelArgs {
 
 /// Execute an explicit conversation command or the bare Agent shortcut.
 pub async fn dispatch(head: &str, args: &[String], selection: &Selection) -> i32 {
-    let command = match head {
-        "agent" => parse_agent(args, selection),
-        "session" => parse_session(args, selection),
-        agent_id => parse_sugar(agent_id, args, selection),
+    let result = async {
+        let command = match head {
+            "agent" => parse_agent(args, selection),
+            "session" => parse_session(args, selection),
+            agent_id => parse_run(args, selection, Some(agent_id)),
+        }?;
+        execute(command, selection).await
     };
-    match command {
-        Ok(command) => execute(command, selection).await,
-        Err(error) => output::fail(error),
-    }
-}
-
-fn parse_sugar(
-    agent_id: &str,
-    args: &[String],
-    selection: &Selection,
-) -> Result<Command, CliFailure> {
-    let mut run = Run::parse(args, selection)?.validate(None, true)?;
-    if !run.tags.is_empty() {
-        return Err(CliFailure::invalid_args(
-            "--tag lets routing choose the Agent: use genet agent run --tag, not genet <agentId>",
-        ));
-    }
-    run.agent_id = Some(agent_id.to_string());
-    Ok(Command::Run(Box::new(run)))
+    result.await.unwrap_or_else(output::fail)
 }
 
 fn parse_agent(args: &[String], selection: &Selection) -> Result<Command, CliFailure> {
-    match args.first().map(String::as_str) {
-        Some("run") => {
-            let options = Run::parse(&args[1..], selection)?;
-            let agent_id = options.agent_id.clone();
-            let run = options.validate(agent_id, true)?;
-            if run.agent_id.is_none() && run.session_id.is_none() && run.tags.is_empty() {
-                return Err(CliFailure::invalid_args(
-                    "genet agent run needs --agent <id>, --tag <tier> to let routing choose, or --session <id> to continue one",
-                ));
-            }
-            Ok(Command::Run(Box::new(run)))
-        }
+    match args.split_first() {
+        Some((verb, tail)) if verb == "run" => parse_run(tail, selection, None),
         _ => Err(CliFailure::invalid_args(
             "usage: genet agent list [--routes [--tag <tier>]... [--media image|video]] | show <id> | action <id> <action> | reload <id> | reset <id> | test <id> [--live] | logs <id> [--lines N] | run --agent <id> \"<prompt>\"",
         )),
     }
 }
 
-/// The one place a `--media` word becomes the daemon's media tag, so
-/// `agent list`, `agent run` and `session model` cannot disagree on it.
-fn media_tag(word: &str) -> Result<String, CliFailure> {
-    match word {
-        "image" => Ok(crate::agent_routing::TAG_IMAGE.to_string()),
-        "video" => Ok(crate::agent_routing::TAG_VIDEO.to_string()),
-        other => Err(CliFailure::invalid_args(format!(
-            "--media takes image or video, got {other}"
-        ))),
+fn parse_run(
+    args: &[String],
+    selection: &Selection,
+    shortcut: Option<&str>,
+) -> Result<Command, CliFailure> {
+    let mut run = Run::parse(args, selection, shortcut.is_none(), true)?;
+    if let Some(agent_id) = shortcut {
+        reject_args!(!run.tags.is_empty() => "--tag lets routing choose the Agent: use genet agent run --tag, not genet <agentId>");
+        run.agent_id = Some(agent_id.to_owned());
+    } else if run.agent_id.is_none() && run.session_id.is_none() && run.tags.is_empty() {
+        return Err(CliFailure::invalid_args(
+            "genet agent run needs --agent <id>, --tag <tier> to let routing choose, or --session <id> to continue one",
+        ));
     }
+    Ok(Command::Run(Box::new(run)))
 }
 
-/// `--media` may name both media, but not the same one twice.
+/// The one place a `--media` word becomes the daemon's media tag, so
+/// `agent list`, `agent run` and `session model` cannot disagree on it.
 fn media_tags(words: &[String]) -> Result<Vec<String>, CliFailure> {
     let mut tags = Vec::new();
     for word in words {
-        let tag = media_tag(word)?;
-        if tags.contains(&tag) {
-            return Err(CliFailure::invalid_args(format!(
-                "--media {word} was given twice"
-            )));
-        }
+        let tag = match word.as_str() {
+            "image" => crate::agent_routing::TAG_IMAGE,
+            "video" => crate::agent_routing::TAG_VIDEO,
+            _ => {
+                return Err(CliFailure::invalid_args(format!(
+                    "--media takes image or video, got {word}"
+                )))
+            }
+        };
+        reject_args!(tags.contains(&tag) => format!("--media {word} was given twice"));
         tags.push(tag);
     }
-    Ok(tags)
+    Ok(tags.into_iter().map(str::to_owned).collect())
 }
 
 /// Tiers are checked here with the daemon's own rules, before anything is
 /// created, so a bad tier cannot leave a session behind.
-fn tiers(tags: &[String]) -> Result<Vec<String>, CliFailure> {
-    crate::agent_routing::validate_selected_tags(tags.to_vec())
+fn tiers(tags: Vec<String>) -> Result<Vec<String>, CliFailure> {
+    crate::agent_routing::validate_selected_tags(tags)
         .map_err(|error| CliFailure::invalid_args(error.to_string()))
 }
 
@@ -211,7 +186,7 @@ pub(super) fn inventory_tags(args: Value) -> Result<Option<Vec<String>>, CliFail
     if !routes && tags.is_empty() && media.is_empty() {
         return Ok(None);
     }
-    let mut tags = if tags.is_empty() { tags } else { tiers(&tags)? };
+    let mut tags = if tags.is_empty() { tags } else { tiers(tags)? };
     tags.extend(media_tags(&media)?);
     Ok(Some(tags))
 }
@@ -221,31 +196,24 @@ fn parse_session(args: &[String], selection: &Selection) -> Result<Command, CliF
     let session_id = required_session_id(args.get(1), verb)?;
     match verb {
         "send" => {
-            let mut run = Run::parse(&args[2..], selection)?.validate(None, false)?;
+            let mut run = Run::parse(&args[2..], selection, false, false)?;
             run.session_id = Some(session_id.to_owned());
             Ok(Command::Run(Box::new(run)))
         }
         "respond" => {
             let respond: RespondArgs = command_arguments("session.respond", &args[1..])?;
-            if respond.option_id.is_some() == respond.text.is_some() {
-                return Err(CliFailure::invalid_args(
-                    "give either --choose <optionId> or --text",
-                ));
-            }
+            reject_args!(respond.option_id.is_some() == respond.text.is_some() => "give either --choose <optionId> or --text");
             Ok(Command::Respond(respond))
         }
         "model" => {
             let mut model: ModelArgs = command_arguments("session.model", &args[1..])?;
             let routed = !model.tags.is_empty();
-            if routed == (model.model_id.is_some() || model.effort_id.is_some())
-                || (!routed && !model.media.is_empty())
-            {
-                return Err(CliFailure::invalid_args(super::generic::command_synopsis(
-                    "session.model",
-                )));
-            }
+            reject_args!(routed == (model.model_id.is_some() || model.effort_id.is_some())
+            || (!routed && !model.media.is_empty()) => super::generic::command_synopsis(
+                "session.model",
+            ));
             if routed {
-                model.tags = tiers(&model.tags)?;
+                model.tags = tiers(model.tags)?;
             }
             model.media = media_tags(&model.media)?;
             Ok(Command::Model(model))
@@ -262,90 +230,50 @@ fn prompt_words<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<String, 
 }
 
 impl Run {
-    fn parse(args: &[String], selection: &Selection) -> Result<Self, CliFailure> {
-        let mut run: Self = command_arguments("agent.run", args)?;
-        run.cwd = selection.cwd.clone();
-        Ok(run)
-    }
-
-    fn validate(
-        mut self,
-        agent_id: Option<String>,
+    fn parse(
+        args: &[String],
+        selection: &Selection,
+        use_explicit_agent: bool,
         creates_session: bool,
     ) -> Result<Self, CliFailure> {
-        if self.workspace_id.is_some() && self.cwd.is_some() {
-            return Err(CliFailure::invalid_args(
-                "--workspace and --cwd are two answers to the same question; give one",
-            ));
-        }
-        if self.prompt.is_empty() {
-            return Err(CliFailure::invalid_args(
-                "nothing to say; pass the prompt as an argument or with --message",
-            ));
-        }
-        if self.prepare_only
-            && (!creates_session || self.creation_id.is_none() || self.wait == Some(true))
-        {
-            return Err(CliFailure::invalid_args(
-                "--prepare-only requires a new session, --creation-id and --no-wait",
-            ));
-        }
-        if self.creation_id.is_some() && !creates_session {
-            return Err(CliFailure::invalid_args(
-                "--creation-id applies only to a new session",
-            ));
-        }
-        if self.message_id.is_some() && self.wait == Some(true) {
-            return Err(CliFailure::invalid_args("durable --message-id returns acceptance; use --no-wait and inspect the Session for answers"));
-        }
-        if self.task_run_id.is_some() && self.message_id.is_none() {
-            return Err(CliFailure::invalid_args("--task-run requires --message-id"));
-        }
-        // Checked before anything is created, so a bad label cannot leave a
-        // new session behind without its prompt.
-        crate::session::store::apply_session_labels(&[], &self.labels, &[])
+        let mut run: Self = command_arguments("agent.run", args)?;
+        run.cwd = selection.cwd.clone();
+        validate([
+            (run.workspace_id.is_some() && run.cwd.is_some(), "--workspace and --cwd are two answers to the same question; give one"),
+            (run.prompt.is_empty(), "nothing to say; pass the prompt as an argument or with --message"),
+            (run.prepare_only && (!creates_session || run.creation_id.is_none() || run.wait == Some(true)), "--prepare-only requires a new session, --creation-id and --no-wait"),
+            (run.creation_id.is_some() && !creates_session, "--creation-id applies only to a new session"),
+            (run.message_id.is_some() && run.wait == Some(true), "durable --message-id returns acceptance; use --no-wait and inspect the Session for answers"),
+            (run.task_run_id.is_some() && run.message_id.is_none(), "--task-run requires --message-id"),
+        ])?;
+        // Validate labels before creating or attaching a session.
+        crate::session::store::apply_session_labels(&[], &run.labels, &[])
             .map_err(CliFailure::invalid_args)?;
-        if self.system && self.message_id.is_none() {
-            // A notice into a live session must carry a stable id: the sender may retry and the notice must
-            // not be delivered twice. Creating a session is different: there is nothing to retry against, and
-            // older scripts start their background sessions without an id, so derive one from the content.
-            if !creates_session {
-                return Err(CliFailure::invalid_args(
-                    "a --system notice requires --message-id: a notice that cannot be retried safely is not durable",
-                ));
-            }
-            self.message_id = Some(derived_message_id(&[
-                self.agent_id.as_deref().unwrap_or(""),
-                self.workspace_id.as_deref().unwrap_or(""),
-                self.cwd.as_deref().unwrap_or(""),
-                &self.prompt,
+        if run.system && run.message_id.is_none() {
+            // Derive a stable ID for older scripts that create a session with a notice.
+            reject_args!(!creates_session => "a --system notice requires --message-id: a notice that cannot be retried safely is not durable");
+            run.message_id = Some(derived_message_id(&[
+                run.agent_id.as_deref().unwrap_or(""),
+                run.workspace_id.as_deref().unwrap_or(""),
+                run.cwd.as_deref().unwrap_or(""),
+                &run.prompt,
             ]));
         }
-        if self.system && self.task_run_id.is_some() {
-            return Err(CliFailure::invalid_args(
-                "a --system notice cannot carry --task-run: a system notice is not a Run's notice",
-            ));
+        reject_args!(run.system && run.task_run_id.is_some() => "a --system notice cannot carry --task-run: a system notice is not a Run's notice");
+        run.media_tags = media_tags(&run.media_tags)?;
+        if !run.tags.is_empty() {
+            reject_args!((use_explicit_agent && run.agent_id.is_some())
+                || run.model_id.is_some()
+                || run.mode_id.is_some()
+                || run.session_id.is_some()
+            => "--tag lets routing choose the Agent and model: it cannot be combined with --agent, --model, --mode or --session");
+            run.tags = tiers(run.tags)?;
         }
-        self.media_tags = media_tags(&self.media_tags)?;
-        if !self.tags.is_empty() {
-            if agent_id.is_some()
-                || self.model_id.is_some()
-                || self.mode_id.is_some()
-                || self.session_id.is_some()
-            {
-                return Err(CliFailure::invalid_args(
-                    "--tag lets routing choose the Agent and model: it cannot be combined with --agent, --model, --mode or --session",
-                ));
-            }
-            self.tags = tiers(&self.tags)?;
+        reject_args!(run.tags.is_empty() && !run.media_tags.is_empty() => "--media narrows a --tag route: give --tag too, or name the model yourself");
+        if !use_explicit_agent {
+            run.agent_id = None;
         }
-        if self.tags.is_empty() && !self.media_tags.is_empty() {
-            return Err(CliFailure::invalid_args(
-                "--media narrows a --tag route: give --tag too, or name the model yourself",
-            ));
-        }
-        self.agent_id = agent_id;
-        Ok(self)
+        Ok(run)
     }
 
     fn awaits_turn(&self) -> bool {
@@ -363,13 +291,10 @@ fn derived_message_id(parts: &[&str]) -> String {
     format!("x.{:016x}", std::hash::Hasher::finish(&hasher))
 }
 
-async fn execute(command: Command, selection: &Selection) -> i32 {
+async fn execute(command: Command, selection: &Selection) -> Result<i32, CliFailure> {
     let dedicated = matches!(&command, Command::Run(run) if run.awaits_turn());
-    let rpc = match query::connect_target(selection, dedicated).await {
-        Ok(rpc) => rpc,
-        Err(error) => return output::fail(error),
-    };
-    let result = match command {
+    let rpc = query::connect_target(selection.machine.as_deref(), dedicated).await?;
+    match command {
         Command::Run(run) => run_conversation(&rpc, *run, selection.machine.is_none()).await,
         Command::Respond(args) => respond(&rpc, args)
             .await
@@ -377,8 +302,7 @@ async fn execute(command: Command, selection: &Selection) -> i32 {
         Command::Model(args) => set_model(&rpc, args)
             .await
             .map(|data| output::succeed("session.model", data)),
-    };
-    result.unwrap_or_else(output::fail)
+    }
 }
 
 /// One line per route, in the shape the router uses, so an Agent can choose
@@ -425,18 +349,19 @@ async fn set_model(rpc: &Rpc, args: ModelArgs) -> Result<Value, CliFailure> {
             .await?;
         return Ok(model_view(&summary));
     }
-    let current = session_summary(rpc, session_id).await?;
-    if !current.routing_tags.is_empty() {
+    let mut summary: SessionSummary = rpc
+        .read_data("session.summary", Some(json!({"sessionId": session_id})))
+        .await?;
+    if !summary.routing_tags.is_empty() {
         return Err(CliFailure::business(
             "sessionRouted",
             format!(
                 "会话 {session_id} 由标签 {} 路由，每次发送都会重新选择模型，直接指定的模型会被下一次发送覆盖；要换档位请用 --tag，要固定模型请新建会话",
-                current.routing_tags.join(" + ")
+                summary.routing_tags.join(" + ")
             ),
-            Some(json!({"sessionId": session_id, "routingTags": current.routing_tags})),
+            Some(json!({"sessionId": session_id, "routingTags": summary.routing_tags})),
         ));
     }
-    let mut summary = current;
     use SessionRuntimeChange::{Effort, Model};
     for change in [
         model_id.map(|model_id| Model { model_id }),
@@ -450,33 +375,27 @@ async fn set_model(rpc: &Rpc, args: ModelArgs) -> Result<Value, CliFailure> {
     Ok(model_view(&summary))
 }
 
-async fn session_summary(rpc: &Rpc, session_id: &str) -> Result<SessionSummary, CliFailure> {
-    rpc.read_data("session.summary", Some(json!({"sessionId": session_id})))
-        .await
-        .map_err(CliFailure::from)
-}
-
-async fn session_snapshot(rpc: &Rpc, session_id: &str) -> Result<SessionSnapshot, CliFailure> {
+async fn session_snapshot(
+    rpc: &Rpc,
+    session_id: &str,
+) -> Result<SessionSnapshot, super::rpc::RpcError> {
     rpc.read_data(
         "session.history",
         Some(json!({"sessionId": session_id, "recentRounds": 0})),
     )
     .await
-    .map_err(CliFailure::from)
 }
 
 async fn configure_runtime(
     rpc: &Rpc,
     session_id: &str,
     change: SessionRuntimeChange,
-) -> Result<SessionSummary, CliFailure> {
+) -> Result<SessionSummary, super::rpc::RpcError> {
     let args = SessionRuntimeArgs {
         session_id: session_id.into(),
         change,
     };
-    rpc.action("session.configure", json!(args))
-        .await
-        .map_err(CliFailure::from)
+    rpc.action("session.configure", json!(args)).await
 }
 
 fn model_view(summary: &SessionSummary) -> Value {
@@ -498,14 +417,9 @@ async fn respond(rpc: &Rpc, args: RespondArgs) -> Result<Value, CliFailure> {
         text,
         question_id,
     } = args;
-    let (choose, text, question) = (
-        option_id.as_deref(),
-        text.as_deref(),
-        question_id.as_deref(),
-    );
-    let outcome = match (choose, text) {
+    let outcome = match (&option_id, &text) {
         (Some(option_id), None) => PermissionOutcome::Selected {
-            option_id: option_id.to_string(),
+            option_id: option_id.clone(),
         },
         (None, Some(text)) => {
             let questions = session_snapshot(rpc, session_id)
@@ -515,38 +429,25 @@ async fn respond(rpc: &Rpc, args: RespondArgs) -> Result<Value, CliFailure> {
                 .find(|request| request.id == *request_id)
                 .and_then(|request| request.questions)
                 .unwrap_or_default();
-            let ids = questions
-                .iter()
-                .map(|question| question.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let question_id = match (question, questions.as_slice()) {
-                (Some(given), _) if questions.iter().any(|item| item.id == given) => {
-                    given.to_string()
-                }
+            let ids = || questions.iter().map(|q| q.id.as_str()).collect::<Vec<_>>().join(", ");
+            let question_id = match (question_id, questions.as_slice()) {
                 (Some(given), _) => {
-                    return Err(CliFailure::invalid_args(format!(
-                        "--question '{given}' is not one of this request's questions: {ids}"
-                    )))
-                }
-                (None, []) => {
-                    return Err(CliFailure::invalid_args(format!(
-                        "request '{request_id}' has no question to answer with --text"
-                    )))
+                    reject_args!(!questions.iter().any(|question| question.id == given) =>
+                        format!("--question '{given}' is not one of this request's questions: {}", ids()));
+                    given
                 }
                 (None, [only]) => only.id.clone(),
-                (None, _) => {
-                    return Err(CliFailure::invalid_args(format!(
-                        "request '{request_id}' has several questions; name one with --question <id>: {ids}"
-                    )))
-                }
+                (None, rest) => return Err(CliFailure::invalid_args(if rest.is_empty() {
+                    format!("request '{request_id}' has no question to answer with --text")
+                } else {
+                    format!("request '{request_id}' has several questions; name one with --question <id>: {}", ids())
+                })),
             };
-            // No option picked: everything the person typed is the answer.
             PermissionOutcome::Answered {
                 answers: vec![genehub_proto::InteractionAnswer {
                     question_id,
                     selected_option_ids: Vec::new(),
-                    freeform_text: Some(text.to_string()),
+                    freeform_text: Some(text.clone()),
                 }],
             }
         }
@@ -557,12 +458,7 @@ async fn respond(rpc: &Rpc, args: RespondArgs) -> Result<Value, CliFailure> {
         }
     };
     answer_permission(rpc, session_id, request_id, outcome).await?;
-    Ok(json!({
-        "sessionId": session_id,
-        "requestId": request_id,
-        "chose": choose,
-        "text": text,
-    }))
+    Ok(json!({"sessionId": session_id, "requestId": request_id, "chose": option_id, "text": text}))
 }
 
 async fn answer_permission(
@@ -570,18 +466,17 @@ async fn answer_permission(
     session_id: &str,
     request_id: &str,
     outcome: PermissionOutcome,
-) -> Result<(), CliFailure> {
+) -> Result<(), super::rpc::RpcError> {
     let args = PermissionAnswerArgs {
         session_id: session_id.into(),
         request_id: request_id.into(),
         outcome,
     };
-    rpc.action("session.respondPermission", json!(args))
-        .await
-        .map_err(CliFailure::from)
+    rpc.action("session.respondPermission", json!(args)).await
 }
 
 async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFailure> {
+    let attached = run.session_id.is_some();
     let mut session = match run.session_id.as_deref() {
         Some(session_id) => attach(rpc, session_id, run.agent_id.as_deref()).await?,
         None => create(rpc, &run, here).await?,
@@ -598,8 +493,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
         session = rpc.action("session.updateMeta", json!(args)).await?;
     }
 
-    // Subscribing before sending is what makes the stream gap-free: a turn that
-    // starts and finishes between the two calls would otherwise be invisible.
+    // Open the live stream before sending so a short turn remains observable.
     let live = if run.awaits_turn() {
         let (base, frames) = rpc
             .follow_live(genehub_proto::LiveOpen {
@@ -615,16 +509,12 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
                 None,
             ));
         }
-        opened(&session, Some(&snapshot), run.session_id.is_some());
+        opened(&session, Some(&snapshot), attached);
         if let Some(hint) = run.resume_hint {
-            // There can be one running round. Find the latest settled
-            // boundary so the recovered history never overlaps that round.
-            let history: genehub_proto::SessionRoundPage = rpc
-                .read_data(
-                    "session.history",
-                    Some(json!({"sessionId": session.id, "layer": "rounds", "limit": 2})),
-                )
-                .await?;
+            // Resume through the last settled round.
+            let query = json!({"sessionId": session.id, "layer": "rounds", "limit": 2});
+            let history: genehub_proto::SessionRoundPage =
+                rpc.read_data("session.history", Some(query)).await?;
             let settled = history
                 .rounds
                 .iter()
@@ -642,7 +532,7 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
         Some((frames, base, seq, super::flow_output()?))
     } else {
         if !run.prepare_only {
-            opened(&session, None, run.session_id.is_some());
+            opened(&session, None, attached);
         }
         None
     };
@@ -657,15 +547,11 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
             json!({"sessionId": session.id, "prepared": true, "status": session.status}),
         ));
     }
-    let origin = if run.system {
-        Some(genehub_proto::InputOrigin {
-            machine_id: String::new(),
-            machine_name: None,
-            session_id: "system".into(),
-        })
-    } else {
-        caller_origin()
-    };
+    let origin = run.system.then(|| genehub_proto::InputOrigin {
+        machine_id: String::new(),
+        machine_name: None,
+        session_id: "system".into(),
+    }).or_else(caller_origin);
     rpc.action::<()>(
         "session.send",
         json!({
@@ -676,9 +562,16 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     .await?;
 
     let Some((mut frames, base, seq, sink)) = live else {
+        let status = if run.message_id.is_some() {
+            "accepted"
+        } else {
+            "running"
+        };
         return Ok(output::succeed(
             "session.result",
-            json!({"sessionId": session.id, "messageId": run.message_id, "status": if run.message_id.is_some() { "accepted" } else { "running" }, "waited": false}),
+            json!({
+                "sessionId": session.id, "messageId": run.message_id, "status": status, "waited": false,
+            }),
         ));
     };
     let outcome = pump(
@@ -694,20 +587,10 @@ async fn run_conversation(rpc: &Rpc, run: Run, here: bool) -> Result<i32, CliFai
     Ok(report(&session.id, outcome))
 }
 
-/// The Agent Session this CLI runs in, declared to whichever daemon receives
-/// the send. A remote daemon cannot see the caller's local identity, so without
-/// this its Agent would read another Agent's text as the Human's.
+/// Attribute remote sends to the local session that invoked the CLI.
 fn caller_origin() -> Option<genehub_proto::InputOrigin> {
-    let crate::authz::Principal::SessionController { session_id, .. } = super::caller_principal()
-    else {
-        return None;
-    };
-    let state = super::local_state().ok()?;
-    Some(genehub_proto::InputOrigin {
-        machine_id: state.machine.machine_id.clone(),
-        machine_name: Some(crate::link::default_display_name()),
-        session_id,
-    })
+    let caller = super::caller_principal();
+    Some(super::local_state().ok()?.input_origin(caller.session_controller_id()?))
 }
 
 fn opened(session: &SessionSummary, snapshot: Option<&SessionSnapshot>, attached: bool) {
@@ -737,17 +620,13 @@ async fn attach(
     session_id: &str,
     expected_agent: Option<&str>,
 ) -> Result<SessionSummary, CliFailure> {
-    let snapshot = session_snapshot(rpc, session_id).await?;
-    if let Some(expected) = expected_agent {
-        if expected != snapshot.summary.agent_id {
-            return Err(CliFailure::invalid_args(format!(
-                "session {session_id} belongs to {}, not {expected}; drop the agent name to \
-                 continue it",
-                snapshot.summary.agent_id
-            )));
-        }
+    let summary = session_snapshot(rpc, session_id).await?.summary;
+    if let Some(expected) = expected_agent.filter(|&expected| expected != summary.agent_id) {
+        return Err(CliFailure::invalid_args(format!(
+            "session {session_id} belongs to {}, not {expected}; drop the agent name to continue it", summary.agent_id
+        )));
     }
-    Ok(snapshot.summary)
+    Ok(summary)
 }
 
 async fn create(rpc: &Rpc, run: &Run, here: bool) -> Result<SessionSummary, CliFailure> {
@@ -778,17 +657,10 @@ async fn create(rpc: &Rpc, run: &Run, here: bool) -> Result<SessionSummary, CliF
         title: run.title.clone(),
         route,
     };
-    rpc.action("session.create", json!(args))
-        .await
-        .map_err(CliFailure::from)
+    Ok(rpc.action("session.create", json!(args)).await?)
 }
 
-/// Turns `--workspace` or `--cwd` into the pair the daemon wants.
-///
-/// A `--cwd` inside a registered workspace keeps that workspace and starts the
-/// agent in that directory, rather than registering a second workspace per
-/// directory — one repository should not fragment into a workspace per
-/// subdirectory just because tasks ran in different places inside it.
+/// Reuses the deepest registered workspace for a directory.
 async fn resolve_workspace(
     rpc: &Rpc,
     run: &Run,
@@ -797,31 +669,20 @@ async fn resolve_workspace(
     let located =
         super::place::locate(rpc, run.workspace_id.clone(), run.cwd.as_deref(), here).await?;
     let uncovered = match located {
-        super::place::Located::In { workspace_id, cwd } => return Ok((workspace_id, cwd)),
+        super::place::Located::In(workspace_id, cwd) => return Ok((workspace_id, cwd)),
         super::place::Located::Uncovered(path) => path,
     };
+    let next = "open it there first, or pass --workspace <id>";
     if !run.open_workspace {
-        return Err(CliFailure::business(
-            "targetNotFound",
-            format!(
-                "no workspace on the machine that answered contains {}; open it there first, \
-                 or pass --workspace <id>",
-                uncovered.display()
-            ),
-            Some(json!({"cwd": uncovered.to_string_lossy()})),
-        ));
+        return Err(super::place::uncovered(&uncovered, next));
     }
-    let call = genehub_proto::Call::from_arguments(
-        "workspace.open",
-        json!({"root": uncovered.to_string_lossy()}),
-    )
-    .map_err(|error| CliFailure::invalid_args(error.to_string()))?;
-    let workspace: genehub_proto::WorkspaceInfo = rpc
-        .call_result(
-            &call,
-            Some("the daemon answered workspace.open with something other than a workspace"),
-        )
-        .await?;
+    let args = json!({"root": uncovered.to_string_lossy()});
+    let call = genehub_proto::Call::from_arguments("workspace.open", args)
+        .map_err(|error| CliFailure::invalid_args(error.to_string()))?;
+    let workspace: genehub_proto::WorkspaceInfo = super::rpc::action_data(
+        rpc.call_envelope(&call).await?,
+        Some("the daemon answered workspace.open with something other than a workspace"),
+    )?;
     Ok((workspace.id, None))
 }
 
@@ -834,7 +695,7 @@ async fn pump(
     (mut revision, snapshot_revision): (u64, u64),
     sink: &tokio::sync::mpsc::UnboundedSender<super::CliRecord>,
 ) -> Outcome {
-    let mut interrupts = 0u8;
+    let mut interrupted = false;
     let deadline =
         timeout.map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
     let mut receipt = None;
@@ -845,11 +706,8 @@ async fn pump(
                 frames.next::<SessionEvent>().await
             } => event,
             _ = wait_interrupt() => {
-                interrupts += 1;
-                // The session runs in the daemon, so quitting here would leave
-                // an agent editing files with nobody watching. The first Ctrl-C
-                // asks it to stop and keeps waiting for the turn to wind down.
-                if interrupts == 1 {
+                // The first Ctrl-C asks the daemon to end the current turn.
+                if !std::mem::replace(&mut interrupted, true) {
                     super::emit_stderr(
                         "interrupting; press Ctrl-C again to leave the session running in the daemon",
                     );
@@ -860,9 +718,8 @@ async fn pump(
             }
             _ = expire(deadline) => return Outcome::TimedOut,
         };
-        let event = match event {
-            Ok(Some(event)) => event,
-            _ => return Outcome::Disconnected,
+        let Ok(Some(event)) = event else {
+            return Outcome::Disconnected;
         };
         revision += 1;
         if revision <= snapshot_revision {
@@ -881,7 +738,7 @@ async fn pump(
             SessionEvent::TurnFailed { turn_id, error } => {
                 return Outcome::Failed { turn_id, error }
             }
-            SessionEvent::TurnCanceled { turn_id } => return Outcome::Canceled { turn_id },
+            SessionEvent::TurnCanceled { turn_id } => return Outcome::Canceled(turn_id),
             SessionEvent::PermissionRequested { request } => {
                 let Some(option) = automatic_answer(&request, auto_approve) else {
                     return Outcome::Waiting(Box::new(request));
@@ -901,12 +758,7 @@ async fn expire(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-/// What to answer without a person present, or `None` to stop and report.
-///
-/// Nobody is watching a non-interactive run, so an approval is refused unless
-/// the caller opted in for this one invocation. A question is different: it has
-/// no refusal, and guessing an answer would put words in the user's mouth, so
-/// it always stops (`genet-remote-execution.md` §6.6).
+/// Only permission prompts can be answered automatically.
 fn automatic_answer(request: &PermissionRequest, auto_approve: bool) -> Option<String> {
     if request.kind != PermissionRequestKind::Permission {
         return None;
@@ -924,45 +776,38 @@ fn automatic_answer(request: &PermissionRequest, auto_approve: bool) -> Option<S
 }
 
 fn report(session_id: &str, outcome: Outcome) -> i32 {
-    let (status, exit, mut data) = match outcome {
-        Outcome::Completed { turn_id } => ("completed", EXIT_OK, json!({"turnId": turn_id})),
-        Outcome::Failed { turn_id, error } => (
-            "failed",
-            EXIT_FAILED,
-            json!({"turnId": turn_id, "error": error}),
-        ),
-        Outcome::Canceled { turn_id } => ("canceled", EXIT_FAILED, json!({"turnId": turn_id})),
+    let running = || json!({"note": "the session is still running in the daemon"});
+    let (status, mut data) = match outcome {
+        Outcome::Completed { turn_id } => ("completed", json!({"turnId": turn_id})),
+        Outcome::Failed { turn_id, error } => {
+            ("failed", json!({"turnId": turn_id, "error": error}))
+        }
+        Outcome::Canceled(turn_id) => ("canceled", json!({"turnId": turn_id})),
         Outcome::Waiting(request) => (
             "waiting",
-            EXIT_FAILED,
             json!({
                 "pendingRequest": request,
                 "resume": format!("genet session respond {session_id} --request <id> --choose <optionId>"),
             }),
         ),
-        Outcome::Detached => (
-            "detached",
-            EXIT_FAILED,
-            json!({"note": "the session is still running in the daemon"}),
-        ),
-        Outcome::TimedOut => (
-            "timedOut",
-            EXIT_FAILED,
-            json!({"note": "the session is still running in the daemon"}),
-        ),
+        Outcome::Detached => ("detached", running()),
+        Outcome::TimedOut => ("timedOut", running()),
         Outcome::Disconnected => (
             "disconnected",
-            EXIT_UNREACHABLE,
-            json!({"note": "the daemon connection closed mid-turn; resubscribe with --since-seq"}),
+            json!({
+                "note": "the daemon connection closed mid-turn; resubscribe with --since-seq",
+            }),
         ),
+    };
+    let exit = match status {
+        "completed" => EXIT_OK,
+        "disconnected" => EXIT_UNREACHABLE,
+        _ => EXIT_FAILED,
     };
     data["sessionId"] = json!(session_id);
     data["status"] = json!(status);
     data["waited"] = json!(true);
-    // A turn that failed is not a CLI failure: the command did exactly what it
-    // was asked and observed the outcome. The terminal line therefore stays
-    // `session.result`, which has somewhere to put the session and turn ids,
-    // and the exit code carries the verdict.
+    // Keep terminal turn outcomes in session.result, including failures.
     output::succeed("session.result", data);
     exit
 }

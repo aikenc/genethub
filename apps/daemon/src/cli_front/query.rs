@@ -1,8 +1,4 @@
-//! Agent-friendly queries and explicit catalogue/directory configuration.
-//!
-//! Every dynamic answer comes from the selected daemon RPC. The commands in
-//! this module are deterministic reads; target selection and remote transport
-//! stay centralized in `target` and `connect_selected`.
+//! CLI discovery, schema, and queries against the selected daemon.
 
 use genehub_proto::{
     BlobRef, ErrorCode, HelloResult, ProtocolError, RoundTrunk, SessionChangesQuery,
@@ -10,6 +6,7 @@ use genehub_proto::{
 };
 use serde_json::{json, Value};
 
+use super::generic::reject_args;
 use super::generic::{command_metadata, command_names, command_synopsis, CommandMetadata};
 use super::output::{self, CliFailure, CLI_SCHEMA};
 use super::rpc::{ConnectError, Refusal, Rpc, RpcError};
@@ -42,15 +39,12 @@ pub(super) fn help(args: &[String]) -> Option<i32> {
             json!({"name": command, "synopsis": synopsis})
         })
         .collect();
-    if commands.is_empty() {
-        return None;
-    }
-    Some(output::succeed(
-        "help",
-        json!({
-            "commands": commands, "schemaHint": "genet schema <command>"
-        }),
-    ))
+    (!commands.is_empty()).then(|| {
+        output::succeed(
+            "help",
+            json!({"commands": commands, "schemaHint": "genet schema <command>"}),
+        )
+    })
 }
 
 fn schema(args: &[String]) -> Result<Value, CliFailure> {
@@ -90,54 +84,30 @@ pub(super) struct SessionListArguments {
 fn validate_session_list(
     mut args: SessionListArguments,
 ) -> Result<SessionListArguments, CliFailure> {
-    if std::collections::HashSet::<_>::from_iter(&args.workspace_ids).len()
-        != args.workspace_ids.len()
-    {
-        return Err(CliFailure::invalid_args(
-            "--workspace may name each project only once",
-        ));
-    }
-    if args.limit.is_some_and(|limit| !(1..=100).contains(&limit)) {
-        return Err(CliFailure::invalid_args("--limit takes 1..100"));
-    }
-    if args
-        .cursor
-        .iter()
-        .chain(&args.since)
-        .any(|cursor| cursor.len() > 4096)
-    {
-        return Err(CliFailure::invalid_args(
-            "use an unchanged cursor returned by this machine",
-        ));
-    }
+    let distinct = std::collections::HashSet::<_>::from_iter(&args.workspace_ids).len();
+    reject_args!(
+        distinct != args.workspace_ids.len() => "--workspace may name each project only once";
+        args.limit.is_some_and(|limit| !(1..=100).contains(&limit)) => "--limit takes 1..100";
+        args.cursor.iter().chain(&args.since).any(|cursor| cursor.len() > 4096)
+            => "use an unchanged cursor returned by this machine";
+    );
     for label in &mut args.labels {
         *label = label.trim().into();
     }
     let filtered = !args.labels.is_empty() || args.source_kind.is_some();
     if args.since.is_some() {
-        if !(1..=100).contains(&args.workspace_ids.len()) {
-            return Err(CliFailure::invalid_args(
-                "--since needs 1..100 --workspace projects",
-            ));
-        }
-        if args.active || args.limit.is_some() || args.cursor.is_some() || filtered {
-            return Err(CliFailure::invalid_args(
-                "--since combines only with --workspace, --include-archived and --lean",
-            ));
-        }
+        reject_args!(
+            !(1..=100).contains(&args.workspace_ids.len()) => "--since needs 1..100 --workspace projects";
+            args.active || args.limit.is_some() || args.cursor.is_some() || filtered
+                => "--since combines only with --workspace, --include-archived and --lean";
+        );
         return Ok(args);
     }
-    if args.workspace_ids.len() > 1 {
-        return Err(CliFailure::invalid_args(
-            "--workspace may be supplied only once without --since",
-        ));
-    }
+    reject_args!(args.workspace_ids.len() > 1 => "--workspace may be supplied only once without --since");
     if args.limit.is_none() && (args.cursor.is_some() || !(args.active || args.lean || filtered)) {
         args.limit = Some(50);
     }
-    if args.limit.is_some() && filtered {
-        return Err(CliFailure::invalid_args("--label/--source-kind filter current work only: use session list --active --include-archived [--workspace <id>] with those filters, without --limit/--cursor. For history, read --limit pages and filter each returned page locally; continue nextCursor until complete:true before claiming no match."));
-    }
+    reject_args!(args.limit.is_some() && filtered => "--label/--source-kind filter current work only: use session list --active --include-archived [--workspace <id>] with those filters, without --limit/--cursor. For history, read --limit pages and filter each returned page locally; continue nextCursor until complete:true before claiming no match.");
     Ok(args)
 }
 
@@ -266,9 +236,7 @@ pub(super) async fn session_list(
 /// The workspace catalogue, shared with the conversation surface so both
 /// resolve `--workspace` and `--cwd` against exactly the same list.
 pub async fn list_workspaces(rpc: &Rpc) -> Result<Vec<WorkspaceInfo>, CliFailure> {
-    rpc.read_data("workspace-list", None)
-        .await
-        .map_err(CliFailure::from)
+    Ok(rpc.read_data("workspace-list", None).await?)
 }
 
 pub(super) async fn require_workspace(rpc: &Rpc, id: &str) -> Result<WorkspaceInfo, CliFailure> {
@@ -305,128 +273,96 @@ pub fn connect_error(error: ConnectError) -> CliFailure {
     connection_failure(None, error)
 }
 
-/// The same failures, said in the vocabulary of another machine.
-///
-/// The distinction that earns its place here is `retryable`. A machine that is
-/// merely asleep and a credential that was revoked both look like "cannot
-/// connect", but an agent should wait out the first and stop on the second,
-/// and it can only do that if the two arrive under different codes.
 pub fn remote_connect_error(machine_id: &str, error: ConnectError) -> CliFailure {
     connection_failure(Some(machine_id), error)
 }
 
 fn connection_failure(machine: Option<&str>, error: ConnectError) -> CliFailure {
-    let machine_id = machine.unwrap_or_default();
-    let unavailable = |code, message| CliFailure {
-        code,
-        message,
-        retryable: true,
-        details: Some(json!({"machineId": machine_id})),
-        exit: super::EXIT_UNREACHABLE,
+    use ConnectError::*;
+    let (reason, message) = match error {
+        Protocol(message) => return CliFailure::protocol(message),
+        Rejected(error) => match error.code {
+            ErrorCode::WebProtocol => return CliFailure::protocol(error.message),
+            ErrorCode::Unauthorized if machine.is_some() => (Some(Refusal::Credential), error.message),
+            _ => return CliFailure::from(RpcError::Remote(error)),
+        },
+        Refused { reason, message } => (Some(reason), message),
+        Unavailable(message) => (None, message),
     };
-    let admission = |code, reason, message, retryable| CliFailure {
+    let Some(machine_id) = machine else {
+        return CliFailure::daemon_unavailable(format!(
+            "could not reach the local daemon: {message}; run `{} daemon start`",
+            crate::channel::CLI_BINARY
+        ));
+    };
+    let (code, stage, message) = match reason {
+        Some(Refusal::Credential) => (
+            "credentialRejected",
+            Some("credentialRejected"),
+            format!(
+            "connection admission or authentication for {machine_id} was rejected ({message}); \
+             this does not prove device revocation. Hub enrollment and target connection \
+             authentication are separate; inspect the route and peer authentication failure \
+             before requesting re-pairing or changing authorization"
+        ),
+        ),
+        Some(Refusal::Revoked) => (
+            "credentialRevoked",
+            Some("revoked"),
+            format!(
+                "the authority revoked the route or endpoint for {machine_id} ({message}); \
+             check the revocation with the machine owner. Re-pair only if device access \
+             was revoked and the user authorizes restoring it"
+            ),
+        ),
+        Some(Refusal::Expired) => (
+            "credentialExpired",
+            Some("expired"),
+            format!(
+                "connection admission for {machine_id} expired ({message}); establish a new \
+             connection using the current identity and a fresh ticket. Do not reuse the \
+             expired ticket; expiry alone does not require device re-pairing"
+            ),
+        ),
+        Some(Refusal::Offline) => (
+            "machineOffline",
+            None,
+            format!("{machine_id} is not currently connected to its relay"),
+        ),
+        _ => (
+            "relayUnavailable",
+            None,
+            if reason.is_some() {
+                format!("the relay in front of {machine_id} refused this call: {message}")
+            } else {
+                format!("could not reach {machine_id}: {message}")
+            },
+        ),
+    };
+    let details = match stage {
+        Some(reason) => json!({"machineId": machine_id, "stage": "remoteAdmission", "reason": reason}),
+        None => json!({"machineId": machine_id}),
+    };
+    let retryable = !matches!(reason, Some(Refusal::Credential | Refusal::Revoked));
+    CliFailure {
         code,
         message,
         retryable,
-        details: Some(
-            json!({"machineId": machine_id, "stage": "remoteAdmission", "reason": reason}),
-        ),
-        exit: if retryable {
-            super::EXIT_UNREACHABLE
-        } else {
-            super::EXIT_FAILED
-        },
-    };
-    if let (Some(_), Some(message)) = (machine, error.credential_rejection()) {
-        return admission(
-            "credentialRejected",
-            "credentialRejected",
-            format!(
-                "connection admission or authentication for {machine_id} was rejected ({message}); \
-                 this does not prove device revocation. Hub enrollment and target connection \
-                 authentication are separate; inspect the route and peer authentication failure \
-                 before requesting re-pairing or changing authorization"
-            ),
-            false,
-        );
-    }
-    match error {
-        ConnectError::Rejected(ProtocolError {
-            code: ErrorCode::WebProtocol,
-            message,
-        })
-        | ConnectError::Protocol(message) => CliFailure::protocol(message),
-        ConnectError::Rejected(error) => CliFailure::from(RpcError::Remote(error)),
-        ConnectError::Unavailable(message) | ConnectError::Refused { message, .. }
-            if machine.is_none() =>
-        {
-            CliFailure::daemon_unavailable(format!(
-                "could not reach the local daemon: {message}; run `{} daemon start`",
-                crate::channel::CLI_BINARY
-            ))
-        }
-        // Nothing was consumed finding out that nobody was home, which is
-        // exactly why retrying is safe and why a brief absence should not be
-        // reported as breakage.
-        ConnectError::Refused {
-            reason: Refusal::Offline,
-            ..
-        } => unavailable(
-            "machineOffline",
-            format!("{machine_id} is not currently connected to its relay"),
-        ),
-        ConnectError::Refused {
-            reason: Refusal::Revoked,
-            message,
-        } => admission(
-            "credentialRevoked",
-            "revoked",
-            format!(
-                "the authority revoked the route or endpoint for {machine_id} ({message}); \
-                 check the revocation with the machine owner. Re-pair only if device access \
-                 was revoked and the user authorizes restoring it"
-            ),
-            false,
-        ),
-        ConnectError::Refused {
-            reason: Refusal::Expired,
-            message,
-        } => admission(
-            "credentialExpired",
-            "expired",
-            format!(
-                "connection admission for {machine_id} expired ({message}); establish a new \
-                 connection using the current identity and a fresh ticket. Do not reuse the \
-                 expired ticket; expiry alone does not require device re-pairing"
-            ),
-            true,
-        ),
-        ConnectError::Refused { message, .. } => unavailable(
-            "relayUnavailable",
-            format!("the relay in front of {machine_id} refused this call: {message}"),
-        ),
-        ConnectError::Unavailable(message) => unavailable(
-            "relayUnavailable",
-            format!("could not reach {machine_id}: {message}"),
-        ),
+        details: Some(details),
+        exit: if retryable { super::EXIT_UNREACHABLE } else { super::EXIT_FAILED },
     }
 }
 
-/// Connects to whichever machine this invocation named.
-///
-/// Every command that can be routed goes through here, so there is exactly one
-/// place where `--machine` turns into a different socket. A command that
-/// forgot to use it would run locally while claiming to run elsewhere, which is
-/// the one failure mode nobody would notice.
+/// Resolves command routing to a connection.
 pub async fn connect_selected(selection: &Selection) -> Result<std::sync::Arc<Rpc>, CliFailure> {
-    connect_target(selection, false).await
+    connect_target(selection.machine.as_deref(), false).await
 }
 
 pub(super) async fn connect_target(
-    selection: &Selection,
+    machine_id: Option<&str>,
     dedicated: bool,
 ) -> Result<std::sync::Arc<Rpc>, CliFailure> {
-    let Some(machine_id) = selection.machine.as_deref() else {
+    let Some(machine_id) = machine_id else {
         return Rpc::connect().await.map_err(connect_error);
     };
     // Direct pairing supplies its own credential. Hosted live readers use
@@ -435,16 +371,12 @@ pub(super) async fn connect_target(
         Some(machine) => Rpc::connect_remote(machine)
             .await
             .map_err(|error| remote_connect_error(machine_id, error)),
-        None if dedicated => super::hosted::dedicated(machine_id).await,
-        None => super::hosted::shared(machine_id).await,
+        None => super::hosted::connect(machine_id, dedicated).await,
     }
 }
 
 fn context_data(hello: &HelloResult, machine: Option<&str>, authority: Value) -> Value {
-    // A mutually authenticated Hello withholds the machine's public identity,
-    // because proving the shared credential already settled who answered and
-    // repeating it would only tell an eavesdropper. So when a machine was
-    // named, that name is the honest answer for what this resolved to.
+    // A remote peer can omit public identity fields after authentication.
     let (machine_id, machine_name) = machine.map_or(
         (hello.machine_id.as_str(), hello.machine_name.as_str()),
         |id| (id, ""),
@@ -458,9 +390,6 @@ fn context_data(hello: &HelloResult, machine: Option<&str>, authority: Value) ->
         "workspaceSelection": "explicitOnly",
         "remoteExec": true,
         "deviceSelector": false,
-        // Which machine this call actually resolved to, and how. An agent that
-        // wants to know whether it is talking to itself should read this rather
-        // than infer it from the absence of a flag.
         "target": {
             "machineId": machine_id,
             "machineName": machine_name,
@@ -477,11 +406,6 @@ fn context_data(hello: &HelloResult, machine: Option<&str>, authority: Value) ->
             "machineName": hello.machine_name,
             "fingerprint": hello.fingerprint,
             "transport": hello.transport,
-            // What that machine can hold a process to, as measured there
-            // rather than assumed here. An agent weighing whether to run
-            // something it does not fully trust reads this; null means the
-            // daemon predates the question, which is not the same as "no"
-            // (`genet-remote-execution.md` §7.5).
             "isolation": hello.isolation,
         }
     })
@@ -502,18 +426,10 @@ fn capabilities_data() -> Value {
             "resume": ["--session", "--since-seq", "session.respond"],
             "permissionsWithoutAPerson": "denied unless --auto-approve; questions always stop",
         },
-        // Kept a boolean because agents and scripts already branch on it. The
-        // detail that does not fit in a boolean lives in `remote` beside it,
-        // which is an added field rather than a changed type.
         "remoteExec": true,
         "remote": {
             "transports": ["rendezvous", "hostedHub"],
             "hostedHub": true,
-            // The condition is stated because it is not one an agent could
-            // guess from a boolean. The CLI holds no Hub enrolment of its own,
-            // so a hosted machine is reached by borrowing the local daemon's —
-            // which means this path needs a daemon running here, and the
-            // rendezvous path does not.
             "hostedHubRequires": "a local daemon enrolled with the Hub",
             "resolutionOrder": ["machines.json", "hub.connect"],
             "selector": {"kind": "exactId", "flag": "--machine", "implicitDefault": false},
@@ -526,10 +442,6 @@ fn capabilities_data() -> Value {
             "arbitraryCommands": true,
             "commandLineParsing": false,
             "engine": null,
-            // What a *machine* can enforce is not a property of this binary,
-            // and answering it from here would be answering it about the
-            // wrong computer. It is measured on the machine that would run
-            // the process and reported where that machine speaks.
             "reportedBy": "context.daemon.isolation",
         },
         "deviceSelector": false,
@@ -574,36 +486,32 @@ fn output_schema(name: &str, metadata: &CommandMetadata) -> Value {
     match name {
         "sync" | "call" | "stream" => json!({"type": "object"}),
         "session.get" => {
-            let mut schema = single_output(name);
-            schema["properties"]["data"] =
-                object_input(json!({"summary": session_summary_schema()}), &["summary"]);
-            schema["properties"]["data"]["description"] = json!(
-                    "Current state only, including with legacy --summary. Read data.summary, not data.session.summary; use session narrative/rounds for messages. A failed read is unknown, never idle or absent success.");
-            schema
+            let mut data = object_input(json!({"summary": session_summary_schema()}), &["summary"]);
+            data["description"] = json!("Current state only, including with legacy --summary. Read data.summary, not data.session.summary; use session narrative/rounds for messages. A failed read is unknown, never idle or absent success.");
+            output_envelope(json!({"const": name}), data)
         }
-        "session.list" => {
-            let mut schema = single_output(name);
-            schema["properties"]["data"] = json!({
-                "type": "object",
-                "required": ["sessions", "complete", "machineId"],
-                "properties": {
-                    "sessions": {"type": "array", "items": session_summary_schema()},
-                    "complete": {"type": "boolean", "description": "Whether this query scope is complete; false is not evidence that a missing session does not exist"},
-                    "machineId": {"type": "string", "description": "Source machine; never mix its cursors with another machine"},
-                    "workspaceId": nullable_string(),
-                    "nextCursor": {"type": ["string", "null"], "description": "History page: pass unchanged to --cursor with the same machine, workspace, archive and activity choices; null ends paging. Default list is one page of 50; --active without a limit drains current work, not idle history"},
-                    "workspaceIds": {"type": "array", "items": {"type": "string"}},
-                    "cursor": {"type": "string", "description": "--since mode only: use with --since, never --cursor; continue even after complete:true to poll for later changes"},
-                    "removed": {"type": "array", "items": {"type": "string"}, "description": "--since mode only: remove these session IDs from the cached scope"},
-                    "reset": {"type": "boolean", "description": "--since mode only: discard the previous scoped snapshot before applying this response and its continuations"}
-                },
-                "oneOf": [
-                    {"required": ["workspaceId", "nextCursor"], "not": {"required": ["cursor"]}},
-                    {"required": ["workspaceIds", "cursor", "removed", "reset"], "not": {"required": ["nextCursor"]}}
-                ]
-            });
-            schema
-        }
+        "session.list" => output_envelope(
+            json!({"const": name}),
+            json!({
+                    "type": "object",
+                    "required": ["sessions", "complete", "machineId"],
+                    "properties": {
+                        "sessions": {"type": "array", "items": session_summary_schema()},
+                        "complete": {"type": "boolean", "description": "Whether this query scope is complete; false is not evidence that a missing session does not exist"},
+                        "machineId": {"type": "string", "description": "Source machine; never mix its cursors with another machine"},
+                        "workspaceId": nullable_string(),
+                        "nextCursor": {"type": ["string", "null"], "description": "History page: pass unchanged to --cursor with the same machine, workspace, archive and activity choices; null ends paging. Default list is one page of 50; --active without a limit drains current work, not idle history"},
+                        "workspaceIds": {"type": "array", "items": {"type": "string"}},
+                        "cursor": {"type": "string", "description": "--since mode only: use with --since, never --cursor; continue even after complete:true to poll for later changes"},
+                        "removed": {"type": "array", "items": {"type": "string"}, "description": "--since mode only: remove these session IDs from the cached scope"},
+                        "reset": {"type": "boolean", "description": "--since mode only: discard the previous scoped snapshot before applying this response and its continuations"}
+                    },
+                    "oneOf": [
+                        {"required": ["workspaceId", "nextCursor"], "not": {"required": ["cursor"]}},
+                        {"required": ["workspaceIds", "cursor", "removed", "reset"], "not": {"required": ["nextCursor"]}}
+                    ]
+            }),
+        ),
         "update.live" | "update.app" | "update.status" => single_output("update.status"),
         "status" | "daemon.status" => json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -623,11 +531,10 @@ fn output_schema(name: &str, metadata: &CommandMetadata) -> Value {
             "properties": {"schema": {"const": CLI_SCHEMA},
                 "type": {"enum": ["transfer.started", "transfer.progress", "transfer.result", "error"]}},
         }),
-        "file.transfer.status" => {
-            let mut schema = single_output("transfer");
-            schema["properties"]["type"] = json!({"enum": ["transfer", "transfers"]});
-            schema
-        }
+        "file.transfer.status" => output_envelope(
+            json!({"enum": ["transfer", "transfers"]}),
+            json!({"type": "object"}),
+        ),
         "file.transfer.cancel" => single_output("transfer.cancel"),
         _ if !metadata.streams() => single_output(metadata.envelope_kind(name)),
         "shell" => command_output(),
@@ -676,6 +583,10 @@ fn stream_schema(types: &[&str], terminal: &str) -> Value {
 }
 
 fn single_output(name: &str) -> Value {
+    output_envelope(json!({"const": name}), json!({"type": "object"}))
+}
+
+fn output_envelope(kind: Value, data: Value) -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -683,8 +594,8 @@ fn single_output(name: &str) -> Value {
         "required": ["schema", "type", "data"],
         "properties": {
             "schema": {"const": CLI_SCHEMA},
-            "type": {"const": name},
-            "data": {"type": "object"},
+            "type": kind,
+            "data": data,
         }
     })
 }
@@ -712,10 +623,6 @@ fn session_summary_schema() -> Value {
     })
 }
 
-/// A watched conversation prints many lines, but not a second envelope shape:
-/// each line is the same three fields with a different `type`, and the last one
-/// is always terminal so a reader knows it is done without relying on EOF —
-/// which could equally mean the pipe broke.
 fn stream_output() -> Value {
     let mut schema = stream_schema(
         &[
@@ -807,11 +714,9 @@ fn run_selection_schema(name: &str, mut schema: Value) -> Value {
 /// The routing failures the router names at the front of its message.
 fn routing_failure_name(message: &str) -> Option<&'static str> {
     let (name, _) = message.split_once(": ")?;
-    match name {
-        "agentTagRouteUnavailable" => Some("agentTagRouteUnavailable"),
-        "agentTagInvalid" => Some("agentTagInvalid"),
-        _ => None,
-    }
+    ["agentTagRouteUnavailable", "agentTagInvalid"]
+        .into_iter()
+        .find(|&code| code == name)
 }
 
 impl From<RpcError> for CliFailure {
@@ -819,10 +724,7 @@ impl From<RpcError> for CliFailure {
         match error {
             RpcError::Transport(message) => CliFailure::daemon_unavailable(message),
             RpcError::Protocol(message) => CliFailure::protocol(message),
-            // The router names its own failures (`agentTagRouteUnavailable: …`,
-            // `agentTagInvalid: …`) at the front of the message. A script that has
-            // to tell "no such route" from "the daemon broke" reads the code, not
-            // the prose, so that name becomes the code.
+            // Preserve the router’s named tag-routing failures for scripts.
             RpcError::Remote(ProtocolError { code, message }) => {
                 let name = match routing_failure_name(&message) {
                     Some(name) => name,

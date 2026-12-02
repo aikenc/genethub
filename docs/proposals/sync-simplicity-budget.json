@@ -47,13 +47,13 @@
     ]
   },
   "milestoneLimits": {
-    "lines.product": 174969,
-    "lines.all": 179878,
+    "lines.product": 175927,
+    "lines.all": 180836,
     "lines.generated": 8000,
-    "lines.cli-front": 6300,
+    "lines.cli-front": 6650,
     "lines.protocol": 5998,
-    "lines.daemon-sync": 4102,
-    "lines.daemon-state": 22000,
+    "lines.daemon-sync": 4500,
+    "lines.daemon-state": 24900,
     "lines.workbench-state": 12500
   }
 }

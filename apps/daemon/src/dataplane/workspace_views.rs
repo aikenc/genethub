@@ -5,8 +5,8 @@ use std::time::Duration;
 use genehub_proto::{registry::ViewRegistration, ErrorCode, FileNode, SyncRead};
 use serde_json::json;
 
-use super::endpoint::{send_error_at, PeerServices, ServerStream};
-use super::sync::{publish_view, Objects, Projection, Snapshot};
+use super::endpoint::{PeerServices, ServerStream};
+use super::sync::{publish_view, Objects, Projection, ReadPolicy, Snapshot};
 use crate::fs_observe::{FileObservation, Observations};
 use crate::router::protocol_failure;
 
@@ -22,60 +22,58 @@ pub(crate) async fn serve(
     request: &SyncRead,
     registration: &ViewRegistration,
 ) -> anyhow::Result<()> {
-    let Ok(view) = serde_json::from_value::<View>(json!({
-        "mode": registration.mode, "query": request.query,
-    })) else {
-        return stream.bad_request("invalid workspace view query").await;
-    };
+    let view: View = super::endpoint::require_request!(
+        stream,
+        serde_json::from_value(json!({"mode": registration.mode, "query": request.query})),
+        _ => "invalid workspace view query"
+    );
     if request.known_items.is_some()
         || (request.watch && matches!(view, View::FileTree { depth, .. } if depth != Some(1)))
     {
-        return stream.bad_request("invalid workspace observation scope").await;
+        return stream
+            .bad_request("invalid workspace observation scope")
+            .await;
     }
     let state = &services.state;
-    let lease = if request.watch {
-        match state.workspaces.views.observe(state, &view).await {
-            Ok(Some(lease)) => Some(lease),
+    let views = &state.workspaces.views;
+    let (lease, policy) = if request.watch {
+        match views.observe(state, &view).await {
+            Ok(Some(lease)) => (Some(lease), ReadPolicy::Cached),
             Ok(None) => {
-                return send_error_at(
-                    stream,
-                    429,
-                    ErrorCode::BadRequest,
-                    "workspace observation budget is full",
-                )
-                .await;
+                return stream
+                    .send_error_at(
+                        429,
+                        ErrorCode::BadRequest,
+                        "workspace observation budget is full",
+                    )
+                    .await;
             }
             Err(error) => return stream.bad_request(error.to_string()).await,
         }
     } else {
-        state.workspaces.views.active(&view)
+        // Finite reads sample disk while fencing changes from an active observer.
+        (views.0.get(&view), ReadPolicy::Query(None))
     };
     let source = lease
         .as_ref()
         .map_or(&state.workspaces.projection, |lease| &lease.source);
-    publish_view(stream, services, Some(source), request, registration, |_, _| async {
-        if request.watch {
-            source
-                .snapshot(registration.scope, || async {
-                    let objects = view.snapshot(state, lease.as_deref()).await.unwrap_or_else(|error| {
-                        Objects::from([("error".into(), json!(protocol_failure(error)))])
-                    });
-                    Snapshot::new(objects).map_err(protocol_failure)
-                })
-                .await
-        } else {
-            // A finite read samples current disk and fences changes from an active observer.
-            source
-                .query(None, |_| async {
-                    view.snapshot(state, None)
-                        .await
-                        .and_then(Snapshot::new)
-                        .map(Arc::new)
-                        .map_err(protocol_failure)
-                })
-                .await
-        }
-    })
+    let observed = lease.as_deref().filter(|_| request.watch);
+    publish_view(
+        stream,
+        services,
+        Some(source),
+        request,
+        registration,
+        policy,
+        |_, _| async {
+            let objects = view.snapshot(state, observed).await.map_err(protocol_failure);
+            let objects = match objects {
+                Err(error) if request.watch => Objects::from([("error".into(), json!(error))]),
+                other => other?,
+            };
+            Snapshot::new(objects).map_err(protocol_failure)
+        },
+    )
     .await
 }
 
@@ -137,31 +135,18 @@ impl View {
         &self,
         state: &crate::state::Shared,
     ) -> anyhow::Result<Vec<(PathBuf, bool)>> {
-        match self {
-            Self::FileTree {
-                workspace_id,
-                path: Some(path),
-                ..
-            } => {
-                let resolved = state.workspaces.resolve(workspace_id, path).await?;
-                Ok(vec![(resolved.absolute, false)])
-            }
-            Self::FileTree { workspace_id, .. } => Ok(state
-                .workspaces
-                .get(workspace_id)
-                .await?
-                .folders
-                .into_iter()
-                .map(|folder| (folder.root, false))
-                .collect()),
-            Self::Git { workspace_id } => {
-                let root = state.workspaces.get(workspace_id).await?.root;
-                let git_dir = crate::git::linked_git_dir(&root);
-                Ok(std::iter::once((root, true))
-                    .chain(git_dir.map(|path| (path, false)))
-                    .collect())
-            }
+        if let Self::FileTree { workspace_id, path: Some(path), .. } = self {
+            let path = state.workspaces.resolve(workspace_id, path).await?.absolute;
+            return Ok(vec![(path, false)]);
         }
+        let project = state.workspaces.get(self.workspace()).await?;
+        if matches!(self, Self::Git { .. }) {
+            let git_dir = crate::git::linked_git_dir(&project.root);
+            return Ok(std::iter::once((project.root, true))
+                .chain(git_dir.map(|path| (path, false)))
+                .collect());
+        }
+        Ok(project.folders.into_iter().map(|folder| (folder.root, false)).collect())
     }
 
     fn workspace(&self) -> &str {
@@ -211,10 +196,6 @@ impl ObservedView {
 }
 
 impl WorkspaceViews {
-    pub(super) fn active(&self, view: &View) -> Option<Arc<ObservedView>> {
-        self.0.get(view)
-    }
-
     pub(super) async fn observe(
         &self,
         state: &crate::state::Shared,
@@ -244,10 +225,11 @@ impl WorkspaceViews {
     fn changed(&self, affected: impl Fn(&str) -> bool, registration_changed: bool) {
         self.0.visit(|view, observed| {
             if affected(view.workspace()) {
-                let mut watches = registration_changed.then(|| observed.watches.lock().unwrap());
-                if let Some(watches) = &mut watches {
+                let _watches = registration_changed.then(|| {
+                    let mut watches = observed.watches.lock().unwrap();
                     watches.take();
-                }
+                    watches
+                });
                 observed.source.invalidate();
             }
         });
@@ -307,7 +289,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let read_lease = state.workspaces.views.active(&view).unwrap();
+        let read_lease = state.workspaces.views.0.get(&view).unwrap();
         assert!(Arc::ptr_eq(&lease, &read_lease));
         drop(read_lease);
         let mut changes = lease.source.subscribe();

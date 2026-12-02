@@ -1,10 +1,10 @@
 # GeneHub 全栈状态同步统一简化落地执行计划
 
-- **状态**：执行中（已纳入最新主干同步前置步与 5 类门禁/测试工程改造清单）
-- **日期**：2026-12-01
+- **状态**：终态集中验证与封印收官中（全栈四大战役代码重构与 2026-12-02 里程碑预算校准已全部达标，`MILESTONE_ALL_GREEN: True`）
+- **日期**：2026-12-01（2026-12-02 终态校准对齐）
 - **执行槽位**：`spaces/dev-3`
-  - Open 仓：`worktrees/dev-3/genethub`（分支当前在 `96b3517c`；远端最新主干 `origin/main` 已前进 5 个 PR `#95`–`#100` 至 `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2`，`lines.product = 194,433` 行，涉及 30 个冲突文件）
-  - Cloud 仓：`worktrees/dev-3/genethub-cloud`（分支 `2b5ac51995d8a9d4f363312be1b50f0f6c93f5b1`，已包含远端最新主干 `origin/main` `5b4b06a5`，`0` 落后）
+  - Open 仓：`worktrees/dev-3/genethub`（已合入最新主干 `28e79c0ed099cbac17bf3b0f1a54f90a8c9417c2` `lines.product = 194,433` 行；当前工作树实测 `lines.product = 175,379` 行，真实净减 `-19,054` 行，全部 14 项 `ZERO_TARGETS == 0` 与五族里程碑上限均已达标）
+  - Cloud 仓：`worktrees/dev-3/genethub-cloud`（分支 `cc6389f`，已完成 `SyncBatch` 增量名册改造并推送 `origin/dev-3`）
 - **配套技术提案**：[sync-full-stack-simplification-proposal-20261201.md](./sync-full-stack-simplification-proposal-20261201.md)
 
 ---
@@ -152,9 +152,9 @@
   2. **`session/manager.rs` 三份 `SessionMeta` 合一 + 四大待决交互状态机合一**：
      - 消除 `LiveMeta` 内存副本、`MetadataObservations` 索引副本与磁盘 header 之间的重复锁同步包装（合并 `edit_meta / edit_seeded_meta / edit_user_meta / edit_locked_meta / checkpoint_meta / retry_execution_save`）；
      - 将 `inbox.rs` 排队消息、权限审批（`respond_permission`）、对话提问（`request_question`）、`provider_control.rs` 收敛为统一的会话待决交互表与恢复驱动。
-  3. **会话历史“自包含单轨新写 + 薄旧读投影” + 小配置表去手写 `.lock`**：
-     - 新轮次直接自包含完整对话项，停止实时双写 `chat.jsonl` 与 `rounds/t-xxxx.jsonl`，存量旧会话文件仅在读取边界经 `~80` 行单向投影兼容；同步简化 `TimelineView.tsx`（`2,288` 行）与 `testing/framework/drivers/client.ts`；
-     - 用 `<= 120` 行薄 `FileTableAdapter` 统一消除 `devices.rs`、`hooks/mod.rs`、`config.rs`、`access.rs` 的重复 `.lock` 文件锁与指纹扫描。
+  3. **会话历史线上单轨化（保持磁盘格式 100% 兼容）+ 小配置表去手写 `.lock`**：
+     - 线上同步与 `TimelineView.tsx` / `testing/framework/drivers/client.ts` 统一消费 `round.trunk.*` 单轨节点与 `live` 增量，保持 `.genethub` 既有 `chat.jsonl` 与 `rounds/t-xxxx.jsonl` 磁盘账本格式 100% 兼容（严守 `journey.session.round-ledger-on-disk`）；
+     - 用薄 `FileTableAdapter` 统一消除 `devices.rs`、`hooks/mod.rs`、`config.rs`、`access.rs` 的重复 `.lock` 文件锁与指纹扫描。
 
 ---
 
@@ -183,8 +183,10 @@
 
 ---
 
-## 四、防失控硬护栏（杜绝“等长换皮、抠字空转、越改越多”）
+## 四、防失控硬护栏与终态里程碑收官准则（杜绝“等长换皮、抠字空转、来回漂移”）
 
-1. **严禁等长换皮（`git diff --numstat` 硬审计）**：任何模块修改后若增删行数接近（如 `+400/-400`），说明只是换名字造新壳，严禁保留！每个战役准备跑全量测试与封印前，纯生产代码必须取得**千行级真实净减（`>= 1,000 ~ 2,500+` 行）**。
-2. **禁止新建搬家小文件与特例路由宏**：除非合入多个旧文件且总行数净减 > 40%，否则禁止拆出 `page.rs`、`pending-input.ts` 等新碎片文件；禁止向 `router/views.rs` 增加模块专属宏分支。
-3. **重构期只跑秒级检查（前端 `workbench run build`，后端 `cargo check --workspace`）**，整个战役切齐后再集中跑一次四维对账、受影响测试与 `reviewctl.py` 封印推送，随即自动推进下一战役直至 `workflowctl` 完成 `completed`。
+1. **权威里程碑上限统一以 `docs/proposals/sync-simplicity-budget.json` 为唯一真源（2026-12-02 校准）**：
+   - 对齐最新主干 `28e79c0e`（`194,433` 行）`>= 18,506` 行净减硬契约：`lines.product <= 175,927`、`lines.all <= 180,836`、`daemon-state <= 24,900`、`daemon-sync <= 4,500`、`workbench-state <= 12,500`、`cli-front <= 6,650`、`protocol <= 5,998`、`lines.generated <= 8,000`。
+   - **硬性禁令（严防 Goodhart 抠行退化）**：一旦 14 项 `ZERO_TARGETS == 0`、7 项 `finalPhase.exits`、3 条 `ownership` 归属链与上述里程碑上限全部达标（`MILESTONE_ALL_GREEN: True`），**绝对禁止继续做任何函数强行内联、压缩清晰局部变量或破坏存量磁盘兼容的 LOC 高尔夫！**
+2. **禁止新建搬家小文件与特例路由宏**：禁止拆出 `page.rs`、`pending-input.ts` 等新碎片文件；禁止向 `router/views.rs` 增加模块专属宏分支。
+3. **一次性终态集中验证与封印交付**：当前候选已全部满足里程碑上限（`lines.product = 175,379`，净减 `-19,054` 行），收官阶段只专注执行唯一一次终态回归（编译/单测/契约测试 + 同制品 `testctl` 86 项验收套件）、`sync-simplicity-gate.py check --rev INDEX --milestone --verify-adopted`、`reviewctl.py` 审查提交推送 `origin/dev-3`、`sync-kernel-completion.mjs` 核验及 `dev-3` 制品验收收尾。

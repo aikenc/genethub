@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use anyhow::{ensure, Result};
-use genehub_proto::{registry::ViewRegistration, SyncBatch, SyncOp};
+use genehub_proto::{registry::ViewRegistration, SyncBatch};
 use serde::Serialize;
 
 pub(crate) fn frame_limit(view: Option<&ViewRegistration>) -> usize {
@@ -39,20 +39,6 @@ fn encoded_len(value: &impl Serialize) -> Result<usize> {
     Ok(bytes.0)
 }
 
-fn part<'a>(
-    batch: &'a SyncBatch,
-    complete: bool,
-    ops: &'a [SyncOp],
-) -> SyncBatch<&'a str, &'a [SyncOp]> {
-    SyncBatch {
-        version: &batch.version,
-        base_version: batch.base_version.as_deref(),
-        reset: batch.reset,
-        complete,
-        ops,
-    }
-}
-
 /// Check both capacity limits before producing any frame. Large directory
 /// changes can end cleanly so the next stream reopens from its confirmed base.
 pub(super) async fn prepare_frames(
@@ -61,7 +47,14 @@ pub(super) async fn prepare_frames(
     total_limit: usize,
     reconnect_limit: Option<usize>,
 ) -> Result<Option<impl Iterator<Item = Result<Vec<u8>>> + '_>> {
-    let header = encoded_len(&part(batch, false, &[]))?;
+    let template = SyncBatch {
+        version: batch.version.as_str(),
+        base_version: batch.base_version.as_deref(),
+        reset: batch.reset,
+        complete: false,
+        ops: &[][..],
+    };
+    let header = encoded_len(&template)?;
     ensure!(
         header <= frame_limit && header <= total_limit,
         "sync publication header exceeds byte budget"
@@ -69,7 +62,7 @@ pub(super) async fn prepare_frames(
     let target = TARGET_FRAME_BYTES.min(frame_limit);
     let mut from = 0;
     let mut size = header;
-    let mut total = 0;
+    let mut total = header;
     // "true" is one byte shorter than the conservative multipart header.
     let mut unframed = header - usize::from(batch.complete);
     let mut ranges = Vec::new();
@@ -87,13 +80,15 @@ pub(super) async fn prepare_frames(
         );
         if index > from && size + length + 1 > target {
             ranges.push(from..index);
-            total += size;
+            total += header;
             from = index;
             size = header;
         }
-        size += length + usize::from(index > from);
+        let bytes = length + usize::from(index > from);
+        size += bytes;
+        total += bytes;
         ensure!(
-            total + size <= total_limit,
+            total <= total_limit,
             "sync publication exceeds total budget"
         );
     }
@@ -101,8 +96,11 @@ pub(super) async fn prepare_frames(
     let last = ranges.len() - 1;
     Ok(Some(ranges.into_iter().enumerate().map(
         move |(index, range)| {
-            let complete = batch.complete && index == last;
-            super::frame::encode_message(&part(batch, complete, &batch.ops[range]))
+            super::frame::encode_message(&SyncBatch {
+                complete: batch.complete && index == last,
+                ops: &batch.ops[range],
+                ..template
+            })
         },
     )))
 }
@@ -110,6 +108,7 @@ pub(super) async fn prepare_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use genehub_proto::SyncOp;
     use serde_json::json;
 
     fn batch(width: usize) -> SyncBatch {

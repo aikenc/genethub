@@ -1,25 +1,5 @@
-//! Overview-only tool and reasoning events, applied at the session boundary.
-//!
-//! Tool calls and thinking are where a session's weight lives: a shell
-//! command's whole output, a file's whole content, a diff, the raw frame of a
-//! tool nobody has a renderer for, and a thinking block that streams one
-//! message per token. None of that is what a person scanning the timeline is
-//! looking for — they want a tiny label that says what the agent did.
-//!
-//! This is the one place the detail is shed, and it is deliberately the
-//! access layer rather than the adapters (`docs/architecture.md` boundary B1
-//! is what makes that possible): every agent's events pass through
-//! `pump_events`, so the filter is written once and the wire, the replay
-//! buffer, the snapshot and the on-disk log all lighten together. An adapter
-//! stays free to translate its agent faithfully; what leaves the daemon is
-//! the overview.
-//!
-//! Where an agent's protocol carries a ready-made overview, the adapter has
-//! already put it in the identifying field this filter reads (Codex's
-//! reasoning summary is the reasoning text; Claude's Bash `description` is
-//! explicit overview prose). Every tool becomes `Overview`: its final header
-//! is at most [`SUMMARY_CHARS`], input is one [`TOOL_LINE_CHARS`]-character
-//! line, and output keeps only its bounded first two and last two lines.
+//! Condense adapter events at the session boundary. Raw reasoning and tool
+//! payloads stay in the blob layer while clients receive bounded overviews.
 
 use genehub_proto::{ItemDelta, SessionEvent, TimelineItem, ToolCallDetail, ToolKind};
 
@@ -66,13 +46,15 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
 
 /// The first two and last two physical lines, with every retained line bounded.
 fn output_excerpt(text: &str) -> String {
-    let mut lines: Vec<&str> = text.lines().collect();
-    while lines.first().is_some_and(|line| line.trim().is_empty()) {
-        lines.remove(0);
-    }
-    while lines.last().is_some_and(|line| line.trim().is_empty()) {
-        lines.pop();
-    }
+    let lines: Vec<_> = text
+        .lines()
+        .skip_while(|line| line.trim().is_empty())
+        .collect();
+    let end = lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map_or(0, |i| i + 1);
+    let lines = &lines[..end];
     let bounded = |line: &&str| clip(line.trim_end_matches('\r'), TOOL_LINE_CHARS);
     if lines.len() <= 4 {
         return lines.iter().map(bounded).collect::<Vec<_>>().join("\n");
@@ -231,6 +213,7 @@ pub(super) fn tool_text(detail: &ToolCallDetail) -> (ToolKind, String, String) {
 
 /// Converts every adapter-specific tool shape into the only shape sessions retain.
 fn condense_detail(detail: &ToolCallDetail, fallback_name: Option<&str>) -> ToolCallDetail {
+    let fallback = fallback_name.unwrap_or_default();
     let (kind, provided, input, output) = match detail {
         ToolCallDetail::Overview {
             tool_kind,
@@ -239,7 +222,7 @@ fn condense_detail(detail: &ToolCallDetail, fallback_name: Option<&str>) -> Tool
             output,
         } => (
             if *tool_kind == ToolKind::Other {
-                kind_from_name(fallback_name.unwrap_or_default())
+                kind_from_name(fallback)
             } else {
                 *tool_kind
             },
@@ -263,19 +246,13 @@ fn condense_detail(detail: &ToolCallDetail, fallback_name: Option<&str>) -> Tool
             let input = raw_field(raw, &["input", "arguments"]);
             let output = raw_field(raw, &["output", "result"]);
             let provided = raw_field(raw, &["overview", "summary", "description", "title"]);
-            (
-                kind_from_name(fallback_name.unwrap_or_default()),
-                provided,
-                input,
-                output,
-            )
+            (kind_from_name(fallback), provided, input, output)
         }
         _ => {
             let (kind, input, output) = tool_text(detail);
             (kind, String::new(), input, output)
         }
     };
-    let fallback = fallback_name.unwrap_or_default();
     let heading = header(&provided, &input, fallback);
     ToolCallDetail::Overview {
         tool_kind: kind,

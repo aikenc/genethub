@@ -1,16 +1,10 @@
-//! Which workspace a command runs in, and which directory inside it.
-//!
-//! Shared by the two commands that run something — `genet agent run` and
-//! `genet shell` — because a question answered twice is a question answered
-//! two ways. Nothing here is ever inferred: there is no fallback to the
-//! caller's own process directory, since an agent that happened to be in
-//! `/tmp` must not have its command quietly act on `/tmp`
-//! (`genet-remote-execution.md` §5.5).
+//! Resolve a workspace or directory on the machine that runs the command.
 
 use std::path::{Path, PathBuf};
 
 use genehub_proto::WorkspaceInfo;
 
+use super::generic::reject_args;
 use super::output::CliFailure;
 use super::query;
 use super::rpc::Rpc;
@@ -22,10 +16,7 @@ pub enum Located {
     /// directory is absolute rather than the remainder below the root: a
     /// multi-folder workspace can hold the same relative path under two
     /// folders, and the daemon would have to guess which was meant.
-    In {
-        workspace_id: String,
-        cwd: Option<String>,
-    },
+    In(String, Option<String>),
     /// A real directory that no workspace on that machine covers. The caller
     /// decides whether that is an error or an invitation to open one.
     Uncovered(PathBuf),
@@ -39,39 +30,36 @@ pub async fn locate(
     here: bool,
 ) -> Result<Located, CliFailure> {
     if let Some(workspace_id) = workspace_id {
-        if cwd.is_some() {
-            return Err(CliFailure::invalid_args(
-                "--workspace and --cwd are two answers to the same question; give one",
-            ));
-        }
+        reject_args!(cwd.is_some() => "--workspace and --cwd are two answers to the same question; give one");
         query::require_workspace(rpc, &workspace_id).await?;
-        return Ok(Located::In {
-            workspace_id,
-            cwd: None,
-        });
+        return Ok(Located::In(workspace_id, None));
     }
-    let Some(cwd) = cwd else {
-        return Err(CliFailure::invalid_args(
-            "which directory should this run in? pass --cwd <dir> or --workspace <id>; neither \
-             is inferred",
-        ));
-    };
+    let cwd = cwd.ok_or_else(|| CliFailure::invalid_args(
+        "which directory should this run in? pass --cwd <dir> or --workspace <id>; neither is inferred",
+    ))?;
     let absolute = absolute_cwd(cwd, here)?;
     let known = query::list_workspaces(rpc).await?;
     Ok(match deepest_containing(&known, &absolute, here) {
-        Some(workspace) => Located::In {
-            workspace_id: workspace.id.clone(),
-            cwd: Some(absolute.to_string_lossy().into_owned()),
-        },
+        Some(workspace) => Located::In(
+            workspace.id.clone(),
+            Some(absolute.to_string_lossy().into_owned()),
+        ),
         None => Located::Uncovered(absolute),
     })
 }
 
-/// The directory named, as the machine that will run in it would write it.
-///
-/// Only a local directory can be resolved from here. A relative `--cwd` aimed
-/// at another machine would silently mean "wherever that string lands over
-/// there", so it is refused instead of resolved against the wrong filesystem.
+pub(super) fn uncovered(path: &Path, next: &str) -> CliFailure {
+    CliFailure::business(
+        "targetNotFound",
+        format!(
+            "no workspace on the machine that answered contains {}; {next}",
+            path.display()
+        ),
+        Some(serde_json::json!({"cwd": path.to_string_lossy()})),
+    )
+}
+
+/// Resolve local paths and require absolute paths for remote machines.
 pub fn absolute_cwd(cwd: &str, here: bool) -> Result<PathBuf, CliFailure> {
     if here {
         let path = crate::guest_paths::guest_path(std::path::Path::new(cwd));
@@ -84,19 +72,14 @@ pub fn absolute_cwd(cwd: &str, here: bool) -> Result<PathBuf, CliFailure> {
             .map_err(|error| CliFailure::invalid_args(format!("--cwd {cwd}: {error}")));
     }
     let path = PathBuf::from(cwd);
-    if !path.is_absolute() {
-        return Err(CliFailure::invalid_args(format!(
-            "--cwd {cwd} is relative, and this machine's directories are not the other machine's; \
-             give the absolute path as it exists there"
-        )));
-    }
+    reject_args!(!path.is_absolute() => format!(
+        "--cwd {cwd} is relative, and this machine's directories are not the other machine's; \
+         give the absolute path as it exists there"
+    ));
     Ok(path)
 }
 
-/// The workspace whose folders reach deepest into `path`.
-///
-/// Every folder counts, not only the first: a multi-folder workspace is one
-/// project, and work started in its second folder is not a different workspace.
+/// Find the workspace containing the deepest matching root, including secondary folders.
 pub fn deepest_containing<'a>(
     workspaces: &'a [WorkspaceInfo],
     path: &Path,
@@ -104,12 +87,11 @@ pub fn deepest_containing<'a>(
 ) -> Option<&'a WorkspaceInfo> {
     workspaces
         .iter()
-        .filter_map(|workspace| {
-            std::iter::once(workspace.root.as_str())
-                .chain(workspace.folders.iter().filter_map(|folder| {
-                    (folder.root != workspace.root).then_some(folder.root.as_str())
-                }))
-                .filter_map(|root| {
+        .flat_map(|workspace| {
+            let primary = workspace.root.as_str();
+            let secondary = workspace.folders.iter().map(|folder| folder.root.as_str());
+            std::iter::once(primary).chain(secondary.filter(move |root| *root != primary))
+                .filter_map(move |root| {
                     let root = PathBuf::from(root);
                     let root = if here {
                         std::fs::canonicalize(&root).unwrap_or(root)
@@ -117,10 +99,8 @@ pub fn deepest_containing<'a>(
                         root
                     };
                     path.strip_prefix(&root).ok()?;
-                    Some(root.components().count())
+                    Some((workspace, root.components().count()))
                 })
-                .max()
-                .map(|depth| (workspace, depth))
         })
         .max_by_key(|(_, depth)| *depth)
         .map(|(workspace, _)| workspace)

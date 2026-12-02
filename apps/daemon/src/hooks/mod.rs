@@ -1,26 +1,8 @@
-//! Timer hooks: a project's own commands, run by the daemon on a schedule.
+//! Schedules project commands declared in `.genethub/hooks/`.
 //!
-//! One event exists, `timer`. Everything a coordinating script needs to
-//! notice — a Session that finished, one that is waiting for a person, one
-//! that is paused, a notice stuck in a queue — is a fact in durable state that
-//! a periodic command can read, so the daemon does not announce lifecycle
-//! events and a missed announcement cannot exist. This module only runs the
-//! command, on time, without ever letting it hurt anything.
-//!
-//! * **The directory is the registry** (`file`): nothing is registered, and
-//!   the daemon keeps no authoritative state. A tick reuses what
-//!   `<project>/.genethub/hooks/` said until a filesystem notification or
-//!   a reconciliation; every run reads its file again just before it starts.
-//! * **A hook cannot hurt the daemon or a Session**: it runs as its own
-//!   process group, ended on timeout, never twice at once, and at most
-//!   [`MAX_CONCURRENT`] at a time. A failure is recorded and shown by
-//!   `hook.list`; it never stops anything, and a failing hook is never
-//!   disabled, because "disabled" would be a second state somebody has to
-//!   notice and undo.
-//! * **Nothing a hook does can trigger a hook**: `timer` is not fired by
-//!   Sessions, so there is no way to loop.
-//! * **Restart and channels**: a project-local OS lock holds each execution;
-//!   its last-start timestamp also preserves the interval across daemons.
+//! Timer ticks reuse the observed directory, then revalidate membership and
+//! reread the file before execution. A project-local lock serializes runs
+//! across daemons and preserves start and finish times across restarts.
 
 pub mod env;
 pub mod file;
@@ -125,6 +107,15 @@ impl Run {
         self.stop.is_some() && !self.queued
     }
 
+    fn record_failure(&mut self, failure: Option<String>) -> u32 {
+        let failures = failure
+            .as_ref()
+            .map_or(0, |_| self.status.consecutive_failures.saturating_add(1));
+        self.status.consecutive_failures = failures;
+        self.status.last_error = failure;
+        failures
+    }
+
     fn published(local: Option<&Self>, durable: Option<&RunStatus>) -> Option<RunStatus> {
         let started = durable.and_then(|status| status.last_started_at_ms);
         local
@@ -207,23 +198,25 @@ impl Hooks {
                     persisted.get(&id),
                 )
                 .unwrap_or_default();
-                let mut info = HookInfo {
-                    id,
-                    status,
-                    ..HookInfo::default()
-                };
                 match entry {
-                    file::Entry::Valid { spec, .. } => {
-                        info.valid = true;
-                        info.event = Some(file::EVENT_TIMER.into());
-                        info.every_seconds = Some(spec.every.as_secs());
-                        info.exec = spec.exec.clone();
-                        info.enabled = spec.enabled;
-                        info.owner = spec.owner.clone();
-                    }
-                    file::Entry::Invalid { problem, .. } => info.problem = Some(problem.clone()),
+                    file::Entry::Valid { spec, .. } => HookInfo {
+                        id,
+                        status,
+                        valid: true,
+                        event: Some(file::EVENT_TIMER.into()),
+                        every_seconds: Some(spec.every.as_secs()),
+                        exec: spec.exec.clone(),
+                        enabled: spec.enabled,
+                        owner: spec.owner.clone(),
+                        problem: None,
+                    },
+                    file::Entry::Invalid { problem, .. } => HookInfo {
+                        id,
+                        status,
+                        problem: Some(problem.clone()),
+                        ..HookInfo::default()
+                    },
                 }
-                info
             })
             .collect();
         HookList {
@@ -329,7 +322,7 @@ impl Hooks {
         let entries = known.entries.clone();
         if scheduler.is_some() && std::mem::take(&mut known.prune_pending) {
             drop(registered);
-            let present = entries.iter().map(|entry| entry.id().to_owned()).collect();
+            let present = entries.iter().map(file::Entry::id).collect();
             self.forget_project(workspace_id, project_root, &present);
         }
         entries
@@ -348,11 +341,11 @@ impl Hooks {
 
     /// Drops run records for hooks of this project that no longer have a file.
     /// A hook that is mid-run keeps its record until it finishes.
-    fn forget_project(&self, workspace_id: &str, project_root: &Path, present: &HashSet<String>) {
+    fn forget_project(&self, workspace_id: &str, project_root: &Path, present: &HashSet<&str>) {
         let mut runs = self.runs.lock().expect("never poisoned");
         let before = runs.len();
         runs.retain(|(workspace, id), run| {
-            workspace != workspace_id || present.contains(id) || run.running()
+            workspace != workspace_id || present.contains(id.as_str()) || run.running()
         });
         if runs.len() != before {
             write_status_file(workspace_id, project_root, &runs);
@@ -442,15 +435,17 @@ impl Hooks {
                 .expect("never poisoned")
                 .remove(&path);
         }
+        let publish = started.is_some() || recovered_completion || ownership.is_err();
         {
             let mut runs = self.runs.lock().expect("never poisoned");
             if let Some(run) = runs.get_mut(&key) {
-                if started.is_some() || recovered_completion {
-                    if let Some(shared) = read_status_file(&directory).get(id) {
-                        run.status.runs = run.status.runs.max(shared.runs);
-                        run.status.last_started_at_ms = shared.last_started_at_ms;
-                        run.status.consecutive_failures = shared.consecutive_failures;
-                    }
+                let shared = (started.is_some() || recovered_completion)
+                    .then(|| read_status_file(&directory).remove(id))
+                    .flatten();
+                if let Some(shared) = shared {
+                    run.status.runs = run.status.runs.max(shared.runs);
+                    run.status.last_started_at_ms = shared.last_started_at_ms;
+                    run.status.consecutive_failures = shared.consecutive_failures;
                 }
                 if let Some((instant, wall_time)) = started {
                     run.queued = false;
@@ -458,10 +453,12 @@ impl Hooks {
                     run.status.last_started_at_ms = Some(wall_time);
                 } else {
                     run.release();
-                    let failure = if recovered_completion {
+                    if recovered_completion {
                         run.last_finished = Some(Instant::now());
                         run.status.last_exit_code = None;
                         run.status.last_timed_out = false;
+                    }
+                    let failure = if recovered_completion {
                         Some(
                             "previous owner stopped without completion; waiting for the next run"
                                 .into(),
@@ -472,14 +469,12 @@ impl Hooks {
                             .err()
                             .map(|error| format!("hook execution ownership failed: {error}"))
                     };
-                    if let Some(failure) = failure {
-                        run.status.consecutive_failures =
-                            run.status.consecutive_failures.saturating_add(1);
-                        run.status.last_error = Some(failure);
+                    if failure.is_some() {
+                        run.record_failure(failure);
                     }
                 }
             }
-            if started.is_some() || recovered_completion || ownership.is_err() {
+            if publish {
                 write_status_file(&key.0, &project_root, &runs);
             }
         }
@@ -507,26 +502,9 @@ impl Hooks {
         run.last_finished = Some(finished);
         run.status.last_exit_code = outcome.exit_code;
         run.status.last_timed_out = outcome.timed_out;
-        match outcome.failure {
-            None => {
-                run.status.consecutive_failures = 0;
-                run.status.last_error = None;
-            }
-            Some(error) => {
-                run.status.consecutive_failures = run.status.consecutive_failures.saturating_add(1);
-                // The first failure and then every twelfth: enough to notice in
-                // the log without a hook that fails every five seconds filling it.
-                if run.status.consecutive_failures == 1 || run.status.consecutive_failures % 12 == 0
-                {
-                    tracing::warn!(
-                        hook = %key.1,
-                        failures = run.status.consecutive_failures,
-                        error = %error,
-                        "a timer hook failed",
-                    );
-                }
-                run.status.last_error = Some(error);
-            }
+        let failures = run.record_failure(outcome.failure);
+        if let Some(error) = run.status.last_error.as_ref().filter(|_| failures == 1 || failures % 12 == 0) {
+            tracing::warn!(hook = %key.1, failures, %error, "a timer hook failed");
         }
         write_status_file(&key.0, &project_root, &runs);
     }
@@ -538,32 +516,31 @@ impl Hooks {
         project_root: &Path,
         python: Option<&Path>,
     ) -> Outcome {
-        let open_env = env::load(project_root);
+        let mut open_env = env::load(project_root);
         let space_dir = project_root.to_string_lossy().into_owned();
-        let mut platform = vec![
-            ("GENEHUB_HOOK_ID", id.to_string()),
-            ("GENEHUB_HOOK_EVENT", file::EVENT_TIMER.to_string()),
-            ("GENEHUB_SPACE_DIR", space_dir.clone()),
+        let cli = self.front_door_cli.as_deref().map(Path::to_string_lossy);
+        let python = python.map(Path::to_string_lossy);
+        // A PATH lookup is valid for expansion even when there is no platform Python to export.
+        let expand = |argument: &str| {
+            let mut expanded = argument.replace("${GENEHUB_SPACE_DIR}", &space_dir);
+            if let Some(cli) = &cli {
+                expanded = expanded.replace("${GENEHUB_CLI}", cli);
+            }
+            expanded.replace("${GENEHUB_PYTHON}", python.as_deref().unwrap_or("python3"))
+        };
+        let environment = [
+            ("GENEHUB_HOOK_ID", Some(id)),
+            ("GENEHUB_HOOK_EVENT", Some(file::EVENT_TIMER)),
+            ("GENEHUB_SPACE_DIR", Some(space_dir.as_str())),
+            ("GENEHUB_CLI", cli.as_deref()),
+            ("GENEHUB_PYTHON", python.as_deref()),
         ];
-        if let Some(cli) = &self.front_door_cli {
-            platform.push(("GENEHUB_CLI", cli.to_string_lossy().into_owned()));
-        }
-        if let Some(python) = python {
-            platform.push(("GENEHUB_PYTHON", python.to_string_lossy().into_owned()));
-        }
-        // `${GENEHUB_PYTHON}` always expands to something runnable: the platform Python when one is
-        // installed, otherwise `python3` from PATH. The variable itself is only exported when it is real.
-        let mut expansions = platform.clone();
-        if python.is_none() {
-            expansions.push(("GENEHUB_PYTHON", "python3".to_string()));
-        }
-        let expand = |argument: &str| expand_platform(argument, &expansions);
         let program = expand(&spec.exec[0]);
         let arguments: Vec<String> = spec.exec[1..].iter().map(|a| expand(a)).collect();
-        let cwd = match &spec.cwd {
-            Some(cwd) => project_root.join(expand(cwd)),
-            None => project_root.to_path_buf(),
-        };
+        let cwd = spec.cwd.as_deref().map_or_else(
+            || project_root.to_path_buf(),
+            |cwd| project_root.join(expand(cwd)),
+        );
         let envelope = serde_json::json!({
             "event": file::EVENT_TIMER,
             "hook": id,
@@ -572,17 +549,14 @@ impl Hooks {
             "payload": spec.payload,
             "openEnvProblems": open_env.problems,
         });
-        let mut stdin_bytes = envelope.to_string().into_bytes();
-        stdin_bytes.push(b'\n');
+        let stdin_bytes = format!("{envelope}\n").into_bytes();
 
-        let mut environment: HashMap<String, String> = open_env.vars.clone().into_iter().collect();
-        // What GeneHub sets wins over anything the project file says.
-        for (name, value) in &platform {
-            environment.insert((*name).to_string(), value.clone());
-        }
+        open_env.vars.extend(environment.into_iter().filter_map(|(name, value)| {
+            Some((name.to_owned(), value?.to_owned()))
+        }));
         let mut command = crate::process::command(&program, &arguments, &cwd);
         command
-            .envs(&environment)
+            .envs(open_env.vars)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -595,13 +569,7 @@ impl Hooks {
                 ));
             }
         };
-        if let Some(mut sink) = child.stdin() {
-            tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
-                let _ = sink.write_all(&stdin_bytes).await;
-                let _ = sink.shutdown().await;
-            });
-        }
+        child.feed_stdin(stdin_bytes);
         let stderr = child.stderr().map(|pipe| tokio::spawn(drain(pipe)));
         let stdout = child.stdout().map(|pipe| tokio::spawn(drain(pipe)));
 
@@ -618,19 +586,17 @@ impl Hooks {
             }
         };
         if timed_out && spec.schedule == file::Schedule::Interval {
-            // Graceful termination permits two more seconds of business work,
-            // which would exceed e.g. a 150ms interval-mode allowance. Group's
-            // existing Drop kills the entire process tree without that grace.
+            // Interval mode uses immediate group termination at its hard deadline.
             drop(child);
         }
         let tail = match stderr {
             Some(task) => tokio::time::timeout(SETTLE, task)
                 .await
                 .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default(),
-            None => Vec::new(),
-        };
+                .and_then(Result::ok),
+            None => None,
+        }
+        .unwrap_or_default();
         if let Some(task) = stdout {
             let _ = tokio::time::timeout(SETTLE, task).await;
         }
@@ -655,13 +621,10 @@ impl Hooks {
                 None => Some("finished without an exit code".to_string()),
             }
         };
-        let failure = failure.map(|reason| {
-            let text = String::from_utf8_lossy(&tail).trim().to_string();
-            if text.is_empty() {
-                reason
-            } else {
-                format!("{reason}: {text}")
-            }
+        let text = String::from_utf8_lossy(&tail);
+        let failure = failure.map(|reason| match text.trim() {
+            "" => reason,
+            detail => format!("{reason}: {detail}"),
         });
         Outcome {
             exit_code: if timed_out { None } else { exit_code },
@@ -687,42 +650,15 @@ impl Outcome {
     }
 }
 
-/// Reads a pipe to its end, keeping only the last [`STDERR_TAIL`] bytes. It
-/// must keep reading past that: a command blocked writing to a pipe nobody
-/// reads is a command that never finishes.
+/// Drains the pipe to avoid blocking the child and retains a bounded tail.
 async fn drain<R: tokio::io::AsyncRead + Unpin>(mut pipe: R) -> Vec<u8> {
     let mut tail: Vec<u8> = Vec::new();
     let mut buffer = [0u8; 4096];
-    loop {
-        match pipe.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                tail.extend_from_slice(&buffer[..count]);
-                if tail.len() > STDERR_TAIL {
-                    let cut = tail.len() - STDERR_TAIL;
-                    tail.drain(..cut);
-                }
-            }
-        }
+    while let Ok(count @ 1..) = pipe.read(&mut buffer).await {
+        tail.extend_from_slice(&buffer[..count]);
+        tail.drain(..tail.len().saturating_sub(STDERR_TAIL));
     }
     tail
-}
-
-/// `${GENEHUB_SPACE_DIR}`, `${GENEHUB_PYTHON}` and `${GENEHUB_CLI}` — the paths
-/// the daemon itself knows — in a hook's program, arguments and `cwd`. Nothing
-/// else is expanded: another `${X}` is left exactly as written, so there is no
-/// second substitution language to learn.
-fn expand_platform(text: &str, vars: &[(&str, String)]) -> String {
-    let mut out = text.to_string();
-    for (name, value) in vars {
-        if matches!(
-            *name,
-            "GENEHUB_SPACE_DIR" | "GENEHUB_PYTHON" | "GENEHUB_CLI"
-        ) {
-            out = out.replace(&format!("${{{name}}}"), value);
-        }
-    }
-    out
 }
 
 fn hooks_dir(project_root: &Path) -> PathBuf {

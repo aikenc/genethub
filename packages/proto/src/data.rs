@@ -58,43 +58,37 @@ pub enum ConnectionAdmission {
     Error { code: String },
 }
 
-/// How a peer proves possession of an end-to-end secret during carrier setup.
-///
-/// Only a capability *name* is present for hosted sessions.  The daemon
-/// redeems that name directly with Control; the Relay never receives the
-/// secret.  Loopback uses the one-use proof delivered by the owner-only shell
-/// as its short-lived PSK.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts")]
-pub enum PeerAuth {
-    Loopback {
-        context: String,
-        nonce: String,
-        proof: String,
-    },
-    Device {
-        device_id: String,
-        nonce: String,
-        proof: String,
-    },
-    Hosted {
-        capability_id: String,
-        nonce: String,
-        proof: String,
-    },
-    Invite {
-        invite_id: String,
-        nonce: String,
-        proof: String,
-    },
-}
-
 wire_types! {
+    #[wire_tag("type")]
+    /// How a peer proves possession of an end-to-end secret during carrier setup.
+    ///
+    /// Only a capability *name* is present for hosted sessions.  The daemon
+    /// redeems that name directly with Control; the Relay never receives the
+    /// secret.  Loopback uses the one-use proof delivered by the owner-only shell
+    /// as its short-lived PSK.
+    pub enum PeerAuth {
+        Loopback {
+            context: String,
+            nonce: String,
+            proof: String,
+        },
+        Device {
+            device_id: String,
+            nonce: String,
+            proof: String,
+        },
+        Hosted {
+            capability_id: String,
+            nonce: String,
+            proof: String,
+        },
+        Invite {
+            invite_id: String,
+            nonce: String,
+            proof: String,
+        },
+    }
+
     #[serde(deny_unknown_fields)]
     pub struct PeerHello {
         pub version: u32,
@@ -111,9 +105,7 @@ wire_types! {
         pub server_nonce: String,
         pub proof: String,
     }
-}
 
-wire_types! {
     /// Non-trickle RTC signaling carried inside an already E2EE Exchange.
     #[derive(Eq)]
     pub struct RtcNegotiationRequest {
@@ -154,26 +146,19 @@ wire_types! {
         #[ts(optional)]
         pub error: Option<ProtocolError>,
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts")]
-pub enum WorkspaceFileSource {
-    WorkspaceFile {
-        workspace_handle: String,
-        path: String,
-    },
-    MachineFile {
-        absolute_path: String,
-    },
-}
+    #[wire_tag("kind")]
+    #[derive(Eq)]
+    pub enum WorkspaceFileSource {
+        WorkspaceFile {
+            workspace_handle: String,
+            path: String,
+        },
+        MachineFile {
+            absolute_path: String,
+        },
+    }
 
-wire_types! {
     #[derive(Copy, Eq)]
     #[serde(rename_all = "camelCase")]
     pub enum WorkspaceFileSourceKind {

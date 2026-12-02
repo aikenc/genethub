@@ -1,14 +1,31 @@
-//! Registered actions and product error mapping.
-//!
-//! Kept free of transport concerns so the same routing serves loopback and
-//! forwarded connections without duplication. Legacy LAN is rejected at bind.
+//! Registered actions shared by local and forwarded connections.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use genehub_proto::{ErrorCode, ProtocolError, SessionAgentTarget, TransportKind};
+use genehub_proto::{
+    AgentInfo, AgentRequestAnswerArgs, AgentRestartArgs, AgentSpaceConfigureArgs,
+    AgentSpaceOperation, AgentSpacePlanQuery, AgentSpaceReceiptQuery, ComponentInstanceInfo,
+    DeviceClaimArgs, DeviceCredential, DeviceInvite, DeviceRemoteChange, DirectoryMkdirArgs,
+    ErrorCode, FileAccessConfigureArgs, FileAccessInfo, FileEdit, FileMutationArgs,
+    ForkDestination, ForkSource, ForkTarget, GitCommitArgs, HelloResult, HubStatus,
+    PermissionAnswerArgs, PermissionOutcome, PermissionRequest, PermissionRequestKind,
+    PreviewFeedbackRequest, PreviewFeedbackResponse, ProbeState, ProcessStopArgs, ProtocolError,
+    ProviderOperationArgs, ProviderOperationCommand, ProviderOperationReceipt,
+    ProviderSettingsChange, RemoteAccess, SessionAgentTarget, SessionCreateArgs,
+    SessionCreationRoute, SessionImportArgs, SessionMetaPatch, SessionQuestionArgs,
+    SessionRouteArgs, SessionRuntimeArgs, SessionRuntimeChange, SessionSendArgs, SessionStatus,
+    SessionSummary, TransportKind, UpdateComponent, UpdateStatus, WorkspaceInfo,
+    WorkspaceLifecycle, WorkspaceLifecycleArgs, WorkspaceQuery, SPEECH_FEATURE_CONTEXT_PREVIEW,
+    SPEECH_FEATURE_FEEDBACK, SPEECH_FEATURE_PARTIAL, SPEECH_FEATURE_TRANSCRIBE,
+    WEB_PROTOCOL_VERSION,
+};
+
+use crate::authz::Principal;
 
 pub(crate) mod views;
+
+pub(crate) type ProtocolResult<T> = Result<T, ProtocolError>;
 
 use crate::session::{manager::CreationContext, store::SESSION_STARTED_LABEL};
 use crate::state::Shared;
@@ -16,21 +33,35 @@ use crate::{files, git};
 
 use crate::access::request as request_access;
 
-fn rejected<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, ProtocolError> {
-    Err(ProtocolError {
+pub(crate) fn wire_error(code: ErrorCode, message: impl Into<String>) -> ProtocolError {
+    ProtocolError {
         code,
         message: message.into(),
-    })
+    }
+}
+
+fn rejected<T>(code: ErrorCode, message: impl Into<String>) -> ProtocolResult<T> {
+    Err(wire_error(code, message))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{}", .0.message)]
+struct Rejection(ProtocolError);
+
+fn reject<T>(code: ErrorCode, message: impl Into<String>) -> anyhow::Result<T> {
+    Err(Rejection(wire_error(code, message)).into())
 }
 
 pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
+    let error = match error.downcast::<Rejection>() {
+        Ok(rejection) => return rejection.0,
+        Err(error) => error,
+    };
     let message = format!("{error:#}");
-    // Typed errors classify by type so a user-facing message (any language)
-    // can change without breaking the wire code; string matching below is the
-    // fallback for errors that cross module boundaries as plain anyhow text.
     use crate::session::manager::{DraftConflict, ProjectTerminated, SessionMissing};
     use ErrorCode::*;
 
+    // Admission errors retain their class even when they wrap a draft conflict.
     const BAD_INPUT: &[&str] = &[
         "invalid session artifact",
         "session artifact chunk",
@@ -76,30 +107,23 @@ pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
     } else if error.is::<DraftConflict>() {
         Conflict
     } else {
-        FALLBACK
-            .iter()
-            .find_map(|&(fragment, code)| message.contains(fragment).then_some(code))
+        FALLBACK.iter().find_map(|&(fragment, code)| message.contains(fragment).then_some(code))
             .unwrap_or(Internal)
     };
-    // Default filter is info; warn keeps the sentence the client already saw in
-    // daemon.log so a feedback pull of log.tail can explain the same failure.
     tracing::warn!(?code, error = %message, "rpc failed");
     ProtocolError { code, message }
 }
 
 fn bad_request(error: anyhow::Error) -> ProtocolError {
-    ProtocolError {
-        code: ErrorCode::BadRequest,
-        message: format!("{error:#}"),
-    }
+    wire_error(ErrorCode::BadRequest, format!("{error:#}"))
 }
 
 async fn preview_feedback(
     state: &Shared,
-    caller: &crate::authz::Principal,
-    mut request: Box<genehub_proto::PreviewFeedbackRequest>,
+    caller: &Principal,
+    mut request: Box<PreviewFeedbackRequest>,
     peer: Option<&crate::dataplane::endpoint::PeerAccess>,
-) -> Result<genehub_proto::PreviewFeedbackResponse, ProtocolError> {
+) -> ProtocolResult<PreviewFeedbackResponse> {
     if let Some(local) = peer
         .filter(|access| {
             caller.is_full()
@@ -119,7 +143,7 @@ async fn preview_feedback(
 pub(crate) fn record_operation<T>(
     state: &Shared,
     operation: &'static str,
-    result: &Result<T, ProtocolError>,
+    result: &ProtocolResult<T>,
 ) {
     let code = result.as_ref().err().map(|error| {
         tracing::warn!(operation, code = ?error.code, "RPC operation failed");
@@ -136,9 +160,9 @@ pub(crate) fn record_operation<T>(
 /// Repair an earlier receipt whose source label was a separate write.
 async fn repair_session_origin_label(
     state: &Shared,
-    caller: &crate::authz::Principal,
-    summary: genehub_proto::SessionSummary,
-) -> genehub_proto::SessionSummary {
+    caller: &Principal,
+    summary: SessionSummary,
+) -> SessionSummary {
     if caller.session_controller_id().is_none()
         || summary
             .labels
@@ -151,7 +175,7 @@ async fn repair_session_origin_label(
         .sessions
         .update_meta(
             &summary.id,
-            genehub_proto::SessionMetaPatch {
+            SessionMetaPatch {
                 add: Some(vec![SESSION_STARTED_LABEL.into()]),
                 ..Default::default()
             },
@@ -168,92 +192,84 @@ async fn repair_session_origin_label(
 
 async fn fork_session(
     state: &Shared,
-    source: genehub_proto::ForkSource,
-    destination: genehub_proto::ForkDestination,
-) -> anyhow::Result<genehub_proto::SessionSummary> {
-    use genehub_proto::{ForkDestination, ForkSource, ForkTarget};
+    source: ForkSource,
+    destination: ForkDestination,
+) -> anyhow::Result<SessionSummary> {
+    let sessions = &state.sessions;
+    let workspaces = &state.workspaces;
     let (workspace_id, target, tags) = match destination {
         ForkDestination::Explicit { target } => {
-            let workspace_id = target
+            let Some(workspace_id) = target
                 .as_ref()
-                .and_then(|target| target.workspace_id.clone());
-            let Some(workspace_id) = workspace_id else {
+                .and_then(|target| target.workspace_id.clone())
+            else {
                 let ForkSource::Local(local) = source else {
                     anyhow::bail!("directed fork requires workspaceId");
                 };
-                let (workspace_id, cwd) = state
-                    .sessions
-                    .fork_source_location(&local.session_id)
-                    .await?;
-                let workspace = state.workspaces.get(&workspace_id).await?;
-                state.workspaces.execution_cwd(&workspace, Some(&cwd))?;
-                let providers = state.providers().await;
-                return state
-                    .sessions
-                    .fork(&local.session_id, &local.turn_id, target, &providers)
+                let (project, cwd) = sessions.fork_source_location(&local.session_id).await?;
+                workspaces.execution_cwd(&workspaces.get(&project).await?, Some(&cwd))?;
+                return sessions
+                    .fork(
+                        &local.session_id,
+                        &local.turn_id,
+                        target,
+                        &state.providers().await,
+                    )
                     .await;
             };
             (workspace_id, target, None)
         }
         ForkDestination::Tags { workspace_id, tags } => (workspace_id, None, Some(tags)),
     };
-    let workspace = state.workspaces.get(&workspace_id).await?;
-    let (transfer, local) = match source {
-        ForkSource::Local(ref local) => (
-            state
-                .sessions
+    let workspace = workspaces.get(&workspace_id).await?;
+    let (transfer, local, inherited) = match source {
+        ForkSource::Local(local) => {
+            let transfer = sessions
                 .fork_export(&local.session_id, &local.turn_id)
-                .await?,
-            Some(local),
-        ),
-        ForkSource::Transfer(transfer) => (*transfer, None),
-    };
-    let inherited = if let Some(local) = local {
-        let (source_workspace, cwd) = state
-            .sessions
-            .fork_source_location(&local.session_id)
-            .await?;
-        (source_workspace == workspace_id).then_some(cwd)
-    } else {
-        None
-    };
-    let cwd = state
-        .workspaces
-        .execution_cwd(&workspace, inherited.as_deref())?;
-    let (target, providers, routing) = if let Some(tags) = tags {
-        use crate::agent_routing::*;
-        let routing_tags = validate_selected_tags(tags)?;
-        let media_tags = media_tags_for_timeline(&transfer.items);
-        let required = normalize_tags(routing_tags.iter().chain(media_tags.iter()).cloned());
-        let (route, providers) = resolve_live_route(state, &required).await?;
-        let mut target = ForkTarget {
-            workspace_id: Some(workspace_id.clone()),
-            runtime: route,
-        };
-        let routing = Some((routing_tags, media_tags));
-        if let Some(local) = local.filter(|_| inherited.is_some()) {
-            target.workspace_id = None;
-            return state
-                .sessions
-                .fork_with_routing(
-                    &local.session_id,
-                    &local.turn_id,
-                    Some(target),
-                    &providers,
-                    routing,
-                )
-                .await;
+                .await?;
+            let (source_workspace, cwd) = sessions.fork_source_location(&local.session_id).await?;
+            (
+                transfer,
+                Some(local),
+                (source_workspace == workspace_id).then_some(cwd),
+            )
         }
-        (target, providers, routing)
-    } else {
-        (
+        ForkSource::Transfer(transfer) => (*transfer, None, None),
+    };
+    let cwd = workspaces.execution_cwd(&workspace, inherited.as_deref())?;
+    let (target, providers, routing) = match tags {
+        None => (
             target.expect("explicit fork target for workspace"),
             state.providers().await,
             None,
-        )
+        ),
+        Some(tags) => {
+            use crate::agent_routing::*;
+            let routing_tags = validate_selected_tags(tags)?;
+            let media_tags = media_tags_for_timeline(&transfer.items);
+            let (runtime, providers) = resolve_live_route_with_media(state, &routing_tags, &media_tags).await?;
+            (
+                ForkTarget {
+                    workspace_id: inherited.is_none().then(|| workspace_id.clone()),
+                    runtime,
+                },
+                providers,
+                Some((routing_tags, media_tags)),
+            )
+        }
     };
-    state
-        .sessions
+    if let Some(local) = local.as_ref().filter(|_| target.workspace_id.is_none()) {
+        return sessions
+            .fork_with_routing(
+                &local.session_id,
+                &local.turn_id,
+                Some(target),
+                &providers,
+                routing,
+            )
+            .await;
+    }
+    sessions
         .fork_import_with_routing(
             &workspace_id,
             cwd,
@@ -266,28 +282,48 @@ async fn fork_session(
         .await
 }
 
-async fn checked_space_plan(
+async fn space_children(
     state: &Shared,
-    query: &genehub_proto::AgentSpacePlanQuery,
-) -> anyhow::Result<String> {
+    query: WorkspaceQuery,
+) -> ProtocolResult<Vec<WorkspaceInfo>> {
+    let result = state
+        .workspaces
+        .schedulable_children(&query.workspace_id)
+        .await
+        .map_err(bad_request);
+    record_operation(state, "agentSpace.children", &result);
+    result
+}
+
+async fn agent_space_receipt(
+    state: &Shared,
+    query: AgentSpaceReceiptQuery,
+) -> Option<WorkspaceInfo> {
+    state
+        .config
+        .read()
+        .await
+        .agent_space_receipt(&query.workspace_id, &query.action_id)
+        .map(|entry| entry.workspace.clone())
+}
+
+async fn checked_space_plan(state: &Shared, query: &AgentSpacePlanQuery) -> anyhow::Result<String> {
     let workspace_id = &query.workspace_id;
     let workspace = state.workspaces.get(workspace_id).await?;
-    let revision = state.workspaces.agent_space(workspace_id).await?.revision;
-    if revision != query.expected_revision {
-        anyhow::bail!(
-            "revisionConflict: AgentSpace {workspace_id} is at revision {revision}, not {}",
-            query.expected_revision
-        );
-    }
+    let revision = state.workspaces.agent_space(workspace_id).await.revision;
+    anyhow::ensure!(revision == query.expected_revision, "revisionConflict: AgentSpace {workspace_id} is at revision {revision}, not {}",
+            query.expected_revision);
     let root = workspace.root.canonicalize()?;
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(workspace_id.as_bytes());
-    hash.update([0]);
-    hash.update(root.to_string_lossy().as_bytes());
-    hash.update([0]);
-    hash.update(revision.to_le_bytes());
-    hash.update([0]);
+    for field in [
+        workspace_id.as_bytes(),
+        root.to_string_lossy().as_bytes(),
+        &revision.to_le_bytes(),
+    ] {
+        hash.update(field);
+        hash.update([0]);
+    }
     hash.update(serde_json::to_vec(&query.operation)?);
     Ok(format!("sha256:{:x}", hash.finalize()))
 }
@@ -301,15 +337,15 @@ async fn checked_space_plan(
 async fn session_components(
     state: &Shared,
     session_id: &str,
-) -> anyhow::Result<Vec<genehub_proto::ComponentInstanceInfo>> {
+) -> anyhow::Result<Vec<ComponentInstanceInfo>> {
     let (workspace_id, space_home, session_dir) =
         state.sessions.component_scope(session_id).await?;
-    let space = state.workspaces.agent_space(&workspace_id).await?;
+    let space = state.workspaces.agent_space(&workspace_id).await;
     let instances =
         crate::session::components::resolve(&space_home, &session_dir, &space.components)?;
     Ok(instances
         .into_iter()
-        .map(|instance| genehub_proto::ComponentInstanceInfo {
+        .map(|instance| ComponentInstanceInfo {
             component_id: instance.component_id,
             role: instance.role,
             space_dir: instance.space_dir.display().to_string(),
@@ -318,8 +354,7 @@ async fn session_components(
         .collect())
 }
 
-fn session_creation_parameters(input: &genehub_proto::SessionCreateArgs) -> serde_json::Value {
-    use genehub_proto::SessionCreationRoute;
+fn session_creation_parameters(input: &SessionCreateArgs) -> serde_json::Value {
     // Keep the exact receipt inputs used by earlier durable Sessions.
     match &input.route {
         SessionCreationRoute::Concrete {
@@ -340,42 +375,29 @@ fn session_creation_parameters(input: &genehub_proto::SessionCreateArgs) -> serd
 
 async fn create_session(
     state: &Shared,
-    caller: &crate::authz::Principal,
-    args: Box<genehub_proto::SessionCreateArgs>,
-) -> Result<genehub_proto::SessionSummary, ProtocolError> {
+    caller: &Principal,
+    args: Box<SessionCreateArgs>,
+) -> anyhow::Result<SessionSummary> {
     use crate::agent_routing::*;
-    use genehub_proto::SessionCreationRoute;
-    let parameters = session_creation_parameters(&args);
-    let genehub_proto::SessionCreateArgs {
-        creation_id,
-        workspace_id,
-        route,
-        title,
-        cwd,
-    } = *args;
-    let workspace = state
-        .workspaces
-        .get(&workspace_id)
-        .await
-        .map_err(protocol_failure)?;
-    if let Some(operation) = creation_id.as_deref() {
+    let workspace = state.workspaces.get(&args.workspace_id).await?;
+    let receipt = if let Some(id) = args.creation_id.as_deref() {
+        let parameters = session_creation_parameters(&args);
         if let Some(summary) = state
             .sessions
-            .creation_receipt(&workspace_id, operation, &parameters)
-            .await
-            .map_err(protocol_failure)?
+            .creation_receipt(&args.workspace_id, id, &parameters)
+            .await?
         {
             return Ok(repair_session_origin_label(state, caller, summary).await);
         }
-    }
+        Some((id, parameters))
+    } else {
+        None
+    };
     let start_in = state
         .workspaces
-        .create_cwd(&workspace, cwd.as_deref())
-        .map_err(|error| ProtocolError {
-            code: ErrorCode::BadRequest,
-            message: error.to_string(),
-        })?;
-    let (target, tags) = match route {
+        .create_cwd(&workspace, args.cwd.as_deref())
+        .map_err(|error| Rejection(wire_error(ErrorCode::BadRequest, error.to_string())))?;
+    let (target, tags) = match args.route {
         SessionCreationRoute::Concrete {
             agent_id,
             model_id,
@@ -384,58 +406,48 @@ async fn create_session(
             mode_id,
             runtime_values,
         } => {
-            let model_id = ensure_concrete_route_allowed(state, &agent_id, model_id)
-                .await
-                .map_err(protocol_failure)?;
-            (
-                SessionAgentTarget {
-                    agent_id,
-                    model_id,
-                    effort_id,
-                    fast,
-                    mode_id,
-                    runtime_values: runtime_values.unwrap_or_default(),
-                },
-                None,
-            )
+            let target = SessionAgentTarget {
+                agent_id,
+                model_id,
+                effort_id,
+                fast,
+                mode_id,
+                runtime_values: runtime_values.unwrap_or_default(),
+            };
+            (allowed_target(state, target).await?, None)
         }
         SessionCreationRoute::Tags { tags, media_tags } => {
-            let routing_tags = validate_selected_tags(tags).map_err(protocol_failure)?;
-            let media_tags = validate_media_tags(media_tags).map_err(protocol_failure)?;
-            let required = normalize_tags(routing_tags.iter().chain(media_tags.iter()).cloned());
-            let (route, _) = resolve_live_route(state, &required)
-                .await
-                .map_err(protocol_failure)?;
+            let routing_tags = validate_selected_tags(tags)?;
+            let media_tags = validate_media_tags(media_tags)?;
+            let (route, _) = resolve_live_route_with_media(state, &routing_tags, &media_tags).await?;
             (route, Some((routing_tags, media_tags)))
         }
     };
     let summary = state
         .sessions
         .create_durable(
-            &workspace_id,
+            &args.workspace_id,
             start_in,
             target,
-            title,
+            args.title,
             tags,
             CreationContext {
-                receipt: creation_id.as_deref().map(|id| (id, &parameters)),
+                receipt: receipt.as_ref().map(|(id, parameters)| (*id, parameters)),
                 started_by_session: caller.session_controller_id().is_some(),
             },
         )
-        .await
-        .map_err(protocol_failure)?;
+        .await?;
     Ok(repair_session_origin_label(state, caller, summary).await)
 }
 
 pub(crate) async fn configure_agent_space(
     state: &Shared,
-    _: &crate::authz::Principal,
-    genehub_proto::AgentSpaceConfigureArgs {
+    AgentSpaceConfigureArgs {
         query,
         plan_digest,
         action_id,
-    }: genehub_proto::AgentSpaceConfigureArgs,
-) -> Result<genehub_proto::WorkspaceInfo, ProtocolError> {
+    }: AgentSpaceConfigureArgs,
+) -> ProtocolResult<WorkspaceInfo> {
     let workspace_id = &query.workspace_id;
     let operation = &query.operation;
     let expected_revision = query.expected_revision;
@@ -446,13 +458,10 @@ pub(crate) async fn configure_agent_space(
             "an AgentSpace plan requires an action id",
         );
     }
-    let action = match action_id
+    let action = action_id
         .map(|id| AgentSpaceAction::new(id, expected_revision, operation, plan_digest.as_deref()))
         .transpose()
-    {
-        Ok(action) => action,
-        Err(error) => return rejected(ErrorCode::BadRequest, error.to_string()),
-    };
+        .map_err(|error| wire_error(ErrorCode::BadRequest, error.to_string()))?;
     let guard = async {
         if let Some(digest) = plan_digest {
             let expected = checked_space_plan(state, &query)
@@ -469,45 +478,53 @@ pub(crate) async fn configure_agent_space(
             .await
             .map_err(|error| AgentSpaceConflict(format!("{error:#}")).into())
     };
-    match state
+    state
         .workspaces
         .configure_agent_space(workspace_id, expected_revision, operation, action, guard)
         .await
-    {
-        Ok(workspace) => Ok(workspace),
-        Err(error) if error.is::<AgentSpaceConflict>() => {
-            rejected(ErrorCode::Conflict, error.to_string())
-        }
-        Err(error) => rejected(ErrorCode::BadRequest, format!("{error:#}")),
-    }
+        .map_err(|error| {
+            if error.is::<AgentSpaceConflict>() {
+                wire_error(ErrorCode::Conflict, error.to_string())
+            } else {
+                bad_request(error)
+            }
+        })
 }
 
 async fn guard_agent_space_mutation(
     state: &Shared,
     workspace_id: &str,
-    operation: &genehub_proto::AgentSpaceOperation,
+    operation: &AgentSpaceOperation,
 ) -> anyhow::Result<()> {
-    let current = state.workspaces.agent_space(workspace_id).await?;
+    let current = state.workspaces.agent_space(workspace_id).await;
     let proposed = crate::agent_space::apply(&current, operation)?;
     if proposed == current {
         return Ok(());
     }
 
-    let destructive = match operation {
-        genehub_proto::AgentSpaceOperation::SetComponent {
+    use crate::agent_space::COMPONENT_EXECUTOR;
+    use AgentSpaceOperation::*;
+    let (destructive, requires_detached_children) = match operation {
+        SetComponent {
             component_id,
             enabled,
             role,
-        } => current
-            .components
-            .iter()
-            .find(|component| component.component_id == *component_id)
-            .is_some_and(|component| {
-                (component.enabled && !enabled) || component.role.as_deref() != role.as_deref()
-            }),
-        genehub_proto::AgentSpaceOperation::RemoveComponent { .. }
-        | genehub_proto::AgentSpaceOperation::SetParent { .. }
-        | genehub_proto::AgentSpaceOperation::SetLifecycle { .. } => true,
+        } => {
+            let stops_or_changes_role = current
+                .components
+                .iter()
+                .find(|component| component.component_id == *component_id)
+                .is_some_and(|component| {
+                    (component.enabled && !enabled) || component.role != *role
+                });
+            (
+                stops_or_changes_role,
+                !enabled && component_id == COMPONENT_EXECUTOR,
+            )
+        }
+        RemoveComponent { component_id } => (true, component_id == COMPONENT_EXECUTOR),
+        SetParent { .. } => (true, true),
+        SetLifecycle { .. } => (true, false),
     };
     if !destructive {
         return Ok(());
@@ -516,46 +533,31 @@ async fn guard_agent_space_mutation(
     // A waiting Human question can outlive the component that asked it.
     let active_sessions: Vec<_> = state
         .sessions
-        .live_session_refs(&[genehub_proto::SessionStatus::Running])
+        .live_session_refs(&[SessionStatus::Running])
         .await
         .into_iter()
         .filter_map(|session| (session.workspace_id == workspace_id).then_some(session.id))
         .collect();
-    if !active_sessions.is_empty() {
-        anyhow::bail!(
-            "activeSessionConflict: stop these running Sessions before changing AgentSpace {workspace_id}: {}",
-            active_sessions.join(", ")
-        );
-    }
+    anyhow::ensure!(active_sessions.is_empty(), "activeSessionConflict: stop these running Sessions before changing AgentSpace {workspace_id}: {}",
+            active_sessions.join(", "));
 
-    let removes_executor = matches!(operation,
-        genehub_proto::AgentSpaceOperation::RemoveComponent { component_id }
-        | genehub_proto::AgentSpaceOperation::SetComponent { component_id, enabled: false, .. }
-        if component_id == crate::agent_space::COMPONENT_EXECUTOR);
-    let moves_subtree = matches!(
-        operation,
-        genehub_proto::AgentSpaceOperation::SetParent { .. }
-    );
-    if removes_executor || moves_subtree {
+    if requires_detached_children {
         let config = state.config.read().await;
+        let registered: std::collections::HashSet<_> = config
+            .registered_workspaces()
+            .map(|entry| entry.id.as_str())
+            .collect();
         let children = config
             .agent_spaces
             .iter()
             .filter(|space| {
                 space.parent_workspace_id.as_deref() == Some(workspace_id)
-                    && config
-                        .workspaces
-                        .iter()
-                        .any(|entry| entry.id == space.workspace_id && !entry.removed)
+                    && registered.contains(space.workspace_id.as_str())
             })
             .map(|space| space.workspace_id.as_str())
             .collect::<Vec<_>>();
-        if !children.is_empty() {
-            anyhow::bail!(
-                "childSpaceConflict: detach or reparent these direct child AgentSpaces first: {}",
-                children.join(", ")
-            );
-        }
+        anyhow::ensure!(children.is_empty(), "childSpaceConflict: detach or reparent these direct child AgentSpaces first: {}",
+                children.join(", "));
     }
     Ok(())
 }
@@ -572,44 +574,28 @@ fn agent_error(state: &Shared, agent_id: &str, error: anyhow::Error) -> Protocol
     ProtocolError { code, message }
 }
 
-async fn refresh_agents(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    (): (),
-) -> Result<(), ProtocolError> {
-    state.registry.refresh(|| state.providers()).await;
-    Ok(())
-}
-
 // A restart continues when the client disconnects or its deadline expires.
-async fn restart_agent(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    args: genehub_proto::AgentRestartArgs,
-) -> Result<(), ProtocolError> {
+async fn restart_agent(state: &Shared, args: AgentRestartArgs) -> ProtocolResult<()> {
     let registry = state.registry.clone();
-    let id = args.agent_id.clone();
+    let AgentRestartArgs { agent_id, reset } = args;
+    let id = agent_id.clone();
     tokio::spawn(async move {
-        if args.reset {
+        if reset {
             registry.reset(&id).await
         } else {
             registry.reload(&id).await
         }
     })
     .await
-    .map_err(|error| ProtocolError {
-        code: ErrorCode::Internal,
-        message: error.to_string(),
-    })?
-    .map_err(|error| agent_error(state, &args.agent_id, error))?;
-    Ok(())
+    .map_err(|error| wire_error(ErrorCode::Internal, error.to_string()))?
+    .map_err(|error| agent_error(state, &agent_id, error))
 }
 
 async fn answer_agent_request(
     state: &Shared,
-    caller: &crate::authz::Principal,
-    args: genehub_proto::AgentRequestAnswerArgs,
-) -> Result<(), ProtocolError> {
+    caller: &Principal,
+    args: AgentRequestAnswerArgs,
+) -> ProtocolResult<()> {
     if caller.session_controller_id().is_some() {
         return rejected(ErrorCode::Forbidden, "Agent 级请求只能由人回答");
     }
@@ -622,11 +608,11 @@ async fn answer_agent_request(
 
 /// Every Agent with its routes. Routes depend on the Human-edited tag/cost
 /// configuration, so they are attached per call and never cached.
-pub(crate) async fn agent_infos(state: &Shared) -> Vec<genehub_proto::AgentInfo> {
+pub(crate) async fn agent_infos(state: &Shared) -> Vec<AgentInfo> {
     let (_, mut agents) = state.registry.list(|| state.providers()).await;
     let preferences = state.agent_preferences().await;
     for agent in &mut agents {
-        if matches!(agent.probe, genehub_proto::ProbeState::Ready) {
+        if matches!(agent.probe, ProbeState::Ready) {
             agent.routes = Some(crate::agent_routing::route_infos(
                 &preferences,
                 agent,
@@ -646,12 +632,11 @@ const PEER_FEATURES_BASE: &[&str] = &[
     "session.prepare.v1",
     "session.file-upload.v1",
     "agent-tag-routing.v1",
-    genehub_proto::SPEECH_FEATURE_TRANSCRIBE,
-    genehub_proto::SPEECH_FEATURE_PARTIAL,
-    genehub_proto::SPEECH_FEATURE_CONTEXT_PREVIEW,
-    genehub_proto::SPEECH_FEATURE_FEEDBACK,
+    SPEECH_FEATURE_TRANSCRIBE,
+    SPEECH_FEATURE_PARTIAL,
+    SPEECH_FEATURE_CONTEXT_PREVIEW,
+    SPEECH_FEATURE_FEEDBACK,
 ];
-const PEER_FEATURES_MACHINE_FILES: &[&str] = &["asset.preview.machine-file.v1"];
 const PEER_FEATURES_INDEPENDENT: &[&str] = &[
     "asset.preview.independent.v1",
     "asset.preview.independent.service.v1",
@@ -660,38 +645,28 @@ const PEER_FEATURES_INDEPENDENT: &[&str] = &[
 ];
 
 fn peer_features() -> Vec<String> {
-    [
-        (true, PEER_FEATURES_BASE),
-        (
-            crate::file_access::machine_files_supported(),
-            PEER_FEATURES_MACHINE_FILES,
-        ),
-        (crate::static_preview::enabled(), PEER_FEATURES_INDEPENDENT),
-    ]
-    .into_iter()
-    .filter(|(enabled, _)| *enabled)
-    .flat_map(|(_, names)| names.iter().copied())
-    .map(str::to_owned)
-    .collect()
+    let machine_files =
+        crate::file_access::machine_files_supported().then_some("asset.preview.machine-file.v1");
+    let independent = crate::static_preview::enabled().then_some(PEER_FEATURES_INDEPENDENT);
+    PEER_FEATURES_BASE
+        .iter()
+        .copied()
+        .chain(machine_files)
+        .chain(independent.into_iter().flatten().copied())
+        .map(str::to_owned)
+        .collect()
 }
 
-pub(crate) async fn peer_identity(
-    state: &Shared,
-    transport: TransportKind,
-) -> genehub_proto::HelloResult {
-    genehub_proto::HelloResult {
-        data_channel_url: match state.remote.get() {
-            Some(remote) => remote
-                .status()
-                .await
-                .channels
-                .and_then(|lanes| lanes.into_iter().find(|lane| lane.id == 1))
-                .map(|lane| lane.url),
-            None => None,
-        },
+pub(crate) async fn peer_identity(state: &Shared, transport: TransportKind) -> HelloResult {
+    HelloResult {
+        data_channel_url: remote_status(state)
+            .await
+            .channels
+            .and_then(|lanes| lanes.into_iter().find(|lane| lane.id == 1))
+            .map(|lane| lane.url),
         daemon_version: state.version.clone(),
         daemon_instance_id: state.instance_id.clone(),
-        web_protocol: genehub_proto::WEB_PROTOCOL_VERSION,
+        web_protocol: WEB_PROTOCOL_VERSION,
         machine_id: state.machine.machine_id.clone(),
         fingerprint: state.machine.fingerprint(),
         transport,
@@ -704,53 +679,46 @@ pub(crate) async fn peer_identity(
 
 async fn ask_session_question(
     state: &Shared,
-    caller: &crate::authz::Principal,
-    args: genehub_proto::SessionQuestionArgs,
-) -> Result<(), ProtocolError> {
-    let genehub_proto::SessionQuestionArgs {
-        session_id,
-        request_id,
-        title,
-        questions,
-    } = args;
-    if caller
-        .session_controller_id()
-        .is_some_and(|id| id != session_id)
-    {
-        return rejected(ErrorCode::Forbidden, "会话里的 Agent 只能为自己的会话提问");
-    }
-    let request = genehub_proto::PermissionRequest {
+    caller: &Principal,
+    args: SessionQuestionArgs,
+) -> ProtocolResult<()> {
+    let SessionQuestionArgs { session_id, request_id, title, questions } = args;
+    require_own_session(caller, &session_id, "会话里的 Agent 只能为自己的会话提问")?;
+    let request = PermissionRequest {
         id: request_id,
         title,
-        kind: genehub_proto::PermissionRequestKind::Question,
+        kind: PermissionRequestKind::Question,
         detail: None,
         tool_call_id: None,
         options: vec![],
         questions: Some(questions),
     };
-    let owned = state.clone();
-    // The saved obligation and its cleanup outlive the calling CLI connection.
-    tokio::spawn(async move {
-        owned
-            .sessions
-            .request_conversation_question(&session_id, request)
-            .await
+    let state = state.clone();
+    finish_durable_request("提问操作意外中止", protocol_failure, async move {
+        state.sessions.request_conversation_question(&session_id, request).await
     })
     .await
-    .map_err(|_| ProtocolError {
-        code: ErrorCode::Internal,
-        message: "提问操作意外中止".into(),
-    })?
-    .map_err(protocol_failure)
+}
+
+/// The durable operation and its cleanup outlive the initiating connection.
+async fn finish_durable_request<T: Send + 'static>(
+    interrupted: &'static str,
+    failure: impl FnOnce(anyhow::Error) -> ProtocolError,
+    request: impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+) -> ProtocolResult<T> {
+    tokio::spawn(request)
+        .await
+        .map_err(|_| wire_error(ErrorCode::Internal, interrupted))?
+        .map_err(failure)
 }
 
 async fn answer_session_permission(
     state: &Shared,
-    caller: &crate::authz::Principal,
-    args: genehub_proto::PermissionAnswerArgs,
-) -> Result<(), ProtocolError> {
-    use genehub_proto::PermissionRequestKind::*;
-    let genehub_proto::PermissionAnswerArgs {
+    caller: &Principal,
+    args: PermissionAnswerArgs,
+) -> anyhow::Result<()> {
+    use PermissionRequestKind::*;
+    let PermissionAnswerArgs {
         session_id,
         request_id,
         outcome,
@@ -758,152 +726,111 @@ async fn answer_session_permission(
     let kind = state
         .sessions
         .pending_permission_kind(&session_id, &request_id)
-        .await
-        .map_err(protocol_failure)?;
+        .await?;
     let agent = caller.session_controller_id();
     let denied = match kind {
-        Some(ProviderConfiguration) if agent.is_some() || !matches!(outcome, genehub_proto::PermissionOutcome::Canceled) =>
+        Some(ProviderConfiguration) if agent.is_some() || !matches!(outcome, PermissionOutcome::Canceled) =>
             Some("provider 配置须由 Human 通过专用提交入口确认；普通会话答案不能保存密钥或授予配置权限"),
         Some(Permission) if agent.is_some() => Some("Agent/CLI 不能替用户批准工具权限"),
-        Some(PlanApproval) if agent.is_some() => Some("Agent/CLI 不能替用户回答问题或确认计划"),
-        Some(Question) if agent == Some(session_id.as_str()) => Some("Agent/CLI 不能替用户回答问题或确认计划"),
+        Some(PlanApproval | Question)
+            if agent.is_some() && (kind == Some(PlanApproval) || agent == Some(session_id.as_str())) =>
+            Some("Agent/CLI 不能替用户回答问题或确认计划"),
         _ => None,
     };
     if let Some(message) = denied {
-        return rejected(ErrorCode::Forbidden, message);
+        return reject(ErrorCode::Forbidden, message);
     }
     let providers = state.providers().await;
     state
         .sessions
         .respond_permission(&session_id, &request_id, outcome, &providers)
         .await
-        .map_err(protocol_failure)
 }
 
 async fn send_session_input(
     state: &Shared,
-    caller: &crate::authz::Principal,
-    args: Box<genehub_proto::SessionSendArgs>,
-) -> Result<(), ProtocolError> {
-    let genehub_proto::SessionSendArgs {
-        message_id,
-        task_run_id,
-        session_id,
-        text,
-        mut attachments,
-        continues_round,
-        origin,
-    } = *args;
-    if text.trim().is_empty() && attachments.is_empty() {
-        return rejected(ErrorCode::BadRequest, "there is nothing to send");
+    caller: &Principal,
+    mut args: Box<SessionSendArgs>,
+) -> anyhow::Result<()> {
+    let sessions = &state.sessions;
+    if args.text.trim().is_empty() && args.attachments.is_empty() {
+        return reject(ErrorCode::BadRequest, "there is nothing to send");
     }
-    if matches!(state.sessions.metadata_summary(&session_id, None).await, Ok(summary) if summary.history_only == Some(true))
+    if matches!(sessions.metadata_summary(&args.session_id, None).await, Ok(summary) if summary.history_only == Some(true))
     {
-        return rejected(
+        return reject(
             ErrorCode::BadRequest,
             "this is retired execution history; fork to continue",
         );
     }
-    // A stored file may only name this session's own upload. This also
-    // fills `bytes` from the filesystem before the message is logged.
-    state
-        .sessions
-        .validate_user_attachments(&session_id, &mut attachments)
-        .await
-        .map_err(protocol_failure)?;
-    let system = origin.as_ref().is_some_and(|o| o.session_id == "system");
-    // A system notice is durable or it is nothing: the sender retries
-    // it, and only a stable messageId makes a retry safe. It is not a
-    // Run's notice either, so it carries no task.
-    if system && message_id.is_none() {
-        return rejected(
-            ErrorCode::BadRequest,
-            "a system notice requires a stable messageId",
-        );
-    }
-    if system && task_run_id.is_some() {
-        return rejected(
-            ErrorCode::BadRequest,
-            "a system notice cannot carry a taskRunId",
-        );
-    }
-    // A local Agent caller is attributed by its verified identity, not
-    // by what it declares. Any other caller already acts as the owner,
-    // so a declared origin can only mark its text as Agent-written.
-    let author = if system {
-        Some("system")
-    } else {
-        caller.session_controller_id()
+    // Resolve and size the session’s own uploads before logging the message.
+    sessions
+        .validate_user_attachments(&args.session_id, &mut args.attachments)
+        .await?;
+    let system = args
+        .origin
+        .as_ref()
+        .is_some_and(|origin| origin.session_id == "system");
+    // System notices are durable, independent of task runs.
+    let invalid = match (system, &args.message_id, &args.task_run_id) {
+        (true, None, _) => Some("a system notice requires a stable messageId"),
+        (true, _, Some(_)) => Some("a system notice cannot carry a taskRunId"),
+        (false, None, Some(_)) => Some("taskRunId requires a stable messageId"),
+        _ => None,
     };
-    let origin = author
-        .map(|session_id| genehub_proto::InputOrigin {
-            machine_id: state.machine.machine_id.clone(),
-            machine_name: Some(crate::link::default_display_name()),
-            session_id: session_id.into(),
-        })
-        .or(origin);
-    if let Some(message_id) = message_id {
+    if let Some(message) = invalid {
+        return reject(ErrorCode::BadRequest, message);
+    }
+    // A verified Session controller supplies its own origin.
+    let origin = system
+        .then_some("system")
+        .or(caller.session_controller_id())
+        .map(|session_id| state.input_origin(session_id))
+        .or(args.origin);
+    if let Some(message_id) = args.message_id {
         // The inbox commits an identical retry once and routes attachments
         // when the queue can deliver, independently of the running Agent.
-        let source = if system {
-            "system"
-        } else if origin.is_some() {
-            "agent"
-        } else {
-            "user"
+        let source = match (system, &origin) {
+            (true, _) => "system",
+            (false, Some(_)) => "agent",
+            _ => "user",
         };
-        return state
-            .sessions
+        return sessions
             .accept_input(
-                &session_id,
+                &args.session_id,
                 message_id,
-                text,
-                attachments,
-                task_run_id,
+                args.text,
+                args.attachments,
+                args.task_run_id,
                 source,
                 origin,
             )
-            .await
-            .map_err(protocol_failure);
-    }
-    if task_run_id.is_some() {
-        return rejected(
-            ErrorCode::BadRequest,
-            "taskRunId requires a stable messageId",
-        );
+            .await;
     }
     let media_tags = crate::agent_routing::media_tags_for_mimes(
-        attachments
+        args.attachments
             .iter()
             .map(|attachment| attachment.mime.as_str()),
     );
-    crate::agent_routing::route_session(state, &session_id, None, media_tags)
-        .await
-        .map_err(protocol_failure)?;
+    crate::agent_routing::route_session(state, &args.session_id, None, media_tags).await?;
     let providers = state.providers().await;
-    state
-        .sessions
+    sessions
         .send(
-            &session_id,
-            text,
-            attachments,
+            &args.session_id,
+            args.text,
+            args.attachments,
             &providers,
-            continues_round,
+            args.continues_round,
             None,
             origin,
         )
         .await
         .map(|_| ())
-        .map_err(protocol_failure)
 }
 
-async fn edit_workspace_files(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    args: genehub_proto::FileMutationArgs,
-) -> Result<(), ProtocolError> {
-    let genehub_proto::FileMutationArgs { workspace_id, edit } = args;
-    use genehub_proto::FileEdit::*;
+async fn edit_workspace_files(state: &Shared, args: FileMutationArgs) -> anyhow::Result<()> {
+    let FileMutationArgs { workspace_id, edit } = args;
+    use FileEdit::*;
     let resolve = async |path: &str| state.workspaces.resolve(&workspace_id, path).await;
     let result: anyhow::Result<()> = async {
         match edit {
@@ -941,180 +868,108 @@ async fn edit_workspace_files(
     .await;
     // Deletion or a failed transfer can have changed part of the tree.
     state.workspaces.views.files_changed(&workspace_id);
-    result.map_err(protocol_failure)
+    result
 }
 
-async fn commit_workspace(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    args: genehub_proto::GitCommitArgs,
-) -> Result<String, ProtocolError> {
-    let workspace = state
-        .workspaces
-        .get(&args.workspace_id)
-        .await
-        .map_err(protocol_failure)?;
-    let commit = git::commit(&workspace.root, &args.message, &args.paths)
-        .await
-        .map_err(protocol_failure)?;
+async fn commit_workspace(state: &Shared, args: GitCommitArgs) -> anyhow::Result<String> {
+    let workspace = state.workspaces.get(&args.workspace_id).await?;
+    let commit = git::commit(&workspace.root, &args.message, &args.paths).await?;
     state.workspaces.views.files_changed(&args.workspace_id);
     Ok(commit)
 }
 
 async fn configure_file_access(
     state: &Shared,
-    _: &crate::authz::Principal,
-    args: genehub_proto::FileAccessConfigureArgs,
-) -> Result<genehub_proto::FileAccessInfo, ProtocolError> {
-    match crate::file_access::configure(state, &args.expected_revision, args.additional_directories)
+    args: FileAccessConfigureArgs,
+) -> ProtocolResult<FileAccessInfo> {
+    crate::file_access::configure(state, &args.expected_revision, args.additional_directories)
         .await
-    {
-        Ok(receipt) => Ok(receipt),
-        Err(error) if error.to_string().contains("revision conflict") => {
-            rejected(ErrorCode::Conflict, error.to_string())
-        }
-        Err(error) => rejected(ErrorCode::BadRequest, error.to_string()),
-    }
-}
-
-async fn edit_preview_annotations(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    args: genehub_proto::SessionPreviewEditArgs,
-) -> Result<(), ProtocolError> {
-    state
-        .sessions
-        .edit_preview_annotations(Some(&state.workspaces), &args.session_id, args.change)
-        .await
-        .map_err(protocol_failure)
+        .map_err(|error| {
+            let message = error.to_string();
+            let code = if message.contains("revision conflict") {
+                ErrorCode::Conflict
+            } else {
+                ErrorCode::BadRequest
+            };
+            wire_error(code, message)
+        })
 }
 
 async fn configure_session_runtime(
     state: &Shared,
-    _: &crate::authz::Principal,
-    args: genehub_proto::SessionRuntimeArgs,
-) -> Result<Option<genehub_proto::SessionSummary>, ProtocolError> {
-    let genehub_proto::SessionRuntimeArgs { session_id, change } = args;
-    if let genehub_proto::SessionRuntimeChange::Model { model_id } = &change {
-        let summary = state
-            .sessions
-            .metadata_summary(&session_id, None)
-            .await
-            .map_err(protocol_failure)?;
+    args: SessionRuntimeArgs,
+) -> anyhow::Result<SessionSummary> {
+    let SessionRuntimeArgs { session_id, change } = args;
+    if let SessionRuntimeChange::Model { model_id } = &change {
+        let summary = state.sessions.metadata_summary(&session_id, None).await?;
         let owner =
             crate::agent_routing::agent_offering_model(state, model_id, &summary.agent_id).await;
         if let Some(agent_id) = owner.filter(|owner| owner != &summary.agent_id) {
-            return switch_agent(
-                state,
-                &session_id,
-                SessionAgentTarget {
-                    agent_id,
-                    model_id: Some(model_id.clone()),
-                    mode_id: None,
-                    effort_id: None,
-                    fast: None,
-                    runtime_values: Default::default(),
-                },
-            )
-            .await
-            .map(Some);
+            let target = crate::agent_routing::target_with_model(agent_id, Some(model_id.clone()));
+            return switch_agent(state, &session_id, target).await;
         }
         crate::agent_routing::ensure_concrete_route_allowed(
             state,
             &summary.agent_id,
             Some(model_id.clone()),
         )
-        .await
-        .map_err(protocol_failure)?;
+        .await?;
     }
     state
         .sessions
         .configure_runtime(&session_id, change, &state.providers().await)
         .await
-        .map(Some)
-        .map_err(protocol_failure)
+}
+
+async fn allowed_target(
+    state: &Shared,
+    mut target: SessionAgentTarget,
+) -> anyhow::Result<SessionAgentTarget> {
+    use crate::agent_routing::ensure_concrete_route_allowed;
+    target.model_id =
+        ensure_concrete_route_allowed(state, &target.agent_id, target.model_id).await?;
+    Ok(target)
 }
 
 async fn switch_agent(
     state: &Shared,
     session_id: &str,
-    mut target: SessionAgentTarget,
-) -> Result<genehub_proto::SessionSummary, ProtocolError> {
-    target.model_id = crate::agent_routing::ensure_concrete_route_allowed(
-        state,
-        &target.agent_id,
-        target.model_id,
-    )
-    .await
-    .map_err(protocol_failure)?;
+    target: SessionAgentTarget,
+) -> anyhow::Result<SessionSummary> {
+    let target = allowed_target(state, target).await?;
     state
         .sessions
         .switch_agent(session_id, target, &state.providers().await)
         .await
-        .map_err(protocol_failure)
 }
 
-async fn route_session(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    args: genehub_proto::SessionRouteArgs,
-) -> Result<genehub_proto::SessionSummary, ProtocolError> {
-    let tags = crate::agent_routing::validate_selected_tags(args.tags).map_err(protocol_failure)?;
-    let media_tags =
-        crate::agent_routing::validate_media_tags(args.media_tags).map_err(protocol_failure)?;
-    crate::agent_routing::route_session(state, &args.session_id, Some(tags), media_tags)
-        .await
-        .map_err(protocol_failure)
+async fn route_session(state: &Shared, args: SessionRouteArgs) -> anyhow::Result<SessionSummary> {
+    let tags = crate::agent_routing::validate_selected_tags(args.tags)?;
+    let media_tags = crate::agent_routing::validate_media_tags(args.media_tags)?;
+    crate::agent_routing::route_session(state, &args.session_id, Some(tags), media_tags).await
 }
 
 use crate::client_debug::debug_client;
 
-async fn import_session(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    args: genehub_proto::SessionImportArgs,
-) -> Result<genehub_proto::SessionSummary, ProtocolError> {
-    let workspace = state
-        .workspaces
-        .get(&args.workspace_id)
-        .await
-        .map_err(protocol_failure)?;
+async fn import_session(state: &Shared, args: SessionImportArgs) -> anyhow::Result<SessionSummary> {
+    let workspace = state.workspaces.get(&args.workspace_id).await?;
     state
         .sessions
         .import(&args.workspace_id, workspace.root, &args.candidate_id)
         .await
-        .map_err(protocol_failure)
-}
-
-async fn record_speech_feedback(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    args: Box<genehub_proto::SpeechSelection>,
-) -> Result<genehub_proto::SpeechFeedbackReceipt, ProtocolError> {
-    crate::speech::record_feedback_for_state(
-        state,
-        crate::speech::FeedbackSubmission {
-            workspace_id: args.workspace_id,
-            request_id: args.request_id,
-            selected_candidate_id: args.selected_candidate_id,
-            rejected_candidate_id: args.rejected_candidate_id,
-            scope: args.scope,
-        },
-    )
-    .await
-    .map_err(protocol_failure)
 }
 
 async fn workspace_lifecycle(
     state: &Shared,
-    caller: &crate::authz::Principal,
-    genehub_proto::WorkspaceLifecycleArgs {
+    caller: &Principal,
+    WorkspaceLifecycleArgs {
         workspace_id,
         operation,
         stop,
-    }: genehub_proto::WorkspaceLifecycleArgs,
-) -> Result<Vec<String>, ProtocolError> {
-    use genehub_proto::WorkspaceLifecycle::*;
+    }: WorkspaceLifecycleArgs,
+) -> anyhow::Result<Vec<String>> {
+    use WorkspaceLifecycle::*;
+    let workspace_error = |error| Rejection(bad_request(error));
     let planned = match operation {
         Remove => state.workspaces.removal_plan(&workspace_id).await,
         Terminate | Resume => {
@@ -1124,18 +979,22 @@ async fn workspace_lifecycle(
                 .await
         }
     }
-    .map_err(bad_request)?;
+    .map_err(workspace_error)?;
     let stop = operation == Terminate || operation == Remove && stop == Some(true);
     if stop {
         state.hooks.stop(&planned);
-        if let Err(error) = state.sessions.stop_workspaces(&planned).await {
-            let message = if operation == Terminate {
-                format!("项目已终止，但有会话未能完全停下（{error:#}）；可再次终止以重试。")
-            } else {
-                format!("有会话未能停下（{error:#}），暂未移除；请稍后重试移除。")
-            };
-            return rejected(ErrorCode::Conflict, message);
-        }
+        state
+            .sessions
+            .stop_workspaces(&planned)
+            .await
+            .map_err(|error| {
+                let message = if operation == Terminate {
+                    format!("项目已终止，但有会话未能完全停下（{error:#}）；可再次终止以重试。")
+                } else {
+                    format!("有会话未能停下（{error:#}），暂未移除；请稍后重试移除。")
+                };
+                Rejection(wire_error(ErrorCode::Conflict, message))
+            })?;
     }
     tracing::info!(workspace = %workspace_id, ?caller, ?operation, members = planned.len(), stop, "workspace.lifecycle");
     if operation != Remove {
@@ -1144,21 +1003,20 @@ async fn workspace_lifecycle(
     if state
         .sessions
         .has_blocking_workspace_sessions(&planned)
-        .await
-        .map_err(protocol_failure)?
+        .await?
     {
         let message = if stop {
             "项目里仍有会话在运行或等待交互（可能由另一个版本的 GeneHub 打开着），暂未移除；请在那边处理后再重试移除。"
         } else {
             "项目或成员仍有运行中、等待交互的会话，请先处理后再移除。"
         };
-        return rejected(ErrorCode::Conflict, message);
+        return reject(ErrorCode::Conflict, message);
     }
     let removed = state
         .workspaces
         .remove_planned(&workspace_id, &planned)
         .await
-        .map_err(bad_request)?;
+        .map_err(workspace_error)?;
     if stop {
         state.hooks.stop(&planned);
     }
@@ -1166,20 +1024,18 @@ async fn workspace_lifecycle(
 }
 
 async fn create_directory(
-    _: &Shared,
-    _: &crate::authz::Principal,
-    genehub_proto::DirectoryMkdirArgs { parent, name }: genehub_proto::DirectoryMkdirArgs,
-) -> Result<(), ProtocolError> {
+    DirectoryMkdirArgs { parent, name }: DirectoryMkdirArgs,
+) -> ProtocolResult<()> {
     crate::workspace::mkdir_directory(Path::new(&parent), &name).map_err(protocol_failure)?;
     tracing::info!(%parent, %name, "directory.mkdir");
     Ok(())
 }
 
-fn ready_hub(state: &Shared) -> Result<&crate::link::SharedLink, ProtocolError> {
-    state.link.get().ok_or_else(|| ProtocolError {
-        code: ErrorCode::Internal,
-        message: "the daemon is still starting up".into(),
-    })
+fn ready_hub(state: &Shared) -> ProtocolResult<&crate::link::SharedLink> {
+    state
+        .link
+        .get()
+        .ok_or_else(|| wire_error(ErrorCode::Internal, "the daemon is still starting up"))
 }
 
 fn enrollment_error(error: anyhow::Error) -> ProtocolError {
@@ -1192,38 +1048,35 @@ fn enrollment_error(error: anyhow::Error) -> ProtocolError {
     ProtocolError { code, message }
 }
 
-async fn unpair_hub(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    (): (),
-) -> Result<genehub_proto::HubStatus, ProtocolError> {
+async fn unpair_hub(state: &Shared) -> ProtocolResult<HubStatus> {
     if let Some(link) = state.link.get() {
         link.unpair().await.map_err(protocol_failure)?;
     }
-    Ok(genehub_proto::HubStatus::Unpaired)
+    Ok(HubStatus::Unpaired)
 }
 
 async fn stop_process(
     state: &Shared,
-    caller: &crate::authz::Principal,
-    genehub_proto::ProcessStopArgs { session_id, pid }: genehub_proto::ProcessStopArgs,
-) -> Result<(), ProtocolError> {
+    caller: &Principal,
+    ProcessStopArgs { session_id, pid }: ProcessStopArgs,
+) -> anyhow::Result<()> {
     let session_id = match (session_id, pid) {
         (Some(session_id), _) => session_id,
         (None, Some(pid)) => {
             crate::dataplane::service_preview::process_snapshot(state, caller, None)
-                .await
-                .map_err(protocol_failure)?
+                .await?
                 .into_iter()
                 .find(|row| row.pid == pid)
                 .map(|row| row.session_id)
-                .ok_or_else(|| ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: format!("no process {pid} is running for any session on this machine"),
+                .ok_or_else(|| {
+                    Rejection(wire_error(
+                        ErrorCode::NotFound,
+                        format!("no process {pid} is running for any session on this machine"),
+                    ))
                 })?
         }
         (None, None) => {
-            return rejected(
+            return reject(
                 ErrorCode::BadRequest,
                 "provide a process id or an exact session id",
             )
@@ -1235,11 +1088,11 @@ async fn stop_process(
     };
     match state.processes.stop(&session_id, pid).await {
         crate::processes::Stopped::Yes => Ok(()),
-        crate::processes::Stopped::NotThisSession => rejected(
+        crate::processes::Stopped::NotThisSession => reject(
             ErrorCode::NotFound,
             format!("no process {pid} belongs to {session_id}"),
         ),
-        crate::processes::Stopped::Unknown => rejected(
+        crate::processes::Stopped::Unknown => reject(
             ErrorCode::Internal,
             "this machine could not be asked what is running",
         ),
@@ -1250,50 +1103,35 @@ async fn stop_process(
 /// Payload values are deliberately ignored; names are compile-time constants.
 async fn provider_operation(
     state: &Shared,
-    caller: &crate::authz::Principal,
-    genehub_proto::ProviderOperationArgs {
+    caller: &Principal,
+    ProviderOperationArgs {
         session_id,
         operation,
-    }: genehub_proto::ProviderOperationArgs,
-) -> Result<genehub_proto::ProviderOperationReceipt, ProtocolError> {
+    }: ProviderOperationArgs,
+) -> ProtocolResult<ProviderOperationReceipt> {
     if caller.session_controller_id().is_some()
-        && matches!(
-            operation,
-            genehub_proto::ProviderOperationCommand::Submit { .. }
-        )
+        && matches!(operation, ProviderOperationCommand::Submit { .. })
     {
         return provider_requires_human();
     }
-    provider_session(caller, &session_id)?;
+    require_own_session(caller, &session_id, PROVIDER_SESSION_DENIED)?;
     // Preparing a card stops the initiating execution, so persistence is independent of the CLI call.
     let state = state.clone();
-    match tokio::spawn(async move {
-        crate::provider_control::execute(&state, &session_id, operation).await
-    })
+    finish_durable_request(
+        "配置请求处理意外中止；请读取原操作回执",
+        provider_operation_failure,
+        async move { crate::provider_control::execute(&state, &session_id, operation).await },
+    )
     .await
-    {
-        Ok(reply) => reply.map_err(provider_operation_failure),
-        Err(_) => rejected(
-            ErrorCode::Internal,
-            "配置请求处理意外中止；请读取原操作回执",
-        ),
-    }
 }
 
-fn provider_session(
-    caller: &crate::authz::Principal,
-    session_id: &str,
-) -> Result<(), ProtocolError> {
-    if caller
+const PROVIDER_SESSION_DENIED: &str = "provider operation belongs to another Session";
+
+fn require_own_session(caller: &Principal, session_id: &str, message: &str) -> ProtocolResult<()> {
+    caller
         .session_controller_id()
-        .is_some_and(|id| id != session_id)
-    {
-        return rejected(
-            ErrorCode::Forbidden,
-            "provider operation belongs to another Session",
-        );
-    }
-    Ok(())
+        .filter(|id| *id != session_id)
+        .map_or(Ok(()), |_| rejected(ErrorCode::Forbidden, message))
 }
 
 fn provider_operation_failure(error: anyhow::Error) -> ProtocolError {
@@ -1302,18 +1140,15 @@ fn provider_operation_failure(error: anyhow::Error) -> ProtocolError {
     }
     let root = error.root_cause();
     if root.is::<std::io::Error>() || root.is::<serde_json::Error>() {
-        return ProtocolError {
-            code: ErrorCode::Internal,
-            message: "配置操作存储不可用；请检查原操作回执后重试，不会盲目重复保存".into(),
-        };
+        return wire_error(
+            ErrorCode::Internal,
+            "配置操作存储不可用；请检查原操作回执后重试，不会盲目重复保存",
+        );
     }
-    ProtocolError {
-        code: ErrorCode::BadRequest,
-        message: error.to_string(),
-    }
+    wire_error(ErrorCode::BadRequest, error.to_string())
 }
 
-fn provider_requires_human<T>() -> Result<T, ProtocolError> {
+fn provider_requires_human<T>() -> ProtocolResult<T> {
     rejected(
         ErrorCode::Forbidden,
         "provider 配置须由 Human 确认；请用 provider configure 创建配置卡片",
@@ -1322,55 +1157,37 @@ fn provider_requires_human<T>() -> Result<T, ProtocolError> {
 
 async fn settings_provider(
     state: &Shared,
-    caller: &crate::authz::Principal,
-    change: genehub_proto::ProviderSettingsChange,
-) -> Result<(), ProtocolError> {
+    caller: &Principal,
+    change: ProviderSettingsChange,
+) -> ProtocolResult<()> {
     if caller.session_controller_id().is_some() {
         return provider_requires_human();
     }
-    state
-        .change_provider(change)
-        .await
-        .map_err(protocol_failure)
+    state.change_provider(change).await.map_err(protocol_failure)
 }
 
-async fn check_update(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    component: genehub_proto::UpdateComponent,
-) -> Result<genehub_proto::UpdateStatus, ProtocolError> {
+async fn check_update(state: &Shared, component: UpdateComponent) -> ProtocolResult<UpdateStatus> {
     match component {
-        genehub_proto::UpdateComponent::Daemon => {
-            crate::host_update::check().map_err(|message| ProtocolError {
-                code: ErrorCode::Unsupported,
-                message,
-            })
-        }
-        genehub_proto::UpdateComponent::App => {
+        UpdateComponent::Daemon => crate::host_update::check()
+            .map_err(|message| wire_error(ErrorCode::Unsupported, message)),
+        UpdateComponent::App => {
             let manifest_url = state.config.read().await.update_manifest_url.clone();
             Ok(crate::updates::check(&manifest_url, &crate::version::app_version()).await)
         }
     }
 }
 
-async fn apply_update(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    (): (),
-) -> Result<(), ProtocolError> {
-    crate::host_update::apply("web").map_err(|message| ProtocolError {
-        code: ErrorCode::Unsupported,
-        message,
-    })?;
+async fn apply_update(state: &Shared) -> ProtocolResult<()> {
+    crate::host_update::apply("web")
+        .map_err(|message| wire_error(ErrorCode::Unsupported, message))?;
     state.reload.notify_waiters();
     Ok(())
 }
 
 async fn device_invite(
     state: &Shared,
-    _: &crate::authz::Principal,
     scope: Option<serde_json::Value>,
-) -> Result<genehub_proto::DeviceInvite, ProtocolError> {
+) -> ProtocolResult<DeviceInvite> {
     if scope.is_some() {
         return rejected(
             ErrorCode::BadRequest,
@@ -1383,78 +1200,63 @@ async fn device_invite(
     Ok(invite)
 }
 
-async fn device_claim(
-    _: &Shared,
-    _: &crate::authz::Principal,
-    _: genehub_proto::DeviceClaimArgs,
-) -> Result<genehub_proto::DeviceCredential, ProtocolError> {
+async fn device_claim(_: DeviceClaimArgs) -> ProtocolResult<DeviceCredential> {
     rejected(
         ErrorCode::Unauthorized,
         "配对邀请只能在对应的加密引导连接中兑换",
     )
 }
 
-async fn device_revoke(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    args: genehub_proto::DeviceRevokeArgs,
-) -> Result<(), ProtocolError> {
-    state
-        .devices
-        .revoke(&args.device_id)
-        .map(|_| ())
-        .map_err(protocol_failure)
-}
-
-async fn device_remote(
-    state: &Shared,
-    _: &crate::authz::Principal,
-    change: genehub_proto::DeviceRemoteChange,
-) -> Result<(), ProtocolError> {
-    use genehub_proto::DeviceRemoteChange::*;
-    match (change, state.remote.get()) {
-        (
-            Attach {
-                relay_url,
-                join_token,
-                channel_count,
-            },
-            Some(remote),
-        ) => remote
+async fn device_remote(state: &Shared, change: DeviceRemoteChange) -> ProtocolResult<()> {
+    use DeviceRemoteChange::*;
+    let remote = state.remote.get();
+    match change {
+        Attach {
+            relay_url,
+            join_token,
+            channel_count,
+        } => remote
+            .ok_or_else(|| wire_error(ErrorCode::Internal, "the daemon is still starting up"))?
             .set_channels(&relay_url, join_token, channel_count.unwrap_or(1))
             .await
             .map_err(bad_request),
-        (Attach { .. }, None) => rejected(ErrorCode::Internal, "the daemon is still starting up"),
-        (Detach, Some(remote)) => remote.clear().await.map_err(protocol_failure),
-        (Detach, None) => Ok(()),
+        Detach => match remote {
+            Some(remote) => remote.clear().await.map_err(protocol_failure),
+            None => Ok(()),
+        },
     }
 }
 
 /// The wire code for diagnostics and the published prefix for CLI error text.
 pub(crate) fn error_code_names(code: ErrorCode) -> (&'static str, &'static str) {
+    let (_, wire, cli) = error_response(code);
+    (wire, cli)
+}
+
+pub(crate) fn error_response(code: ErrorCode) -> (u16, &'static str, &'static str) {
     match code {
-        ErrorCode::BadRequest => ("badRequest", "bad_request"),
-        ErrorCode::Unauthorized => ("unauthorized", "unauthorized"),
-        ErrorCode::NotFound => ("notFound", "not_found"),
-        ErrorCode::Conflict => ("conflict", "conflict"),
-        ErrorCode::Unsupported => ("unsupported", "unsupported"),
-        ErrorCode::Forbidden => ("forbidden", "forbidden"),
-        ErrorCode::Internal => ("internal", "internal"),
-        ErrorCode::WebProtocol => ("webProtocol", "protocol_mismatch"),
+        ErrorCode::BadRequest => (400, "badRequest", "bad_request"),
+        ErrorCode::Unauthorized => (401, "unauthorized", "unauthorized"),
+        ErrorCode::NotFound => (404, "notFound", "not_found"),
+        ErrorCode::Conflict => (409, "conflict", "conflict"),
+        ErrorCode::Unsupported => (422, "unsupported", "unsupported"),
+        ErrorCode::Forbidden => (403, "forbidden", "forbidden"),
+        ErrorCode::Internal => (500, "internal", "internal"),
+        ErrorCode::WebProtocol => (426, "webProtocol", "protocol_mismatch"),
     }
 }
 
-pub(crate) async fn hub_status(state: &Shared) -> genehub_proto::HubStatus {
+pub(crate) async fn hub_status(state: &Shared) -> HubStatus {
     match state.link.get() {
         Some(link) => link.status().await,
-        None => genehub_proto::HubStatus::Unpaired,
+        None => HubStatus::Unpaired,
     }
 }
 
-async fn remote_status(state: &Shared) -> genehub_proto::RemoteAccess {
+async fn remote_status(state: &Shared) -> RemoteAccess {
     match state.remote.get() {
         Some(remote) => remote.status().await,
-        None => genehub_proto::RemoteAccess {
+        None => RemoteAccess {
             relay_url: None,
             rendezvous_url: None,
             channels: None,

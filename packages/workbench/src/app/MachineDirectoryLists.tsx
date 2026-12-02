@@ -26,6 +26,12 @@ import { MachineFilter, machineStateLabel as stateLabel } from "./MachineFilter"
 /** `apply` removes projects or (un)archives sessions; the others are project-only. */
 type BatchAction = "apply" | "terminate" | "resume";
 
+function toggleKey(keys: Set<string>, key: string) {
+  const next = new Set(keys);
+  if (!next.delete(key)) next.add(key);
+  return next;
+}
+
 // A member is resumed by its terminated ancestor, so ancestors go first.
 function ancestorsFirst(workspaces: WorkspaceInfo[]) {
   const { byId } = buildAgentSpaceTree(workspaces);
@@ -109,6 +115,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   useEffect(() => { setSelection(new Set()); setConfirming(false); }, [machineId, query, filter, projectFilter, section, includeArchived]);
   const sources = directory.sources;
   useEffect(() => { for (const row of directory.sources) if (fresh(row)) initializeReplyReads(row.target.deviceHandle ?? row.target.id, row.sessions); }, [directory]);
+  const trees = new Map(sources.map(row => [row, buildAgentSpaceTree(row.workspaces)]));
   const selectedSources = sources.filter(row => !machineId || row.target.id === machineId);
   const run = async (action: () => Promise<unknown>) => {
     if (lock.current) return;
@@ -133,7 +140,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   };
   const q = query.trim().toLocaleLowerCase(), narrowed = Boolean(q || filter !== "all");
   const matches = (row: MachineSummary, s: SessionSummary) => {
-    const workspace = buildAgentSpaceTree(row.workspaces).byId.get(s.workspaceId);
+    const workspace = trees.get(row)?.byId.get(s.workspaceId);
     return isDefaultConversationSession(s, workspace) && matchesConversationArchive(s, includeArchived, !includeArchived) && `${s.title} ${s.description ?? ""} ${workspace?.name ?? ""}`.toLocaleLowerCase().includes(q)
       && matchesAttention(s, filter, hasUnreadReply(row.target.deviceHandle ?? row.target.id, s));
   };
@@ -143,7 +150,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     return owner ? [keyOf(owner.target,member.workspaceId)] : [];
   }))));
   const groups = sources.flatMap(row => {
-    const tree = buildAgentSpaceTree(row.workspaces);
+    const tree = trees.get(row)!;
     return [...tree.roots,...tree.anomalies].filter(({workspace}) => (!references.has(keyOf(row.target,workspace.id)) || Boolean(workspace.agentSpace?.members?.length))).map(({workspace}) => {
       const key = keyOf(row.target,workspace.id);
       const children = workspaceMembers(sources,row,workspace,{ tree });
@@ -165,21 +172,13 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     && (section !== "projects" || projectFilter === "all" || (projectFilter === "builtin" ? g.workspace.builtin : g.allChildren.length > 0)));
   if (rankCache.current.version !== catalogVersion) rankCache.current = { version: catalogVersion, times: {} };
   for (const g of groups) {
-    if (rankCache.current.times[g.key] === undefined) {
-      rankCache.current.times[g.key] = g.frontAt;
-    }
+    rankCache.current.times[g.key] ??= g.frontAt;
   }
   const times = rankCache.current.times;
   const orderedGroups = section === "projects" ? groups.sort((a,b) => (times[b.key] ?? 0) - (times[a.key] ?? 0)
     || a.workspace.name.localeCompare(b.workspace.name)) : [];
   const { pinned: pinnedProjects, normal: ordinaryProjects } = splitPinnedSessions(orderedGroups, group => group.pinned);
-  const toggleProject = (g: typeof orderedGroups[number]) => {
-    setExpandedProjects(old => {
-      const next = new Set(old);
-      next.has(g.key) ? next.delete(g.key) : next.add(g.key);
-      return next;
-    });
-  };
+  const toggleProject = (g: typeof orderedGroups[number]) => setExpandedProjects(old => toggleKey(old, g.key));
 
   // The machines the user is looking at keep their live subscriptions first.
   // Our expansion shows member Spaces only, so an expanded project's member
@@ -218,7 +217,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
   const chosenGroups = section === "projects" ? orderedGroups.filter(g => chosen.has(g.key)) : [];
   const activeChosen = chosenGroups.flatMap(g => g.allSessions).filter(s => s.status === "running" || s.status === "waiting").length;
   const actionLabel = (action: BatchAction) => action === "terminate" ? "终止" : action === "resume" ? "恢复运行" : section === "projects" ? "移除" : includeArchived ? "恢复" : "归档";
-  const toggle = (key: string) => setSelection(old => { const next = new Set(old); next.has(key) ? next.delete(key) : next.add(key); return next; });
+  const toggle = (key: string) => setSelection(old => toggleKey(old, key));
   const batch = async (action: BatchAction) => run(async () => {
     setConfirming(false);
     let succeeded = 0;
@@ -254,7 +253,7 @@ export function MachineDirectoryLists({ connections, directory:sharedDirectory, 
     // fresh authenticated connection before it can read the selected body.
     const canOpen = fresh(row) || Boolean(row.cached) && row.target.online !== false
       && row.state !== "denied" && row.state !== "offline";
-    const workspace = buildAgentSpaceTree(row.workspaces).byId.get(session.workspaceId), key = keyOf(row.target, session.id);
+    const workspace = trees.get(row)?.byId.get(session.workspaceId), key = keyOf(row.target, session.id);
     const machineKey = row.target.deviceHandle ?? row.target.id;
     const pinned = sessionPinned(machineKey, session.id);
     const unread = hasUnreadReply(machineKey, session);

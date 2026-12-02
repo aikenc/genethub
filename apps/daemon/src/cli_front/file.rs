@@ -1,16 +1,5 @@
-//! `genet file`: download one file from another machine to this one.
-//!
-//! The download is a daemon-owned task, not part of the CLI invocation that
-//! asked for it. A caller that disconnects — including a `--machine … shell`
-//! that started it on another machine and then hit its own timeout — does not
-//! stop the transfer, and `file transfer status` finds it again.
-//!
-//! The receiver decides completion: bytes land in a partial file beside the
-//! destination, the source's SHA-256 is compared with what was written, and
-//! only then is the partial renamed into place. A transfer that loses its
-//! connection retries from what is already on disk; one that outlives the
-//! daemon is marked `interrupted` and resumes when the same download is asked
-//! for again. A source that changes in between is refused, never spliced.
+//! Daemon-owned downloads survive a CLI disconnect and resume from a partial file.
+//! The receiver verifies the source digest before publishing the destination.
 
 use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
@@ -22,11 +11,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::generic::reject_args;
 use super::output::{self, CliFailure};
 use super::rpc::{Rpc, RpcError};
 use super::target::Selection;
-use super::{query, EXIT_FAILED, EXIT_OK};
-use crate::dataplane::sync::Projection;
+use super::{query, EXIT_OK};
+use crate::dataplane::{file_table::FileTableAdapter, sync::Projection};
 use crate::session::store::now_ms;
 use crate::transfer::wire::{FileIdentity, FileReadHead, FileReadRequest};
 
@@ -81,7 +71,7 @@ pub struct Transfer {
 }
 
 struct Live {
-    receipt: Arc<Mutex<TransferReceipt>>,
+    receipt: Mutex<TransferReceipt>,
     received: AtomicU64,
     changes: Projection,
     cancel: tokio::sync::watch::Sender<bool>,
@@ -108,27 +98,17 @@ impl Registry {
     }
 
     fn start_record(&self, record: Transfer) -> anyhow::Result<Arc<Live>> {
-        // Resuming the transfer id creates a new source. Waiters on the old
-        // attempt can still read its terminal receipt.
-        let changes = Projection::default();
-        changes.commit_confirmed(
-            || persist(self, record),
-            |record| {
-                let received = AtomicU64::new(record.received_bytes);
-                let receipt = changes.source_entry("file.transfer", || {
-                    Mutex::new(TransferReceipt {
-                        record,
-                        write_error: None,
-                    })
-                });
-                Arc::new(Live {
-                    changes: changes.clone(),
-                    receipt,
-                    received,
-                    cancel: tokio::sync::watch::channel(false).0,
-                })
-            },
-        )
+        // A retry has its own notification source. Existing waiters keep
+        // the previous attempt's terminal receipt.
+        let record = persist(self, record)?;
+        let live = Arc::new(Live {
+            changes: Projection::default(),
+            received: AtomicU64::new(record.received_bytes),
+            receipt: Mutex::new(TransferReceipt { record, write_error: None }),
+            cancel: tokio::sync::watch::channel(false).0,
+        });
+        live.changes.invalidate();
+        Ok(live)
     }
 
     fn confirm_receipt(
@@ -136,19 +116,23 @@ impl Registry {
         live: Option<&Live>,
         next: impl FnOnce() -> Transfer,
     ) -> anyhow::Result<()> {
-        let source = live.map_or(&self.source, |live| &live.changes);
-        source.commit_confirmed(
-            || persist(self, next()),
-            |record| {
-                if let Some(live) = live {
-                    let mut receipt = live.receipt.lock().expect("confirmed transfer receipt");
-                    live.received
-                        .store(record.received_bytes, Ordering::Relaxed);
-                    receipt.record = record;
-                    receipt.write_error = None;
-                }
-            },
-        )
+        live.map_or(&self.source, |live| &live.changes)
+            .commit_confirmed(
+                || {
+                    let mut record = next();
+                    record.updated_at_ms = now_ms();
+                    persist(self, record)
+                },
+                |record| {
+                    if let Some(live) = live {
+                        let mut receipt = live.receipt.lock().expect("confirmed transfer receipt");
+                        live.received
+                            .store(record.received_bytes, Ordering::Relaxed);
+                        receipt.record = record;
+                        receipt.write_error = None;
+                    }
+                },
+            )
     }
 }
 
@@ -160,7 +144,7 @@ fn registry() -> Result<Arc<Registry>, CliFailure> {
 
 fn persist(registry: &Registry, transfer: Transfer) -> anyhow::Result<Transfer> {
     let path = registry.dir.join(format!("{}.json", transfer.transfer_id));
-    crate::config::save_private_confirmed(&path, &serde_json::to_vec_pretty(&transfer)?)?;
+    FileTableAdapter(&path).replace(&transfer, true)?;
     Ok(transfer)
 }
 
@@ -169,23 +153,20 @@ fn transfer_receipt(registry: &Registry, live: Option<&Live>, id: &str) -> Optio
         return Some(live.snapshot());
     }
     let suffix = id.strip_prefix("tr_")?;
-    if suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
+    (suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(())?;
     let path = registry.dir.join(format!("{id}.json"));
-    let mut transfer: Transfer = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    if transfer.transfer_id != id {
-        return None;
-    }
+    let mut transfer = FileTableAdapter(&path)
+        .read::<Transfer>()
+        .ok()
+        .flatten()
+        .filter(|row| row.transfer_id == id)?;
     // Without its in-memory owner, a running receipt is an interrupted download.
     if transfer.state.active() {
-        transfer.state = TransferState::Interrupted;
-        transfer.error = Some("the daemon stopped during this transfer".into());
-        if let (Some(source), Ok(partial)) = (
-            &transfer.source_identity,
-            std::fs::metadata(&transfer.partial),
-        ) {
-            transfer.received_bytes = partial.len().min(source.size);
+        transfer.stop(Stop::Retry("the daemon stopped during this transfer".into()));
+        if let Some(source) = &transfer.source_identity {
+            if let Ok(partial) = std::fs::metadata(&transfer.partial) {
+                transfer.received_bytes = partial.len().min(source.size);
+            }
         }
     }
     Some(transfer)
@@ -198,13 +179,10 @@ fn transfer_receipts<'a>(
     let stored = std::fs::read_dir(&registry.dir)
         .into_iter()
         .flatten()
-        .filter_map(Result::ok)
         .filter_map(move |entry| {
-            let name = entry.file_name();
+            let name = entry.ok()?.file_name();
             let id = name.to_str()?.strip_suffix(".json")?;
-            if live.contains_key(id) {
-                return None;
-            }
+            (!live.contains_key(id)).then_some(())?;
             transfer_receipt(registry, None, id)
         });
     live.values().map(|live| live.snapshot()).chain(stored)
@@ -218,7 +196,6 @@ fn update(
     registry.confirm_receipt(Some(live), || {
         let mut next = live.snapshot();
         change(&mut next);
-        next.updated_at_ms = now_ms();
         next
     })
 }
@@ -250,30 +227,31 @@ fn start(args: DownloadArgs) -> Result<(Transfer, Arc<Live>), CliFailure> {
         overwrite,
         ..
     } = args;
-    if crate::guest_paths::inbound_absolute(&source).is_none() {
-        return Err(CliFailure::invalid_args(
-            "the source must be an absolute path on the source machine",
-        ));
-    }
+    reject_args!(crate::guest_paths::inbound_absolute(&source).is_none() =>
+        "the source must be an absolute path on the source machine");
     let destination_path = crate::guest_paths::inbound_absolute(&destination)
         .unwrap_or_else(|| super::caller_cwd().join(destination));
     let registry = registry()?;
-    if destination_path.is_dir() {
-        return Err(CliFailure::invalid_args(
-            "the destination is a directory; name the file to create",
-        ));
-    }
+    reject_args!(destination_path.is_dir() => "the destination is a directory; name the file to create");
     let parent = destination_path
         .parent()
         .filter(|parent| parent.is_dir())
         .ok_or_else(|| CliFailure::invalid_args("the destination's directory does not exist"))?;
     let destination = destination_path.to_string_lossy().into_owned();
     let mut live_map = registry.live.lock().expect("transfer registry");
+    // One destination has one writer. Select the prior attempt and inspect
+    // competing writers from the same receipts, under the registry lock.
+    let mut busy = None;
     let resumable = transfer_receipts(&registry, &live_map)
         .filter(|transfer| {
+            if transfer.destination != destination {
+                return false;
+            }
+            if transfer.state.active() {
+                busy.get_or_insert_with(|| transfer.transfer_id.clone());
+            }
             transfer.from_machine_id == from
                 && transfer.source == source
-                && transfer.destination == destination
                 && (transfer.state.active() || transfer.state == TransferState::Interrupted)
         })
         .min_by_key(|transfer| std::cmp::Reverse(transfer.started_at_ms));
@@ -288,12 +266,7 @@ fn start(args: DownloadArgs) -> Result<(Transfer, Arc<Live>), CliFailure> {
     if let Some(existing) = resumable.as_ref().filter(|record| record.state.active()) {
         return Ok((existing.clone(), live_map[&existing.transfer_id].clone()));
     }
-    // One destination has one writer at a time; checked under the registry
-    // lock so two downloads cannot both pass it.
-    if let Some(busy) = live_map.values().find_map(|live| {
-        let record = live.snapshot();
-        (record.state.active() && record.destination == destination).then_some(record.transfer_id)
-    }) {
+    if let Some(busy) = busy {
         return Err(CliFailure::business(
             "destinationBusy",
             format!("transfer {busy} is already writing {destination}"),
@@ -301,44 +274,39 @@ fn start(args: DownloadArgs) -> Result<(Transfer, Arc<Live>), CliFailure> {
         ));
     }
     let now = now_ms();
-    let transfer = match resumable {
-        Some(mut transfer) => {
-            let on_disk = std::fs::metadata(&transfer.partial)
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-            transfer.state = TransferState::Running;
-            transfer.error = None;
-            transfer.overwrite = overwrite;
-            transfer.received_bytes = on_disk;
-            transfer.resumed_from = on_disk;
-            transfer.retries = 0;
-            transfer.updated_at_ms = now;
-            transfer
-        }
-        None => {
-            let transfer_id = format!("tr_{}", uuid::Uuid::new_v4().simple());
-            let name = destination_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "download".into());
-            let partial = parent.join(format!(".{name}.genet-partial-{transfer_id}"));
-            Transfer {
-                transfer_id,
-                from_machine_id: from,
-                source,
-                destination,
-                partial: partial.to_string_lossy().into_owned(),
-                overwrite,
-                state: TransferState::Running,
-                source_identity: None,
-                received_bytes: 0,
-                resumed_from: 0,
-                retries: 0,
-                sha256: None,
-                error: None,
-                started_at_ms: now,
-                updated_at_ms: now,
-            }
+    let transfer = if let Some(mut transfer) = resumable {
+        let offset = std::fs::metadata(&transfer.partial).map_or(0, |metadata| metadata.len());
+        transfer.state = TransferState::Running;
+        transfer.overwrite = overwrite;
+        transfer.error = None;
+        transfer.received_bytes = offset;
+        transfer.resumed_from = offset;
+        transfer.retries = 0;
+        transfer.updated_at_ms = now;
+        transfer
+    } else {
+        let transfer_id = format!("tr_{}", uuid::Uuid::new_v4().simple());
+        let name = destination_path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or("download".into());
+        let partial = parent.join(format!(".{name}.genet-partial-{transfer_id}"));
+        Transfer {
+            transfer_id,
+            from_machine_id: from,
+            source,
+            destination,
+            partial: partial.to_string_lossy().into_owned(),
+            overwrite,
+            state: TransferState::Running,
+            source_identity: None,
+            received_bytes: 0,
+            resumed_from: 0,
+            retries: 0,
+            sha256: None,
+            error: None,
+            started_at_ms: now,
+            updated_at_ms: now,
         }
     };
     let live = registry
@@ -346,7 +314,11 @@ fn start(args: DownloadArgs) -> Result<(Transfer, Arc<Live>), CliFailure> {
         .map_err(record_unwritable)?;
     live_map.insert(transfer.transfer_id.clone(), live.clone());
     drop(live_map);
-    super::spawn_detached(run(registry, live.clone()));
+    let attempt = live.clone();
+    super::spawn_detached(async move {
+        let outcome = complete(&registry, &attempt).await;
+        confirm_terminal(&registry, &attempt, outcome);
+    });
     Ok((transfer, live))
 }
 
@@ -358,21 +330,15 @@ enum Stop {
 }
 
 fn classify(error: RpcError) -> Stop {
+    use genehub_proto::ErrorCode::{BadRequest, Forbidden, NotFound, Unauthorized};
     match error {
         RpcError::Remote(error) if error.message.starts_with("sourceChanged") => {
             Stop::SourceChanged
         }
-        RpcError::Remote(error)
-            if matches!(
-                error.code,
-                genehub_proto::ErrorCode::NotFound
-                    | genehub_proto::ErrorCode::Forbidden
-                    | genehub_proto::ErrorCode::BadRequest
-                    | genehub_proto::ErrorCode::Unauthorized
-            ) =>
-        {
-            Stop::Fatal(error.message)
-        }
+        RpcError::Remote(genehub_proto::ProtocolError {
+            code: NotFound | Forbidden | BadRequest | Unauthorized,
+            message,
+        }) => Stop::Fatal(message),
         other => Stop::Retry(other.to_string()),
     }
 }
@@ -391,11 +357,7 @@ impl Live {
     }
 
     fn check_canceled(&self) -> Result<(), Stop> {
-        if *self.cancel.borrow() {
-            Err(Stop::Canceled)
-        } else {
-            Ok(())
-        }
+        (!*self.cancel.borrow()).then_some(()).ok_or(Stop::Canceled)
     }
 
     async fn canceled(&self) {
@@ -427,35 +389,32 @@ async fn open_source(
         expect: transfer.source_identity.clone(),
         digest,
     };
-    // Keep the authenticated peer after the payload, or redial once if it disappeared.
+    let open = async |rpc: Arc<Rpc>| {
+        let metadata =
+            serde_json::to_value(&request).map_err(|error| Stop::Fatal(error.to_string()))?;
+        let (head, stream) = rpc
+            .open_exchange("file.read", metadata, Vec::new())
+            .await
+            .map_err(classify)?;
+        let head = serde_json::from_value(head.metadata)
+            .map_err(|error| Stop::Fatal(format!("unreadable file.read answer: {error}")))?;
+        Ok(Opened {
+            head,
+            stream,
+            connection: rpc,
+        })
+    };
+    // Reuse the authenticated peer for verification and redial on transport failure.
     if let Some(rpc) = connection {
-        match open_on(rpc, &request).await {
+        match open(rpc).await {
             Err(Stop::Retry(_)) => {}
             result => return result,
         }
     }
-    let rpc = query::connect_selected(&Selection {
-        machine: Some(transfer.from_machine_id.clone()),
-        cwd: None,
-    })
-    .await
-    .map_err(|error| Stop::Retry(error.message))?;
-    open_on(rpc, &request).await
-}
-
-async fn open_on(rpc: Arc<Rpc>, request: &FileReadRequest) -> Result<Opened, Stop> {
-    let metadata = serde_json::to_value(request).map_err(|error| Stop::Fatal(error.to_string()))?;
-    let (head, stream) = rpc
-        .open_exchange("file.read", metadata, Vec::new())
+    let rpc = query::connect_target(Some(&transfer.from_machine_id), false)
         .await
-        .map_err(classify)?;
-    let parsed = serde_json::from_value(head.metadata)
-        .map_err(|error| Stop::Fatal(format!("unreadable file.read answer: {error}")))?;
-    Ok(Opened {
-        head: parsed,
-        stream,
-        connection: rpc,
-    })
+        .map_err(|error| Stop::Retry(error.message))?;
+    open(rpc).await
 }
 
 async fn receive(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
@@ -497,19 +456,18 @@ async fn receive(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
             next = stream.next_chunk() => next,
             () = live.canceled() => return Err(Stop::Canceled),
         };
-        let bytes = match next {
-            Some(Ok(bytes)) => bytes,
-            Some(Err(error)) => return Err(Stop::Retry(format!("{error:#}"))),
-            None => {
-                return Err(Stop::Retry(format!(
+        let bytes = next
+            .transpose()
+            .map_err(|error| Stop::Retry(format!("{error:#}")))?
+            .ok_or_else(|| {
+                Stop::Retry(format!(
                     "the connection ended after {received} of {total} bytes"
-                )))
-            }
-        };
-        received += bytes.len() as u64;
-        if received > total {
+                ))
+            })?;
+        if bytes.len() as u64 > total - received {
             return Err(Stop::SourceChanged);
         }
+        received += bytes.len() as u64;
         file.write_all(&bytes).map_err(local)?;
         live.received.store(received, Ordering::Relaxed);
     }
@@ -526,9 +484,7 @@ async fn verify(
     connection: Option<Arc<Rpc>>,
 ) -> Result<String, Stop> {
     let opened = open_source(&live.snapshot(), 0, true, connection).await?;
-    let remote = opened
-        .head
-        .sha256
+    let remote = opened.head.sha256
         .ok_or_else(|| Stop::Fatal("the source did not report a digest".into()))?;
     let mut file = std::fs::File::open(received).map_err(local)?;
     let (_, local_digest) = crate::transfer::digest(&mut file).await.map_err(local)?;
@@ -541,13 +497,7 @@ async fn verify(
 }
 
 fn discard_partial(live: &Live) {
-    let partial = live.snapshot().partial;
-    let _ = std::fs::remove_file(partial);
-}
-
-async fn run(registry: Arc<Registry>, live: Arc<Live>) {
-    let outcome = complete(&registry, &live).await;
-    confirm_terminal(&registry, &live, outcome);
+    let _ = std::fs::remove_file(live.snapshot().partial);
 }
 
 fn confirm_terminal(registry: &Registry, live: &Live, outcome: Result<String, Stop>) {
@@ -575,11 +525,7 @@ fn confirm_terminal(registry: &Registry, live: &Live, outcome: Result<String, St
         live.changes.confirm_observation(|| {
             let mut receipt = live.receipt.lock().expect("confirmed transfer receipt");
             let message = receipt_write_error(error);
-            if receipt.write_error.as_ref() == Some(&message) {
-                return false;
-            }
-            receipt.write_error = Some(message);
-            true
+            receipt.write_error.replace(message.clone()).as_ref() != Some(&message)
         });
         return;
     }
@@ -590,16 +536,10 @@ fn confirm_terminal(registry: &Registry, live: &Live, outcome: Result<String, St
 }
 
 async fn complete(registry: &Registry, live: &Live) -> Result<String, Stop> {
-    let (partial, destination, overwrite, published) = {
-        let record = live.snapshot();
-        let published = already_published(&record);
-        (
-            PathBuf::from(record.partial),
-            PathBuf::from(record.destination),
-            record.overwrite,
-            published,
-        )
-    };
+    let record = live.snapshot();
+    let published = already_published(&record);
+    let partial = Path::new(&record.partial);
+    let destination = Path::new(&record.destination);
     let connection = if published {
         None
     } else {
@@ -611,22 +551,19 @@ async fn complete(registry: &Registry, live: &Live) -> Result<String, Stop> {
         record.error = None;
     })
     .map_err(unwritable_stop)?;
-    let received = if published { &destination } else { &partial };
-    let digest = verify(live, received, connection)
-        .await
-        .inspect_err(|stop| {
-            // A published file that fails verification is not ours to delete.
-            if !published
-                && matches!(stop, Stop::Fatal(message) if message.starts_with("integrityMismatch"))
-            {
-                discard_partial(live);
-            }
-        })?;
+    let path = if published { destination } else { partial };
+    let digest = verify(live, path, connection).await.inspect_err(|stop| {
+        if !published
+            && matches!(stop, Stop::Fatal(message) if message.starts_with("integrityMismatch"))
+        {
+            discard_partial(live);
+        }
+    })?;
     if !published {
         live.check_canceled()?;
-        publish(&partial, &destination, overwrite)?;
+        publish(partial, destination, record.overwrite)?;
     }
-    crate::config::sync_parent(&destination).map_err(|error| {
+    crate::config::sync_parent(destination).map_err(|error| {
         Stop::Retry(format!(
             "confirming the destination on this machine failed: {error}"
         ))
@@ -635,29 +572,23 @@ async fn complete(registry: &Registry, live: &Live) -> Result<String, Stop> {
 }
 
 async fn receive_with_retries(registry: &Registry, live: &Live) -> Result<Arc<Rpc>, Stop> {
-    let mut failures = 0u32;
-    loop {
-        match receive(registry, live).await {
-            Ok(connection) => return Ok(connection),
-            Err(Stop::Retry(message)) => {
-                failures += 1;
-                if failures > MAX_RETRIES {
-                    return Err(Stop::Retry(message));
-                }
-                update(registry, live, |record| {
-                    record.retries += 1;
-                    record.error = Some(message);
-                })
-                .map_err(unwritable_stop)?;
-                tokio::select! {
-                    biased;
-                    () = live.canceled() => return Err(Stop::Canceled),
-                    () = tokio::time::sleep(Duration::from_secs(1 << failures.min(5))) => {}
-                }
-            }
-            Err(other) => return Err(other),
+    for failures in 1..=MAX_RETRIES {
+        let message = match receive(registry, live).await {
+            Err(Stop::Retry(message)) => message,
+            outcome => return outcome,
+        };
+        update(registry, live, |record| {
+            record.retries += 1;
+            record.error = Some(message);
+        })
+        .map_err(unwritable_stop)?;
+        tokio::select! {
+            biased;
+            () = live.canceled() => return Err(Stop::Canceled),
+            () = tokio::time::sleep(Duration::from_secs(1 << failures.min(5))) => {}
         }
     }
+    receive(registry, live).await
 }
 
 /// Moves the verified partial into place. Without `overwrite` the destination
@@ -665,20 +596,13 @@ async fn receive_with_retries(registry: &Registry, live: &Live) -> Result<Arc<Rp
 /// meantime is refused instead of replaced.
 fn publish(partial: &Path, destination: &Path, overwrite: bool) -> Result<(), Stop> {
     if !overwrite {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(destination)
-        {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(Stop::Fatal(format!(
-                    "destinationExists: {} appeared during the transfer",
-                    destination.display()
-                )))
-            }
-            Err(error) => return Err(local(error)),
-        }
+        std::fs::File::create_new(destination).map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => Stop::Fatal(format!(
+                "destinationExists: {} appeared during the transfer",
+                destination.display()
+            )),
+            _ => local(error),
+        })?;
     }
     std::fs::rename(partial, destination).map_err(|error| {
         if !overwrite {
@@ -720,43 +644,37 @@ fn record_unwritable(error: anyhow::Error) -> CliFailure {
 // ---------------------------------------------------------------- verbs
 
 pub async fn file(args: &[String], selection: &Selection) -> i32 {
-    if selection.machine.is_some() {
-        return output::fail(CliFailure::invalid_args(
-            "`file` runs on the receiving machine; to receive elsewhere, run it there (for example with `--machine <id> shell -- genet file download …`)",
-        ));
-    }
-    match args.first().map(String::as_str) {
-        Some("download") => download(&args[1..]).await,
-        Some("transfer") => match args.get(1).map(String::as_str) {
-            Some("status") => status(&args[2..]),
-            Some("cancel") => cancel(&args[2..]),
-            _ => output::fail(CliFailure::invalid_args(
-                "usage: genet file transfer status [<transferId>] | genet file transfer cancel <transferId>",
+    let result = async {
+        reject_args!(selection.machine.is_some() =>
+            "`file` runs on the receiving machine; to receive elsewhere, run it there (for example with `--machine <id> shell -- genet file download …`)"
+        );
+        match args.first().map(String::as_str) {
+            Some("download") => download(&args[1..]).await,
+            Some("transfer") => match args.get(1).map(String::as_str) {
+                Some("status") => status(&args[2..]),
+                Some("cancel") => cancel(&args[2..]),
+                _ => Err(CliFailure::invalid_args(
+                    "usage: genet file transfer status [<transferId>] | genet file transfer cancel <transferId>",
+                )),
+            },
+            _ => Err(CliFailure::invalid_args(
+                "usage: genet file download --from <machineId> <source> <destination> [--overwrite] [--no-wait] [--timeout <s>]",
             )),
-        },
-        _ => output::fail(CliFailure::invalid_args(
-            "usage: genet file download --from <machineId> <source> <destination> [--overwrite] [--no-wait] [--timeout <s>]",
-        )),
-    }
+        }
+    };
+    result.await.unwrap_or_else(output::fail)
 }
 
-async fn download(args: &[String]) -> i32 {
-    let prepared = super::generic::command_arguments("file.download", args).and_then(
-        |parsed: DownloadArgs| {
-            let (wait, timeout) = (
-                parsed.wait.unwrap_or(true),
-                parsed.timeout.map(Duration::from_secs),
-            );
-            start(parsed).map(|(started, live)| (started, live, wait, timeout))
-        },
+async fn download(args: &[String]) -> Result<i32, CliFailure> {
+    let parsed: DownloadArgs = super::generic::command_arguments("file.download", args)?;
+    let (wait, timeout) = (
+        parsed.wait.unwrap_or(true),
+        parsed.timeout.map(Duration::from_secs),
     );
-    let (started, live, wait, timeout) = match prepared {
-        Ok(transfer) => transfer,
-        Err(error) => return output::fail(error),
-    };
+    let (started, live) = start(parsed)?;
     output::succeed("transfer.started", json!(started));
     if !wait {
-        return EXIT_OK;
+        return Ok(EXIT_OK);
     }
     let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     let mut completion = live.changes.subscribe();
@@ -764,14 +682,11 @@ async fn download(args: &[String]) -> i32 {
     loop {
         let current = live.snapshot();
         if !current.state.active() {
-            return finish(current);
+            return Ok(finish(current));
         }
         let now = tokio::time::Instant::now();
         if deadline.is_some_and(|deadline| now >= deadline) {
-            return output::succeed(
-                "transfer.result",
-                json!({"transfer": current, "waited": false}),
-            );
+            return Ok(transfer_result(current, false));
         }
         if now >= next_progress {
             next_progress = now + PROGRESS_EVERY;
@@ -784,14 +699,16 @@ async fn download(args: &[String]) -> i32 {
     }
 }
 
+fn transfer_result(transfer: Transfer, waited: bool) -> i32 {
+    output::succeed(
+        "transfer.result",
+        json!({"transfer": transfer, "waited": waited}),
+    )
+}
+
 fn finish(transfer: Transfer) -> i32 {
-    if transfer.state == TransferState::Completed {
-        return output::succeed(
-            "transfer.result",
-            json!({"transfer": transfer, "waited": true}),
-        );
-    }
     let code = match transfer.state {
+        TransferState::Completed => return transfer_result(transfer, true),
         TransferState::Canceled => "transferCanceled",
         TransferState::Interrupted => "transferInterrupted",
         _ => "transferFailed",
@@ -800,52 +717,52 @@ fn finish(transfer: Transfer) -> i32 {
         .error
         .clone()
         .unwrap_or_else(|| format!("the transfer ended {:?}", transfer.state));
-    let mut failure = CliFailure::business(code, message, Some(json!({"transfer": transfer})));
-    failure.exit = EXIT_FAILED;
-    output::fail(failure)
+    output::fail(CliFailure::business(
+        code,
+        message,
+        Some(json!({"transfer": transfer})),
+    ))
 }
 
-fn status(args: &[String]) -> i32 {
+fn transfer_id(id: &str) -> bool {
+    !id.starts_with('-') && !id.is_empty()
+}
+
+fn status(args: &[String]) -> Result<i32, CliFailure> {
     let id = match args {
         [] => None,
-        [id] if !id.starts_with('-') && !id.is_empty() => Some(id),
-        _ => return output::fail(CliFailure::invalid_args(
+        [id] if transfer_id(id) => Some(id),
+        _ => return Err(CliFailure::invalid_args(
             "usage: genet file transfer status [<transferId>]; unknown options and extra arguments are not accepted",
         )),
     };
-    registry()
-        .map(|registry| {
-            let live = registry.live.lock().expect("transfer registry");
-            match id {
-                Some(id) => transfer_receipt(&registry, live.get(id).map(Arc::as_ref), id)
-                    .map(|transfer| output::succeed("transfer", json!(transfer)))
-                    .unwrap_or_else(|| output::fail(CliFailure::target_not_found("transfer", id))),
-                None => {
-                    let mut transfers: Vec<_> = transfer_receipts(&registry, &live).collect();
-                    transfers.sort_by_key(|transfer| std::cmp::Reverse(transfer.started_at_ms));
-                    output::succeed("transfers", json!({"transfers": transfers}))
-                }
-            }
-        })
-        .unwrap_or_else(output::fail)
+    let registry = registry()?;
+    let live = registry.live.lock().expect("transfer registry");
+    if let Some(id) = id {
+        let transfer = transfer_receipt(&registry, live.get(id).map(Arc::as_ref), id)
+            .ok_or_else(|| CliFailure::target_not_found("transfer", id))?;
+        return Ok(output::succeed("transfer", json!(transfer)));
+    }
+    let mut transfers: Vec<_> = transfer_receipts(&registry, &live).collect();
+    transfers.sort_by_key(|transfer| std::cmp::Reverse(transfer.started_at_ms));
+    Ok(output::succeed(
+        "transfers",
+        json!({"transfers": transfers}),
+    ))
 }
 
-fn cancel(args: &[String]) -> i32 {
+fn cancel(args: &[String]) -> Result<i32, CliFailure> {
     let [id] = args else {
-        return output::fail(CliFailure::invalid_args(
+        return Err(CliFailure::invalid_args(
             "genet file transfer cancel <transferId>",
         ));
     };
-    if id.starts_with('-') || id.is_empty() {
-        return output::fail(CliFailure::invalid_args("name the transfer to cancel"));
-    }
-    if let Err(error) = registry().and_then(|registry| cancel_transfer(&registry, id)) {
-        return output::fail(error);
-    }
-    output::succeed(
+    reject_args!(!transfer_id(id) => "name the transfer to cancel");
+    cancel_transfer(registry()?.as_ref(), id)?;
+    Ok(output::succeed(
         "transfer.cancel",
         json!({"transferId": id, "requested": true}),
-    )
+    ))
 }
 
 fn cancel_transfer(registry: &Registry, id: &str) -> Result<(), CliFailure> {
@@ -857,25 +774,25 @@ fn cancel_transfer(registry: &Registry, id: &str) -> Result<(), CliFailure> {
         live.expect("only a live transfer is active")
             .cancel
             .send_replace(true);
-    } else if transfer.state == TransferState::Interrupted {
+        return Ok(());
+    }
+    if transfer.state == TransferState::Interrupted {
         let partial = transfer.partial.clone();
         registry
             .confirm_receipt(live, || {
                 transfer.stop(Stop::Canceled);
-                transfer.updated_at_ms = now_ms();
                 transfer
             })
             .map_err(record_unwritable)?;
         let _ = std::fs::remove_file(partial);
         running.remove(id);
-    } else {
-        return Err(CliFailure::business(
-            "transferNotActive",
-            format!("the transfer already ended {:?}", transfer.state),
-            Some(json!({"transfer": transfer})),
-        ));
+        return Ok(());
     }
-    Ok(())
+    Err(CliFailure::business(
+        "transferNotActive",
+        format!("the transfer already ended {:?}", transfer.state),
+        Some(json!({"transfer": transfer})),
+    ))
 }
 
 #[cfg(test)]
@@ -1062,7 +979,7 @@ mod tests {
                 TransferState::Running
             );
             assert_eq!(live.snapshot().state, expected);
-            let previous = Arc::downgrade(&live.receipt);
+            let previous = Arc::downgrade(&live);
             drop(live);
             assert!(previous.upgrade().is_none());
         }

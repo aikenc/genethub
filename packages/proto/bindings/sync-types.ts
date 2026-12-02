@@ -58,7 +58,7 @@ export interface RegisteredActionResults {
   "session.artifact.begin": SessionArtifactUpload;
   "session.artifact.finish": SessionArtifactBundle;
   "session.artifact.abort": null;
-  "session.configure": SessionSummary | null;
+  "session.configure": SessionSummary;
   "session.route": SessionSummary;
   "session.switchAgent": SessionSummary;
   "session.updateMeta": SessionSummary;

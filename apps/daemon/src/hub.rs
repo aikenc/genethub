@@ -1,9 +1,4 @@
-//! Pairing this machine with a Hub account.
-//!
-//! The daemon has no browser, so it cannot complete a redirect login. It asks
-//! for a short code, shows it, and waits for a human to approve it somewhere
-//! that does have a browser. Once approved it enrolls, which is what earns it
-//! an uplink address and a credential.
+//! Browser-approved pairing and authenticated Hub requests.
 
 use std::time::{Duration, Instant};
 
@@ -17,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::config::Enrollment;
 use crate::workspace::WorkspaceCatalog;
 
+use crate::http::{RequestBuilder, Response, Url};
 const HUB_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HUB_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_JSON_RESPONSE_BYTES: usize = 256 * 1024;
@@ -72,12 +68,7 @@ pub struct PairingCode {
     pub pair_proof: String,
 }
 
-/// A way into an identity that has no login: a one-time link, and the key that
-/// gets it back if the link is lost.
-///
-/// This is the protocol type, deserialized straight from the Hub's answer.
-/// Copying it into a local struct only to copy it back out again would give two
-/// places for the field names to drift apart.
+/// Trial identity and one-time claim link, as returned by the Hub.
 pub use genehub_proto::HubClaim as Trial;
 
 #[derive(Debug, Deserialize)]
@@ -144,6 +135,16 @@ pub struct Client {
     origin: String,
 }
 
+macro_rules! control_reply {
+    ($request:expr; $transport:literal, $refusal:literal, $label:literal) => {{
+        let response = $request.send().await.context($transport)?;
+        read_json(require_success(response, $refusal)?, MAX_JSON_RESPONSE_BYTES, $label).await
+    }};
+    ($request:expr; limit $limit:literal, $refusal:literal, $label:literal) => {
+        read_json(require_success($request.send().await?, $refusal)?, $limit, $label).await
+    };
+}
+
 impl Client {
     pub fn new(origin: impl Into<String>) -> Self {
         Self::with_timeouts(origin, HUB_CONNECT_TIMEOUT, HUB_REQUEST_TIMEOUT)
@@ -183,29 +184,36 @@ impl Client {
         }
     }
 
-    fn url(&self, path: &str) -> Result<crate::http::Url> {
-        let url = crate::http::Url::parse(&format!("{}{path}", self.origin))
-            .context("parsing the Hub URL")?;
+    fn url(&self, path: &str) -> Result<Url> {
+        let url = Url::parse(&format!("{}{path}", self.origin)).context("parsing the Hub URL")?;
         validate_control_url(&url)?;
         Ok(url)
     }
 
-    fn node_url(&self, enrollment: &Enrollment, resource: &str) -> Result<crate::http::Url> {
-        self.url(&format!("/api/machines/{}{resource}", enrollment.daemon_id))
+    fn post(&self, route: &str) -> Result<RequestBuilder> {
+        Ok(self.http.post(self.url(route)?))
+    }
+
+    fn node_request(
+        &self,
+        enrollment: &Enrollment,
+        resource: &str,
+        build: impl FnOnce(&crate::http::Client, Url) -> RequestBuilder,
+    ) -> Result<RequestBuilder> {
+        let url = self.url(&format!("/api/machines/{}{resource}", enrollment.daemon_id))?;
+        Ok(build(&self.http, url).bearer_auth(&enrollment.secret))
     }
 
     /// Step one: ask for a code to show the user.
     pub async fn start_pairing(&self, display_name: &str) -> Result<PairingCode> {
-        let response = self
-            .http
-            .post(self.url("/api/device-authorizations")?)
-            .json(&serde_json::json!({ "displayName": display_name }))
-            .send()
-            .await
-            .context("asking the Hub for a pairing code")?;
-        let response = require_success(response, "the Hub refused to start pairing")?;
-        let code: PairingCode =
-            read_json(response, MAX_JSON_RESPONSE_BYTES, "pairing code").await?;
+        let code: PairingCode = control_reply!(
+            self
+            .post("/api/device-authorizations")?
+            .json(&serde_json::json!({ "displayName": display_name }));
+            "asking the Hub for a pairing code",
+            "the Hub refused to start pairing",
+            "pairing code"
+        )?;
         self.validate_browser_link(&code.verification_uri, "pairing verification URL")?;
         self.validate_browser_link(
             &code.verification_uri_complete,
@@ -214,22 +222,16 @@ impl Client {
         Ok(code)
     }
 
-    /// Skips the human: takes a temporary identity and approves the pairing in
-    /// one call, for someone who just wants to see the thing work.
-    ///
-    /// The device code is what makes this safe to expose. It never leaves this
-    /// machine, so presenting it says "I am the machine that asked" — the same
-    /// thing the approval screen establishes, without the screen.
+    /// Claims a trial identity using the private device code as proof.
     pub async fn claim_trial(&self, code: &PairingCode) -> Result<Trial> {
-        let response = self
-            .http
-            .post(self.url("/api/trial")?)
-            .json(&serde_json::json!({ "deviceCode": code.device_code }))
-            .send()
-            .await
-            .context("asking the Hub for a trial identity")?;
-        let response = require_success(response, "the Hub refused to start a trial")?;
-        let trial: Trial = read_json(response, MAX_JSON_RESPONSE_BYTES, "trial reply").await?;
+        let trial: Trial = control_reply!(
+            self
+            .post("/api/trial")?
+            .json(&serde_json::json!({ "deviceCode": code.device_code }));
+            "asking the Hub for a trial identity",
+            "the Hub refused to start a trial",
+            "trial reply"
+        )?;
         self.validate_browser_link(&trial.claim_url, "trial claim URL")?;
         Ok(trial)
     }
@@ -237,57 +239,37 @@ impl Client {
     /// A fresh one-time link into this machine's owner, proved by the uplink
     /// credential. What the tray's "open on another device" is made of.
     pub async fn claim_link(&self, enrollment: &Enrollment) -> Result<Trial> {
-        let response = self
-            .http
-            .post(self.url(&format!(
-                "/api/machines/{}/claim-link",
-                enrollment.daemon_id
-            ))?)
-            .bearer_auth(&enrollment.secret)
-            .send()
-            .await
-            .context("asking the Hub for a claim link")?;
-        let response = require_success(response, "the Hub refused to mint a link")?;
-        let claim: Trial = read_json(response, MAX_JSON_RESPONSE_BYTES, "claim link reply").await?;
+        let claim: Trial = control_reply!(
+            self
+            .node_request(enrollment, "/claim-link", |http, url| http.post(url))?;
+            "asking the Hub for a claim link",
+            "the Hub refused to mint a link",
+            "claim link reply"
+        )?;
         self.validate_browser_link(&claim.claim_url, "claim URL")?;
         Ok(claim)
     }
 
-    /// A Hub may tell the UI where to continue only on that same Hub origin.
-    /// This is intentionally stricter than ordinary response parsing: these
-    /// values become QR codes and operating-system browser actions, so a
-    /// compromised or misconfigured Control must not smuggle a local-file,
-    /// custom-protocol or cross-origin URL into the desktop shell.
+    /// Browser actions and QR codes normally remain on the configured Hub origin.
     fn validate_browser_link(&self, value: &str, label: &str) -> Result<()> {
-        if value.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
-            return Err(anyhow!("{label} contains control characters"));
-        }
-        let base = crate::http::Url::parse(&self.origin).context("parsing the Hub origin")?;
+        anyhow::ensure!(
+            !value.bytes().any(|byte| byte < 0x20 || byte == 0x7f),
+            "{label} contains control characters"
+        );
+        let base = Url::parse(&self.origin).context("parsing the Hub origin")?;
         validate_control_url(&base)?;
-        let target = crate::http::Url::parse(value).with_context(|| format!("parsing {label}"))?;
-        if !target.username().is_empty() || target.password().is_some() {
-            return Err(anyhow!("{label} cannot contain credentials"));
-        }
+        let target = Url::parse(value).with_context(|| format!("parsing {label}"))?;
+        anyhow::ensure!(
+            target.username().is_empty() && target.password().is_none(),
+            "{label} cannot contain credentials"
+        );
         if target.origin() != base.origin() {
-            // `base` already passed `validate_control_url` above, so a `http`
-            // scheme here means it is a literal loopback address, not an
-            // ordinary origin. A self-hosted daemon deliberately dials
-            // Control over such an internal route while browsers are handed
-            // the same deployment's public https origin
-            // (`dev-workspace-design.md` — the two are split on purpose, not
-            // a spoofed reply). Trusting the operator's own loopback
-            // configuration and re-validating `target` on its own preserves
-            // the actual protection this check exists for — no
-            // `file:`/`javascript:`/credentialed/cross-scheme smuggling —
-            // without demanding the two origins be identical.
-            if base.scheme() != "http" {
-                return Err(anyhow!("{label} must stay on the configured Hub origin"));
-            }
-            // Browser continuation links legitimately carry one-time state in
-            // their query or fragment (for example `/activate?code=...`). The
-            // Control API URL validator rejects both, so validate a copy that
-            // keeps the target's scheme, authority, path and credentials while
-            // excluding only that browser-owned continuation state.
+            // A loopback Control route may have a separate public browser origin.
+            anyhow::ensure!(
+                base.scheme() == "http",
+                "{label} must stay on the configured Hub origin"
+            );
+            // Allow one-time browser continuation state in the query and fragment.
             let mut target_without_state = target.clone();
             target_without_state.set_query(None);
             target_without_state.set_fragment(None);
@@ -296,23 +278,14 @@ impl Client {
         Ok(())
     }
 
-    /// Every machine this machine's owner has, as the Hub sees them.
-    ///
-    /// Proved by the same uplink credential as everything else here. That is a
-    /// deliberate reuse rather than a shortcut: it already buys a claim link,
-    /// and a claim link already buys one of the owner's device sessions — so
-    /// nothing here is reachable that was not reachable before, and the client
-    /// asking gets to stay a program with no account credential of its own.
+    /// Lists machines accessible to the owner using the uplink credential.
     pub async fn machines(&self, enrollment: &Enrollment) -> Result<Vec<HubMachine>> {
-        let response = self
-            .http
-            .get(self.node_url(enrollment, "/directory")?)
-            .bearer_auth(&enrollment.secret)
-            .send()
-            .await
-            .context("asking the Hub for the machine list")?;
-        let response = require_success(response, "the Hub refused to list machines")?;
-        let reply: Directory = read_json(response, MAX_JSON_RESPONSE_BYTES, "machine list").await?;
+        let reply: Directory = control_reply!(
+            self.node_request(enrollment, "/directory", |http, url| http.get(url))?;
+            "asking the Hub for the machine list",
+            "the Hub refused to list machines",
+            "machine list"
+        )?;
         Ok(reply.machines)
     }
 
@@ -325,17 +298,14 @@ impl Client {
         replaces_generation: Option<&str>,
     ) -> Result<()> {
         let url = self.url("/api/fabric/v2/workspace-catalog/sync")?;
-        let send = |base| {
-            let url = url.clone();
-            async move {
-                self.http
-                    .put(url)
-                    .bearer_auth(&enrollment.secret)
-                    .json(&catalog.batch(base, replaces_generation))
-                    .send()
-                    .await
-                    .context("publishing workspace catalogue changes")
-            }
+        let send = async |base| {
+            self.http
+                .put(url.clone())
+                .bearer_auth(&enrollment.secret)
+                .json(&catalog.batch(base, replaces_generation))
+                .send()
+                .await
+                .context("publishing workspace catalogue changes")
         };
         let mut response = send(previous).await?;
         if previous.is_some() && response.status().as_u16() == 409 {
@@ -357,23 +327,17 @@ impl Client {
             .send()
             .await
             .context("publishing the workspace catalogue")?;
-        require_success(response, "the Hub refused the workspace catalogue")?;
-        Ok(())
+        require_success(response, "the Hub refused the workspace catalogue").map(drop)
     }
 
-    /// Exchanges the reusable node credential for one Relay-safe admission.
-    ///
-    /// The daemon does not dial or attach business handlers in this phase; the
-    /// method pins the trust boundary for that next step so no implementation
-    /// needs to expose `Enrollment::secret` to a Relay.
+    /// Requests ICE configuration from the Hub using the node credential when scoped.
     pub async fn rtc_config(
         &self,
         enrollment: &Enrollment,
         run_id: Option<&str>,
     ) -> Result<serde_json::Value> {
         let response = if let Some(run_id) = run_id {
-            self.http
-                .post(self.url("/api/rtc/credentials")?)
+            self.post("/api/rtc/credentials")?
                 .bearer_auth(&enrollment.secret)
                 .json(&serde_json::json!({"daemonId":enrollment.daemon_id,"runId":run_id}))
                 .send()
@@ -381,12 +345,8 @@ impl Client {
         } else {
             self.http.get(self.url("/api/rtc/config")?).send().await?
         };
-        if !response.status().is_success() {
-            anyhow::bail!(
-                "Channel ICE configuration is unavailable ({})",
-                response.status()
-            );
-        }
+        anyhow::ensure!(response.status().is_success(), "Channel ICE configuration is unavailable ({})",
+                response.status());
         read_json(response, 16 * 1024, "ICE configuration").await
     }
 
@@ -399,23 +359,20 @@ impl Client {
         enrollment: &Enrollment,
         lane: u8,
     ) -> Result<FabricAdmission> {
-        if lane > 1 {
-            anyhow::bail!("invalid Fabric node lane");
-        }
-        let response = self
-            .http
-            .post(self.url("/api/fabric/v2/endpoints")?)
+        anyhow::ensure!(lane <= 1, "invalid Fabric node lane");
+        control_reply!(
+            self
+            .post("/api/fabric/v2/endpoints")?
             .bearer_auth(&enrollment.secret)
             .json(&if lane == 0 {
                 serde_json::json!({})
             } else {
                 serde_json::json!({ "lane": lane })
-            })
-            .send()
-            .await
-            .context("requesting a one-use Fabric admission")?;
-        let response = require_success(response, "the Hub refused Fabric admission")?;
-        read_json(response, MAX_JSON_RESPONSE_BYTES, "Fabric admission reply").await
+            });
+            "requesting a one-use Fabric admission",
+            "the Hub refused Fabric admission",
+            "Fabric admission reply"
+        )
     }
 
     /// Checks continuing authority without minting a key or spending another ticket.
@@ -424,7 +381,7 @@ impl Client {
         enrollment: &Enrollment,
         capability_id: &str,
     ) -> Result<bool> {
-        let response = self.http.post(self.url("/api/fabric/v2/peer-admissions/check")?)
+        let response = self.post("/api/fabric/v2/peer-admissions/check")?
             .bearer_auth(&enrollment.secret)
             .json(&serde_json::json!({ "daemonId": enrollment.daemon_id, "capabilityId": capability_id }))
             .send().await?;
@@ -451,15 +408,17 @@ impl Client {
         enrollment: &Enrollment,
         capability_id: &str,
     ) -> Result<Option<FabricPeerAdmission>> {
+        let preview = capability_id.starts_with("fpp_");
+        let mut payload = serde_json::json!({
+            "daemonId": enrollment.daemon_id, "capabilityId": capability_id,
+        });
+        if preview {
+            payload["previewScopeVersion"] = 1.into();
+        }
         let request = self
-            .http
-            .post(self.url("/api/fabric/v2/peer-admissions/redeem")?)
+            .post("/api/fabric/v2/peer-admissions/redeem")?
             .bearer_auth(&enrollment.secret)
-            .json(&{
-                let mut payload = serde_json::json!({"daemonId":enrollment.daemon_id,"capabilityId":capability_id});
-                if capability_id.starts_with("fpp_") { payload["previewScopeVersion"] = serde_json::json!(1); }
-                payload
-            })
+            .json(&payload)
             .send();
         let response = tokio::time::timeout(Duration::from_secs(5), request)
             .await
@@ -476,7 +435,7 @@ impl Client {
         )
         .await?;
         validate_channel_secret(&reply.secret)?;
-        if capability_id.starts_with("fpp_")
+        if preview
             && !reply
                 .principal
                 .as_deref()
@@ -500,14 +459,14 @@ impl Client {
         let remaining = (expires - chrono::Utc::now())
             .to_std()
             .map_err(|_| anyhow!("the Hub returned an expired Fabric route"))?;
-        if remaining.is_zero() {
-            return Err(anyhow!("the Hub returned an expired Fabric route"));
-        }
-        if reply.workspace_handle.is_some() != reply.local_workspace_id.is_some() {
-            return Err(anyhow!(
-                "the Hub returned an incomplete Fabric workspace scope"
-            ));
-        }
+        anyhow::ensure!(
+            !remaining.is_zero(),
+            "the Hub returned an expired Fabric route"
+        );
+        anyhow::ensure!(
+            reply.workspace_handle.is_some() == reply.local_workspace_id.is_some(),
+            "the Hub returned an incomplete Fabric workspace scope"
+        );
         Ok(Some(FabricPeerAdmission {
             principal: reply.principal,
             secret: reply.secret,
@@ -523,29 +482,21 @@ impl Client {
         id: &str,
         expires_at_ms: i64,
     ) -> Result<genehub_proto::PreviewShareLink> {
-        let response = self
-            .http
-            .post(self.node_url(enrollment, "/preview-shares")?)
-            .bearer_auth(&enrollment.secret)
-            .json(&serde_json::json!({"shareId":id,"expiresAtMs":expires_at_ms}))
-            .send()
-            .await?;
-        let response = require_success(response, "Hub refused preview share")?;
-        read_json(response, 4096, "preview share reply").await
+        control_reply!(
+            self.node_request(enrollment, "/preview-shares", |http, url| http.post(url))?
+                .json(&serde_json::json!({"shareId":id,"expiresAtMs":expires_at_ms}));
+            limit 4096, "Hub refused preview share", "preview share reply"
+        )
     }
 
     pub(crate) async fn preview_uplink(
         &self,
         enrollment: &Enrollment,
     ) -> Result<crate::static_preview::Uplink> {
-        let response = self
-            .http
-            .post(self.node_url(enrollment, "/preview-relay/uplink")?)
-            .bearer_auth(&enrollment.secret)
-            .send()
-            .await?;
-        let response = require_success(response, "Hub refused preview uplink")?;
-        read_json(response, 4096, "preview uplink reply").await
+        control_reply!(
+            self.node_request(enrollment, "/preview-relay/uplink", |http, url| http.post(url))?;
+            limit 4096, "Hub refused preview uplink", "preview uplink reply"
+        )
     }
 
     pub(crate) async fn register_preview_view(
@@ -555,14 +506,11 @@ impl Client {
         expires_at_ms: i64,
     ) -> Result<()> {
         let response = self
-            .http
-            .post(self.node_url(enrollment, "/preview-relay/views")?)
-            .bearer_auth(&enrollment.secret)
+            .node_request(enrollment, "/preview-relay/views", |http, url| http.post(url))?
             .json(&serde_json::json!({"hostname": host, "expiresAtMs": expires_at_ms}))
             .send()
             .await?;
-        require_success(response, "Hub refused preview route")?;
-        Ok(())
+        require_success(response, "Hub refused preview route").map(drop)
     }
 
     pub(crate) async fn remove_preview_view(
@@ -571,13 +519,10 @@ impl Client {
         host: &str,
     ) -> Result<()> {
         let response = self
-            .http
-            .delete(self.node_url(enrollment, &format!("/preview-relay/views/{host}"))?)
-            .bearer_auth(&enrollment.secret)
+            .node_request(enrollment, &format!("/preview-relay/views/{host}"), |http, url| http.delete(url))?
             .send()
             .await?;
-        require_success(response, "Hub could not remove preview route")?;
-        Ok(())
+        require_success(response, "Hub could not remove preview route").map(drop)
     }
 
     /// Tickets are keyed by the Hub row id (`mch_…`). Workbench URLs and
@@ -606,9 +551,7 @@ impl Client {
             .resolve_ticket_machine_id(enrollment, machine_id)
             .await?;
         let response = self
-            .http
-            .post(self.node_url(enrollment, "/tickets")?)
-            .bearer_auth(&enrollment.secret)
+            .node_request(enrollment, "/tickets", |http, url| http.post(url))?
             .json(&serde_json::json!({ "machineId": machine_id }))
             .send()
             .await
@@ -630,32 +573,27 @@ impl Client {
     pub async fn await_approval(&self, code: &PairingCode) -> Result<String> {
         let mut interval = Duration::from_secs(code.interval.max(1));
         loop {
-            let response = self
-                .http
-                .post(self.url("/api/device-authorizations/poll")?)
-                .json(&serde_json::json!({ "deviceCode": code.device_code }))
-                .send()
-                .await
-                .context("polling the Hub")?;
-            let response = require_success(response, "the Hub refused the approval poll")?;
-            let reply: PollReply =
-                read_json(response, MAX_JSON_RESPONSE_BYTES, "approval poll reply").await?;
+            let reply: PollReply = control_reply!(
+                self.post("/api/device-authorizations/poll")?
+                    .json(&serde_json::json!({ "deviceCode": code.device_code }));
+                "polling the Hub",
+                "the Hub refused the approval poll",
+                "approval poll reply"
+            )?;
 
-            if let Some(seconds) = reply.interval {
-                interval = Duration::from_secs(seconds.max(1));
-            }
+            interval = reply
+                .interval
+                .map_or(interval, |seconds| Duration::from_secs(seconds.max(1)));
 
             match reply.status.as_str() {
                 "approved" => {
                     return reply
                         .enrollment_token
-                        .ok_or_else(|| anyhow!("the Hub approved pairing without a token"))
+                        .context("the Hub approved pairing without a token")
                 }
                 "pending" => tokio::time::sleep(interval).await,
-                "denied" => return Err(anyhow!("the pairing request was declined")),
-                "expired" => {
-                    return Err(anyhow!("the pairing code expired before it was approved"))
-                }
+                "denied" => anyhow::bail!("the pairing request was declined"),
+                "expired" => anyhow::bail!("the pairing code expired before it was approved"),
                 other => return Err(anyhow!("the Hub reported an unexpected status '{other}'")),
             }
         }
@@ -674,23 +612,14 @@ impl Client {
         let secret = uuid::Uuid::new_v4().simple().to_string();
         let verifier = verifier_for(&secret);
 
-        let response = self
-            .http
-            .post(self.url("/api/machines/enroll")?)
-            .bearer_auth(enrollment_token)
-            .json(&serde_json::json!({
-                "daemonId": daemon_id,
-                "publicKey": public_key,
-                "credentialVerifier": verifier,
-                "platform": std::env::consts::OS,
-            }))
-            .send()
-            .await
-            .context("enrolling with the Hub")?;
-
-        let response = require_success(response, "the Hub refused enrollment")?;
-        let reply: EnrollReply =
-            read_json(response, MAX_JSON_RESPONSE_BYTES, "enrollment reply").await?;
+        let reply: EnrollReply = control_reply!(
+            self.post("/api/machines/enroll")?.bearer_auth(enrollment_token)
+                .json(&serde_json::json!({
+                    "daemonId": daemon_id, "publicKey": public_key,
+                    "credentialVerifier": verifier, "platform": std::env::consts::OS,
+                }));
+            "enrolling with the Hub", "the Hub refused enrollment", "enrollment reply"
+        )?;
         Ok(Enrollment {
             hub_url: self.origin.clone(),
             machine_id: reply.machine_id,
@@ -703,18 +632,15 @@ impl Client {
     /// Unenrolls, using the uplink credential as proof of ownership.
     pub async fn unenroll(&self, enrollment: &Enrollment) -> Result<()> {
         let response = self
-            .http
-            .delete(self.node_url(enrollment, "")?)
-            .bearer_auth(&enrollment.secret)
+            .node_request(enrollment, "", |http, url| http.delete(url))?
             .send()
             .await
             .context("unenrolling from the Hub")?;
-        if !response.status().is_success() && response.status().as_u16() != 404 {
-            return Err(anyhow!(
-                "the Hub refused to unenroll: {}",
-                response.status()
-            ));
-        }
+        anyhow::ensure!(
+            response.status().is_success() || response.status().as_u16() == 404,
+            "the Hub refused to unenroll: {}",
+            response.status()
+        );
         Ok(())
     }
 }
@@ -730,12 +656,11 @@ fn validate_channel_secret(secret: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_control_url(url: &crate::http::Url) -> Result<()> {
-    if !crate::http::credential_base_allowed(url) {
-        return Err(anyhow!(
-            "Hub URLs cannot contain credentials, query parameters, or fragments"
-        ));
-    }
+fn validate_control_url(url: &Url) -> Result<()> {
+    anyhow::ensure!(
+        crate::http::credential_base_allowed(url),
+        "Hub URLs cannot contain credentials, query parameters, or fragments"
+    );
     anyhow::ensure!(url.host_str().is_some(), "the Hub URL has no host");
     match url.scheme() {
         "https" => Ok(()),
@@ -747,17 +672,14 @@ fn validate_control_url(url: &crate::http::Url) -> Result<()> {
     }
 }
 
-fn require_success(
-    response: crate::http::Response,
-    refusal: &str,
-) -> Result<crate::http::Response> {
+fn require_success(response: Response, refusal: &str) -> Result<Response> {
     let status = response.status();
     anyhow::ensure!(status.is_success(), "{refusal}: {status}");
     Ok(response)
 }
 
 async fn read_json<T: DeserializeOwned>(
-    response: crate::http::Response,
+    response: Response,
     limit: usize,
     label: &str,
 ) -> Result<T> {
@@ -830,7 +752,7 @@ mod tests {
             "http://127.99.1.2/api",
             "http://[::1]:8080/api",
         ] {
-            let url = crate::http::Url::parse(accepted).unwrap();
+            let url = Url::parse(accepted).unwrap();
             assert!(validate_control_url(&url).is_ok(), "{accepted}");
         }
         for rejected in [
@@ -843,7 +765,7 @@ mod tests {
             "https://hub.example/api?secret=x",
             "https://hub.example/api#fragment",
         ] {
-            let url = crate::http::Url::parse(rejected).unwrap();
+            let url = Url::parse(rejected).unwrap();
             assert!(validate_control_url(&url).is_err(), "{rejected}");
         }
     }

@@ -32,69 +32,65 @@ pub enum ToolKind {
     Other,
 }
 
-/// Which renderer the frontend should reach for.
-///
-/// Adapters map their agent's tool names onto these variants. The mapping table
-/// lives inside each adapter on purpose: a single global table would become a
-/// coupling point between every adapter we ever add.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
-pub enum ToolCallDetail {
-    /// The only tool shape retained by the session boundary. Adapters may
-    /// produce richer variants below, but memory, disk and clients receive
-    /// a compact header, one input line, and a four-line output excerpt.
-    Overview {
-        #[serde(default)]
-        tool_kind: ToolKind,
-        overview: String,
-        input: String,
-        output: String,
-    },
-    Shell {
-        command: String,
-        output: String,
-        #[ts(optional)]
-        exit_code: Option<i32>,
-    },
-    Read {
-        path: String,
-        content: String,
-        truncated: bool,
-    },
-    Edit {
-        path: String,
-        diff: String,
-    },
-    Write {
-        path: String,
-        content: String,
-    },
-    Search {
-        query: String,
-        matches: Vec<SearchMatch>,
-    },
-    Fetch {
-        url: String,
-        summary: String,
-    },
-    Plan {
-        markdown: String,
-    },
-    SubAgent {
-        agent: String,
-        prompt: String,
-        items: Vec<TimelineItem>,
-    },
-    /// The fallback that keeps unknown agents renderable. Never drop an event
-    /// just because we have no dedicated renderer for it.
-    Unknown {
-        raw: Value,
-    },
+wire_types! {
+    #[wire_tag("kind", "camelCase")]
+    /// Which renderer the frontend should reach for.
+    ///
+    /// Adapters map their agent's tool names onto these variants. The mapping table
+    /// lives inside each adapter on purpose: a single global table would become a
+    /// coupling point between every adapter we ever add.
+    pub enum ToolCallDetail {
+        /// The only tool shape retained by the session boundary. Adapters may
+        /// produce richer variants below, but memory, disk and clients receive
+        /// a compact header, one input line, and a four-line output excerpt.
+        Overview {
+            #[serde(default)]
+            tool_kind: ToolKind,
+            overview: String,
+            input: String,
+            output: String,
+        },
+        Shell {
+            command: String,
+            output: String,
+            #[ts(optional)]
+            exit_code: Option<i32>,
+        },
+        Read {
+            path: String,
+            content: String,
+            truncated: bool,
+        },
+        Edit {
+            path: String,
+            diff: String,
+        },
+        Write {
+            path: String,
+            content: String,
+        },
+        Search {
+            query: String,
+            matches: Vec<SearchMatch>,
+        },
+        Fetch {
+            url: String,
+            summary: String,
+        },
+        Plan {
+            markdown: String,
+        },
+        SubAgent {
+            agent: String,
+            prompt: String,
+            items: Vec<TimelineItem>,
+        },
+        /// The fallback that keeps unknown agents renderable. Never drop an event
+        /// just because we have no dedicated renderer for it.
+        Unknown {
+            raw: Value,
+        },
+    }
 }
 
 // Match the two input slots and primary output once for both update paths.
@@ -213,9 +209,7 @@ wire_types! {
         Error,
         Canceled,
     }
-}
 
-wire_types! {
     /// An image the agent read or produced, extracted from a tool result.
     ///
     /// `data_base64` is adapter→daemon transport only: the daemon strips it at
@@ -279,81 +273,77 @@ pub enum TodoStatus {
     Cancelled,
 }
 
-/// One entry in a session's timeline.
-///
-/// `id` is assigned by the daemon, not the agent, so that deltas can address an
-/// item regardless of whether the underlying agent has a concept of message ids.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
-pub enum TimelineItem {
-    UserMessage {
-        id: String,
-        text: String,
-        #[serde(default)]
-        attachments: Vec<Attachment>,
-        /// Present when another Agent Session wrote this message; absent means
-        /// the Human typed it (or an older daemon did not say).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        origin: Option<InputOrigin>,
-    },
-    AssistantMessage {
-        id: String,
-        text: String,
-        /// When the daemon first saw this item. Drives batch/trunk timing for
-        /// items that carry no tool timestamps of their own.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "number")]
-        received_at_ms: Option<i64>,
-    },
-    /// Thinking, reasoning and extended-thought blocks all land here.
-    Reasoning {
-        id: String,
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "number")]
-        received_at_ms: Option<i64>,
-    },
-    ToolCall {
-        id: String,
-        name: String,
-        status: ToolStatus,
-        detail: ToolCallDetail,
-        /// Images this call's result carried, in shed form (see `ToolImage`).
-        #[serde(default)]
-        images: Vec<ToolImage>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "number")]
-        started_at_ms: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "number")]
-        finished_at_ms: Option<i64>,
-    },
-    Todo {
-        id: String,
-        items: Vec<TodoEntry>,
-    },
-    Compaction {
-        id: String,
-        reason: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "number")]
-        received_at_ms: Option<i64>,
-    },
-    Error {
-        id: String,
-        message: String,
-    },
-    /// The durable footer for one completed, failed or canceled turn.
-    TurnSummary {
-        id: String,
-        stats: TurnStats,
-    },
+wire_types! {
+    #[wire_tag("type", "camelCase")]
+    /// One entry in a session's timeline.
+    ///
+    /// `id` is assigned by the daemon, not the agent, so that deltas can address an
+    /// item regardless of whether the underlying agent has a concept of message ids.
+    pub enum TimelineItem {
+        UserMessage {
+            id: String,
+            text: String,
+            #[serde(default)]
+            attachments: Vec<Attachment>,
+            /// Present when another Agent Session wrote this message; absent means
+            /// the Human typed it (or an older daemon did not say).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            origin: Option<InputOrigin>,
+        },
+        AssistantMessage {
+            id: String,
+            text: String,
+            /// When the daemon first saw this item. Drives batch/trunk timing for
+            /// items that carry no tool timestamps of their own.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional, type = "number")]
+            received_at_ms: Option<i64>,
+        },
+        /// Thinking, reasoning and extended-thought blocks all land here.
+        Reasoning {
+            id: String,
+            text: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional, type = "number")]
+            received_at_ms: Option<i64>,
+        },
+        ToolCall {
+            id: String,
+            name: String,
+            status: ToolStatus,
+            detail: ToolCallDetail,
+            /// Images this call's result carried, in shed form (see `ToolImage`).
+            #[serde(default)]
+            images: Vec<ToolImage>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional, type = "number")]
+            started_at_ms: Option<i64>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional, type = "number")]
+            finished_at_ms: Option<i64>,
+        },
+        Todo {
+            id: String,
+            items: Vec<TodoEntry>,
+        },
+        Compaction {
+            id: String,
+            reason: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional, type = "number")]
+            received_at_ms: Option<i64>,
+        },
+        Error {
+            id: String,
+            message: String,
+        },
+        /// The durable footer for one completed, failed or canceled turn.
+        TurnSummary {
+            id: String,
+            stats: TurnStats,
+        },
+    }
 }
 
 impl TimelineItem {

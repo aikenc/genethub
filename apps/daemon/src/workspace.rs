@@ -13,12 +13,16 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{OnceCell, RwLock};
 
+use crate::blocking::WorkBudget;
 use crate::config::{
     AgentSpaceEntry, AgentSpaceReceipt, Config, WorkspaceEntry, WorkspaceFolderEntry,
 };
 use crate::dataplane::sync::{ReconcileSnapshot, Snapshot};
 use crate::session::WorkspaceHomes;
+use crate::space_descriptor::DiscoveryCache;
+use crate::space_descriptor::Found;
 use crate::space_descriptor::{DescriptorCache, DISCOVERY_CADENCE};
+use std::time::Instant;
 
 const MAX_DIRECTORY_ENTRIES: usize = 2000;
 const MAX_WORKSPACE_FILE_BYTES: u64 = 1024 * 1024;
@@ -168,9 +172,9 @@ impl PartialEq for WorkspaceSummary {
 #[derive(Default)]
 struct Discovered {
     scanned_at: Option<tokio::time::Instant>,
-    cache: crate::space_descriptor::DiscoveryCache,
-    last: Option<(Vec<crate::space_descriptor::Found>, Vec<String>)>,
-    retired_at: Option<std::time::Instant>,
+    cache: DiscoveryCache,
+    last: Option<(Vec<Found>, Vec<String>)>,
+    retired_at: Option<Instant>,
 }
 
 /// A scan looks at two directory levels, so asking more than this often only
@@ -201,9 +205,7 @@ pub fn list_directory(requested: Option<&Path>) -> Result<DirectoryListing> {
         .ok_or_else(|| anyhow!("no home directory"))?
         .canonicalize()
         .context("no such directory")?;
-    if !path.is_dir() {
-        return Err(anyhow!("{} is not a directory", path.display()));
-    }
+    require_directory(&path)?;
 
     let mut directories = Vec::new();
     let mut workspace_files = Vec::new();
@@ -215,20 +217,22 @@ pub fn list_directory(requested: Option<&Path>) -> Result<DirectoryListing> {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        let item = DirectoryEntry {
-            name: entry.file_name().to_string_lossy().to_string(),
-            path: entry.path().display().to_string(),
+        let path = entry.path();
+        let destination = if kind.is_dir() {
+            &mut directories
+        } else if kind.is_file() && (is_workspace_file(&path) || is_space_descriptor_file(&path)) {
+            &mut workspace_files
+        } else {
+            continue;
         };
-        if kind.is_dir() {
-            directories.push(item);
-        } else if kind.is_file()
-            && (is_workspace_file(&entry.path()) || is_space_descriptor_file(&entry.path()))
-        {
-            workspace_files.push(item);
-        }
+        destination.push(DirectoryEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            path: path.display().to_string(),
+        });
     }
-    directories.sort_by_key(|entry| entry.name.to_lowercase());
-    workspace_files.sort_by_key(|entry| entry.name.to_lowercase());
+    for group in [&mut directories, &mut workspace_files] {
+        group.sort_by_key(|entry| entry.name.to_lowercase());
+    }
 
     Ok(DirectoryListing {
         path: path.display().to_string(),
@@ -242,42 +246,28 @@ pub fn list_directory(requested: Option<&Path>) -> Result<DirectoryListing> {
 /// Creates `parent/name` on the daemon machine.
 pub fn mkdir_directory(parent: &Path, name: &str) -> Result<()> {
     let name = validate_new_entry_name(name)?;
-    if parent.as_os_str().is_empty() {
-        return Err(anyhow!("cannot create a folder at the machine roots"));
-    }
+    anyhow::ensure!(!parent.as_os_str().is_empty(), "cannot create a folder at the machine roots");
     let parent = crate::guest_paths::guest_path(parent)
         .canonicalize()
         .with_context(|| format!("no such directory: {}", parent.display()))?;
-    if !parent.is_dir() {
-        return Err(anyhow!("{} is not a directory", parent.display()));
-    }
+    require_directory(&parent)?;
     let path = parent.join(name);
-    if path.exists() {
-        return Err(anyhow!("{} already exists", path.display()));
-    }
+    anyhow::ensure!(!path.exists(), "{} already exists", path.display());
     std::fs::create_dir(&path).with_context(|| format!("could not create {}", path.display()))
 }
 
+fn require_directory(path: &Path) -> Result<()> {
+    anyhow::ensure!(path.is_dir(), "{} is not a directory", path.display());
+    Ok(())
+}
+
 fn listing_parent(path: &Path) -> Option<String> {
-    match path.parent() {
-        // Volume roots have no real parent. The component sees a Windows
-        // host's volumes as `/c`, `/d`, … — their parent is `/`, which is
-        // not preopened there — so on a Windows host the picker climbs from
-        // a volume root straight to the drive list (the empty path).
-        Some(parent) if parent == Path::new("/") && crate::guest_paths::windows_host() => {
-            Some(String::new())
-        }
-        Some(parent) if !parent.as_os_str().is_empty() => Some(parent.display().to_string()),
-        // Natively a volume root (`C:\`) has no parent at all; `/` is the top
-        // everywhere else.
-        _ => {
-            if crate::guest_paths::windows_host() {
-                Some(String::new())
-            } else {
-                None
-            }
-        }
-    }
+    // Windows volume roots ascend directly to the drive list.
+    let windows = crate::guest_paths::windows_host();
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && !(windows && *parent == Path::new("/")))
+        .map(|parent| parent.display().to_string())
+        .or_else(|| windows.then(String::new))
 }
 
 fn list_machine_roots() -> Result<DirectoryListing> {
@@ -297,16 +287,11 @@ fn machine_root_entries() -> Vec<DirectoryEntry> {
     {
         (b'A'..=b'Z')
             .filter_map(|letter| {
-                let drive = format!("{}:\\", letter as char);
-                let path = Path::new(&drive);
-                if path.is_dir() {
-                    Some(DirectoryEntry {
-                        name: format!("{}:", letter as char),
-                        path: drive,
-                    })
-                } else {
-                    None
-                }
+                let name = format!("{}:", letter as char);
+                let path = format!("{name}\\");
+                Path::new(&path)
+                    .is_dir()
+                    .then_some(DirectoryEntry { name, path })
             })
             .collect()
     }
@@ -334,32 +319,27 @@ fn machine_root_entries() -> Vec<DirectoryEntry> {
 
 fn validate_new_entry_name(name: &str) -> Result<&str> {
     let name = name.trim();
-    if name.is_empty() {
-        return Err(anyhow!("folder name is required"));
-    }
-    if name.len() > 255 {
-        return Err(anyhow!("folder name is too long"));
-    }
-    if name == "." || name == ".." {
-        return Err(anyhow!("invalid folder name"));
-    }
-    if name.contains('/') || name.contains('\\') || name.contains('\0') {
-        return Err(anyhow!("folder name cannot contain path separators"));
-    }
-    // The component build is never cfg(windows), but the machine behind it
-    // can still be one — this is a host fact, so ask at runtime.
+    anyhow::ensure!(!name.is_empty(), "folder name is required");
+    anyhow::ensure!(name.len() <= 255, "folder name is too long");
+    anyhow::ensure!(!matches!(name, "." | ".."), "invalid folder name");
+    anyhow::ensure!(
+        !name.contains(['/', '\\', '\0']),
+        "folder name cannot contain path separators"
+    );
     if crate::guest_paths::windows_host() {
         const RESERVED: &[&str] = &[
             "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
             "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
         ];
         let stem = name.split('.').next().unwrap_or(name);
-        if RESERVED.iter().any(|item| stem.eq_ignore_ascii_case(item)) {
-            return Err(anyhow!("folder name is reserved on Windows"));
-        }
-        if name.chars().any(|ch| "<>:\"|?*".contains(ch)) {
-            return Err(anyhow!("folder name contains an invalid character"));
-        }
+        anyhow::ensure!(
+            !RESERVED.iter().any(|item| stem.eq_ignore_ascii_case(item)),
+            "folder name is reserved on Windows"
+        );
+        anyhow::ensure!(
+            !name.contains(['<', '>', ':', '"', '|', '?', '*']),
+            "folder name contains an invalid character"
+        );
     }
     Ok(name)
 }
@@ -408,14 +388,8 @@ impl Workspaces {
         }
     }
 
-    /// Opens the Spaces that have an `agent-space.genet.json` under
-    /// `spaces_root` and registers the parent links their directories declare.
-    ///
-    /// Three rules keep it from surprising anyone. A Space the user removed
-    /// stays removed. A registration that already exists is never overwritten,
-    /// so a parent the user chose by hand survives. And the parent links come
-    /// from the directory layout alone: `<root>/spaces/<name>` is a child of
-    /// `<root>`, which must itself be a Space. `force` skips the throttle.
+    /// Discovers direct children under the Space layout and registers their parent links.
+    /// Tombstones and existing registrations take precedence; `force` bypasses throttling.
     pub async fn scan_spaces(&self, spaces_root: &Path, force: bool) -> ScanReport {
         let Ok(mut discovered) = self.discovery.try_lock() else {
             return ScanReport::default();
@@ -427,7 +401,7 @@ impl Workspaces {
         {
             return ScanReport::default();
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let discovery = crate::space_descriptor::discover_cached(
             spaces_root,
             &mut discovered.cache,
@@ -440,7 +414,7 @@ impl Workspaces {
                 *roots == discovery.roots && *problems == discovery.problems
             });
         let mut report = ScanReport::default();
-        let mut budget = crate::blocking::WorkBudget::new();
+        let mut budget = WorkBudget::new();
         let mut clean = true;
         if !unchanged {
             for problem in &discovery.problems {
@@ -457,7 +431,7 @@ impl Workspaces {
                 .retired_at
                 .is_none_or(|at| at.elapsed() >= DISCOVERY_CADENCE.cold)
         {
-            discovered.retired_at = Some(std::time::Instant::now());
+            discovered.retired_at = Some(Instant::now());
             if let Err(error) = self.retire_missing_scanned_children(spaces_root).await {
                 clean = false;
                 tracing::warn!(%error, "retiring missing scanned child Spaces failed");
@@ -468,34 +442,24 @@ impl Workspaces {
             // on the next pass rather than remembered as done.
             discovered.last = clean.then_some((discovery.roots, discovery.problems));
         }
-        let (marker_revision, projects) = {
-            let config = self.config.read().await;
-            let revision = self.projection.revision();
-            let projects: Vec<_> = config
-                .registered_workspaces()
-                .map(|entry| {
-                    let dir = Self::workspace_descriptor_dir(
-                        &entry.root,
-                        entry.workspace_file.as_deref(),
-                    );
-                    (entry.id.clone(), entry.root.clone(), dir.to_owned())
-                })
-                .collect();
-            (revision, projects)
-        };
+        let config = self.config.read().await;
+        let marker_revision = self.projection.revision();
+        let projects: Vec<_> = config
+            .registered_workspaces()
+            .map(|entry| {
+                (entry.id.clone(), entry.root.clone(), Self::entry_descriptor_dir(entry).to_owned())
+            })
+            .collect();
+        drop(config);
         let mut directories = discovery.observed_descriptors;
         let mut terminations = HashMap::new();
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         for (_, root, dir) in &projects {
             budget.checkpoint().await;
             if directories.insert(dir.clone()) {
+                let mut cache = self.descriptors.lock().expect("never poisoned");
                 crate::space_descriptor::observe_descriptor(
-                    &mut self.descriptors.lock().expect("never poisoned"),
-                    dir,
-                    now,
-                    force,
-                    false,
-                    None,
+                    &mut cache, dir, now, force, false, None,
                 );
             }
             if let Some(at) = read_termination(root) {
@@ -551,28 +515,24 @@ impl Workspaces {
             .unwrap_or_default()
     }
 
-    /// Retires Spaces under `spaces_root` whose directory has been removed
-    /// from disk (for example `spaces/think` after the 3-role layout migration
-    /// or a deleted temporary expert under `spaces/`), so deleted directories
-    /// do not linger in the catalogue or log errors.
+    /// Retires registered children whose directories have disappeared.
     async fn retire_missing_scanned_children(&self, spaces_root: &Path) -> Result<usize> {
         let Ok(canonical_root) = crate::guest_paths::guest_path(spaces_root).canonicalize() else {
             return Ok(0);
         };
-        let candidates: Vec<_> = self
-            .config
-            .read()
-            .await
+        let config = self.config.read().await;
+        let candidates: Vec<_> = config
             .registered_workspaces()
             .filter(|entry| entry.root.starts_with(&canonical_root))
             .map(|entry| (entry.id.clone(), entry.root.clone()))
             .collect();
+        drop(config);
+        let mut budget = WorkBudget::new();
         let mut missing = Vec::new();
-        let mut budget = crate::blocking::WorkBudget::new();
-        for (id, root) in candidates {
+        for candidate in candidates {
             budget.checkpoint().await;
-            if !root.exists() {
-                missing.push((id, root));
+            if !candidate.1.exists() {
+                missing.push(candidate);
             }
         }
         let mut config = self.config.write().await;
@@ -594,7 +554,7 @@ impl Workspaces {
     /// Prepare the discovered forest without blocking reads of the confirmed registry.
     async fn register_forest(
         &self,
-        projects: &[crate::space_descriptor::Found],
+        projects: &[Found],
         parent: Option<&str>,
         report: &mut ScanReport,
     ) -> bool {
@@ -604,7 +564,7 @@ impl Workspaces {
         let mut changed = HashSet::new();
         let mut linked = 0;
         let mut clean = true;
-        let mut budget = crate::blocking::WorkBudget::new();
+        let mut budget = WorkBudget::new();
         let mut pending: Vec<_> = projects
             .iter()
             .rev()
@@ -699,9 +659,7 @@ impl Workspaces {
             return false;
         };
         let config = self.config.read().await;
-        let candidate = folder_workspace(source, None);
-        existing_project(&config.workspaces, project_directory(&candidate))
-            .is_some_and(|entry| entry.removed)
+        existing_project(&config.workspaces, &source).is_some_and(|entry| entry.removed)
     }
 
     pub(crate) fn create_cwd(
@@ -769,16 +727,7 @@ impl Workspaces {
         self.collapse_same_directory_projects(&mut config);
     }
 
-    /// Gives a machine that has never been used somewhere to work.
-    ///
-    /// Without this the first thing a new install can do is refuse: no
-    /// workspace means no session, which means the first screen is a file
-    /// picker in front of a product the user has not seen yet. The folder is
-    /// created if it is missing, and it is an ordinary directory — deleting it
-    /// or ignoring it costs nothing.
-    ///
-    /// Only ever runs on an empty registry, so a user who opened their own
-    /// projects never sees it appear.
+    /// Creates the initial project for a new installation.
     pub async fn ensure_default(&self, root: &Path) -> Result<WorkspaceInfo> {
         if let Some(existing) = self.config.read().await.workspaces.first() {
             // A user who deliberately removed their last project should come
@@ -826,15 +775,11 @@ impl Workspaces {
                 let mut snapshot = Snapshot::default();
                 for workspace in &summary.workspaces {
                     let key = serde_json::to_string(&["workspace", &workspace.id])?;
-                    let version = crate::dataplane::object_versions::object_version(workspace)?;
-                    snapshot.put(
-                        key,
-                        CatalogWorkspaceRow {
-                            workspace: workspace.clone(),
-                            version: version.clone(),
-                        },
-                        version,
-                    )?;
+                    let row = CatalogWorkspaceRow {
+                        workspace: workspace.clone(),
+                        version: crate::dataplane::object_versions::object_version(workspace)?,
+                    };
+                    snapshot.put(key, &row, row.version.as_str())?;
                 }
                 Ok(Arc::new(snapshot))
             })
@@ -869,46 +814,35 @@ impl Workspaces {
             .collect()
     }
 
-    fn descriptor_dir(info: &WorkspaceInfo) -> &Path {
-        Self::workspace_descriptor_dir(
-            Path::new(&info.root),
-            info.workspace_file.as_deref().map(Path::new),
-        )
+    fn entry_descriptor_dir(entry: &WorkspaceEntry) -> &Path {
+        entry.workspace_file.as_deref()
+            .filter(|file| is_space_descriptor_file(file))
+            .and_then(Path::parent)
+            .unwrap_or(&entry.root)
     }
 
-    fn workspace_descriptor_dir<'a>(root: &'a Path, file: Option<&'a Path>) -> &'a Path {
-        file.filter(|file| {
-            file.file_name()
-                .is_some_and(|name| name == crate::space_descriptor::FILE)
-        })
-        .and_then(Path::parent)
-        .unwrap_or(root)
-    }
-
-    fn apply_descriptor(info: &mut WorkspaceInfo, descriptors: &DescriptorCache) {
-        if let Some(observation) = descriptors.get(Self::descriptor_dir(info)) {
-            match &observation.parsed {
-                Ok(Some(descriptor)) if !descriptor.members.is_empty() => {
-                    let space = info.agent_space.get_or_insert_with(|| {
-                        crate::agent_space::describe(&existing_or_unregistered(
-                            &Config::default(),
-                            &info.id,
-                        ))
-                    });
-                    space.members = Some(descriptor.members.clone());
-                }
-                Err(reason) => {
-                    if let Some(space) = info.agent_space.as_mut() {
-                        let health = space.health.get_or_insert(AgentSpaceHealth {
-                            status: "unhealthy".into(),
-                            reasons: Vec::new(),
-                        });
-                        health.status = "unhealthy".into();
-                        health.reasons.push(reason.clone());
-                    }
-                }
-                _ => {}
+    fn apply_descriptor(info: &mut WorkspaceInfo, directory: &Path, descriptors: &DescriptorCache) {
+        let Some(observation) = descriptors.get(directory) else {
+            return;
+        };
+        match &observation.parsed {
+            Ok(Some(descriptor)) if !descriptor.members.is_empty() => {
+                let space = info.agent_space.get_or_insert_with(|| {
+                    crate::agent_space::describe(&unregistered_space(&info.id))
+                });
+                space.members = Some(descriptor.members.clone());
             }
+            Err(reason) => {
+                if let Some(space) = &mut info.agent_space {
+                    let health = space.health.get_or_insert_with(|| AgentSpaceHealth {
+                        status: "unhealthy".into(),
+                        reasons: Vec::new(),
+                    });
+                    health.status = "unhealthy".into();
+                    health.reasons.push(reason.clone());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -940,13 +874,9 @@ impl Workspaces {
         )
     }
 
-    /// The current registration, or a revision-zero placeholder for a folder
-    /// that has never been registered. Callers compare `revision` before they
-    /// act, so "not registered yet" and "registered at revision 1" have to be
-    /// the same shape.
-    pub async fn agent_space(&self, workspace_id: &str) -> Result<AgentSpaceEntry> {
-        let config = self.config.read().await;
-        Ok(existing_or_unregistered(&config, workspace_id))
+    /// Returns the current registration or a revision-zero placeholder.
+    pub(crate) async fn agent_space(&self, workspace_id: &str) -> AgentSpaceEntry {
+        existing_or_unregistered(&*self.config.read().await, workspace_id)
     }
 
     /// The project this Space belongs to, which is the topmost ancestor in the
@@ -969,27 +899,26 @@ impl Workspaces {
         action: Option<AgentSpaceAction>,
         guard: impl std::future::Future<Output = Result<()>>,
     ) -> Result<WorkspaceInfo> {
-        if let Some(action) = &action {
-            if let Some(receipt) = action.receipt(&*self.config.read().await, workspace_id)? {
+        let receipt = |config: &Config| {
+            action
+                .as_ref()
+                .map_or(Ok(None), |action| action.receipt(config, workspace_id))
+        };
+        if action.is_some() {
+            if let Some(receipt) = receipt(&*self.config.read().await)? {
                 return Ok(receipt);
             }
         }
         let guarded = guard.await;
         let mut config = self.config.write().await;
-        if let Some(action) = &action {
-            if let Some(receipt) = action.receipt(&config, workspace_id)? {
-                return Ok(receipt);
-            }
+        if let Some(receipt) = receipt(&config)? {
+            return Ok(receipt);
         }
         guarded?;
         let entry = registered_entry(&config, workspace_id)?;
         let current = existing_or_unregistered(&config, workspace_id);
-        if current.revision != expected_revision {
-            anyhow::bail!(
-                "AgentSpace {workspace_id} is at revision {}, not {expected_revision}",
-                current.revision
-            );
-        }
+        anyhow::ensure!(current.revision == expected_revision, "AgentSpace {workspace_id} is at revision {}, not {expected_revision}",
+                current.revision);
         let mut proposed = crate::agent_space::apply(&current, operation)?;
         proposed.revision = current.revision.saturating_add(1);
         crate::agent_space::check_tree(&config.agent_spaces, &proposed)?;
@@ -998,14 +927,13 @@ impl Workspaces {
         record_agent_space(&mut next, proposed);
         let workspace = self.describe_with_space(entry, &next);
         if let Some(action) = action {
-            next.agent_space_receipts.push_back(AgentSpaceReceipt {
+            let receipts = &mut next.agent_space_receipts;
+            receipts.push_back(AgentSpaceReceipt {
                 id: action.id,
                 request_digest: action.digest,
                 workspace: workspace.clone(),
             });
-            while next.agent_space_receipts.len() > AGENT_SPACE_RECEIPT_LIMIT {
-                next.agent_space_receipts.pop_front();
-            }
+            receipts.drain(..receipts.len().saturating_sub(AGENT_SPACE_RECEIPT_LIMIT));
         }
         self.confirm_changes(&mut config, next, None, false)?;
         Ok(workspace)
@@ -1035,15 +963,15 @@ impl Workspaces {
         info.terminated_at_ms = observed_termination(config, &entry.id, terminations);
         let preview_entries = read_preview_entries(entry);
         info.preview_entries = (!preview_entries.is_empty()).then_some(preview_entries);
-        Self::apply_descriptor(&mut info, &self.descriptors.lock().expect("never poisoned"));
+        Self::apply_descriptor(
+            &mut info,
+            Self::entry_descriptor_dir(entry),
+            &self.descriptors.lock().expect("never poisoned"),
+        );
         info
     }
 
-    /// The direct children this Space may dispatch to, refusing outright when
-    /// it does not mount an enabled `executor`.
-    ///
-    /// This describes the team's scheduling topology. It does not restrict
-    /// an authenticated connection's ability to control ordinary sessions.
+    /// Returns direct dispatch targets of an enabled executor component.
     pub async fn schedulable_children(
         &self,
         executor_workspace_id: &str,
@@ -1161,8 +1089,7 @@ impl Workspaces {
             entry
         };
         if with_children {
-            let directory =
-                Self::workspace_descriptor_dir(&entry.root, entry.workspace_file.as_deref());
+            let directory = Self::entry_descriptor_dir(&entry);
             let children =
                 crate::space_descriptor::discover_children(directory, &self.descriptors).await;
             if !children.is_empty() {
@@ -1186,10 +1113,7 @@ impl Workspaces {
         root: &Path,
         name: Option<String>,
     ) -> Result<(WorkspaceEntry, Option<String>)> {
-        // A Windows host's spelling (`F:\dir`, or the `\\?\` verbatim form a
-        // native caller canonicalized) names the same directory the guest can
-        // only reach through its volume preopens — translate before anything
-        // touches the filesystem.
+        // Translate native Windows paths before any filesystem access.
         let root = crate::guest_paths::guest_path(root);
         let source = root
             .canonicalize()
@@ -1203,15 +1127,8 @@ impl Workspaces {
         };
         if let Some(dir) = directory {
             let mut fallback_folders = Vec::new();
-            let descriptor = crate::space_descriptor::observe_descriptor(
-                &mut self.descriptors.lock().expect("never poisoned"),
-                dir,
-                std::time::Instant::now(),
-                true,
-                false,
-                Some(&mut fallback_folders),
-            )
-            .clone();
+            let descriptor =
+                self.observe_descriptor(dir, Instant::now(), true, Some(&mut fallback_folders));
             let (name, folders) = match descriptor {
                 Ok(Some(value)) => (name.or(value.name), value.folders),
                 Ok(None) => (name, Vec::new()),
@@ -1228,15 +1145,26 @@ impl Workspaces {
             source.display()
         );
         let candidate = code_workspace(&source)?;
+        let _ = self.observe_descriptor(&candidate.root, Instant::now(), true, None);
+        Ok((candidate, None))
+    }
+
+    fn observe_descriptor(
+        &self,
+        directory: &Path,
+        now: Instant,
+        force: bool,
+        fallback: Option<&mut Vec<serde_json::Value>>,
+    ) -> Result<Option<crate::space_descriptor::Descriptor>, String> {
         crate::space_descriptor::observe_descriptor(
             &mut self.descriptors.lock().expect("never poisoned"),
-            &candidate.root,
-            std::time::Instant::now(),
-            true,
+            directory,
+            now,
+            force,
             false,
-            None,
-        );
-        Ok((candidate, None))
+            fallback,
+        )
+        .clone()
     }
 
     fn commit_project(
@@ -1253,10 +1181,7 @@ impl Workspaces {
         Ok(self.describe_with_space(&entry, config))
     }
 
-    /// The single durable confirmation boundary for workspace registration
-    /// changes. Caller-specific validation builds `next`; this method installs
-    /// it only after the config file is confirmed, then publishes every view
-    /// invalidation from that same committed state.
+    /// Publishes derived workspace views after confirming the registry write.
     fn confirm_changes(
         &self,
         config: &mut Config,
@@ -1272,18 +1197,17 @@ impl Workspaces {
         let rebound: Vec<_> = next
             .registered_workspaces()
             .filter(|entry| {
-                let prior = prior.remove(entry.id.as_str());
+                let Some(old) = prior.remove(entry.id.as_str()) else {
+                    catalog_changed = true;
+                    return true;
+                };
                 // Explicit root edits also refresh Hub's registered roster.
-                catalog_changed |= prior.is_none_or(|old| {
-                    old.name != entry.name
-                        || old.is_git_repo != entry.is_git_repo
-                        || (report_roots && old != *entry)
-                });
-                prior.is_none_or(|previous| {
-                    previous.root != entry.root
-                        || previous.folders != entry.folders
-                        || previous.workspace_file != entry.workspace_file
-                })
+                catalog_changed |= old.name != entry.name
+                    || old.is_git_repo != entry.is_git_repo
+                    || report_roots && old != *entry;
+                old.root != entry.root
+                    || old.folders != entry.folders
+                    || old.workspace_file != entry.workspace_file
             })
             .cloned()
             .collect();
@@ -1311,8 +1235,7 @@ impl Workspaces {
         )
     }
 
-    /// The saved workspace file is the source of folder membership. Serialize
-    /// local changes, validate before replacing it, and preserve the registry ID.
+    /// Updates folder membership in the saved definition and preserves the registry ID.
     pub async fn add_root(&self, id: &str, requested: &Path) -> Result<WorkspaceInfo> {
         let root = crate::guest_paths::guest_path(requested).canonicalize()?;
         anyhow::ensure!(root.is_dir(), "the new root must be a directory");
@@ -1336,9 +1259,7 @@ impl Workspaces {
                 updated.folders.len() < MAX_WORKSPACE_FOLDERS,
                 "workspace folder limit reached"
             );
-            // The wire uses guest paths, but VS Code must also understand this
-            // saved file on a Windows host. Convert mounted volumes at this
-            // file-format boundary only; protocol paths stay unchanged.
+            // Persist paths that VS Code on the host can reopen.
             let absolute = crate::guest_paths::windows_volumes()
                 .iter()
                 .find_map(|volume| {
@@ -1392,9 +1313,10 @@ impl Workspaces {
             .iter()
             .any(|id| registered_entry(&config, id).is_ok())
         {
-            if planned != checked {
-                anyhow::bail!("project membership changed; refresh and retry removal");
-            }
+            anyhow::ensure!(
+                planned == checked,
+                "project membership changed; refresh and retry removal"
+            );
             self.commit_removal(&mut config, &planned, false)?;
         }
         Ok(planned)
@@ -1422,9 +1344,7 @@ impl Workspaces {
         self.confirm_changes(config, next, None, false)
     }
 
-    /// Records, durably and before anything is stopped, that the user
-    /// terminated (or resumed) this project; its members follow through
-    /// [`lineage`]. Returns the registered subtree it covers.
+    /// Persists termination before stopping the registered subtree.
     pub async fn set_terminated(&self, id: &str, terminated: bool) -> Result<Vec<String>> {
         let config = self.config.read().await;
         let (planned, root) = {
@@ -1484,41 +1404,41 @@ impl Workspaces {
     /// Changes only the label shown to the user; the directory itself stays put.
     pub async fn rename(&self, id: &str, name: &str) -> Result<WorkspaceInfo> {
         let name: String = name.trim().chars().take(80).collect();
-        if name.is_empty() {
-            return Err(anyhow!("workspace name cannot be empty"));
-        }
+        anyhow::ensure!(!name.is_empty(), "workspace name cannot be empty");
 
         let mut config = self.config.write().await;
         let entry = registered_entry(&config, id)?;
         if entry.name == name {
             return Ok(self.describe_with_space(entry, &config));
         }
-        let mut updated = entry.clone();
-        updated.name = name;
+        let updated = WorkspaceEntry {
+            name,
+            ..entry.clone()
+        };
 
         self.commit_project(&mut config, updated, false, None)
     }
 
-    /// One directory is one project. A leftover folder entry and a
-    /// `.code-workspace` file that lives in that folder used to be two ids;
-    /// keep the file entry (it already has the richer view) and tombstone the
-    /// rest so the sidebar stops listing the same project twice.
+    /// Keep the preferred project per directory and tombstone legacy duplicates.
     fn collapse_same_directory_projects(&self, config: &mut Config) {
-        let mut groups: HashMap<&Path, Vec<&WorkspaceEntry>> = HashMap::new();
+        use std::collections::hash_map::Entry;
+        let mut preferred = HashMap::<&Path, &WorkspaceEntry>::new();
+        let mut extras = Vec::new();
         for entry in config.registered_workspaces() {
-            groups
-                .entry(project_directory(entry))
-                .or_default()
-                .push(entry);
+            match preferred.entry(project_directory(entry)) {
+                Entry::Vacant(slot) => {
+                    slot.insert(entry);
+                }
+                Entry::Occupied(mut slot) => {
+                    let extra = if workspace_priority(entry) < workspace_priority(slot.get()) {
+                        slot.insert(entry)
+                    } else {
+                        entry
+                    };
+                    extras.push(extra.id.clone());
+                }
+            }
         }
-        let extras: Vec<String> = groups
-            .into_values()
-            .filter(|ids| ids.len() > 1)
-            .flat_map(|mut projects| {
-                projects.sort_by_key(|entry| workspace_priority(entry));
-                projects.into_iter().skip(1).map(|entry| entry.id.clone())
-            })
-            .collect();
         if extras.is_empty() {
             return;
         }
@@ -1541,31 +1461,34 @@ fn registered_entry<'a>(config: &'a Config, id: &str) -> Result<&'a WorkspaceEnt
 
 fn removal_ids(config: &Config, id: &str, include_removed: bool) -> Result<Vec<String>> {
     let root = workspace_entry(config, id).ok_or_else(|| anyhow!("no such workspace: {id}"))?;
-    let mut ids = BTreeSet::from([id.to_owned()]);
+    let mut ids = BTreeSet::from([id]);
     if !root.removed || include_removed {
-        let retired: HashMap<_, _> = config
+        let removed: HashMap<_, _> = config
             .workspaces
             .iter()
             .map(|entry| (entry.id.as_str(), entry.removed))
             .collect();
-        loop {
-            let previous = ids.len();
-            for space in &config.agent_spaces {
-                if space
-                    .parent_workspace_id
-                    .as_ref()
-                    .is_some_and(|parent| ids.contains(parent))
-                    && retired.get(space.workspace_id.as_str()) == Some(&root.removed)
-                {
-                    ids.insert(space.workspace_id.clone());
+        let mut children: HashMap<_, Vec<_>> = HashMap::new();
+        for space in &config.agent_spaces {
+            if removed.get(space.workspace_id.as_str()) == Some(&root.removed) {
+                if let Some(parent) = space.parent_workspace_id.as_deref() {
+                    children
+                        .entry(parent)
+                        .or_default()
+                        .push(space.workspace_id.as_str());
                 }
             }
-            if ids.len() == previous {
-                break;
+        }
+        let mut pending = vec![id];
+        while let Some(parent) = pending.pop() {
+            for child in children.remove(parent).into_iter().flatten() {
+                if ids.insert(child) {
+                    pending.push(child);
+                }
             }
         }
     }
-    Ok(ids.into_iter().collect())
+    Ok(ids.into_iter().map(str::to_owned).collect())
 }
 
 /// `id` and its registered ancestors, nearest first: the Spaces whose
@@ -1592,9 +1515,7 @@ pub(crate) fn terminated_by<'a>(
     lineage.find_map(|entry| marked(&entry.root).map(|at| (entry, at)))
 }
 
-/// Termination is the user's decision about the project, not about one
-/// installation, so it lives in the Space's own `.genethub/` and every channel
-/// that opens the project honours it (`docs/storage-layout.md`).
+/// All channels honor the same marker in the project directory.
 fn termination_marker(root: &Path) -> PathBuf {
     root.join(".genethub").join("terminated.json")
 }
@@ -1615,26 +1536,20 @@ pub(crate) fn read_termination(root: &Path) -> Option<i64> {
 
 fn write_termination(root: &Path, at: Option<i64>) -> Result<()> {
     let marker = termination_marker(root);
-    match at {
-        Some(at) => {
-            let home = root.join(".genethub");
-            if !home.exists() {
-                std::fs::create_dir_all(&home)?;
-                crate::config::restrict_dir_to_owner(&home)?;
-            }
-            let ignore = home.join(".gitignore");
-            if !ignore.exists() {
-                std::fs::write(&ignore, "*\n")?;
-            }
-            crate::config::save_private_confirmed(
-                &marker,
-                serde_json::json!({ "terminatedAtMs": at })
-                    .to_string()
-                    .as_bytes(),
-            )
-        }
-        None => crate::config::remove_file_confirmed(&marker),
+    let Some(at) = at else {
+        return crate::config::remove_file_confirmed(&marker);
+    };
+    let home = root.join(".genethub");
+    if !home.exists() {
+        std::fs::create_dir_all(&home)?;
+        crate::config::restrict_dir_to_owner(&home)?;
     }
+    let ignore = home.join(".gitignore");
+    if !ignore.exists() {
+        std::fs::write(&ignore, "*\n")?;
+    }
+    let body = serde_json::json!({ "terminatedAtMs": at }).to_string();
+    crate::config::save_private_confirmed(&marker, body.as_bytes())
 }
 
 fn observed_termination(
@@ -1674,17 +1589,18 @@ fn apply_agent_space(info: &mut WorkspaceInfo, config: &Config) {
     {
         reasons.push(format!("missingProjectRoot: {root_id}"));
     }
-    let mut registration = crate::agent_space::describe(space);
-    registration.health = Some(AgentSpaceHealth {
-        status: if reasons.is_empty() {
-            "healthy"
-        } else {
-            "unhealthy"
-        }
-        .into(),
-        reasons,
+    let status = if reasons.is_empty() {
+        "healthy"
+    } else {
+        "unhealthy"
+    };
+    info.agent_space = Some(genehub_proto::AgentSpaceInfo {
+        health: Some(AgentSpaceHealth {
+            status: status.into(),
+            reasons,
+        }),
+        ..crate::agent_space::describe(space)
     });
-    info.agent_space = Some(registration);
 }
 
 fn register_parent(config: &mut Config, workspace_id: &str, parent: Option<String>) -> bool {
@@ -1695,9 +1611,11 @@ fn register_parent(config: &mut Config, workspace_id: &str, parent: Option<Strin
     {
         return false;
     }
-    let mut proposed = existing_or_unregistered(config, workspace_id);
-    proposed.parent_workspace_id = parent;
-    proposed.revision = 1;
+    let proposed = AgentSpaceEntry {
+        parent_workspace_id: parent,
+        revision: 1,
+        ..existing_or_unregistered(config, workspace_id)
+    };
     if let Err(error) = crate::agent_space::check_tree(&config.agent_spaces, &proposed) {
         tracing::warn!(%workspace_id, %error, "a scanned Space link was refused");
         return false;
@@ -1771,23 +1689,24 @@ fn record_agent_space(config: &mut Config, proposed: AgentSpaceEntry) {
     }
 }
 
-/// A folder with no registration answers the same questions as a registered
-/// one, at revision zero. Callers therefore never branch on "does a
-/// registration exist" before they can compare-and-set.
 fn existing_or_unregistered(config: &Config, workspace_id: &str) -> AgentSpaceEntry {
     config
         .agent_spaces
         .iter()
         .find(|space| space.workspace_id == workspace_id)
         .cloned()
-        .unwrap_or_else(|| AgentSpaceEntry {
-            workspace_id: workspace_id.to_string(),
-            parent_workspace_id: None,
-            revision: 0,
-            lifecycle: "persistent".into(),
-            components: Vec::new(),
-            guidance: Vec::new(),
-        })
+        .unwrap_or_else(|| unregistered_space(workspace_id))
+}
+
+fn unregistered_space(workspace_id: &str) -> AgentSpaceEntry {
+    AgentSpaceEntry {
+        workspace_id: workspace_id.to_string(),
+        parent_workspace_id: None,
+        revision: 0,
+        lifecycle: "persistent".into(),
+        components: Vec::new(),
+        guidance: Vec::new(),
+    }
 }
 
 fn describe(entry: &WorkspaceEntry) -> WorkspaceInfo {
@@ -1839,7 +1758,7 @@ async fn descriptor_workspace(
 ) -> Option<WorkspaceEntry> {
     let mut seen = HashSet::new();
     let mut folders = Vec::new();
-    let mut budget = crate::blocking::WorkBudget::new();
+    let mut budget = WorkBudget::new();
     for folder in declared {
         budget.checkpoint().await;
         let Some(raw) = folder.get("path").and_then(serde_json::Value::as_str) else {
@@ -1854,35 +1773,33 @@ async fn descriptor_workspace(
         {
             continue;
         }
-        // Discovery refreshes declarations, not the availability of registered
-        // roots. Reopening a known external root here can wait indefinitely for
-        // an OS permission dialog, even before the daemon starts listening.
-        // Compare only the lexical spelling to roots resolved at registration;
-        // new/aliased paths and explicit workspace.open still resolve on disk.
-        let mut lexical = PathBuf::new();
-        for component in dir.join(&requested).components() {
-            match component {
-                std::path::Component::ParentDir => {
-                    lexical.pop();
+        // Reuse known canonical roots during scans to avoid OS permission prompts.
+        let registered = known.and_then(|entry| {
+            // A symlink can change the meaning of traversal after a descent.
+            let mut descended = false;
+            let reusable = requested.components().all(|component| match component {
+                std::path::Component::ParentDir => !descended,
+                std::path::Component::Normal(_) => {
+                    descended = true;
+                    true
                 }
-                std::path::Component::CurDir => {}
-                other => lexical.push(other.as_os_str()),
+                _ => true,
+            });
+            if !reusable {
+                return None;
             }
-        }
-        // `link/../other` cannot be collapsed lexically: link may redirect
-        // the parent traversal. Only leading `..` from canonical dir is safe.
-        let mut descended = false;
-        let reusable = requested.components().all(|component| match component {
-            std::path::Component::ParentDir => !descended,
-            std::path::Component::Normal(_) => {
-                descended = true;
-                true
+            let mut lexical = PathBuf::new();
+            for component in dir.join(&requested).components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        lexical.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => lexical.push(other),
+                }
             }
-            _ => true,
+            entry.folders.iter().find(|folder| folder.root == lexical)
         });
-        let registered = known
-            .filter(|_| reusable)
-            .and_then(|entry| entry.folders.iter().find(|folder| folder.root == lexical));
         let root = if let Some(folder) = registered {
             folder.root.clone()
         } else {
@@ -1931,13 +1848,9 @@ fn folder_workspace(root: PathBuf, name: Option<String>) -> WorkspaceEntry {
 fn code_workspace(path: &Path) -> Result<WorkspaceEntry> {
     let metadata = std::fs::metadata(path)
         .with_context(|| format!("reading workspace file {}", path.display()))?;
-    if metadata.len() > MAX_WORKSPACE_FILE_BYTES {
-        anyhow::bail!(
-            "workspace file is {} bytes, above the {} byte limit",
+    anyhow::ensure!(metadata.len() <= MAX_WORKSPACE_FILE_BYTES, "workspace file is {} bytes, above the {} byte limit",
             metadata.len(),
-            MAX_WORKSPACE_FILE_BYTES
-        );
-    }
+            MAX_WORKSPACE_FILE_BYTES);
     let source = std::fs::read_to_string(path)
         .with_context(|| format!("reading workspace file {} as UTF-8", path.display()))?;
     parse_code_workspace(path, &source)
@@ -1946,41 +1859,29 @@ fn code_workspace(path: &Path) -> Result<WorkspaceEntry> {
 fn parse_code_workspace(path: &Path, source: &str) -> Result<WorkspaceEntry> {
     let parsed: CodeWorkspace = json5::from_str(source)
         .with_context(|| format!("parsing workspace file {}", path.display()))?;
-    if parsed.folders.is_empty() {
-        anyhow::bail!("workspace file must contain at least one folder");
-    }
-    if parsed.folders.len() > MAX_WORKSPACE_FOLDERS {
-        anyhow::bail!(
-            "workspace file contains {} folders, above the {} folder limit",
-            parsed.folders.len(),
-            MAX_WORKSPACE_FOLDERS
-        );
-    }
+    let count = parsed.folders.len();
+    anyhow::ensure!(count > 0, "workspace file must contain at least one folder");
+    anyhow::ensure!(
+        count <= MAX_WORKSPACE_FOLDERS,
+        "workspace file contains {count} folders, above the {MAX_WORKSPACE_FOLDERS} folder limit"
+    );
 
     let base = path
         .parent()
         .ok_or_else(|| anyhow!("workspace file has no parent directory"))?;
     let mut roots = HashSet::new();
-    let mut folders = Vec::with_capacity(parsed.folders.len());
-    for (index, folder) in parsed.folders.into_iter().enumerate() {
-        if folder.uri.is_some() {
-            anyhow::bail!(
-                "workspace folder {} uses a URI; this version supports local path entries only",
-                index + 1
-            );
-        }
+    let mut folders = Vec::with_capacity(count);
+    for (index, folder) in (1..).zip(parsed.folders) {
+        anyhow::ensure!(
+            folder.uri.is_none(),
+            "workspace folder {index} uses a URI; this version supports local path entries only"
+        );
         let raw = folder
             .path
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow!("workspace folder {} has no path", index + 1))?;
-        if raw.contains('\0') {
-            anyhow::bail!("workspace folder {} contains NUL", index + 1);
-        }
-        // A .code-workspace written on Windows names its folders in the
-        // host's spelling, which is not absolute from the guest's POSIX point
-        // of view — translate first, then classify. Workspace definitions are
-        // portable: relative Windows separators must work in the POSIX guest
-        // too, including definitions copied to a Unix machine.
+            .ok_or_else(|| anyhow!("workspace folder {index} has no path"))?;
+        anyhow::ensure!(!raw.contains('\0'), "workspace folder {index} contains NUL");
+        // Translate Windows paths before deciding whether they are absolute.
         let portable = raw.replace('\\', "/");
         let requested = crate::guest_paths::guest_path(Path::new(&portable));
         let requested = if requested.is_absolute() {
@@ -1990,21 +1891,19 @@ fn parse_code_workspace(path: &Path, source: &str) -> Result<WorkspaceEntry> {
         };
         let root = requested.canonicalize().with_context(|| {
             format!(
-                "workspace folder {} does not exist: {}",
-                index + 1,
+                "workspace folder {index} does not exist: {}",
                 requested.display()
             )
         })?;
-        if !root.is_dir() {
-            anyhow::bail!(
-                "workspace folder {} is not a directory: {}",
-                index + 1,
-                root.display()
-            );
-        }
-        if !roots.insert(root.clone()) {
-            anyhow::bail!("workspace file contains the same folder more than once");
-        }
+        anyhow::ensure!(
+            root.is_dir(),
+            "workspace folder {index} is not a directory: {}",
+            root.display()
+        );
+        anyhow::ensure!(
+            roots.insert(root.clone()),
+            "workspace file contains the same folder more than once"
+        );
         folders.push(folder_entry(
             workspace_folder_name(folder.name.as_deref(), &root)?,
             root,
@@ -2063,18 +1962,15 @@ fn folder_entry(name: String, root: PathBuf) -> WorkspaceFolderEntry {
 fn workspace_folder_name(configured: Option<&str>, root: &Path) -> Result<String> {
     let fallback = path_label(root);
     let value = configured.unwrap_or(&fallback).trim();
-    if value.is_empty()
-        || value.chars().any(|character| {
-            character.is_control()
-                || matches!(
-                    character,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                )
-        })
-    {
-        anyhow::bail!("workspace folder name is empty or contains control characters");
-    }
+    anyhow::ensure!(
+        !value.is_empty() && !value.chars().any(unsafe_label_char),
+        "workspace folder name is empty or contains control characters"
+    );
     Ok(value.chars().take(80).collect())
+}
+
+fn unsafe_label_char(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 fn is_workspace_file(path: &Path) -> bool {
@@ -2085,7 +1981,6 @@ fn is_workspace_file(path: &Path) -> bool {
 
 fn is_space_descriptor_file(path: &Path) -> bool {
     path.file_name()
-        .and_then(|name| name.to_str())
         .is_some_and(|name| name == crate::space_descriptor::FILE)
 }
 
@@ -2228,69 +2123,58 @@ pub(crate) fn check_preview_entry(root: &Path, relative: &str) -> Result<()> {
     Ok(())
 }
 
-/// Project-pinned entries are a small, project-owned list. Invalid entries are
-/// dropped rather than failing the whole workspace list: one broken pin must
-/// not hide every other project on the machine.
+/// A malformed pin is omitted from the project preview list.
 fn read_preview_entries(entry: &WorkspaceEntry) -> Vec<PreviewEntryInfo> {
     let path = project_directory(entry).join(PREVIEW_ENTRIES_FILE);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return Vec::new();
-    };
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.len() > MAX_PREVIEW_ENTRIES_FILE_BYTES
-    {
-        return Vec::new();
-    }
-    let Ok(Some(file)) =
-        read_preview_manifest::<PreviewEntriesFile, anyhow::Error>(&path, Into::into, Into::into)
-    else {
-        return Vec::new();
-    };
-    let Some(folder) = entry.folders.first() else {
-        return Vec::new();
-    };
-    let Ok(root) = std::fs::canonicalize(&folder.root) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in file.entries.into_iter().take(MAX_PREVIEW_ENTRIES) {
-        let id = item.id.trim();
-        let title = item.title.trim();
-        let Some(relative) = preview_entry_path(&item.entry) else {
-            continue;
-        };
-        if id.is_empty()
-            || id.len() > 64
-            || title.is_empty()
-            || title.chars().count() > 120
-            || check_preview_entry(&root, &relative).is_err()
+    let files = || {
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() > MAX_PREVIEW_ENTRIES_FILE_BYTES
         {
-            continue;
+            return None;
         }
-        let open_mode = match item.open_mode.as_deref() {
-            Some("float") => "float",
-            _ => "fullscreen",
-        };
-        let kind = match item.kind.as_deref() {
-            Some("service") => "service",
-            _ => "file",
-        };
-        out.push(PreviewEntryInfo {
-            id: id.to_string(),
-            title: title.to_string(),
-            entry: relative,
-            open_mode: open_mode.to_string(),
-            kind: kind.to_string(),
-        });
-    }
-    out
+        let file: PreviewEntriesFile =
+            read_preview_manifest::<_, anyhow::Error>(&path, Into::into, Into::into).ok()??;
+        let root = entry.folders.first()?.root.canonicalize().ok()?;
+        Some((file, root))
+    };
+    let Some((file, root)) = files() else {
+        return Vec::new();
+    };
+    file.entries
+        .into_iter()
+        .take(MAX_PREVIEW_ENTRIES)
+        .filter_map(|item| {
+            let id = item.id.trim();
+            let title = item.title.trim();
+            let relative = preview_entry_path(&item.entry)?;
+            if id.is_empty() || id.len() > 64 || title.is_empty() || title.chars().count() > 120 {
+                return None;
+            }
+            check_preview_entry(&root, &relative).ok()?;
+            let open_mode = if item.open_mode.as_deref() == Some("float") {
+                "float"
+            } else {
+                "fullscreen"
+            };
+            let kind = if item.kind.as_deref() == Some("service") {
+                "service"
+            } else {
+                "file"
+            };
+            Some(PreviewEntryInfo {
+                id: id.into(),
+                title: title.into(),
+                entry: relative,
+                open_mode: open_mode.into(),
+                kind: kind.into(),
+            })
+        })
+        .collect()
 }
 
-/// The directory that owns this project's conversations.
-///
-/// A folder open is that folder. A `.code-workspace` file is the directory
-/// that contains the file, not the first root and not the file path.
+/// Conversations belong to the project directory, which contains its definition if any.
 fn project_directory(entry: &WorkspaceEntry) -> &Path {
     owning_project_dir(&entry.root, entry.workspace_file.as_deref())
 }
@@ -2314,18 +2198,12 @@ fn session_project_key(entry: &WorkspaceEntry) -> String {
 }
 
 fn legacy_project_keys(entry: &WorkspaceEntry) -> Vec<String> {
-    match &entry.workspace_file {
-        Some(path) => {
-            let hashed = hashed_workspace_key(path);
-            let current = session_project_key(entry);
-            if hashed != current {
-                vec![hashed]
-            } else {
-                Vec::new()
-            }
-        }
-        None => Vec::new(),
-    }
+    entry
+        .workspace_file
+        .iter()
+        .map(|path| hashed_workspace_key(path))
+        .filter(|hash| *hash != session_project_key(entry))
+        .collect()
 }
 
 fn hashed_workspace_key(path: &Path) -> String {
@@ -2354,9 +2232,7 @@ fn update_path_digest(digest: &mut Sha256, path: &Path) {
     digest.update(path.to_string_lossy().as_bytes());
 }
 
-/// Produces a Hub-safe display label without letting one legacy/local name
-/// poison the complete catalogue snapshot. The local name is left untouched;
-/// only the path-free discovery projection gets a deterministic fallback.
+/// Projects a Hub-safe label while preserving the stored local name.
 fn safe_catalog_name(name: &str, local_workspace_id: &str) -> String {
     let trimmed = name.trim();
     let bytes = trimmed.as_bytes();
@@ -2365,27 +2241,16 @@ fn safe_catalog_name(name: &str, local_workspace_id: &str) -> String {
             .get(..5)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
         || matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
-    let invalid = absolute
-        || trimmed.is_empty()
-        || trimmed.chars().any(|character| {
-            character.is_control()
-                || matches!(
-                    character,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                )
-        });
+    let invalid = absolute || trimmed.is_empty() || trimmed.chars().any(unsafe_label_char);
     if !invalid {
         return trimmed.chars().take(80).collect();
     }
-    let suffix: String = local_workspace_id
-        .chars()
+    let start = local_workspace_id
+        .char_indices()
         .rev()
-        .take(8)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("Workspace · {suffix}")
+        .nth(7)
+        .map_or(0, |(start, _)| start);
+    format!("Workspace · {}", &local_workspace_id[start..])
 }
 
 #[cfg(test)]
@@ -3894,7 +3759,7 @@ mod tests {
         component_id: &str,
         role: Option<&str>,
     ) -> Result<WorkspaceInfo> {
-        let revision = spaces.agent_space(workspace_id).await?.revision;
+        let revision = spaces.agent_space(workspace_id).await.revision;
         spaces
             .configure_agent_space(
                 workspace_id,
@@ -3915,7 +3780,7 @@ mod tests {
         workspace_id: &str,
         parent: &str,
     ) -> Result<WorkspaceInfo> {
-        let revision = spaces.agent_space(workspace_id).await?.revision;
+        let revision = spaces.agent_space(workspace_id).await.revision;
         spaces
             .configure_agent_space(
                 workspace_id,
@@ -3934,7 +3799,7 @@ mod tests {
         workspace_id: &str,
         lifecycle: &str,
     ) -> Result<WorkspaceInfo> {
-        let revision = spaces.agent_space(workspace_id).await?.revision;
+        let revision = spaces.agent_space(workspace_id).await.revision;
         spaces
             .configure_agent_space(
                 workspace_id,
@@ -4397,7 +4262,7 @@ mod tests {
             "a caller working from a stale read is told so: {error}"
         );
         assert_eq!(
-            spaces.agent_space(&project).await.unwrap().components.len(),
+            spaces.agent_space(&project).await.components.len(),
             1,
             "the refused call left nothing behind"
         );
@@ -4411,7 +4276,7 @@ mod tests {
         let spaces = workspaces(dir.path()).await;
         let plain = spaces.open(&plain, None).await.unwrap();
 
-        let space = spaces.agent_space(&plain.id).await.unwrap();
+        let space = spaces.agent_space(&plain.id).await;
         assert_eq!(space.revision, 0);
         assert!(space.components.is_empty());
         assert!(

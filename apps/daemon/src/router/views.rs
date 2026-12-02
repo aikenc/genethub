@@ -1,37 +1,47 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use genehub_proto::registry::{ViewMode, ViewRegistration};
+use genehub_proto::registry::ViewRegistration;
 use genehub_proto::{
     AgentSpaceChangePlan, AgentSpacePlanQuery, AgentSpaceReceiptQuery, BackgroundProcess,
-    CatalogSessionRef, DeviceInventory, DirectoryListing, ErrorCode, FileAccessInfo, HubMachine,
-    HubStatus, LogEntry, LogTail, PreviewDraftQuery, PreviewFeedbackDraft, PreviewFeedbackRecord,
-    PreviewFeedbackSummary, PreviewReceiptQuery, PreviewReviewDraft, PreviewSourceInfo,
-    PreviewSourceQuery, ProtocolError, ProviderReceiptQuery, SessionChangesQuery,
-    SessionCreateArgs, SessionCreationReceipt, SessionPagesQuery, SessionQuery, SessionSummary,
-    SupportDiagnostics, SyncRead, WorkspaceInfo, WorkspaceQuery,
+    CatalogSessionRef, DeviceInventory, DirectoryListing, ErrorCode, HubMachine, LogEntry, LogTail,
+    PreviewDraftQuery, PreviewReceiptQuery, PreviewSourceQuery, ProviderOperationReceipt,
+    ProviderReceiptQuery, SessionChangesQuery, SessionCreateArgs, SessionCreationReceipt,
+    SessionPagesQuery, SessionQuery, SupportDiagnostics, SyncRead, WorkspaceQuery,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{agent_error, hub_status, protocol_failure, record_operation, rejected, remote_status};
+use super::{
+    agent_error, agent_space_receipt, hub_status, protocol_failure, record_operation,
+    remote_status, space_children, wire_error, ProtocolResult,
+};
 use crate::{
     authz::Principal,
     dataplane::{
-        endpoint::{send_error, PeerAccess, PeerServices, ServerStream},
-        sync::{publish_view, ConfirmedObjects, Snapshot},
+        endpoint::{require_request, PeerServices, ServerStream},
+        sync::{publish_view, ConfirmedObjects, Projection, ReadPolicy, Snapshot, INVALID_HINTS},
         workspace_views,
     },
     session::manager::{HistoryQuery, HistoryRead},
     state::Shared,
 };
 
-macro_rules! projection {
-    ($state:ident) => { None };
-    ($state:ident, $mode:ident: workspace_view) => { None };
-    ($state:ident, SessionWatch: $view:ident) => { None };
-    ($state:ident, NativeWatch: session_catalog) => { Some($state.sessions.summary_source()) };
-    ($state:ident, $mode:ident: $($source:ident).+) => { Some(&$state.$($source).+) };
+enum ViewSource<'a> {
+    Workspace,
+    Session,
+    Observed(&'a Projection),
+    Processes(&'a Projection),
+    Uncached,
+}
+
+macro_rules! view_source {
+    ($state:ident) => { ViewSource::Uncached };
+    ($state:ident, $mode:ident: workspace_view) => { ViewSource::Workspace };
+    ($state:ident, SessionWatch: $view:ident) => { ViewSource::Session };
+    ($state:ident, Processes: $($source:ident).+) => { ViewSource::Processes(&$state.$($source).+) };
+    ($state:ident, NativeWatch: session_catalog) => { ViewSource::Observed($state.sessions.summary_source()) };
+    ($state:ident, $mode:ident: $($source:ident).+) => { ViewSource::Observed(&$state.$($source).+) };
 }
 
 macro_rules! rows {
@@ -55,16 +65,17 @@ const PROCESS_ROWS: &[(&str, &[&str])] = &[(
 )];
 
 macro_rules! view_snapshot {
-    ((workspace_view) $(: $output:ty)?, $state:ident, $caller:ident, $query:ident, $key:literal, $rows:expr, $after:ident, $known:ident, $bound:ident, $peer:ident) => {{
-        let () = $query;
+    ((workspace_view) $(: $output:ty)?, $input:ty, $view:ident, $key:literal, $rows:expr, $after:ident, $known:ident) => {{
         unreachable!("workspace views are read by their observed workspace owner")
     }};
-    ((indexed $handler:ident) $(: $output:ty)?, $state:ident, $caller:ident, $query:ident, $key:literal, $rows:expr, $after:ident, $known:ident, $bound:ident, $peer:ident) => {
-        $handler($state, $query, $after, $known).await.map_err(protocol_failure)
+    ((indexed $handler:ident) $(: $output:ty)?, $input:ty, $view:ident, $key:literal, $rows:expr, $after:ident, $known:ident) => {
+        $handler(&$view.services.state, $view.catalog_history, $after, $known).await.map_err(protocol_failure)
     };
-    ((($($parameter:pat),+) $body:block) $(: $output:ty)?, $state:ident, $caller:ident, $query:ident, $key:literal, $rows:expr, $after:ident, $known:ident, $bound:ident, $peer:ident) => {{
-        let ($($parameter),+) = ($state, $caller, $query, $bound, $peer);
-        let (value, observation) $(: ($output, Option<Value>))? = $body;
+    ((($($parameter:pat),+) $body:block) $(: $output:ty)?, $input:ty, $view:ident, $key:literal, $rows:expr, $after:ident, $known:ident) => {{
+        let query = <$input>::deserialize($view.query)
+            .map_err(|_| wire_error(ErrorCode::BadRequest, "invalid view query"))?;
+        let ($($parameter),+) = (&$view.services.state, $view.caller, query, $view.bound, &$view.services.access);
+        let (value, observation): (_, Option<Value>) = $body;
         let mut value = serde_json::to_value(value).map_err(|error| protocol_failure(error.into()))?;
         let mut objects = genehub_proto::session_views::project_rows(&mut value, $rows);
         objects.extend(observation.map(|revision| ("catalog.revision".into(), revision)));
@@ -73,39 +84,42 @@ macro_rules! view_snapshot {
     }};
 }
 
+struct NativeView<'a> {
+    services: &'a PeerServices,
+    caller: &'a Principal,
+    scope: &'a str,
+    query: &'a Value,
+    catalog_history: Option<bool>,
+    bound: Option<&'a CatalogSessionRef>,
+}
+
+macro_rules! indexed_query {
+    ((indexed $handler:ident), $input:ty, $raw:ident) => {
+        <$input>::deserialize($raw)
+    };
+    ($handler:tt, $input:ty, $raw:ident) => {
+        Ok(None)
+    };
+}
+
 macro_rules! handlers {
     ($($scope:literal => ($query:ty, $handler:tt $(=> $output:ty)?, $key:literal, $bulk:literal $(# $preview_share:literal)? $(, $mode:ident: $($source:ident).+)? $( @ $human:literal)? $(; $rows:expr)? $(, debounce: $debounce:literal)?);)+) => {
-        fn registered_projection<'a>(
-            state: &'a Shared, scope: &str,
-        ) -> Option<&'a crate::dataplane::sync::Projection> {
+        fn registered_reader<'a>(
+            state: &'a Shared, scope: &str, raw: &Value,
+        ) -> serde_json::Result<(ViewSource<'a>, Option<bool>)> {
             match scope {
-                $($scope => projection!(state $(, $mode: $($source).+)?),)+
-                _ => None,
-            }
-        }
-        fn valid_query(scope: &str, query: Option<&Value>) -> bool {
-            let query = query.unwrap_or(&Value::Null);
-            match scope {
-                $($scope => <$query>::deserialize(query).is_ok(),)+
-                _ => false,
+                $($scope => Ok((view_source!(state $(, $mode: $($source).+)?),
+                    indexed_query!($handler, $query, raw)?)),)+
+                _ => unreachable!("native views use the same registration for lookup and dispatch"),
             }
         }
 
-        async fn snapshot(
-            state: &Shared, caller: &Principal, scope: &str, query: Option<&Value>,
-            after: Option<u64>, known: &ConfirmedObjects,
-            bound: Option<&CatalogSessionRef>, peer: &PeerAccess,
-        ) -> Result<Snapshot, ProtocolError> {
-            let query = query.unwrap_or(&Value::Null);
-            match scope {
-                $($scope => {
-                    let query: $query = <$query>::deserialize(query).map_err(|_| ProtocolError {
-                        code: ErrorCode::BadRequest,
-                        message: "invalid view query".into(),
-                    })?;
-                    view_snapshot!($handler $(: $output)?, state, caller, query, $key, rows!($($rows)?), after, known, bound, peer)
-                },)+
-                _ => unreachable!("native views use the same registration for lookup and dispatch"),
+        impl NativeView<'_> {
+            async fn snapshot(&self, after: Option<u64>, known: &ConfirmedObjects) -> ProtocolResult<Snapshot> {
+                match self.scope {
+                    $($scope => view_snapshot!($handler $(: $output)?, $query, self, $key, rows!($($rows)?), after, known),)+
+                    _ => unreachable!("native views use the same registration for lookup and dispatch"),
+                }
             }
         }
     };
@@ -119,68 +133,72 @@ pub(crate) async fn serve(
     request: &SyncRead,
     view: &ViewRegistration,
 ) -> anyhow::Result<()> {
-    if matches!(view.mode, ViewMode::FileTree | ViewMode::Git) {
+    let state = &services.state;
+    let query = request.query.as_ref().unwrap_or(&Value::Null);
+    let (registered_source, catalog_history) =
+        require_request!(stream, registered_reader(state, view.scope, query), _ => INVALID_HINTS);
+    if matches!(registered_source, ViewSource::Workspace) {
         return workspace_views::serve(stream, services, request, view).await;
     }
-
-    const INVALID_HINTS: &str = "invalid recovery hints for this scope";
-    let query = request.query.as_ref();
-    if (view.mode == ViewMode::Processes && request.watch && query.is_some())
-        || (view.indexed && !valid_query(view.scope, query))
+    if (matches!(registered_source, ViewSource::Processes(_))
+        && request.watch
+        && request.query.is_some())
         || (!view.indexed && request.known_items.is_some())
     {
         return stream.bad_request(INVALID_HINTS).await;
     }
     if request.known_items.as_ref().is_some_and(|known| {
         known.len() > 16_096
-            || known.iter().any(|(key, version)| key.len() > 900 || version.len() > 66)
+            || known
+                .iter()
+                .any(|(key, version)| key.len() > 900 || version.len() > 66)
     }) {
         return stream.bad_request("invalid cached read set").await;
     }
 
-    let state = &services.state;
-    let (bound, session_source) = if view.mode == ViewMode::SessionWatch && request.watch {
-        let Ok(query) = SessionQuery::deserialize(query.unwrap_or(&Value::Null)) else {
-            return stream.bad_request("invalid view query").await;
-        };
-        match state.sessions.session_source(&query.session_id).await {
-            Ok((key, source)) => (Some(key), Some(source)),
-            Err(error) => return send_error(stream, ErrorCode::NotFound, error.to_string()).await,
+    let mut binding = None;
+    let _processes;
+    let source = match registered_source {
+        ViewSource::Session if request.watch => {
+            let query = require_request!(stream, SessionQuery::deserialize(query), _ => "invalid view query");
+            binding = match state.sessions.session_source(&query.session_id).await {
+                Ok(owner) => Some(owner),
+                Err(error) => return stream.send_error(ErrorCode::NotFound, error.to_string()).await,
+            };
+            binding.as_ref().map(|(_, source)| source)
         }
-    } else {
-        (None, None)
-    };
-    let source = session_source
-        .as_ref()
-        .or_else(|| registered_projection(state, view.scope));
-    let _processes = source
-        .filter(|_| view.mode == ViewMode::Processes)
-        .map(|source| {
+        ViewSource::Processes(source) => {
             if request.known.is_some() || !request.watch || !source.has_watchers() {
                 source.invalidate();
             }
-            state
-                .processes
-                .observation
-                .open(&state.processes, &state.paths.root.join("service-previews"))
-        });
-    let key = query
-        .filter(|_| source.is_some() && bound.is_none() && !view.indexed)
-        .map(|query| format!("{}:{query}", view.scope));
-    let (bound, key) = (bound.as_ref(), key.as_deref());
-    publish_view(stream, services, source, request, view, |after, known| {
-        async move {
-            let read = || {
-                snapshot(state, caller, view.scope, query, after, &known, bound, &services.access)
-            };
-            match source.filter(|_| !view.indexed) {
-                Some(source) if key.is_none() => source.snapshot(view.scope, read).await,
-                Some(source) => source.query(key, |_| async { read().await.map(Arc::new) }).await,
-                None => read().await.map(Arc::new),
-            }
+            _processes = state.processes.observation.open(
+                &state.processes, &state.paths.root.join("service-previews"),
+            );
+            Some(source)
         }
-    })
-    .await
+        ViewSource::Observed(source) => Some(source),
+        _ => None,
+    };
+    let key = request
+        .query
+        .as_ref()
+        .filter(|_| source.is_some() && binding.is_none() && !view.indexed)
+        .map(|query| format!("{}:{query}", view.scope));
+    let native = NativeView {
+        services,
+        caller,
+        scope: view.scope,
+        query,
+        catalog_history,
+        bound: binding.as_ref().map(|(key, _)| key),
+    };
+    let policy = key
+        .as_deref()
+        .map_or(ReadPolicy::Cached, |key| ReadPolicy::Query(Some(key)));
+    let native = &native;
+    let read_view =
+        |after, known: Arc<ConfirmedObjects>| async move { native.snapshot(after, &known).await };
+    publish_view(stream, services, source, request, view, policy, read_view).await
 }
 
 async fn read_directory(
@@ -203,29 +221,18 @@ async fn read_directory(
         .await
 }
 
-pub(crate) fn reply_body(reply: impl serde::Serialize) -> Result<Vec<u8>, ProtocolError> {
+pub(crate) fn reply_body(reply: impl serde::Serialize) -> ProtocolResult<Vec<u8>> {
     serde_json::to_vec(&reply).map_err(|error| protocol_failure(error.into()))
 }
 
-pub(crate) fn action_body<T: serde::Serialize>(data: T) -> Result<Vec<u8>, ProtocolError> {
+pub(crate) fn action_body(data: impl serde::Serialize) -> ProtocolResult<Vec<u8>> {
     #[derive(serde::Serialize)]
-    struct ActionReply<T> {
-        #[serde(rename = "type")]
-        kind: &'static str,
-        data: T,
+    #[serde(tag = "type", rename_all = "camelCase")]
+    enum Reply<T> {
+        Action { data: T },
     }
-    reply_body(ActionReply {
-        kind: "action",
-        data,
-    })
+    reply_body(Reply::Action { data })
 }
-
-use genehub_proto::{
-    AccessSetupResult, AgentTestResult, ClientDebugValue, DeviceCredential, DeviceInvite,
-    HubClaimResult, HubTicket, PreviewFeedbackResponse, ProviderOperationReceipt,
-    SessionArtifactBundle, SessionArtifactUpload, SpeechCapabilities, SpeechFeedbackReceipt,
-    UpdateStatus,
-};
 
 macro_rules! scoped_peer {
     (preview, $caller:expr) => {
@@ -239,7 +246,7 @@ macro_rules! action_handlers {
             state: &Shared, caller: &Principal, transport: genehub_proto::TransportKind,
             action: genehub_proto::registry::NativeAction,
             peer: Option<&crate::dataplane::endpoint::PeerAccess>,
-        ) -> Result<Vec<u8>, ProtocolError> {
+        ) -> ProtocolResult<Vec<u8>> {
             let name = action.name();
             let result = match action {
                 $(genehub_proto::registry::NativeAction::$variant(args) => {
@@ -250,7 +257,7 @@ macro_rules! action_handlers {
                         super::rejected(ErrorCode::Forbidden, $denial)
                     } else)?
                     {
-                        let reply: Result<$output, ProtocolError> = async {
+                        let reply: ProtocolResult<_> = async {
                             let ($($parameter),+) = (state, caller, args, peer);
                             $body
                         }.await;
@@ -265,23 +272,19 @@ macro_rules! action_handlers {
 }
 genehub_proto::native_sync_actions!(action_handlers);
 
-async fn devices(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<genehub_proto::DeviceInventory, ProtocolError> {
-    Ok(genehub_proto::DeviceInventory {
+async fn devices(state: &Shared) -> DeviceInventory {
+    DeviceInventory {
         devices: state.devices.list(),
         remote: super::remote_status(state).await,
-    })
+    }
 }
 
 async fn provider_receipt(
     state: &Shared,
     caller: &Principal,
     query: ProviderReceiptQuery,
-) -> Result<ProviderOperationReceipt, ProtocolError> {
-    super::provider_session(caller, &query.session_id)?;
+) -> ProtocolResult<ProviderOperationReceipt> {
+    super::require_own_session(caller, &query.session_id, super::PROVIDER_SESSION_DENIED)?;
     crate::provider_control::receipt(state, &query.session_id, &query.action_id)
         .await
         .map_err(super::provider_operation_failure)
@@ -289,41 +292,32 @@ async fn provider_receipt(
 
 async fn session_creation_receipt(
     state: &Shared,
-    _: &Principal,
     args: SessionCreateArgs,
-) -> Result<Option<SessionCreationReceipt>, ProtocolError> {
-    let operation = args.creation_id.as_deref().ok_or_else(|| ProtocolError {
-        code: ErrorCode::BadRequest,
-        message: "creationId is required to look up a creation receipt".into(),
-    })?;
-    state
+) -> anyhow::Result<Option<SessionCreationReceipt>> {
+    let Some(id) = args.creation_id.as_deref() else {
+        return super::reject(
+            ErrorCode::BadRequest,
+            "creationId is required to look up a creation receipt",
+        );
+    };
+    let parameters = super::session_creation_parameters(&args);
+    let receipt = state
         .sessions
-        .creation_receipt(
-            &args.workspace_id,
-            operation,
-            &super::session_creation_parameters(&args),
-        )
-        .await
-        .map(|summary| {
-            summary.map(|summary| SessionCreationReceipt {
-                workspace_id: summary.workspace_id,
-                session_id: summary.id,
-            })
-        })
-        .map_err(protocol_failure)
+        .creation_receipt(&args.workspace_id, id, &parameters)
+        .await?;
+    Ok(receipt.map(|summary| SessionCreationReceipt {
+        workspace_id: summary.workspace_id,
+        session_id: summary.id,
+    }))
 }
 
 async fn session_read(
     state: &Shared,
     query: HistoryQuery,
     bound: Option<&CatalogSessionRef>,
-) -> Result<(HistoryRead, Option<Value>), ProtocolError> {
+) -> anyhow::Result<(HistoryRead, Option<Value>)> {
     if !query.timeline() {
-        let history = state
-            .sessions
-            .read_history(query, bound)
-            .await
-            .map_err(protocol_failure)?;
+        let history = state.sessions.read_history(query, bound).await?;
         return Ok((history, None));
     }
     let (revision, history) = state
@@ -331,13 +325,19 @@ async fn session_read(
         .summary_source()
         .confirmed_read(|_| async { state.sessions.read_history(query.clone(), bound).await })
         .await;
-    let history = history.map_err(protocol_failure)?;
-    let HistoryRead::Timeline(snapshot) = &history else {
-        unreachable!("timeline query returned a different history projection");
-    };
-    let (_, version) =
-        crate::session::manager::summary_version(&snapshot.summary).map_err(protocol_failure)?;
-    Ok((history, Some(serde_json::json!([revision, version]))))
+    stamp_catalog(revision, history?, |history| match history {
+        HistoryRead::Timeline(snapshot) => &snapshot.summary,
+        _ => unreachable!("timeline query returned a different history projection"),
+    })
+}
+
+fn stamp_catalog<T>(
+    revision: u64,
+    value: T,
+    summary: fn(&T) -> &genehub_proto::SessionSummary,
+) -> anyhow::Result<(T, Option<Value>)> {
+    let (_, version) = crate::session::manager::summary_version(summary(&value))?;
+    Ok((value, Some(serde_json::json!([revision, version]))))
 }
 
 #[derive(Deserialize)]
@@ -356,29 +356,22 @@ struct ImportQuery {
 
 async fn session_import_candidates(
     state: &Shared,
-    _: &Principal,
     query: ImportQuery,
-) -> Result<genehub_proto::SessionImportListing, ProtocolError> {
-    let workspace = state
-        .workspaces
-        .get(&query.workspace_id)
-        .await
-        .map_err(protocol_failure)?;
+) -> anyhow::Result<genehub_proto::SessionImportListing> {
+    let workspace = state.workspaces.get(&query.workspace_id).await?;
     state
         .sessions
         .list_imports(&query.workspace_id, workspace.root, query.limit)
         .await
-        .map_err(protocol_failure)
 }
 
 async fn session_pages(
     state: &Shared,
-    _: &Principal,
     SessionPagesQuery {
         requests,
         include_archived,
     }: SessionPagesQuery,
-) -> Result<Vec<genehub_proto::SessionPageResult>, ProtocolError> {
+) -> anyhow::Result<Vec<genehub_proto::SessionPageResult>> {
     let mut scopes = std::collections::HashSet::new();
     if requests.is_empty()
         || requests.len() > 10
@@ -388,78 +381,68 @@ async fn session_pages(
         || requests.iter().map(|r| r.limit as u64).sum::<u64>() > 100
         || (requests.len() > 1 && requests.iter().any(|r| r.workspace_id.is_none()))
     {
-        return rejected(
+        return super::reject(
             ErrorCode::BadRequest,
             "page requests must be unique, bounded to 100 rows, and global scope must be alone",
         );
     }
-    let key = serde_json::to_string(&(&requests, include_archived))
-        .map_err(|error| protocol_failure(error.into()))?;
+    let key = serde_json::to_string(&(&requests, include_archived))?;
+    let requests = &requests;
     state
         .sessions
         .summary_source()
-        .query_source(&state.machine, Some(&key), |read| {
-            let requests = &requests;
-            async move {
-                let mut pages = Vec::with_capacity(requests.len());
-                for request in requests {
-                    let page = crate::diagnostics::read::observe(
-                        "session_page",
-                        request.workspace_id.as_deref(),
-                        None,
-                        state.sessions.read_page(&read, request, include_archived),
-                    )
-                    .await;
-                    pages.push(
-                        page.unwrap_or_else(|error| genehub_proto::SessionPageResult {
-                            workspace_id: request.workspace_id.clone(),
-                            error: Some(format!("{error:#}")),
-                            ..Default::default()
-                        }),
-                    );
-                }
-                Ok(pages)
+        .query_source(&state.machine, Some(&key), |read| async move {
+            let mut pages = Vec::with_capacity(requests.len());
+            for request in requests {
+                let result = crate::diagnostics::read::observe(
+                    "session_page",
+                    request.workspace_id.as_deref(),
+                    None,
+                    state.sessions.read_page(&read, request, include_archived),
+                )
+                .await;
+                pages.push(
+                    result.unwrap_or_else(|error| genehub_proto::SessionPageResult {
+                        workspace_id: request.workspace_id.clone(),
+                        error: Some(format!("{error:#}")),
+                        ..Default::default()
+                    }),
+                );
             }
+            Ok(pages)
         })
         .await
-        .map_err(protocol_failure)
 }
 
 async fn session_changes(
     state: &Shared,
-    _: &Principal,
     query: SessionChangesQuery,
-) -> Result<genehub_proto::SessionChangesResult, ProtocolError> {
+) -> anyhow::Result<genehub_proto::SessionChangesResult> {
     let workspaces: std::collections::HashSet<_> =
         query.workspace_ids.iter().map(String::as_str).collect();
     if !(1..=100).contains(&workspaces.len())
         || workspaces.len() != query.workspace_ids.len()
         || !(1..=500).contains(&query.limit)
     {
-        return rejected(
+        return super::reject(
             ErrorCode::BadRequest,
             "session changes need 1..100 distinct projects and a limit of 1..500",
         );
     }
-    let key = serde_json::to_string(&query).map_err(|error| protocol_failure(error.into()))?;
+    let key = serde_json::to_string(&query)?;
+    let (workspaces, query) = (&workspaces, &query);
     state
         .sessions
         .summary_source()
-        .query_source(&state.machine, Some(&key), |read| {
-            let (workspaces, query) = (&workspaces, &query);
-            async move { state.sessions.changes(&read, workspaces, query).await }
+        .query_source(&state.machine, Some(&key), |read| async move {
+            state.sessions.changes(&read, workspaces, query).await
         })
         .await
-        .map_err(protocol_failure)
 }
 
-async fn hub_machines(
-    state: &Shared,
-    _: &Principal,
-    (): (),
-) -> Result<Vec<HubMachine>, ProtocolError> {
+async fn hub_machines(state: &Shared) -> anyhow::Result<Vec<HubMachine>> {
     match state.link.get() {
-        Some(link) => link.machines().await.map_err(protocol_failure),
+        Some(link) => link.machines().await,
         None => Ok(Vec::new()),
     }
 }
@@ -468,7 +451,7 @@ async fn processes(
     state: &Shared,
     caller: &Principal,
     query: Option<WorkspaceQuery>,
-) -> Result<Vec<BackgroundProcess>, ProtocolError> {
+) -> ProtocolResult<Vec<BackgroundProcess>> {
     let workspace = query.as_ref().map(|query| query.workspace_id.as_str());
     let rows = crate::dataplane::service_preview::process_snapshot(state, caller, workspace)
         .await
@@ -479,49 +462,18 @@ async fn processes(
     Ok(rows)
 }
 
-async fn space_children(
-    state: &Shared,
-    _: &Principal,
-    query: WorkspaceQuery,
-) -> Result<Vec<WorkspaceInfo>, ProtocolError> {
-    let result = state
-        .workspaces
-        .schedulable_children(&query.workspace_id)
-        .await
-        .map_err(super::bad_request);
-    record_operation(state, "agentSpace.children", &result);
-    result
-}
-
 async fn agent_space_change_plan(
     state: &Shared,
-    _: &Principal,
     query: AgentSpacePlanQuery,
-) -> Result<AgentSpaceChangePlan, ProtocolError> {
+) -> ProtocolResult<AgentSpaceChangePlan> {
     let plan_digest = super::checked_space_plan(state, &query)
         .await
-        .map_err(|error| ProtocolError {
-            code: ErrorCode::Conflict,
-            message: format!("{error:#}"),
-        })?;
+        .map_err(|error| wire_error(ErrorCode::Conflict, format!("{error:#}")))?;
     Ok(AgentSpaceChangePlan {
         schema: "genehub.agent-space-change-plan.v1".into(),
         plan_digest,
         query,
     })
-}
-
-async fn agent_space_receipt(
-    state: &Shared,
-    _: &Principal,
-    query: AgentSpaceReceiptQuery,
-) -> Result<Option<WorkspaceInfo>, ProtocolError> {
-    Ok(state
-        .config
-        .read()
-        .await
-        .agent_space_receipt(&query.workspace_id, &query.action_id)
-        .map(|entry| entry.workspace.clone()))
 }
 
 #[derive(Deserialize)]
@@ -531,11 +483,7 @@ struct AgentLogQuery {
     lines: Option<u32>,
 }
 
-async fn agent_logs(
-    state: &Shared,
-    _caller: &Principal,
-    query: AgentLogQuery,
-) -> Result<Vec<String>, ProtocolError> {
+async fn agent_logs(state: &Shared, query: AgentLogQuery) -> ProtocolResult<Vec<String>> {
     state
         .registry
         .logs(
@@ -545,16 +493,12 @@ async fn agent_logs(
         .map_err(|error| agent_error(state, &query.agent_id, error))
 }
 
-async fn diagnostics(
-    state: &Shared,
-    _caller: &Principal,
-    (): (),
-) -> Result<SupportDiagnostics, ProtocolError> {
-    Ok(state.diagnostics.snapshot(
+async fn diagnostics(state: &Shared) -> SupportDiagnostics {
+    state.diagnostics.snapshot(
         &state.version,
         &hub_status(state).await,
         &remote_status(state).await,
-    ))
+    )
 }
 
 #[derive(Deserialize)]
@@ -563,11 +507,7 @@ struct LogQuery {
     name: Option<String>,
 }
 
-async fn log_tail(
-    state: &Shared,
-    _caller: &Principal,
-    query: LogQuery,
-) -> Result<LogTail, ProtocolError> {
+async fn log_tail(state: &Shared, query: LogQuery) -> ProtocolResult<LogTail> {
     let dir = state.paths.logs_dir();
     let name = query.name.unwrap_or_else(|| "daemon.log".to_string());
     let text = crate::logs::tail(&dir, &name, crate::logs::DEFAULT_TAIL_BYTES)
@@ -589,11 +529,7 @@ struct DirectoryQuery {
     path: Option<String>,
 }
 
-async fn directory_list(
-    state: &Shared,
-    _caller: &Principal,
-    query: DirectoryQuery,
-) -> Result<DirectoryListing, ProtocolError> {
+async fn directory_list(state: &Shared, query: DirectoryQuery) -> ProtocolResult<DirectoryListing> {
     let result = crate::workspace::list_directory(query.path.as_deref().map(Path::new))
         .map_err(protocol_failure);
     record_operation(state, "directory.list", &result);

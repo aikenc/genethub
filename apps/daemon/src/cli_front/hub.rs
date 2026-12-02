@@ -1,63 +1,56 @@
-//! Hub commands (`genethub-cli.md` §4.1).
-//!
-//! These talk to the local daemon over WebSocket and let a headless machine
-//! enroll without a tray: `hub login` prints a browser URL; a human opens it
-//! elsewhere; `--wait` blocks until the daemon is paired.
+//! Local Hub enrollment and transfer commands.
 
 use std::time::Duration;
 
 use crate::channel;
 use genehub_proto::{HubClaim, HubStatus, SyncBatch, SyncOp};
 
-use super::rpc::{Rpc, RpcError};
+use super::rpc::{Rpc, RpcError, JSON_CODEC};
 use super::{fail, ok, EXIT_FAILED, EXIT_INVALID_ARGS};
+use serde_json::{json, Value};
 
 /// Pairing codes expire on the Hub side in minutes; this is how long the CLI
 /// will sit for `--wait` before giving up and telling the caller to retry.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 pub async fn hub(args: &[String]) -> i32 {
-    let Some(verb) = args.first().map(String::as_str) else {
+    let Some((verb, tail)) = args.split_first() else {
         return super::usage();
     };
     if verb == "login" {
-        return login(&args[1..]).await;
+        return login(tail).await;
     }
-    if args.len() != 1 || !matches!(verb, "status" | "link" | "unpair") {
+    if !tail.is_empty() || !matches!(verb.as_str(), "link" | "status" | "unpair") {
         return super::usage();
     }
     let rpc = match Rpc::connect_or_exit().await {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    if verb == "link" {
-        return link(&rpc).await;
-    }
-    let status = if verb == "status" {
-        rpc.read_object("hub-status", None).await
-    } else {
-        rpc.action::<HubStatus>("hub.unpair", serde_json::Value::Null)
-            .await
-            .map(|status| serde_json::to_value(status).unwrap_or_default())
+    let output = match verb.as_str() {
+        "link" => return link(&rpc).await,
+        "status" => rpc.read_object("hub-status", None).await,
+        _ => rpc.action::<HubStatus>("hub.unpair", Value::Null).await
+            .map(|status| serde_json::to_value(status).unwrap_or_default()),
     };
-    match status {
-        Ok(status) => ok(status),
-        Err(error) => fail("internal", &format!("{error:#}"), EXIT_FAILED),
-    }
+    output.map_or_else(internal, ok)
 }
 
-/// `genet hub login [--hub <url>] [--name <display>] [--wait]`
-///
-/// Prints a frozen JSON object with `url` = the Hub's
-/// `verificationUriComplete` — never assembled by us (`genethub-cli.md` §4.1).
+fn internal(error: impl std::fmt::Display) -> i32 {
+    fail("internal", &format!("{error:#}"), EXIT_FAILED)
+}
+
+/// Prints the Hub's verification URL for browser approval.
 async fn login(args: &[String]) -> i32 {
-    let options: LoginOptions = match super::generic::command_arguments("hub.login", args) {
-        Ok(options) => options,
-        Err(error) => return fail("invalid_args", &error.message, EXIT_INVALID_ARGS),
+    let resolve = || {
+        let options: LoginOptions = super::generic::command_arguments("hub.login", args)?;
+        let hub_url =
+            resolve_hub_url(options.hub_url).map_err(super::output::CliFailure::invalid_args)?;
+        Ok::<_, super::output::CliFailure>((hub_url, options.name, options.wait))
     };
-    let hub_url = match resolve_hub_url(options.hub_url) {
-        Ok(url) => url,
-        Err(message) => return fail("invalid_args", &message, EXIT_INVALID_ARGS),
+    let (hub_url, name, wait) = match resolve() {
+        Ok(parsed) => parsed,
+        Err(error) => return fail("invalid_args", &error.message, EXIT_INVALID_ARGS),
     };
     warn_if_cross_channel(&hub_url);
 
@@ -65,10 +58,9 @@ async fn login(args: &[String]) -> i32 {
         Ok(rpc) => rpc,
         Err(code) => return code,
     };
-    let fetch_status = || rpc.read_data::<HubStatus>("hub-status", None);
-    let current = match fetch_status().await {
+    let current = match status(&rpc).await {
         Ok(status) => status,
-        Err(error) => return fail("internal", &format!("{error:#}"), EXIT_FAILED),
+        Err(error) => return internal(error),
     };
 
     // Already paired: no-op that returns the current status, so a script can
@@ -81,32 +73,34 @@ async fn login(args: &[String]) -> i32 {
     if matches!(current, HubStatus::Pairing { .. }) {
         super::emit_stderr("pairing already in progress; reusing the open code");
     }
-    let status = match ensure_pairing(&rpc, current, &hub_url, options.name.as_deref()).await {
+    let status = match ensure_pairing(&rpc, current, &hub_url, name.as_deref()).await {
         Ok(status) => status,
         Err(error) => {
             let message = error.message();
             if message.contains("already paired") {
-                match fetch_status().await {
-                    Ok(status) => return ok(login_payload(&status, None)),
-                    Err(error) => return fail("internal", &format!("{error:#}"), EXIT_FAILED),
-                }
+                return status(&rpc)
+                    .await
+                    .map_or_else(internal, |status| ok(login_payload(&status, None)));
             }
             return fail(map_hub_error(message), message, EXIT_FAILED);
         }
     };
 
     let payload = login_payload(&status, None);
-    if let Some(url) = payload.get("url").and_then(|value| value.as_str()) {
-        super::emit_stderr(format!(
-            "open this URL in a browser to approve the machine:\n{url}"
-        ));
-    }
+    announce_url(
+        &payload,
+        "open this URL in a browser to approve the machine",
+    );
 
-    if !options.wait {
-        return ok(payload);
+    if wait {
+        wait_until_settled(&rpc, status, payload).await
+    } else {
+        ok(payload)
     }
+}
 
-    wait_until_settled(&rpc, status, payload).await
+pub(super) async fn status(rpc: &Rpc) -> Result<HubStatus, RpcError> {
+    rpc.read_data("hub-status", None).await
 }
 
 pub(super) async fn ensure_pairing(
@@ -118,30 +112,31 @@ pub(super) async fn ensure_pairing(
     if matches!(status, HubStatus::Pairing { .. }) {
         return Ok(status);
     }
-    rpc.action(
-        "hub.pair",
-        serde_json::json!({"hubUrl": hub_url, "displayName": display_name}),
-    )
-    .await
+    rpc.action("hub.pair", json!({"hubUrl": hub_url, "displayName": display_name})).await
 }
 
 async fn link(rpc: &Rpc) -> i32 {
     match rpc.hub_claim().await {
         Ok(result) => {
             let payload = login_payload(&result.status, Some(&result.claim));
-            if let Some(url) = payload.get("url").and_then(|value| value.as_str()) {
-                super::emit_stderr(format!("open this URL on another device:\n{url}"));
-            }
+            announce_url(&payload, "open this URL on another device");
             ok(payload)
         }
         Err(error) => {
             let message = error.message();
-            if message.contains("还没有连到 Hub") {
-                fail("hub_unpaired", message, EXIT_FAILED)
+            let code = if message.contains("还没有连到 Hub") {
+                "hub_unpaired"
             } else {
-                fail("internal", message, EXIT_FAILED)
-            }
+                "internal"
+            };
+            fail(code, message, EXIT_FAILED)
         }
+    }
+}
+
+fn announce_url(payload: &Value, prompt: &str) {
+    if let Some(url) = payload["url"].as_str() {
+        super::emit_stderr(format!("{prompt}:\n{url}"));
     }
 }
 
@@ -154,65 +149,45 @@ struct LoginOptions {
 }
 
 pub(super) fn resolve_hub_url(explicit: Option<String>) -> Result<String, String> {
-    if let Some(url) = explicit {
-        return Ok(url);
-    }
-    if let Ok(url) = std::env::var(channel::ENV_HUB_URL) {
-        if !url.trim().is_empty() {
-            return Ok(url);
-        }
-    }
-    // A dev build points nowhere on its own: naming an address beats being
-    // told "relative URL without a base" three steps later.
-    if channel::DEFAULT_HUB_URL.is_empty() {
-        return Err(format!(
-            "this is a dev build with no default Hub — pass the address, or set {}",
-            channel::ENV_HUB_URL
-        ));
-    }
-    Ok(channel::DEFAULT_HUB_URL.to_string())
+    explicit
+        .or_else(|| {
+            std::env::var(channel::ENV_HUB_URL)
+                .ok()
+                .filter(|url| !url.trim().is_empty())
+        })
+        .or_else(|| {
+            (!channel::DEFAULT_HUB_URL.is_empty()).then(|| channel::DEFAULT_HUB_URL.to_owned())
+        })
+        .ok_or_else(|| {
+            format!(
+                "this is a dev build with no default Hub — pass the address, or set {}",
+                channel::ENV_HUB_URL
+            )
+        })
 }
 
 fn warn_if_cross_channel(hub_url: &str) {
     let lower = hub_url.to_ascii_lowercase();
     let looks_beta = lower.contains("relay-beta") || lower.contains("beta.");
-    match channel::CHANNEL {
-        "stable" if looks_beta => {
-            super::emit_stderr(format!(
-                "warning: stable build pointing at a beta/self-built Hub ({hub_url})"
-            ));
-        }
+    let warning = match channel::CHANNEL {
+        "stable" if looks_beta => "stable build pointing at a beta/self-built Hub",
         "beta" if lower.contains("relay.genethub.com") && !looks_beta => {
-            super::emit_stderr(format!(
-                "warning: beta build pointing at the stable Hub ({hub_url})"
-            ));
+            "beta build pointing at the stable Hub"
         }
-        _ => {}
-    }
+        _ => return,
+    };
+    super::emit_stderr(format!("warning: {warning} ({hub_url})"));
 }
 
 /// Frozen stdout shape for `hub login` / `hub link` (`genethub-cli.md` §4.1).
-fn login_payload(status: &HubStatus, claim: Option<&HubClaim>) -> serde_json::Value {
+fn login_payload(status: &HubStatus, claim: Option<&HubClaim>) -> Value {
     let (state, hub_url) = match status {
         HubStatus::Unpaired => ("unpaired", None),
         HubStatus::Pairing { hub_url, .. } => ("pairing", Some(hub_url.as_str())),
         HubStatus::Paired { hub_url, .. } => ("paired", Some(hub_url.as_str())),
         HubStatus::Failed { hub_url, .. } => ("failed", Some(hub_url.as_str())),
     };
-    if let Some(claim) = claim {
-        return serde_json::json!({
-            "kind": "claim",
-            "hubUrl": hub_url.unwrap_or_default(),
-            "url": claim.claim_url,
-            "userCode": null,
-            "expiresAt": claim.expires_at,
-            "status": state,
-            "recoveryKey": claim.recovery_key,
-            "hub": status,
-        });
-    }
-
-    let mut payload = serde_json::json!({
+    let mut payload = json!({
         "kind": "pair",
         "hubUrl": hub_url,
         "url": null,
@@ -220,6 +195,15 @@ fn login_payload(status: &HubStatus, claim: Option<&HubClaim>) -> serde_json::Va
         "expiresAt": null,
         "status": state,
     });
+    if let Some(claim) = claim {
+        payload["kind"] = json!("claim");
+        payload["hubUrl"] = json!(hub_url.unwrap_or_default());
+        payload["url"] = json!(claim.claim_url);
+        payload["expiresAt"] = json!(claim.expires_at);
+        payload["recoveryKey"] = json!(claim.recovery_key);
+        payload["hub"] = json!(status);
+        return payload;
+    }
     match status {
         HubStatus::Pairing {
             user_code,
@@ -227,27 +211,27 @@ fn login_payload(status: &HubStatus, claim: Option<&HubClaim>) -> serde_json::Va
             expires_at,
             ..
         } => {
-            payload["url"] = serde_json::json!(verification_uri_complete);
-            payload["userCode"] = serde_json::json!(user_code);
-            payload["expiresAt"] = serde_json::json!(expires_at);
+            payload["url"] = json!(verification_uri_complete);
+            payload["userCode"] = json!(user_code);
+            payload["expiresAt"] = json!(expires_at);
         }
         HubStatus::Paired {
             machine_id, online, ..
         } => {
-            payload["machineId"] = serde_json::json!(machine_id);
-            payload["online"] = serde_json::json!(online);
+            payload["machineId"] = json!(machine_id);
+            payload["online"] = json!(online);
         }
-        HubStatus::Failed { message, .. } => payload["message"] = serde_json::json!(message),
+        HubStatus::Failed { message, .. } => payload["message"] = json!(message),
         HubStatus::Unpaired => {}
     }
     payload
 }
 
-async fn wait_until_settled(rpc: &Rpc, mut status: HubStatus, initial: serde_json::Value) -> i32 {
+async fn wait_until_settled(rpc: &Rpc, mut status: HubStatus, initial: Value) -> i32 {
     let watch = async {
         let (head, mut frames) = rpc.watch_scope("hub-status", None).await?;
         anyhow::ensure!(
-            head.metadata["codec"] == "json-u32be",
+            head.metadata["codec"] == JSON_CODEC,
             "invalid hub status response"
         );
         let mut version = None;
@@ -293,10 +277,9 @@ async fn wait_until_settled(rpc: &Rpc, mut status: HubStatus, initial: serde_jso
 
 fn map_hub_error(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("connect")
-        || lower.contains("timed out")
-        || lower.contains("dns")
-        || lower.contains("hub")
+    if ["connect", "timed out", "dns", "hub"]
+        .into_iter()
+        .any(|term| lower.contains(term))
     {
         "hub_unreachable"
     } else {

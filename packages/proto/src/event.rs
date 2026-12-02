@@ -192,60 +192,48 @@ pub enum PermissionOptionKind {
     Reject,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "outcome",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
-pub enum PermissionOutcome {
-    Selected {
-        option_id: String,
-    },
-    /// Answers to one or more structured questions. Kept separate from
-    /// `Selected` so permission decisions cannot accidentally be interpreted
-    /// as free-form Agent input.
-    Answered {
-        answers: Vec<InteractionAnswer>,
-    },
-    /// Legacy wire outcome retained so older peers can still decode it. The
-    /// daemon no longer creates approval timers: stopped interactions persist
-    /// until a user responds.
-    TimedOut {
-        applied_default: String,
-    },
-    Canceled,
-}
-
-/// Streaming increment for an item already on the timeline.
-///
-/// Deltas are transport-only: they are never written to the session log, which
-/// keeps file size proportional to final content rather than to token count.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
-pub enum ItemDelta {
-    Text {
-        delta: String,
-    },
-    ToolStatus {
-        status: ToolStatus,
-        #[ts(optional)]
-        detail: Option<ToolCallDetail>,
-        /// Images the tool result carried. Adapters fill this when the result
-        /// arrives (which is delta time, not item time); the daemon sheds it
-        /// like `TimelineItem::ToolCall.images`.
-        #[serde(default)]
-        images: Vec<ToolImage>,
-    },
-}
-
 wire_types! {
+    #[wire_tag("outcome", "camelCase")]
+    pub enum PermissionOutcome {
+        Selected {
+            option_id: String,
+        },
+        /// Answers to one or more structured questions. Kept separate from
+        /// `Selected` so permission decisions cannot accidentally be interpreted
+        /// as free-form Agent input.
+        Answered {
+            answers: Vec<InteractionAnswer>,
+        },
+        /// Legacy wire outcome retained so older peers can still decode it. The
+        /// daemon no longer creates approval timers: stopped interactions persist
+        /// until a user responds.
+        TimedOut {
+            applied_default: String,
+        },
+        Canceled,
+    }
+
+    #[wire_tag("kind", "camelCase")]
+    /// Streaming increment for an item already on the timeline.
+    ///
+    /// Deltas are transport-only: they are never written to the session log, which
+    /// keeps file size proportional to final content rather than to token count.
+    pub enum ItemDelta {
+        Text {
+            delta: String,
+        },
+        ToolStatus {
+            status: ToolStatus,
+            #[ts(optional)]
+            detail: Option<ToolCallDetail>,
+            /// Images the tool result carried. Adapters fill this when the result
+            /// arrives (which is delta time, not item time); the daemon sheds it
+            /// like `TimelineItem::ToolCall.images`.
+            #[serde(default)]
+            images: Vec<ToolImage>,
+        },
+    }
+
     pub struct TurnError {
         pub code: TurnErrorCode,
         /// Already user-facing. §4.4 of `docs/testing.md` requires every failure
@@ -266,85 +254,79 @@ wire_types! {
         Canceled,
         Internal,
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts", rename_all_fields = "camelCase")]
-pub enum SessionEvent {
-    TurnStarted {
-        turn_id: String,
-        /// Zero is accepted from adapters; the session boundary replaces it
-        /// with its own wall clock before the event reaches a client.
-        #[serde(default)]
-        #[ts(type = "number")]
-        started_at_ms: i64,
-    },
-    Item {
-        turn_id: String,
-        item: TimelineItem,
-    },
-    ItemDelta {
-        turn_id: String,
-        item_id: String,
-        delta: ItemDelta,
-    },
-    /// In-flight totals for the turn still running. Transport-only: the
-    /// durable footer is `TurnSummary` / `TurnCompleted`.
-    TurnProgress {
-        turn_id: String,
-        usage: Usage,
-    },
-    TurnCompleted {
-        turn_id: String,
-        usage: Usage,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        fork_checkpoint: Option<String>,
-    },
-    TurnFailed {
-        turn_id: String,
-        error: TurnError,
-    },
-    TurnCanceled {
-        turn_id: String,
-    },
-    PermissionRequested {
-        request: PermissionRequest,
-    },
-    PermissionResolved {
-        request_id: String,
-        outcome: PermissionOutcome,
-    },
-    ModelChanged {
-        model_id: String,
-    },
-    ModeChanged {
-        mode_id: String,
-    },
-    EffortChanged {
-        effort_id: String,
-    },
-    FastChanged {
-        fast: bool,
-    },
-    RuntimeAxisChanged {
-        axis_id: String,
-        value_id: String,
-    },
-    /// An adapter's proposed title. A successful metadata commit publishes
-    /// the confirmed title through the summary view.
-    TitleChanged {
-        title: String,
-    },
-    /// The agent's own history was compacted or the session became read-only.
-    SessionStatusChanged {
-        status: SessionStatus,
-    },
+    #[wire_tag("type", "camelCase")]
+    pub enum SessionEvent {
+        TurnStarted {
+            turn_id: String,
+            /// Zero is accepted from adapters; the session boundary replaces it
+            /// with its own wall clock before the event reaches a client.
+            #[serde(default)]
+            #[ts(type = "number")]
+            started_at_ms: i64,
+        },
+        Item {
+            turn_id: String,
+            item: TimelineItem,
+        },
+        ItemDelta {
+            turn_id: String,
+            item_id: String,
+            delta: ItemDelta,
+        },
+        /// In-flight totals for the turn still running. Transport-only: the
+        /// durable footer is `TurnSummary` / `TurnCompleted`.
+        TurnProgress {
+            turn_id: String,
+            usage: Usage,
+        },
+        TurnCompleted {
+            turn_id: String,
+            usage: Usage,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            fork_checkpoint: Option<String>,
+        },
+        TurnFailed {
+            turn_id: String,
+            error: TurnError,
+        },
+        TurnCanceled {
+            turn_id: String,
+        },
+        PermissionRequested {
+            request: PermissionRequest,
+        },
+        PermissionResolved {
+            request_id: String,
+            outcome: PermissionOutcome,
+        },
+        ModelChanged {
+            model_id: String,
+        },
+        ModeChanged {
+            mode_id: String,
+        },
+        EffortChanged {
+            effort_id: String,
+        },
+        FastChanged {
+            fast: bool,
+        },
+        RuntimeAxisChanged {
+            axis_id: String,
+            value_id: String,
+        },
+        /// An adapter's proposed title. A successful metadata commit publishes
+        /// the confirmed title through the summary view.
+        TitleChanged {
+            title: String,
+        },
+        /// The agent's own history was compacted or the session became read-only.
+        SessionStatusChanged {
+            status: SessionStatus,
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

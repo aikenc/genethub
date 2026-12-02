@@ -3,13 +3,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Weak};
 
-use anyhow::Result;
-use genehub_proto::{registry::ViewRegistration, ErrorCode, SyncBatch, SyncOp, SyncRead};
+use anyhow::{Context, Result};
+use genehub_proto::{registry, ErrorCode, SyncBatch, SyncOp, SyncRead};
 use serde_json::Value;
 use tokio::sync::{watch, Mutex};
 
-use super::endpoint::{require_request, send_error, send_error_at, PeerServices, ServerStream};
-use super::object_versions::{continuation, ChangePage, ObjectRows};
+use super::endpoint::{require_request, PeerServices, ServerStream};
+use super::object_versions::{continuation, ChangePage, ObjectRows, ObjectView};
 use super::sync_publication::prepare_frames;
 use crate::authz::StreamMethod;
 
@@ -130,7 +130,7 @@ pub(crate) fn before_page<T: Clone>(
         Some(cursor) => cursor
             .strip_prefix("before:")
             .and_then(|n| n.parse::<usize>().ok())
-            .ok_or_else(|| anyhow::anyhow!("invalid trunk cursor"))?
+            .context("invalid trunk cursor")?
             .min(len),
     };
     let first = end.saturating_sub(limit.clamp(1, 100) as usize);
@@ -248,9 +248,8 @@ impl Projection {
         }
     }
 
-    pub(crate) async fn confirmed_read<T, F, Fut>(&self, read: F) -> (u64, T)
+    pub(crate) async fn confirmed_read<T, Fut>(&self, read: impl Fn(u64) -> Fut) -> (u64, T)
     where
-        F: Fn(u64) -> Fut,
         Fut: Future<Output = T>,
     {
         retry_confirmed_read!(self, |revision, stable| 'read: {
@@ -266,10 +265,13 @@ impl Projection {
 
     /// Reuse overlapping reads at the confirmed revision when the caller supplies
     /// a query key. An unkeyed read always samples independently.
-    pub(crate) async fn query<T, F, Fut, E>(&self, key: Option<&str>, read: F) -> Result<T, E>
+    pub(crate) async fn query<T, Fut, E>(
+        &self,
+        key: Option<&str>,
+        read: impl Fn(u64) -> Fut,
+    ) -> Result<T, E>
     where
         T: Clone + Send + Sync + 'static,
-        F: Fn(u64) -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
         let Some(query) = key else {
@@ -291,26 +293,22 @@ impl Projection {
     }
 
     /// Bind query retries, accepted revisions and opaque continuation tokens to the same source.
-    pub(crate) async fn query_source<'a, T, F, Fut, E>(
+    pub(crate) async fn query_source<'a, T, Fut, E>(
         &self,
         machine: &'a crate::config::MachineState,
         key: Option<&str>,
-        read: F,
+        read: impl Fn(SourceRead<'a>) -> Fut,
     ) -> Result<T, E>
     where
         T: Clone + Send + Sync + 'static,
-        F: Fn(SourceRead<'a>) -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        let candidate = SourceRead {
-            revision: 0,
-            machine_id: &machine.machine_id,
-            fingerprint: machine.fingerprint().into(),
-        };
+        let fingerprint: Arc<str> = machine.fingerprint().into();
         self.query(key, |revision| {
             read(SourceRead {
                 revision,
-                ..candidate.clone()
+                machine_id: &machine.machine_id,
+                fingerprint: fingerprint.clone(),
             })
         })
         .await
@@ -347,19 +345,15 @@ impl Projection {
             _ => None,
         };
         let _single_guard = single.map(Self::lock_commit);
-        let unique: BTreeMap<_, _> = if single.is_some() {
-            BTreeMap::new()
-        } else {
-            sources
-                .iter()
-                .flat_map(|source| {
-                    std::iter::successors(Some(*source), |source| source.0.dependent.as_ref())
-                })
-                .map(|source| (source.identity(), source))
-                .collect()
-        };
-        let multiple = unique.values().copied();
-        let _guards: Vec<_> = multiple.clone().map(Self::lock_commit).collect();
+        let mut multiple = Vec::new();
+        if single.is_none() {
+            multiple.extend(sources.iter().flat_map(|source| {
+                std::iter::successors(Some(*source), |source| source.0.dependent.as_ref())
+            }));
+            multiple.sort_unstable_by_key(|source| source.identity());
+            multiple.dedup_by_key(|source| source.identity());
+        }
+        let _guards: Vec<_> = multiple.iter().map(|source| source.lock_commit()).collect();
         let (installed, changed) = commit()?;
         if changed {
             let quiet = quiet.map(Self::identity);
@@ -376,10 +370,7 @@ impl Projection {
         persist: impl FnOnce() -> Result<T>,
         reconcile: impl FnOnce(&anyhow::Error) -> Result<Option<T>>,
     ) -> Result<T> {
-        match persist() {
-            Ok(value) => Ok(value),
-            Err(error) => reconcile(&error)?.ok_or(error),
-        }
+        persist().or_else(|error| reconcile(&error)?.ok_or(error))
     }
 
     /// Commit a durable write only if its source read is still current.
@@ -419,37 +410,12 @@ pub(crate) enum ReconcileSnapshot {
     Background,
 }
 
-type SnapshotValue<T, Tag> = (u64, Option<Tag>, Arc<T>);
+type SnapshotValue<T, Tag> = Arc<(u64, Option<Tag>, Arc<T>)>;
+type SnapshotRows<T, Tag> = Arc<std::sync::Mutex<ObjectRows<(), u64, SnapshotValue<T, Tag>>>>;
 
-struct SourceSnapshot<T, Tag = String> {
-    value: std::sync::Mutex<Option<Arc<SnapshotValue<T, Tag>>>>,
-    observe: Mutex<()>,
-}
+// Lease and row share one entry keyed by scope and value/tag types.
+type SnapshotEntry<T, Tag> = (Mutex<()>, SnapshotRows<T, Tag>);
 
-impl<T, Tag> Default for SourceSnapshot<T, Tag> {
-    fn default() -> Self {
-        Self {
-            value: Default::default(),
-            observe: Default::default(),
-        }
-    }
-}
-
-impl<T, Tag> SourceSnapshot<T, Tag> {
-    fn current(&self, revision: u64) -> Option<Arc<SnapshotValue<T, Tag>>> {
-        self.value
-            .lock()
-            .expect("confirmed source snapshot")
-            .as_ref()
-            .filter(|accepted| accepted.0 == revision)
-            .cloned()
-    }
-
-    fn install(&self, revision: u64, tag: Option<Tag>, view: Arc<T>) {
-        *self.value.lock().expect("confirmed source snapshot") =
-            Some(Arc::new((revision, tag, view)));
-    }
-}
 type QueryReads<T> = std::sync::Mutex<HashMap<(u64, String), Weak<tokio::sync::OnceCell<T>>>>;
 type SourceObjects = HashMap<(String, TypeId), Arc<dyn Any + Send + Sync>>;
 
@@ -471,25 +437,19 @@ impl Projection {
     }
 
     /// Own the revisioned rows for a persistent view.
-    pub(crate) fn object_rows<K, S, V>(
-        &self,
-        name: &str,
-    ) -> crate::dataplane::object_versions::ObjectView<K, S, V>
+    pub(crate) fn object_rows<K, S, V>(&self, name: &str) -> ObjectView<K, S, V>
     where
         K: Send + Sync + 'static,
         S: Send + Sync + 'static,
         V: Send + Sync + 'static,
     {
-        let rows = self.source_entry(name, || {
-            std::sync::Mutex::new(ObjectRows::<K, S, V>::default())
-        });
-        crate::dataplane::object_versions::ObjectView::new(rows)
+        ObjectView::new(self.source_entry(name, std::sync::Mutex::default))
     }
 
-    pub(crate) async fn snapshot<E, F, Fut, T>(&self, scope: &str, read: F) -> Result<Arc<T>, E>
+    pub(crate) async fn snapshot<T: Send + Sync + 'static, E, Fut>(
+        &self, scope: &str, read: impl Fn() -> Fut,
+    ) -> Result<Arc<T>, E>
     where
-        T: Send + Sync + 'static,
-        F: Fn() -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
         self.snapshot_if(
@@ -502,18 +462,16 @@ impl Projection {
 
     /// Cache only a complete projection at the confirmed source and dependency
     /// revisions. An incomplete scan can still return the facts it found.
-    pub(crate) async fn snapshot_if<T, E, Tag, F, Fut, V, Vut>(
+    pub(crate) async fn snapshot_if<T, E, Tag, Fut, Vut>(
         &self,
         scope: &str,
-        version: V,
-        read: F,
+        version: impl Fn() -> Vut,
+        read: impl Fn() -> Fut,
     ) -> Result<Arc<T>, E>
     where
         T: Send + Sync + 'static,
         Tag: Eq + Send + Sync + 'static,
-        F: Fn() -> Fut,
         Fut: Future<Output = Result<(T, bool), E>>,
-        V: Fn() -> Vut,
         Vut: Future<Output = Option<Tag>>,
     {
         self.observe_snapshot(
@@ -535,9 +493,10 @@ impl Projection {
         Tag: Send + Sync + 'static,
     {
         self.source_entry(scope, || {
-            let entry = SourceSnapshot::<T, Tag>::default();
-            entry.install(self.revision(), tag, Arc::new(snapshot));
-            entry
+            let (lease, rows) = SnapshotEntry::default();
+            ObjectView::new(rows.clone())
+                .append((), Arc::new((self.revision(), tag, Arc::new(snapshot))));
+            (lease, rows)
         });
     }
 
@@ -567,28 +526,28 @@ impl Projection {
         .await
     }
 
-    async fn observe_snapshot<T, Tag, E, F, Fut, V, Vut>(
+    async fn observe_snapshot<T, Tag, E, Fut, Vut>(
         &self,
         scope: &str,
         mode: ReconcileSnapshot,
         required_revision: Option<u64>,
         compare: Option<fn(&T, &T) -> bool>,
-        version: V,
-        read: F,
+        version: impl Fn() -> Vut,
+        read: impl Fn(Option<Arc<T>>) -> Fut,
     ) -> Result<Option<Arc<T>>, E>
     where
         T: Send + Sync + 'static,
         Tag: PartialEq + Send + Sync + 'static,
-        F: Fn(Option<Arc<T>>) -> Fut,
         Fut: Future<Output = Result<(T, bool), E>>,
-        V: Fn() -> Vut,
         Vut: Future<Output = Option<Tag>>,
     {
-        let entry = self.source_entry(scope, SourceSnapshot::<T, Tag>::default);
+        let entry = self.source_entry(scope, SnapshotEntry::<T, Tag>::default);
+        let (lease, rows) = entry.as_ref();
+        let rows = ObjectView::new(rows.clone());
         // Asynchronous dependency stamps are read under the observation lease.
         // For an already observed tag, a warm reader can reuse the current value.
         let mut observing = if compare.is_none() {
-            Some(entry.observe.lock().await)
+            Some(lease.lock().await)
         } else {
             None
         };
@@ -598,7 +557,7 @@ impl Projection {
                 return Ok(None);
             }
             let tag = version().await;
-            let prior = entry.current(revision);
+            let prior = rows.get(&()).filter(|accepted| accepted.0 == revision);
             let prior = prior.as_deref();
             if !stable() || background && prior.is_none() {
                 if background {
@@ -606,34 +565,35 @@ impl Projection {
                 }
                 break 'read;
             }
-            if mode == ReconcileSnapshot::Cached {
-                if let Some((_, _, view)) = prior.filter(|(_, accepted, _)| *accepted == tag) {
-                    return Ok(Some(view.clone()));
-                }
+            if let Some((_, _, view)) = prior.filter(|(_, accepted, _)| {
+                mode == ReconcileSnapshot::Cached && *accepted == tag
+            }) {
+                return Ok(Some(view.clone()));
             }
             if observing.is_none() {
-                observing = Some(entry.observe.lock().await);
+                observing = Some(lease.lock().await);
                 break 'read;
             }
             let loaded = read(prior.map(|(_, _, view)| view.clone())).await;
             if compare.is_none() && version().await != tag {
                 break 'read;
             }
-            if let Some(view) = self.commit_at(revision, || {
+            let committed = self.commit_at(revision, || {
                 let (next, cacheable) = loaded?;
                 let (view, changed) = match prior.zip(compare) {
                     Some(((_, _, view), equal)) if equal(view, &next) => (view.clone(), false),
                     _ => (Arc::new(next), compare.is_some() && prior.is_some()),
                 };
                 if cacheable {
-                    entry.install(revision + u64::from(changed), tag, view.clone());
+                    rows.append(
+                        (),
+                        Arc::new((revision + u64::from(changed), tag, view.clone())),
+                    );
                 }
                 Ok((view, changed))
-            })? {
-                return Ok(Some(view));
-            }
-            if background {
-                return Ok(None);
+            })?;
+            if committed.is_some() || background {
+                return Ok(committed);
             }
         })
     }
@@ -648,10 +608,10 @@ pub(crate) enum ObjectProof {
 
 impl ObjectProof {
     pub(crate) fn version(&self) -> Option<&str> {
-        match self {
-            Self::Version(value) => Some(value),
-            Self::Content(_) => None,
-        }
+        let Self::Version(value) = self else {
+            return None;
+        };
+        Some(value)
     }
 }
 
@@ -717,12 +677,12 @@ impl Snapshot {
 
     pub(crate) fn put(
         &mut self,
-        key: String,
+        key: impl Into<String>,
         data: impl serde::Serialize,
-        version: String,
+        version: impl Into<Arc<str>>,
     ) -> Result<()> {
         self.objects.insert(
-            key,
+            key.into(),
             (
                 ObjectProof::Version(version.into()),
                 Arc::new(serde_json::to_value(data)?),
@@ -755,71 +715,62 @@ impl Snapshot {
     fn apply(&self, known: &mut ConfirmedObjects, send: bool) -> Vec<SyncOp> {
         let mut ops = Vec::new();
         known.retain(|key, _| {
-            let keep = self.objects.contains_key(key) || self.retained.contains(key);
-            if send && !keep {
+            let removed = !self.objects.contains_key(key) && !self.retained.contains(key);
+            if send && removed {
                 ops.push(SyncOp::Remove { key: key.clone() });
             }
-            keep
+            !removed
         });
         for (key, (proof, body)) in &self.objects {
-            if known.get(key) == Some(proof) {
-                continue;
-            }
-            known.insert(key.clone(), proof.clone());
-            if send {
-                ops.push(SyncOp::Put {
-                    key: key.clone(),
-                    value: body.as_ref().clone(),
-                });
+            if known.get(key) != Some(proof) {
+                known.insert(key.clone(), proof.clone());
+                if send {
+                    ops.push(SyncOp::Put {
+                        key: key.clone(),
+                        value: body.as_ref().clone(),
+                    });
+                }
             }
         }
         ops
     }
 }
 
-async fn send_revoked(stream: &mut ServerStream) -> Result<()> {
-    let message = "sync authorization revoked";
-    send_error(stream, ErrorCode::Forbidden, message).await
-}
+const SYNC_REVOKED: &str = "sync authorization revoked";
+pub(crate) const INVALID_HINTS: &str = "invalid recovery hints for this scope";
 
 pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
-    use genehub_proto::registry::view_registration;
-
-    let body = stream
-        .read_body(genehub_proto::MAX_SYNC_MESSAGE_BYTES)
-        .await?;
-    let request: SyncRead = require_request!(stream, serde_json::from_slice(&body), _ => {
-        "invalid sync request"
-    });
+    let request: SyncRead = require_request!(
+        stream, stream.read_json(genehub_proto::MAX_SYNC_MESSAGE_BYTES).await?,
+        _ => "invalid sync request"
+    );
     let caller = services.principal();
-    let view = view_registration(&request.scope);
-    if !caller.is_full() && (!view.is_some_and(|view| view.preview_share) || request.watch) {
-        return send_error(
-            stream,
+    let view = registry::view_registration(&request.scope);
+    let (code, message) = match view {
+        _ if !caller.is_full() && (request.watch || !view.is_some_and(|v| v.preview_share)) => (
             ErrorCode::Forbidden,
             "preview share does not allow this operation",
-        )
-        .await;
-    }
-    let Some(view) = view else {
-        return send_error(stream, ErrorCode::NotFound, "unknown sync scope").await;
-    };
-    if request.watch && !supports_watch(view) {
-        return stream.bad_request("invalid recovery hints for this scope").await;
-    }
-    if view.human_only && caller.session_controller_id().is_some() {
-        return send_error(
-            stream,
+        ),
+        None => (ErrorCode::NotFound, "unknown sync scope"),
+        Some(view) if request.watch && !supports_watch(view) => (ErrorCode::BadRequest, INVALID_HINTS),
+        Some(view) if view.human_only && caller.session_controller_id().is_some() => (
             ErrorCode::Forbidden,
             "Agent requests require a human connection",
-        )
-        .await;
-    }
-    crate::router::views::serve(stream, services, &caller, &request, view).await
+        ),
+        Some(view) => {
+            return crate::router::views::serve(stream, services, &caller, &request, view).await
+        }
+    };
+    stream.send_error(code, message).await
 }
 
-fn supports_watch(view: &genehub_proto::registry::ViewRegistration) -> bool {
-    view.semantics() == genehub_proto::registry::ViewSemantics::PersistentView
+fn supports_watch(view: &registry::ViewRegistration) -> bool {
+    view.semantics() == registry::ViewSemantics::PersistentView
+}
+
+pub(crate) enum ReadPolicy<'a> {
+    Cached,
+    Query(Option<&'a str>),
 }
 
 pub(crate) async fn publish_view<F>(
@@ -827,22 +778,22 @@ pub(crate) async fn publish_view<F>(
     services: &PeerServices,
     source: Option<&Projection>,
     request: &SyncRead,
-    view: &ViewRegistration,
+    view: &registry::ViewRegistration,
+    policy: ReadPolicy<'_>,
     read: impl Fn(Option<u64>, Arc<ConfirmedObjects>) -> F,
 ) -> Result<()>
 where
-    F: Future<Output = Result<Arc<Snapshot>, genehub_proto::ProtocolError>>,
+    F: Future<Output = crate::router::ProtocolResult<Snapshot>>,
 {
     let maximum = super::sync_publication::frame_limit(Some(view));
+    let admitted = || services.stream_admitted(StreamMethod::Sync);
     let mut changes = source.filter(|_| request.watch).map(Projection::subscribe);
     let mut cursor = None;
-    let mut known: Arc<ConfirmedObjects> = Arc::new(
-        request
-            .known_items
-            .iter()
-            .flatten()
+    let known_items = request.known_items.iter().flatten();
+    let mut known = Arc::new(
+        known_items
             .map(|(key, version)| (key.clone(), ObjectProof::Version(version.as_str().into())))
-            .collect(),
+            .collect::<ConfirmedObjects>(),
     );
     let mut published_version = None;
     loop {
@@ -850,51 +801,82 @@ where
         if let Some(changes) = &mut changes {
             changes.mark_unchanged();
         }
-        let projected = match read(cursor, known.clone()).await {
-            Ok(value) => value,
-            Err(error) if changes.is_none() => {
-                return super::endpoint::send_protocol_error(stream, error).await;
-            }
-            Err(error) if initial => {
-                return send_error_at(stream, 503, ErrorCode::Internal, error.message).await;
-            }
-            Err(error) => return Err(anyhow::anyhow!(error.message)),
+        let attempt = || read(cursor, known.clone());
+        let uncached = || async { attempt().await.map(Arc::new) };
+        let projected = match (&policy, source.filter(|_| !view.indexed)) {
+            (ReadPolicy::Cached, Some(source)) => source.snapshot(view.scope, attempt).await,
+            (ReadPolicy::Query(key), Some(source)) => source.query(*key, |_| uncached()).await,
+            _ => uncached().await,
         };
-        if !services.stream_admitted(StreamMethod::Sync) {
+        let projected = match projected {
+            Ok(value) => value,
+            Err(error) => return match (changes.is_some(), initial) {
+                (false, _) => stream.send_protocol_error(error).await,
+                (true, true) => stream.send_error_at(503, ErrorCode::Internal, error.message).await,
+                (true, false) => Err(anyhow::anyhow!(error.message)),
+            },
+        };
+        if !admitted() {
             if initial {
-                return send_revoked(stream).await;
+                return stream.send_error(ErrorCode::Forbidden, SYNC_REVOKED).await;
             }
             break;
         }
         cursor = projected.cursor;
-        let Some(version) = projected.version.clone() else {
-            anyhow::bail!("sync snapshot is missing its confirmed version");
-        };
-        let reset = initial && projected.needs_reset(request, &version);
-        let ops = if cursor.is_some() || published_version.as_deref() != Some(version.as_str()) {
-            projected.apply(
-                Arc::make_mut(&mut known),
-                cursor.is_some() || !initial || reset,
-            )
+        let version = projected
+            .version
+            .as_deref()
+            .context("sync snapshot is missing its confirmed version")?;
+        let indexed = cursor.is_some();
+        let reset = initial && projected.needs_reset(request, version);
+        let ops = if indexed || published_version.as_deref() != Some(version) {
+            projected.apply(Arc::make_mut(&mut known), indexed || !initial || reset)
         } else {
             Vec::new()
         };
-        let batch = confirmed_batch(version, published_version.clone(), reset, ops);
-        if initial || !batch.ops.is_empty() {
-            let reconnect_limit =
-                (cursor.is_some() && !initial).then_some(16 * (128 * 1024 - 4096));
-            if !publish(stream, services, &batch, maximum, initial, reconnect_limit).await? {
-                return Ok(());
+        if initial || !ops.is_empty() {
+            let batch = SyncBatch {
+                version: version.to_owned(),
+                base_version: published_version.take(),
+                reset,
+                ops,
+                complete: true,
+            };
+            let reconnect_limit = (indexed && !initial).then_some(16 * (128 * 1024 - 4096));
+            let frames = match prepare_frames(
+                &batch,
+                maximum,
+                genehub_proto::MAX_SYNC_READ_BYTES,
+                reconnect_limit,
+            )
+            .await
+            {
+                Ok(Some(frames)) => frames,
+                Ok(None) => break,
+                Err(error) if initial => {
+                    return stream
+                        .send_error_at(413, ErrorCode::BadRequest, error.to_string())
+                        .await;
+                }
+                Err(error) => return Err(error),
+            };
+            if initial {
+                if !admitted() {
+                    return stream.send_error(ErrorCode::Forbidden, SYNC_REVOKED).await;
+                }
+                stream.respond_messages(Value::Null).await?;
+            }
+            for body in frames {
+                anyhow::ensure!(admitted(), SYNC_REVOKED);
+                stream.write(&body?).await?;
             }
             published_version = Some(batch.version);
         }
-        let Some(changes) = changes.as_mut() else {
-            break;
-        };
+        let Some(changes) = changes.as_mut() else { break };
         if changes.changed().await.is_err() {
             break;
         }
-        let debounce = view.debounce_ms.max(u64::from(cursor.is_some()) * 100);
+        let debounce = view.debounce_ms.max(u64::from(indexed) * 100);
         if debounce != 0 {
             tokio::time::sleep(std::time::Duration::from_millis(debounce)).await;
         }
@@ -902,67 +884,10 @@ where
     stream.finish().await
 }
 
-fn confirmed_batch(
-    version: String,
-    base_version: Option<String>,
-    reset: bool,
-    ops: Vec<SyncOp>,
-) -> SyncBatch {
-    SyncBatch {
-        version,
-        base_version,
-        reset,
-        ops,
-        complete: true,
-    }
-}
-
-async fn publish(
-    stream: &mut ServerStream,
-    services: &PeerServices,
-    batch: &SyncBatch,
-    maximum: usize,
-    initial: bool,
-    reconnect_limit: Option<usize>,
-) -> Result<bool> {
-    let frames = match prepare_frames(
-        batch,
-        maximum,
-        genehub_proto::MAX_SYNC_READ_BYTES,
-        reconnect_limit,
-    )
-    .await
-    {
-        Ok(Some(frames)) => frames,
-        Ok(None) => {
-            stream.finish().await?;
-            return Ok(false);
-        }
-        Err(error) if initial => {
-            send_error_at(stream, 413, ErrorCode::BadRequest, error.to_string()).await?;
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    };
-    let admitted = || services.stream_admitted(StreamMethod::Sync);
-    if initial {
-        if !admitted() {
-            send_revoked(stream).await?;
-            return Ok(false);
-        }
-        stream.respond_messages(Value::Null).await?;
-    }
-    for body in frames {
-        anyhow::ensure!(admitted(), "sync authorization revoked");
-        stream.write(&body?).await?;
-    }
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn only_registered_persistent_views_accept_watch_requests() {
@@ -1236,10 +1161,10 @@ mod tests {
         assert_eq!(selection.cursor, Some(3));
         selection.retain("unreadable".into());
         selection
-            .put("same".into(), Value::Null, "unchanged".into())
+            .put("same", Value::Null, "unchanged")
             .unwrap();
         selection
-            .put("changed".into(), Value::Bool(true), "current".into())
+            .put("changed", Value::Bool(true), "current")
             .unwrap();
         assert_eq!(
             selection.apply(&mut known, true),
@@ -1324,7 +1249,7 @@ mod tests {
         };
         let before = first.snapshot("devices", rows).await.unwrap();
         let again = first
-            .snapshot::<anyhow::Error, _, _, Snapshot>("devices", || async {
+            .snapshot::<Snapshot, anyhow::Error, _>("devices", || async {
                 panic!("a current version needs no data read")
             })
             .await
@@ -1335,7 +1260,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&before, &independent));
         first.invalidate();
         let after = first
-            .snapshot::<anyhow::Error, _, _, Snapshot>("devices", || async {
+            .snapshot::<Snapshot, anyhow::Error, _>("devices", || async {
                 Snapshot::new(Objects::from([(
                     "device".into(),
                     json!({"connected": true}),
@@ -1452,7 +1377,7 @@ mod tests {
             .await
             .unwrap();
         let left_again = source
-            .snapshot::<anyhow::Error, _, _, Snapshot>("processes:workspace:left", || async {
+            .snapshot::<Snapshot, anyhow::Error, _>("processes:workspace:left", || async {
                 panic!("a current query scope needs no data read")
             })
             .await
@@ -1511,7 +1436,7 @@ mod tests {
             .await
             .unwrap();
         let warm = source
-            .snapshot_if::<Snapshot, anyhow::Error, _, _, _, _, _>(
+            .snapshot_if::<Snapshot, anyhow::Error, _, _, _>(
                 "rounds",
                 || async { Some(revision.get()) },
                 || async { panic!("a current durable version must not load again") },
@@ -1573,7 +1498,7 @@ mod tests {
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         let cached = source
-            .snapshot_if::<Snapshot, anyhow::Error, _, _, _, _, _>(
+            .snapshot_if::<Snapshot, anyhow::Error, _, _, _>(
                 "directory.workspaces",
                 || async { Some("v2".to_owned()) },
                 || async { panic!("a current durable version must reuse its snapshot") },
@@ -1660,7 +1585,7 @@ mod tests {
             .await
             .unwrap();
         let cached = source
-            .snapshot_if::<Snapshot, anyhow::Error, _, _, _, _, _>(
+            .snapshot_if::<Snapshot, anyhow::Error, _, _, _>(
                 "session.inherited-rounds",
                 version,
                 || async { panic!("a complete projection should be reused") },
@@ -1720,7 +1645,10 @@ mod tests {
         let mut confirmed = ConfirmedObjects::new();
         old.apply(&mut confirmed, false);
         let ops = new.apply(&mut confirmed, true);
-        let batch = confirmed_batch(new.version.unwrap(), old.version.clone(), false, ops);
+        let batch = SyncBatch {
+            version: new.version.unwrap(), base_version: old.version.clone(), reset: false, ops,
+            complete: true,
+        };
         assert_eq!(batch.base_version, old.version);
         assert_eq!(
             batch.ops,
@@ -1746,7 +1674,10 @@ mod tests {
             };
             let reset = snapshot.needs_reset(&request, known_version.unwrap());
             let ops = snapshot.apply(&mut ConfirmedObjects::new(), reset);
-            let batch = confirmed_batch(known_version.unwrap().to_owned(), None, reset, ops);
+            let batch = SyncBatch {
+                version: known_version.unwrap().to_owned(), base_version: None, reset, ops,
+                complete: true,
+            };
             assert!(batch.complete && batch.base_version.is_none());
             assert_eq!(batch.reset, expected != 0);
             assert_eq!(batch.ops.len(), expected);

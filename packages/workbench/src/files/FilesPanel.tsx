@@ -162,98 +162,46 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
       paths.length === 1 ? `「${baseName(paths[0]!)}」` : `${paths.length} 个文件/文件夹`;
     if (!window.confirm(`确定删除${label}？此操作不可撤销。`)) return;
     await run("file.delete", workspaceId => editFile({ kind: "remove", workspaceId, paths }), () => {
-      if (clipboard?.items.some((item) => paths.includes(item.path))) {
-        setClipboard(null);
-      }
-      if (focusPath && paths.includes(focusPath)) {
-        setFocusPath(null);
-      }
+      if (clipboard?.items.some(item => checked.has(item.path))) setClipboard(null);
+      if (focusPath && checked.has(focusPath)) setFocusPath(null);
       cancelSelect();
     });
   };
 
   const selecting = selectIntent !== null;
-  const intentLabel =
-    selectIntent === "copy" ? "复制" : selectIntent === "cut" ? "剪切" : "删除";
+  const intentLabels = { copy: "复制", cut: "剪切", delete: "删除" };
+  const intentLabel = selectIntent && intentLabels[selectIntent];
+  const tools = [
+    { label: "新建文件夹", tone: "text-accent", disabled: !client || !activeWorkspaceId,
+      run: () => { setFolderName("新建文件夹"); setError(null); } },
+    { label: intentLabels.copy, run: () => beginSelect("copy") },
+    { label: intentLabels.cut, run: () => beginSelect("cut") },
+    { label: "粘贴", disabled: !clipboard, run: pasteClipboard },
+    { label: intentLabels.delete, tone: "text-danger", run: () => beginSelect("delete") },
+  ];
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-line px-2 py-1.5 text-[11px]">
         {selecting ? (
           <>
-            <span className="px-1 text-muted">
-              选择要{intentLabel}的项（已选 {checked.size}）
-            </span>
-            <button
-              type="button"
-              className="rounded px-2 py-1 text-muted hover:bg-raised"
-              disabled={busy}
-              onClick={cancelSelect}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className={`rounded px-2 py-1 text-white disabled:opacity-40 ${
-                selectIntent === "delete" ? "bg-danger" : "bg-accent"
-              }`}
-              disabled={busy || checked.size === 0}
-              onClick={() => void confirmSelect()}
-            >
-              确认{intentLabel}
-            </button>
+            <span className="px-1 text-muted">选择要{intentLabel}的项（已选 {checked.size}）</span>
+            <button type="button" className="rounded px-2 py-1 text-muted hover:bg-raised"
+              disabled={busy} onClick={cancelSelect}>取消</button>
+            <button type="button" disabled={busy || checked.size === 0} onClick={() => void confirmSelect()}
+              className={"rounded px-2 py-1 text-white disabled:opacity-40 " +
+                (selectIntent === "delete" ? "bg-danger" : "bg-accent")}>确认{intentLabel}</button>
           </>
-        ) : (
-          <>
-            <button
-              type="button"
-              className="rounded px-2 py-1 text-accent hover:bg-raised disabled:text-faint"
-              disabled={busy || !client || !activeWorkspaceId || !tree}
-              onClick={() => { setFolderName("新建文件夹"); setError(null); }}
-            >
-              新建文件夹
-            </button>
-            <button
-              type="button"
-              className="rounded px-2 py-1 text-muted hover:bg-raised disabled:text-faint"
-              disabled={busy || !tree}
-              onClick={() => beginSelect("copy")}
-            >
-              复制
-            </button>
-            <button
-              type="button"
-              className="rounded px-2 py-1 text-muted hover:bg-raised disabled:text-faint"
-              disabled={busy || !tree}
-              onClick={() => beginSelect("cut")}
-            >
-              剪切
-            </button>
-            <button
-              type="button"
-              className="rounded px-2 py-1 text-muted hover:bg-raised disabled:text-faint"
-              disabled={busy || !clipboard || !tree}
-              onClick={() => void pasteClipboard()}
-            >
-              粘贴
-            </button>
-            <button
-              type="button"
-              className="rounded px-2 py-1 text-danger hover:bg-raised disabled:text-faint"
-              disabled={busy || !tree}
-              onClick={() => beginSelect("delete")}
-            >
-              删除
-            </button>
-          </>
-        )}
+        ) : tools.map(tool => (
+          <button key={tool.label} type="button" disabled={busy || !tree || tool.disabled}
+            className={"rounded px-2 py-1 hover:bg-raised disabled:text-faint " + (tool.tone ?? "text-muted")}
+            onClick={() => void tool.run()}>{tool.label}</button>
+        ))}
         <span className="min-w-0 flex-1" />
         <button
-          type="button"
-          className="shrink-0 rounded px-2 py-1 text-accent hover:bg-raised disabled:text-faint"
+          type="button" className="shrink-0 rounded px-2 py-1 text-accent hover:bg-raised disabled:text-faint"
           disabled={refreshing || busy || !client || !activeWorkspaceId}
-          onClick={() => void runRefresh(refreshTree)}
-        >
+          onClick={() => void runRefresh(refreshTree)} >
           {refreshing ? "刷新中…" : "刷新"}
         </button>
       </div>
@@ -283,15 +231,8 @@ export function FilesPanel({ workspaceId }: { workspaceId?: string } = {}) {
         {viewError ? <p role="alert" className="p-2 text-xs text-danger">{viewError}</p> : null}
         {tree ? (
           <FileTree
-            root={tree}
-            selected={focusPath}
-            checked={checked}
-            selecting={selecting}
-            onOpen={open}
-            source={source}
-            onActivate={activate}
-            onToggle={toggleChecked}
-          />
+            root={tree} selected={focusPath} checked={checked} selecting={selecting} onOpen={open} source={source}
+            onActivate={activate} onToggle={toggleChecked} />
         ) : (
           <p className="p-3 text-xs text-muted">加载文件树…</p>
         )}

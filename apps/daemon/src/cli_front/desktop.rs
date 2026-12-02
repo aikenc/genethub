@@ -1,8 +1,4 @@
-//! Status-first Desktop navigation directive.
-//!
-//! The native shell knows only `{ navigate, complete, retryAfterMillis }`.
-//! Hub state, claim links and retry policy stay here so the WebView can
-//! change without replacing the Tauri binary.
+//! Status-first Desktop navigation; the native shell consumes a directive.
 
 use genehub_proto::HubStatus;
 use serde_json::json;
@@ -21,31 +17,25 @@ pub async fn desktop(args: &[String]) -> i32 {
 }
 
 async fn route(args: &[String]) -> i32 {
-    // No flags: startup and the tray's "重新登录官网" run this same route. The
-    // one-use claim link below is not an occasional recovery side effect — it
-    // is how the WebView gets a session at all. A bare workbench URL for an
-    // already-paired daemon landed the window on the signed-out page whenever
-    // the cookie jar was empty (fresh install, expired session), and nothing
-    // in the window could fix that itself (fb__Y-nM9ptEeYt).
+    // Startup and re-login both use a one-time claim to establish a WebView session.
     if !args.is_empty() {
         return output::fail(CliFailure::invalid_args(
             "desktop route accepts no arguments",
         ));
     }
-    let Some(web_url) = channel_web_url() else {
+    let web_url = channel::WEB_APP_URL;
+    if web_url.is_empty() {
         return output::fail(CliFailure::business(
             "unsupportedChannel",
             format!("unknown application channel {}", channel::CHANNEL),
             None,
         ));
-    };
+    }
+    let success = |data| output::succeed("desktop.route", data);
     let hub_url = match super::hub::resolve_hub_url(None) {
         Ok(value) => value,
         Err(_) if channel::CHANNEL == "local" => {
-            return output::succeed(
-                "desktop.route",
-                desktop_directive(web_url.to_owned(), true, None),
-            );
+            return success(desktop_directive(web_url.to_owned(), true));
         }
         Err(error) => return output::fail(CliFailure::invalid_args(error)),
     };
@@ -57,13 +47,13 @@ async fn route(args: &[String]) -> i32 {
     let internal =
         |error: super::rpc::RpcError| CliFailure::business("internal", format!("{error:#}"), None);
     let directive = async {
-        let status = rpc.read_data("hub-status", None).await.map_err(internal)?;
+        let status = super::hub::status(&rpc).await.map_err(internal)?;
         if let HubStatus::Paired { machine_id, .. } = status {
             // The paired daemon issues a one-use claim to sign in the WebView.
             let workbench = workbench_url(web_url, &machine_id)?;
             let result = rpc.hub_claim().await.map_err(internal)?;
             let navigate = claim_url_with_next(&result.claim.claim_url, &workbench)?;
-            return Ok(desktop_directive(navigate, true, None));
+            return Ok(desktop_directive(navigate, true));
         }
         let pairing = super::hub::ensure_pairing(&rpc, status, &hub_url, None)
             .await
@@ -85,40 +75,20 @@ async fn route(args: &[String]) -> i32 {
         }
     }
     .await;
-    directive
-        .map(|data| output::succeed("desktop.route", data))
-        .unwrap_or_else(output::fail)
+    directive.map_or_else(output::fail, success)
 }
 
-fn channel_web_url() -> Option<&'static str> {
-    let stamped = channel::WEB_APP_URL;
-    if stamped.is_empty() {
-        None
-    } else {
-        Some(stamped)
-    }
-}
-
-fn desktop_directive(
-    navigate: String,
-    complete: bool,
-    retry_after_millis: Option<u64>,
-) -> serde_json::Value {
+fn desktop_directive(navigate: String, complete: bool) -> serde_json::Value {
     json!({
         "navigate": navigate,
         "complete": complete,
-        "retryAfterMillis": retry_after_millis,
+        "retryAfterMillis": (!complete).then_some(2_000_u64),
     })
 }
 
-/// The pairing page, plus the proof the shell may hand to that page.
-///
-/// The proof rides along in the directive the desktop shell reads from stdout,
-/// which is the same boundary as the machine itself: the shell is the only thing
-/// that can put it into a local browser. It is left out entirely when the Hub
-/// did not issue one, so an older Hub keeps the human confirm button.
+/// Include the proof only when the Hub supplies one.
 fn desktop_pairing_directive(navigate: String, pair_proof: String) -> serde_json::Value {
-    let mut directive = desktop_directive(navigate, false, Some(2_000));
+    let mut directive = desktop_directive(navigate, false);
     if !pair_proof.is_empty() {
         directive["pairProof"] = json!(pair_proof);
     }
@@ -126,19 +96,18 @@ fn desktop_pairing_directive(navigate: String, pair_proof: String) -> serde_json
 }
 
 fn workbench_url(base: &str, machine_id: &str) -> Result<String, CliFailure> {
-    let mut url = Url::parse(base).map_err(|error| {
-        CliFailure::business("internal", format!("invalid workbench URL: {error}"), None)
-    })?;
-    url.query_pairs_mut()
-        .append_pair("desktopMachine", machine_id);
-    Ok(url.into())
+    with_query(base, "workbench", "desktopMachine", machine_id)
 }
 
 fn claim_url_with_next(value: &str, workbench: &str) -> Result<String, CliFailure> {
-    let mut claim = Url::parse(value).map_err(|error| {
-        CliFailure::business("internal", format!("invalid claim URL: {error}"), None)
+    with_query(value, "claim", "next", workbench)
+}
+
+fn with_query(base: &str, kind: &str, key: &str, value: &str) -> Result<String, CliFailure> {
+    let mut claim = Url::parse(base).map_err(|error| {
+        CliFailure::business("internal", format!("invalid {kind} URL: {error}"), None)
     })?;
-    claim.query_pairs_mut().append_pair("next", workbench);
+    claim.query_pairs_mut().append_pair(key, value);
     Ok(claim.into())
 }
 
@@ -165,7 +134,6 @@ mod tests {
         let directive = desktop_directive(
             "https://relay.genethub.com/app?desktopMachine=m1".into(),
             true,
-            None,
         );
         assert_eq!(
             directive["navigate"],

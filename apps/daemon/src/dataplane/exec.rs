@@ -21,7 +21,7 @@ use genehub_proto::{ErrorCode, ProtocolError, ShellFrame, ShellRunRequest};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use super::endpoint::{require_request, send_protocol_error, PeerServices, ServerStream};
+use super::endpoint::{require_request, PeerServices, ServerStream};
 use crate::authz::Principal;
 use crate::state::Shared;
 use genet_frontdoor::MAX_STDIN_BYTES;
@@ -141,13 +141,7 @@ pub(crate) async fn start(
         }
     };
 
-    if let Some(mut sink) = child.stdin() {
-        tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            let _ = sink.write_all(&stdin).await;
-            let _ = sink.shutdown().await;
-        });
-    }
+    child.feed_stdin(stdin);
 
     let (sender, mut frames) = mpsc::channel(FRAME_QUEUE);
     if let Some(stdout) = child.stdout() {
@@ -236,7 +230,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let caller = services.principal();
     let mut started = match start(&services.state, &caller, request, stdin).await {
         Ok(started) => started,
-        Err(error) => return send_protocol_error(stream, error).await,
+        Err(error) => return stream.send_protocol_error(error).await,
     };
 
     stream.respond_messages(serde_json::Value::Null).await?;

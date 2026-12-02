@@ -1,9 +1,5 @@
-import type {
-  SpeechRuntimeStatus,
-  SpeechSettings,
-  UpdateStatus,
-} from "@genehub/proto";
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import type { SpeechRuntimeStatus, SpeechSettings, UpdateStatus } from "@genehub/proto";
+import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import { AccessSettings } from "./AccessSettings";
 import { FileAccessSettings } from "./FileAccessSettings";
@@ -21,23 +17,12 @@ import { readRtcEnabled, writeRtcEnabled } from "./rtc";
 
 const OFFICIAL_RELEASES = "https://github.com/aikenc/genethub/releases";
 const QWEN3_ASR_DOCS = "https://github.com/QwenLM/Qwen3-ASR";
-const SPEECH_ADAPTER_DOCS =
-  "https://github.com/aikenc/genethub/blob/main/docs/speech-runtime-adapter.md";
+const SPEECH_ADAPTER_DOCS = "https://github.com/aikenc/genethub/blob/main/docs/speech-runtime-adapter.md";
 
 type SpeechInput = ActionArgs<"speech.settings.setQwen3"> & { stubEnabled: boolean };
 
-/**
- * Machine, appearance, speech, remote access and version. Agents — logins,
- * built-in Agent configuration and model providers — live in the one 模型与 Agent
- * dialog this page only links to.
- */
 export function SettingsPanel({ host, endpoint }: { host: Host; endpoint?: Endpoint | null }) {
-  const {
-    probeSpeechRuntime,
-    claimLink,
-    client,
-    activeWorkspaceId,
-  } = useWorkbench();
+  const { probeSpeechRuntime, claimLink, client, activeWorkspaceId } = useWorkbench();
   const settings = useScope(client, "settings");
   const setSpeechQwen3 = useWorkbenchAction("speech.settings.setQwen3");
   const hub = useScope(client, "hub-status") ?? null;
@@ -50,71 +35,72 @@ export function SettingsPanel({ host, endpoint }: { host: Host; endpoint?: Endpo
     <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 overflow-y-auto p-4">
       <Machine identity={client?.identity ?? null} expected={endpoint?.fingerprint} />
 
-      {client?.identity?.features?.includes("asset.preview.machine-file.v1") ? <FileAccessSettings client={client} /> : null}
-
-      {client ? <AccessSettings client={client} /> : null}
-
+      {client?.identity?.features?.includes("asset.preview.machine-file.v1") && <FileAccessSettings client={client} />}
+      {client && <AccessSettings client={client} />}
       <Appearance />
-
       <RtcConnection />
+      {client?.identity?.features?.includes("speech.transcribe.v2") && (
+        <SpeechSettingsCard host={host} speech={settings?.speech} workspaceId={activeWorkspaceId ?? undefined}
+          onSave={setSpeechQwen3} onProbe={probeSpeechRuntime} />
+      )}
 
-      {client?.identity?.features?.includes("speech.transcribe.v2") ? (
-        <SpeechSettingsCard
-          host={host}
-          speech={settings?.speech}
-          workspaceId={activeWorkspaceId ?? undefined}
-          onSave={setSpeechQwen3}
-          onProbe={probeSpeechRuntime}
-        />
-      ) : null}
-
-      <section>
-        <h2 className="mb-2 text-sm font-medium">Agent</h2>
-        <AgentConfigEntry variant="row" />
-      </section>
-
-      <section>
-        <h2 className="mb-2 text-sm font-medium">远程访问</h2>
+      <SettingsSection title="Agent"><AgentConfigEntry variant="row" /></SettingsSection>
+      <SettingsSection title="远程访问">
         <Pairing
-          status={hub}
-          claim={claim}
-          host={host}
-          // Empty in a build of this repository alone, which has no Hub to
-          // suggest. A deployment that runs one bakes it in, and then "先体验"
-          // is a single click instead of an address to look up.
+          status={hub} claim={claim} host={host}
           defaultHubUrl={import.meta.env.VITE_GENEHUB_HUB_URL ?? ""}
           onPair={async hubUrl => { await pair({ hubUrl, displayName: null }); }}
           onTrial={hubUrl => requestHubClaim(client, () => trial({ hubUrl, displayName: null }))}
           onClaimLink={claimLink}
-          onUnpair={async () => { await unpair(null); }}
-        />
-      </section>
+          onUnpair={async () => { await unpair(null); }} />
+      </SettingsSection>
 
       <Version host={host} endpoint={endpoint} daemonVersion={client?.identity?.daemonVersion} />
     </div>
   );
 }
 
-function SpeechSettingsCard({
-  host,
-  speech,
-  workspaceId,
-  onSave,
-  onProbe,
-}: {
+function SettingsSection({ title, children }: { title: string; children: ReactNode }) {
+  return <section><h2 className="mb-2 text-sm font-medium">{title}</h2>{children}</section>;
+}
+
+function SpeechToggle({ label, detail, checked, onChange, disabled, switchLabel }: {
+  label: string;
+  detail: string;
+  checked: boolean;
+  onChange(checked: boolean): void;
+  disabled?: boolean;
+  switchLabel?: string;
+}) {
+  return (
+    <label className="flex items-start gap-2 rounded border border-line px-2 py-2">
+      <input type="checkbox" role={switchLabel ? "switch" : undefined} aria-label={switchLabel}
+        checked={checked} disabled={disabled} onChange={event => onChange(event.currentTarget.checked)} />
+      <span>
+        <span className="block text-fg">{label}</span>
+        <span className="mt-0.5 block text-faint">{detail}</span>
+      </span>
+    </label>
+  );
+}
+
+function SpeechSettingsCard({ host, speech, workspaceId, onSave, onProbe }: {
   host: Host;
   speech?: SpeechSettings;
   workspaceId?: string;
   onSave(input: SpeechInput): Promise<void>;
   onProbe(): Promise<SpeechRuntimeStatus | null>;
 }) {
-  const [stubEnabled, setStubEnabled] = useState(speech?.stubEnabled ?? false);
-  const [contextEnabled, setContextEnabled] = useState(speech?.contextEnabled ?? true);
-  const [terms, setTerms] = useState((speech?.pinnedTerms ?? []).join("\n"));
-  const [languages, setLanguages] = useState((speech?.languageHints ?? []).join(", "));
-  const [collectCorrections, setCollectCorrections] = useState(
-    Boolean(workspaceId && speech?.correctionWorkspaces.includes(workspaceId)),
-  );
+  const initial = () => ({
+    stubEnabled: speech?.stubEnabled ?? false,
+    contextEnabled: speech?.contextEnabled ?? true,
+    terms: (speech?.pinnedTerms ?? []).join("\n"),
+    languages: (speech?.languageHints ?? []).join(", "),
+    collectCorrections: Boolean(workspaceId && speech?.correctionWorkspaces.includes(workspaceId)),
+  });
+  const [form, setForm] = useState(initial);
+  const edit = (change: Partial<typeof form>) => setForm(current => ({ ...current, ...change }));
+  const { stubEnabled, contextEnabled, terms, languages, collectCorrections } = form;
   const { busy: savingSpeech, run: saveSpeech } = usePendingAction();
   const { busy: checkingSpeech, run: checkSpeech } = usePendingAction();
   const speechBusy = savingSpeech || checkingSpeech;
@@ -122,21 +108,24 @@ function SpeechSettingsCard({
 
   useEffect(() => {
     setProbe(null);
-    setStubEnabled(speech?.stubEnabled ?? false);
-    setContextEnabled(speech?.contextEnabled ?? true);
-    setTerms((speech?.pinnedTerms ?? []).join("\n"));
-    setLanguages((speech?.languageHints ?? []).join(", "));
-    setCollectCorrections(
-      Boolean(workspaceId && speech?.correctionWorkspaces.includes(workspaceId)),
-    );
+    setForm(initial());
   }, [speech, workspaceId]);
 
   const parsedTerms = lines(terms);
-  const parsedLanguages = languages
-    .split(/[\s,，]+/)
-    .map((value) => value.trim().toLowerCase())
-    .filter(Boolean);
+  const parsedLanguages = languages.split(/[\s,，]+/).map(value => value.trim().toLowerCase()).filter(Boolean);
   const canSave = parsedTerms.length <= 50 && parsedLanguages.length <= 4;
+
+  const runtime = speech?.runtime;
+  const implementation = runtime?.implementation;
+  const runtimeLabel = (implementation !== "stub" && runtime?.model) || runtime?.label || "尚未安装本地语音模型";
+  const testNotice = implementation === "mock"
+    ? "开发 Mock 已启用：音频只在浏览器内用于波形，不执行模型推理。"
+    : implementation === "stub" ? "协议 Stub 正在使用正式音频链路，但只会返回固定测试文字。" : null;
+  const save = () => {
+    setProbe(null);
+    return saveSpeech(() => onSave({ stubEnabled, contextEnabled, collectCorrections, workspaceId,
+      pinnedTerms: parsedTerms, languageHints: parsedLanguages }));
+  };
 
   return (
     <section>
@@ -146,137 +135,63 @@ function SpeechSettingsCard({
       </div>
       <div className="flex flex-col gap-3 rounded bg-surface px-3 py-3 text-xs">
         <div>
-          <p className="font-medium text-fg">
-            {speech?.runtime.implementation === "stub"
-              ? speech.runtime.label
-              : speech?.runtime.model || speech?.runtime.label || "尚未安装本地语音模型"}
-          </p>
+          <p className="font-medium text-fg">{runtimeLabel}</p>
           <p className="mt-0.5 text-faint">
             GeneHub 会把真实麦克风音频流式送到当前选择的本机 runtime，并把 revisioned Best-1 原位写入输入框。runtime 只有真实提供 N-best、分段和不确定词时，界面才会显示相应候选；不会伪造置信度。
           </p>
-          {speech?.runtime.implementation === "mock" ? (
-            <p className="mt-1 text-muted">开发 Mock 已启用：音频只在浏览器内用于波形，不执行模型推理。</p>
-          ) : null}
-          {speech?.runtime.implementation === "stub" ? (
-            <p className="mt-1 text-muted">协议 Stub 正在使用正式音频链路，但只会返回固定测试文字。</p>
-          ) : null}
+          {testNotice && <p className="mt-1 text-muted">{testNotice}</p>}
         </div>
 
-        <label className="flex items-start gap-2 rounded border border-line px-2 py-2">
-          <input
-            type="checkbox"
-            role="switch"
-            aria-label="语音协议 Stub"
-            checked={stubEnabled}
-            onChange={(event) => setStubEnabled(event.currentTarget.checked)}
-          />
-          <span>
-            <span className="block text-fg">启用语音协议 Stub（测试模式）</span>
-            <span className="mt-0.5 block text-faint">
-              保存语音设置后生效。不安装或运行模型；真实麦克风 PCM 仍按正式链路分块送到 daemon，Stub 返回固定的 Partial、分段 N-best 和低置信候选，用于验证 UI 与 Adapter 契约。音频不保存，候选选择不会写入训练数据；关闭并保存后恢复已登记的真实 Runtime。
-            </span>
-          </span>
-        </label>
-
-        <label className="flex items-start gap-2 rounded border border-line px-2 py-2">
-          <input
-            type="checkbox"
-            checked={contextEnabled}
-            onChange={(event) => setContextEnabled(event.currentTarget.checked)}
-          />
-          <span>
-            <span className="block text-fg">使用当前会话和工作区术语增强识别</span>
-            <span className="mt-0.5 block text-faint">
-              活动工作区 ID 自动维护。读取最近对话、当前草稿、工作区/文件名，以及工作区显式提供的 .genethub/speech/context.md、terms.txt 和 learned-terms.txt；不会遍历读取普通文件正文。
-            </span>
-          </span>
-        </label>
+        <SpeechToggle label="启用语音协议 Stub（测试模式）" switchLabel="语音协议 Stub" checked={stubEnabled}
+          onChange={stubEnabled => edit({ stubEnabled })}
+          detail="保存语音设置后生效。不安装或运行模型；真实麦克风 PCM 仍按正式链路分块送到 daemon，Stub 返回固定的 Partial、分段 N-best 和低置信候选，用于验证 UI 与 Adapter 契约。音频不保存，候选选择不会写入训练数据；关闭并保存后恢复已登记的真实 Runtime。" />
+        <SpeechToggle label="使用当前会话和工作区术语增强识别" checked={contextEnabled}
+          onChange={contextEnabled => edit({ contextEnabled })}
+          detail="活动工作区 ID 自动维护。读取最近对话、当前草稿、工作区/文件名，以及工作区显式提供的 .genethub/speech/context.md、terms.txt 和 learned-terms.txt；不会遍历读取普通文件正文。" />
 
         <label className="flex flex-col gap-1">
           <span className="text-muted">固定专业术语（每行一个，最多 50 个）</span>
           <textarea
-            aria-label="固定专业术语"
-            rows={4}
+            aria-label="固定专业术语" rows={4}
             className="resize-y rounded border border-line bg-bg px-2 py-1.5 font-mono outline-none focus:border-accent"
-            placeholder={"GeneHub\nPipeSpace\nQwen3-ASR"}
-            value={terms}
-            onChange={(event) => setTerms(event.currentTarget.value)}
-          />
+            placeholder={"GeneHub\nPipeSpace\nQwen3-ASR"} value={terms}
+            onChange={(event) => edit({ terms: event.currentTarget.value })} />
         </label>
 
-        <label className="flex items-start gap-2 rounded border border-line px-2 py-2">
-          <input
-            type="checkbox"
-            checked={collectCorrections}
-            disabled={!workspaceId}
-            onChange={(event) => setCollectCorrections(event.currentTarget.checked)}
-          />
-          <span>
-            <span className="block text-fg">为当前工作区沉淀我主动选择的候选</span>
-            <span className="mt-0.5 block text-faint">
-              {workspaceId
-                ? "只为当前工作区写入 .genethub/speech/preferences.jsonl 和 learned-terms.txt；切换工作区不会沿用授权。只记录主动纠正，不保存音频、不自动上传，并默认写入该工作区的 .gitignore。关闭收集不会删除已有文件，可直接检查、导出或删除。"
-                : "请先选择一个工作区；纠正收集不会按整台机器全局开启。"}
-            </span>
-          </span>
-        </label>
+        <SpeechToggle label="为当前工作区沉淀我主动选择的候选" checked={collectCorrections} disabled={!workspaceId}
+          onChange={collectCorrections => edit({ collectCorrections })}
+          detail={workspaceId
+            ? "只为当前工作区写入 .genethub/speech/preferences.jsonl 和 learned-terms.txt；切换工作区不会沿用授权。只记录主动纠正，不保存音频、不自动上传，并默认写入该工作区的 .gitignore。关闭收集不会删除已有文件，可直接检查、导出或删除。"
+            : "请先选择一个工作区；纠正收集不会按整台机器全局开启。"} />
 
         <label className="flex flex-col gap-1">
           <span className="text-muted">语言提示（逗号分隔，最多 4 个）</span>
           <input
             aria-label="语音语言提示"
             className="rounded border border-line bg-bg px-2 py-1.5 outline-none focus:border-accent"
-            placeholder="zh, en"
-            value={languages}
-            onChange={(event) => setLanguages(event.currentTarget.value)}
-          />
+            placeholder="zh, en" value={languages}
+            onChange={(event) => edit({ languages: event.currentTarget.value })} />
         </label>
 
-        {parsedTerms.length > 50 || parsedLanguages.length > 4 ? (
-          <p role="alert" className="text-danger">专业术语最多 50 个，语言提示最多 4 个。</p>
-        ) : null}
+        {!canSave && <p role="alert" className="text-danger">专业术语最多 50 个，语言提示最多 4 个。</p>}
 
         <p className="text-faint">
           GeneHub 只提供 UI、连接协议、上下文和反馈接口，不下载模型或创建 Python 环境。可在内置 Agent 中说“安装本地语音模型”，它会按 genehub Skill 的语音 runtime 参考先检查硬件、说明方案并征得确认，再按社区文档安装、探测和登记。
-          <button
-            type="button"
+          {[
+            [QWEN3_ASR_DOCS, "查看 Qwen3-ASR 社区运行说明"],
+            [SPEECH_ADAPTER_DOCS, "查看 Adapter 接入契约"],
+          ].map(([url, label]) => <button key={url} type="button"
             className="ml-1 underline decoration-dotted hover:text-accent"
-            onClick={() => host.openExternal(QWEN3_ASR_DOCS)}
-          >
-            查看 Qwen3-ASR 社区运行说明
-          </button>
-          <button
-            type="button"
-            className="ml-1 underline decoration-dotted hover:text-accent"
-            onClick={() => host.openExternal(SPEECH_ADAPTER_DOCS)}
-          >
-            查看 Adapter 接入契约
-          </button>
+            onClick={() => host.openExternal(url!)}>{label}</button>)}
         </p>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="save-speech-qwen3"
+          <button type="button" data-testid="save-speech-qwen3" disabled={speechBusy || !canSave}
             className="rounded bg-accent px-3 py-1.5 text-white disabled:opacity-40"
-            disabled={speechBusy || !canSave}
-            onClick={() => {
-              setProbe(null);
-              return saveSpeech(() => onSave({
-                stubEnabled, contextEnabled, pinnedTerms: parsedTerms, languageHints: parsedLanguages,
-                collectCorrections, workspaceId,
-              }));
-            }}
-          >
-            {savingSpeech ? "保存中…" : "保存语音设置"}
-          </button>
-          <button
-            type="button"
-            data-testid="probe-speech-qwen3"
+            onClick={save}>{savingSpeech ? "保存中…" : "保存语音设置"}</button>
+          <button type="button" data-testid="probe-speech-qwen3" disabled={speechBusy}
             className="rounded border border-line px-3 py-1.5 hover:border-accent disabled:opacity-40"
-            disabled={speechBusy}
-            onClick={() => checkSpeech(async () => setProbe(await onProbe()))}
-          >
+            onClick={() => checkSpeech(async () => setProbe(await onProbe()))}>
             {checkingSpeech ? "检查中…" : "检查语音 runtime"}
           </button>
           <SpeechRuntimeProbeStatus status={probe} />
@@ -293,10 +208,7 @@ function SpeechRuntimeProbeStatus({ status }: { status: SpeechRuntimeStatus | nu
 }
 
 function lines(value: string): string[] {
-  return value
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+  return value .split(/\r?\n/) .map((line) => line.trim()) .filter(Boolean);
 }
 
 function RtcConnection() {
@@ -316,8 +228,7 @@ function RtcConnection() {
   };
 
   return (
-    <section>
-      <h2 className="mb-2 text-sm font-medium">点对点连接</h2>
+    <SettingsSection title="点对点连接">
       <div className="flex items-center gap-3 rounded bg-surface px-3 py-2 text-xs">
         <div className="min-w-0 flex-1">
           <p>优先使用 WebRTC 直连</p>
@@ -328,267 +239,142 @@ function RtcConnection() {
         <label className="inline-flex shrink-0 items-center gap-2">
           <span className="sr-only">WebRTC 直连</span>
           <input
-            type="checkbox"
-            role="switch"
-            aria-label="WebRTC 直连"
-            checked={enabled}
-            onChange={(event) => change(event.currentTarget.checked)}
-          />
+            type="checkbox" role="switch" aria-label="WebRTC 直连" checked={enabled}
+            onChange={(event) => change(event.currentTarget.checked)} />
           <span>{enabled ? "开" : "关"}</span>
         </label>
       </div>
-      <p className="mt-1.5 text-[11px] text-faint">
-        关闭后继续使用端到端加密的基础连接；开关只保存在当前浏览器。
-      </p>
-    </section>
+      <p className="mt-1.5 text-[11px] text-faint">关闭后继续使用端到端加密的基础连接；开关只保存在当前浏览器。</p>
+    </SettingsSection>
   );
 }
 
 function rtcLabel(state: RtcState, transport?: string, failure: RtcFailure | null = null): string {
-  switch (state) {
-    case "disabled":
-      return "已关闭";
-    case "unavailable":
-      return "当前客户端或 daemon 不支持 RTC";
-    case "standby":
-      return transport === "loopback" ? "当前是本机直连，无需 RTC" : "等待可升级的远程连接";
-    case "connecting":
-      return "正在建立 RTC 直连…";
-    case "connected":
-      return "RTC 已直连；新请求会走点对点通道";
-    case "failed":
-      return failure
-        ? `RTC 直连失败（${rtcPhaseLabel(failure.phase)}：${failure.message}，${failure.durationMs}ms）；当前仍使用端到端加密基础连接`
-        : "RTC 直连失败；当前仍使用端到端加密基础连接";
+  if (state === "standby") return transport === "loopback" ? "当前是本机直连，无需 RTC" : "等待可升级的远程连接";
+  if (state === "failed") {
+    const detail = failure ? "（" + rtcPhaseLabels[failure.phase] + "：" + failure.message + "，" + failure.durationMs + "ms）" : "";
+    return "RTC 直连失败" + detail + "；当前仍使用端到端加密基础连接";
   }
+  return rtcLabels[state];
 }
 
-function rtcPhaseLabel(phase: RtcFailure["phase"]): string {
-  switch (phase) {
-    case "gather":
-      return "收集候选";
-    case "signal":
-      return "交换信令";
-    case "channel":
-      return "打开通道";
-    case "handshake":
-      return "通道认证";
-    case "identity":
-      return "身份校验";
-    case "upgrade":
-      return "升级";
-  }
-}
+const rtcLabels = {
+  disabled: "已关闭",
+  unavailable: "当前客户端或 daemon 不支持 RTC",
+  connecting: "正在建立 RTC 直连…",
+  connected: "RTC 已直连；新请求会走点对点通道",
+};
+const rtcPhaseLabels: Record<RtcFailure["phase"], string> = {
+  gather: "收集候选", signal: "交换信令", channel: "打开通道",
+  handshake: "通道认证", identity: "身份校验", upgrade: "升级",
+};
 
-/**
- * Which palette this client draws itself in.
- *
- * Not in `settings.*`, which is the machine's and shared by everything
- * connected to it: a phone in a dark room and a laptop under an office light
- * are asking different questions, and one answer for both would be wrong on one
- * of them. So this is remembered here, per browser (`theme/store.ts`).
- */
+// The palette is a client preference because several clients can use one daemon.
 function Appearance() {
   const { preference, resolved, setPreference } = useTheme();
   const { scale, setScale } = useUiScale();
   return (
-    <section>
-      <h2 className="mb-2 text-sm font-medium">外观</h2>
+    <SettingsSection title="外观">
       <div className="flex flex-col gap-3 rounded bg-surface px-3 py-2 text-xs">
-        <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex gap-1" role="radiogroup" aria-label="主题">
-              {THEME_OPTIONS.map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={preference === option.value}
-                  data-testid={`theme-${option.value}`}
-                  className={`rounded border px-2.5 py-1.5 ${
-                    preference === option.value
-                      ? "border-accent bg-raised text-fg"
-                      : "border-line text-muted hover:border-line-strong hover:text-fg"
-                  }`}
-                  onClick={() => setPreference(option.value)}
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
-            {preference === "system" ? (
-              <span className="text-muted">系统现在是{resolved === "dark" ? "暗色" : "亮色"}。</span>
-            ) : null}
-          </div>
-          <p className="text-faint">只对这台设备上的这个客户端生效。同一台机器从手机连过来，那边可以是另一个颜色。</p>
-        </div>
-        <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-muted">界面大小</span>
-            <div className="flex gap-1" role="radiogroup" aria-label="界面大小">
-              {UI_SCALE_OPTIONS.map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={scale === option.value}
-                  data-testid={`ui-scale-${option.value}`}
-                  className={`rounded border px-2.5 py-1.5 ${
-                    scale === option.value
-                      ? "border-accent bg-raised text-fg"
-                      : "border-line text-muted hover:border-line-strong hover:text-fg"
-                  }`}
-                  onClick={() => setScale(option.value)}
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <p className="text-faint">中是现在的尺寸。每档整页放大约 15%，正文字号另加减 2 像素，只影响这个客户端。</p>
-        </div>
+        <AppearanceOptions label="主题" prefix="theme" options={THEME_OPTIONS} selected={preference}
+          onChange={setPreference} detail="只对这台设备上的这个客户端生效。同一台机器从手机连过来，那边可以是另一个颜色。">
+          {preference === "system" &&
+            <span className="text-muted">系统现在是{resolved === "dark" ? "暗色" : "亮色"}。</span>}
+        </AppearanceOptions>
+        <AppearanceOptions label="界面大小" prefix="ui-scale" options={UI_SCALE_OPTIONS} selected={scale}
+          onChange={setScale} showLabel detail="中是现在的尺寸。每档整页放大约 15%，正文字号另加减 2 像素，只影响这个客户端。" />
       </div>
-    </section>
+    </SettingsSection>
   );
 }
 
-/**
- * What an unstamped build calls itself.
- *
- * The version in the repository is 0.0.0 and the release workflow writes the tag
- * in as it builds (`scripts/stamp-version.mjs`), so this is the number every build made
- * from source reports — and printing it as "0.0.0" would read as a real release,
- * the very confusion the placeholder exists to avoid.
- */
-const UNRELEASED = "0.0.0";
+function AppearanceOptions<T extends string>({ label, prefix, options, selected, onChange, detail, showLabel, children }: {
+  label: string;
+  prefix: string;
+  options: ReadonlyArray<{ label: string; value: T }>;
+  selected: T;
+  onChange(value: T): void;
+  detail: string;
+  showLabel?: boolean;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {showLabel && <span className="text-muted">{label}</span>}
+        <div className="flex gap-1" role="radiogroup" aria-label={label}>
+          {options.map(({ value, label }) => <button key={value} type="button" role="radio"
+            aria-checked={selected === value} data-testid={prefix + "-" + value}
+            className={"rounded border px-2.5 py-1.5 " + (selected === value
+              ? "border-accent bg-raised text-fg" : "border-line text-muted hover:border-line-strong hover:text-fg")}
+            onClick={() => onChange(value)}>{label}</button>)}
+        </div>
+        {children}
+      </div>
+      <p className="text-faint">{detail}</p>
+    </div>
+  );
+}
 
-// The channel is part of the version's meaning: `0.23.0-beta.4` and `0.23.0`
-// are two lines that never compare against each other, and the prefix is what
-// keeps a screenshot of this page from being read as the other line
-// (`scripts/channel.mjs` stamps CHANNEL in, like the version).
-const PREFIX: Record<BuildIdentity, string> = {
-  local: "",
-  dev: "开发版 ",
-  beta: "Beta版 ",
-  stable: "正式版 ",
-};
+// Source builds use the unstamped version. Channel labels keep release streams distinguishable.
+const UNRELEASED = "0.0.0";
+const PREFIX: Record<BuildIdentity, string> = { local: "", dev: "开发版 ", beta: "Beta版 ", stable: "正式版 ", };
 const devSuffix = () =>
   CHANNEL === "dev" && import.meta.env.VITE_GENEHUB_DEV_NAME ? ` ${import.meta.env.VITE_GENEHUB_DEV_NAME}` : "";
 const shown = (version: string) =>
   `${version === UNRELEASED ? "开发版" : `${PREFIX[CHANNEL] ?? ""}${version}`}${devSuffix()}`;
 
-/**
- * Which build this is, and whether a newer one has been published.
- *
- * App, page and running Component use one version scheme but report their own
- * actual identities. A newer Live can run on an older compatible App; a native
- * installation can also be waiting for restart. Difference alone proves neither
- * a successful upgrade nor a broken installation.
- *
- * The check is a button and never a timer. The selected daemon checks itself;
- * the desktop shell checks its own Windows App. A local bundle can still fetch
- * through its daemon, while a remote client opens the installer on this computer.
- */
-function Version({
-  host,
-  endpoint,
-  daemonVersion,
-}: {
-  host: Host;
-  endpoint?: Endpoint | null;
-  daemonVersion?: string;
-}) {
+// App, Web and daemon versions may change independently.
+function Version({ host, endpoint, daemonVersion }: { host: Host; endpoint?: Endpoint | null; daemonVersion?: string }) {
   const { checkUpdates, client } = useWorkbench();
   const check = useUpdateCheck(client);
   const [app, setApp] = useState<string | null>(null);
   const localBundle = endpoint?.via === "loopback";
+  const versionMismatch = app && daemonVersion && app !== daemonVersion;
 
-  useEffect(() => {
-    void host.appVersion?.().then(setApp);
-  }, [host]);
+  useEffect(() => { void host.appVersion?.().then(setApp); }, [host]);
 
   return (
-    <section>
-      <h2 className="mb-2 text-sm font-medium">版本</h2>
+    <SettingsSection title="版本">
       <div className="flex flex-col gap-2 rounded bg-surface px-3 py-2 text-xs">
         <div className="flex flex-wrap items-center gap-3">
-          {host.appVersion ? (
-            app ? (
-              <span data-testid="app-version">应用 {shown(app)}</span>
-            ) : null
-          ) : (
-            <span className="text-muted" data-testid="browser-no-app">
-              浏览器（无安装包版本）
-            </span>
-          )}
+          {host.appVersion ? app && <span data-testid="app-version">应用 {shown(app)}</span>
+            : <span className="text-muted" data-testid="browser-no-app">浏览器（无安装包版本）</span>}
           <span className="text-muted" data-testid="daemon-version">
             {localBundle ? "本机 daemon" : "daemon"}{" "}
             {daemonVersion ? shown(daemonVersion) : "未连接"}
           </span>
           <button
-            type="button"
-            data-testid="check-update"
+            type="button" data-testid="check-update"
             className="ml-auto rounded border border-line px-2 py-1 hover:border-accent disabled:opacity-40"
-            // The machine is what does the looking, so with no connection there
-            // is nothing to ask — and a button that can only answer "还没连上"
-            // should not be pressable in the first place.
             disabled={check?.pending || !client}
-            onClick={() => void checkUpdates()}
-          >
+            onClick={() => void checkUpdates()} >
             {check?.pending ? "检查中…" : "检查更新"}
           </button>
         </div>
-        {/* The page is a third artefact, served from wherever it was last
-            deployed to and updating on nobody's schedule but the deployer's.
-            Without it the daemon's number reads as *the* version, and a
-            deployment that was never rebuilt looks like a fixed bug that came
-            back — an hour went that way once.
-
-            Its own line, and selectable: it is long, it is meant to be quoted
-            into a bug report, and above it sits a button it must never push off
-            the row. */}
+        {/* Report the deployed Web build independently of the daemon and native App. */}
         <code className="select-all break-all font-mono text-faint" data-testid="page-build">
           GeneHub Web {PRODUCT_VERSION ? shown(PRODUCT_VERSION) : "未标记产品版本"} · build {BUILD}
         </code>
         <p className="text-muted" data-testid="manual-update-note">
           应用内自动下载和安装暂未启用。请从官方发布页手动下载，并通过独立可信渠道核对
           SHA256SUMS；同站点提供的校验值只能发现下载损坏。
-          <button
-            type="button"
-            data-testid="manual-update-link"
-            className="ml-1 underline decoration-dotted hover:text-accent"
-            onClick={() => host.openExternal(OFFICIAL_RELEASES)}
-          >
-            打开官方发布页
-          </button>
+          <button type="button" data-testid="manual-update-link" className="ml-1 underline decoration-dotted hover:text-accent"
+            onClick={() => host.openExternal(OFFICIAL_RELEASES)}>打开官方发布页</button>
         </p>
         {/* An installed App and its running Component can update independently. */}
-        {localBundle && app && daemonVersion && app !== daemonVersion && app !== UNRELEASED ? (
-          <p className="text-muted">
-            已安装 App 与当前运行 Component 版本不同；Live 更新后可以保持旧 App。
-          </p>
-        ) : null}
-        {!localBundle && app && daemonVersion && app !== daemonVersion ? (
-          <p className="text-muted" data-testid="remote-version-note">
-            客户端 App 和远程 daemon 分别更新，版本可以不同。
-          </p>
-        ) : null}
+        {versionMismatch && (localBundle ? app !== UNRELEASED &&
+          <p className="text-muted">已安装 App 与当前运行 Component 版本不同；Live 更新后可以保持旧 App。</p>
+          : <p className="text-muted" data-testid="remote-version-note">客户端 App 和远程 daemon 分别更新，版本可以不同。</p>)}
         {check?.app && (!localBundle || check.app.newer) ? (
           <Answer status={check.app} component="app" localBundle={localBundle} />
         ) : null}
         <Answer status={check?.daemon ?? null} component="daemon" localBundle={localBundle} />
       </div>
-    </section>
+    </SettingsSection>
   );
 }
 
-/**
- * What the check found.
- *
- * Every outcome gets a sentence, including the boring one: a button that answers
- * nothing looks broken, and a check that reached nothing must never be allowed to
- * read as "you are up to date".
- */
 function Answer({ status, component, localBundle }: {
   status: UpdateStatus | null;
   component: "daemon" | "app";
@@ -599,36 +385,23 @@ function Answer({ status, component, localBundle }: {
   const guestSubject = localBundle ? "整机" : "daemon";
   const subject = app ? (localBundle ? "应用" : "远程应用") : guestSubject;
   if (status.problem) {
-    return (
-      <p role="alert" className="text-danger">
-        没查到{app ? subject : ` ${subject} `}有没有新版本：{status.problem}
-      </p>
-    );
+    const name = app ? subject : " " + subject + " ";
+    return <p role="alert" className="text-danger">没查到{name}有没有新版本：{status.problem}</p>;
   }
-  // A build from source is neither behind nor "the latest": it is not on the
-  // scale at all, and "已经是最新的了" would be a claim nobody can check.
+  if (status.current !== UNRELEASED && status.newer && !app) {
+    return <GuestUpdatePrompt latest={status.latest} subject={guestSubject} />;
+  }
+  let message: string;
   if (status.current === UNRELEASED) {
-    const release = status.latest ?? "未知";
-    const message = app ? `${subject}是源码构建的开发版，不跟发布版本比较。`
-      : `这是从源码构建的开发版，不跟发布版本比较。最新发布是 ${release}。`;
-    return <p className="text-muted">{message}</p>;
-  }
-  if (!status.newer) {
-    return <p className="text-muted">{app ? subject : `${subject} `}已经是最新的了。</p>;
-  }
-
-  return app
-    ? <p className="text-muted">{subject}有新版本 {status.latest}。自动下载未启用，请使用上方官方发布页手动更新。</p>
-    : <GuestUpdatePrompt latest={status.latest} subject={guestSubject} />;
+    message = app ? subject + "是源码构建的开发版，不跟发布版本比较。"
+      : "这是从源码构建的开发版，不跟发布版本比较。最新发布是 " + (status.latest ?? "未知") + "。";
+  } else if (status.newer) {
+    message = subject + "有新版本 " + status.latest + "。自动下载未启用，请使用上方官方发布页手动更新。";
+  } else message = subject + (app ? "" : " ") + "已经是最新的了。";
+  return <p className="text-muted">{message}</p>;
 }
 
-function GuestUpdatePrompt({
-  latest,
-  subject,
-}: {
-  latest?: string;
-  subject: "整机" | "daemon";
-}) {
+function GuestUpdatePrompt({ latest, subject, }: { latest?: string; subject: "整机" | "daemon"; }) {
   const apply = useWorkbenchAction("update.download");
   return (
     <div className="space-y-2">
@@ -636,34 +409,18 @@ function GuestUpdatePrompt({
         {subject} 有签名更新 {latest}。更新会断开当前连接并结束后台进程。
       </p>
       <button
-        type="button"
-        data-testid="apply-guest-update"
-        className="rounded border border-line px-2 py-1 text-sm"
+        type="button" data-testid="apply-guest-update" className="rounded border border-line px-2 py-1 text-sm"
         onClick={() => {
-          if (window.confirm("将断开会话并结束后台进程，确认更新？")) {
-            void apply(null);
-          }
-        }}
-      >
+          if (window.confirm("将断开会话并结束后台进程，确认更新？")) void apply(null);
+        }} >
         更新并重载
       </button>
     </div>
   );
 }
 
-/**
- * Which machine answered, and the fingerprint of the key it answered with.
- *
- * Shown on every host, not only the remote ones: a fingerprint is only useful
- * if the user has somewhere to read the expected value, and the desktop is that
- * somewhere ([security-model.md](../../docs/security-model.md) §1.2). Where the
- * shell knows the fingerprint independently we compare the two ourselves,
- * because a mismatch there means something is sitting in the middle.
- */
-function Machine({
-  identity,
-  expected,
-}: {
+// The expected fingerprint comes from the shell, independently of the answering machine.
+function Machine({ identity, expected }: {
   identity: { machineId: string; fingerprint: string } | null;
   expected?: string;
 }) {
@@ -671,28 +428,20 @@ function Machine({
   const mismatched = expected !== undefined && expected !== identity.fingerprint;
 
   return (
-    <section>
-      <h2 className="mb-2 text-sm font-medium">这台机器</h2>
+    <SettingsSection title="这台机器">
       <div className="flex flex-col gap-1 rounded bg-surface px-3 py-2 text-xs">
         <div className="flex items-center gap-2">
           <span className="text-muted">公钥指纹</span>
-          <code data-testid="fingerprint" className="font-mono text-sm tracking-wider">
-            {identity.fingerprint}
-          </code>
+          <code data-testid="fingerprint" className="font-mono text-sm tracking-wider">{identity.fingerprint}</code>
         </div>
         <p className="text-muted">在别的设备上连到这台机器时，核对这串指纹是否一致；不一致说明连的不是这台机器。</p>
-        {/* The version used to be here too, and moved to its own section: this
-            one is about which machine answered, and a build number sat in it
-            only because there was nowhere else to print one. */}
-        <div className="flex gap-3 text-muted">
-          <span>{identity.machineId}</span>
-        </div>
+        <div className="flex gap-3 text-muted"><span>{identity.machineId}</span></div>
         {mismatched ? (
           <p role="alert" className="text-danger">
             指纹与本机记录的 {expected} 不一致，先不要在这条连接上输入任何密钥。
           </p>
         ) : null}
       </div>
-    </section>
+    </SettingsSection>
   );
 }

@@ -107,13 +107,13 @@ pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let result = negotiate(stream, services).await;
     if let Err(error) = result {
         tracing::debug!(%error, "RTC negotiation refused");
-        return endpoint::send_error_at(
-            stream,
-            503,
-            ErrorCode::Unsupported,
-            "a direct RTC channel could not be established",
-        )
-        .await;
+        return stream
+            .send_error_at(
+                503,
+                ErrorCode::Unsupported,
+                "a direct RTC channel could not be established",
+            )
+            .await;
     }
     Ok(())
 }

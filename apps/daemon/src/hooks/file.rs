@@ -167,10 +167,11 @@ pub fn parse(text: &str) -> Result<Spec, String> {
     let Some(object) = value.as_object() else {
         return Err("must be one JSON object".into());
     };
-    if let Some(schema) = object.get("schema") {
-        if schema.as_str() != Some(SCHEMA) {
-            return Err(format!("\"schema\" must be \"{SCHEMA}\" or absent"));
-        }
+    if object
+        .get("schema")
+        .is_some_and(|schema| schema.as_str() != Some(SCHEMA))
+    {
+        return Err(format!("\"schema\" must be \"{SCHEMA}\" or absent"));
     }
     match object.get("event").and_then(Value::as_str) {
         Some(EVENT_TIMER) => {}
@@ -194,37 +195,32 @@ pub fn parse(text: &str) -> Result<Spec, String> {
         Some(Value::String(value)) if value == "interval" => Schedule::Interval,
         Some(_) => return Err("\"schedule\" must be \"fixed-delay\" or \"interval\"".into()),
     };
-    let exec = match object.get("exec") {
-        Some(Value::Array(items)) if !items.is_empty() => items
+    let exec =
+        object
+            .get("exec")
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+            .ok_or(
+                "\"exec\" is required: a non-empty list, the program then its arguments (no shell)",
+            )?
             .iter()
-            .map(|item| match item.as_str() {
-                Some(text) if !text.is_empty() => Ok(text.to_string()),
-                _ => Err(
-                    "\"exec\" must be a list of non-empty strings: the program, then its arguments"
-                        .to_string(),
-                ),
+            .map(|item| {
+                item.as_str().filter(|text| !text.is_empty()).map(str::to_owned)
+            .ok_or("\"exec\" must be a list of non-empty strings: the program, then its arguments")
             })
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => {
-            return Err(
-                "\"exec\" is required: a non-empty list, the program then its arguments (no shell)"
-                    .into(),
-            )
-        }
-    };
+            .collect::<Result<Vec<_>, _>>()?;
     let timeout = match object.get("timeout") {
         None => DEFAULT_TIMEOUT,
-        Some(Value::Number(number)) => match number.as_u64() {
-            Some(seconds) if (1..=MAX_TIMEOUT.as_secs()).contains(&seconds) => {
-                Duration::from_secs(seconds)
-            }
-            _ => {
-                return Err(format!(
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .filter(|seconds| (1..=MAX_TIMEOUT.as_secs()).contains(seconds))
+            .map(Duration::from_secs)
+            .ok_or_else(|| {
+                format!(
                     "\"timeout\" is whole seconds from 1 to {}",
                     MAX_TIMEOUT.as_secs()
-                ))
-            }
-        },
+                )
+            })?,
         Some(_) => return Err("\"timeout\" must be a number of seconds".into()),
     };
     // The opt-in start-based mode is only for short commands. Keep fractional

@@ -3,10 +3,7 @@ import { WORKBENCH_SPLIT_WIDTH } from "../ui/breakpoints";
 import "../ui/entity-lists.css";
 import { usePageNavigation } from "./usePageNavigation";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type {
-  HistoryCoverage,
-  Settings,
-} from "@genehub/proto";
+import type { HistoryCoverage, Settings } from "@genehub/proto";
 
 import { ChangesPanel } from "../changes/ChangesPanel";
 import { claimMachine, deviceName } from "../devices/claim";
@@ -38,17 +35,11 @@ import { TimelineView } from "../session/TimelineView";
 import { InputDelivery } from "../session/InputDelivery";
 import { canHandleInteraction } from "../session/attention";
 import { sessionCreateArgs } from "../session/timeline";
-import type {
-  ForkController,
-  ForwardController,
-} from "../session/TimelineView";
+import type { ForkController, ForwardController } from "../session/TimelineView";
 import type { ForkMachineOption } from "../session/ForkDialog";
 import { useSessionSummary, readSessions, catalogLoaded, readWorkspaces, useTimeline, useAgentPreferences, useAgents, useCatalog, useWorkbench, useWorkspaces, workbenchForClient } from "../session/store";
 import {
-  mediaTagsForTimeline,
-  normalizeTags,
-  normalizeAgentPreferences,
-  resolveTagRoute,
+  mediaTagsForTimeline, normalizeTags, normalizeAgentPreferences, resolveTagRoute,
 } from "../session/capability-preferences";
 import { catalogSession, MachineSummaryDirectory } from "../workspace/directory";
 import { SessionCoordination } from "../session/SessionCoordination";
@@ -71,81 +62,33 @@ import { PreviewEntryStrip } from "../workspace/PreviewEntryStrip";
 import type { SpeechInputProblem } from "../speech/useSpeechInput";
 import { canStartAgent } from "../presentation/catalog/resolve";
 
-/**
- * Both defaults live out here, and they have to.
- *
- * A default written inline is a new value on every render, and both of these
- * are effect dependencies: the effect below would tear down its connection and
- * open another one every time anything changed, which React rightly treats as
- * a runaway loop and answers by rendering nothing at all.
- */
-const openConnection = (
-  endpoint: Endpoint,
-  redial: () => Promise<string | ProtocolDial>,
-) =>
-  new Client({
-    ...dialOf(endpoint),
-    redial,
-    credential: endpoint.credential,
-    rtcEnabled: readRtcEnabled(),
-    onDiagnostic: emitClientDiagnostic,
-  });
+// Keep the default connection factory stable across renders.
+const openConnection = (endpoint: Endpoint, redial: () => Promise<string | ProtocolDial>) => new Client({
+  ...dialOf(endpoint), redial, credential: endpoint.credential,
+  rtcEnabled: readRtcEnabled(), onDiagnostic: emitClientDiagnostic,
+});
 
-/**
- * Everything a dialog can do with a machine that is not the one on screen:
- * read its catalogs and sessions, create and send on it, and — only when the
- * user asks — jump over to what was made. Fork and Forward both speak to
- * machines through this, so the dialing details live in exactly one place.
- */
 type MachineBroker = ForkController & ForwardController;
 type PendingNavigation =
   | { machineId: string; sessionId: string; from: Client | null }
   | { machineId: string; workspaceId?: string | null; addProject?: boolean; newDraft?: boolean; localId?: string };
 
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 function navigationProblem(error: unknown) {
-  useWorkbench.setState({ notice: error instanceof Error ? error.message : String(error) });
+  if (error instanceof DOMException && error.name === "AbortError") return;
+  useWorkbench.setState({ notice: errorMessage(error) });
 }
 
-/**
- * The workbench shell: left session tree, closable tabs, chat in the middle,
- * Workspace changes/files optionally docked on the right. Chat stays open while the
- * right panel is used — looking at a diff must not hide the conversation.
- */
 export function App({
-  host = detectHost(),
-  connect = openConnection,
-  extraTabs = [],
-  claim = claimMachine,
-  welcome,
-  mobileTools,
-  desktopTools,
-  sidebarMenu,
-  onReportSpeechProblem,
-  onReportSession,
+  host = detectHost(), connect = openConnection, extraTabs = [], claim = claimMachine,
+  welcome, mobileTools, desktopTools, sidebarMenu, onReportSpeechProblem, onReportSession,
 }: {
   host?: Host;
-  /**
-   * `redial` asks the shell where to connect *now*, and is used for retries.
-   * Some addresses cannot be used twice — a forwarding ticket is spent by the
-   * connection that used it — so a client that kept redialling the first one
-   * would give up for good at the first dropped socket.
-   */
-  connect?: (
-    endpoint: Endpoint,
-    redial: () => Promise<string | ProtocolDial>,
-  ) => Client;
-  /**
-   * Pages contributed by whoever embedded this package. Passing none is the
-   * plain workbench, which is exactly what a self-hosted deployment wants.
-   */
+  /** Each retry can obtain a fresh address and one-use forwarding ticket. */
+  connect?: (endpoint: Endpoint, redial: () => Promise<string | ProtocolDial>) => Client;
   extraTabs?: ExtraTab[];
   claim?: typeof claimMachine;
-  /**
-   * What to show when this browser knows of no machine yet. A deployment that
-   * can offer a way out of that — sign in, start something — puts it here.
-   * Without it the page can only say what happened, which is all a self-hosted
-   * copy honestly can say: someone has to pair a machine first.
-   */
+  /** Embedders can supply onboarding when no machine is available. */
   welcome?: () => React.ReactNode;
   /** Product-specific actions shown with the workbench tools on phones. */
   mobileTools?: React.ReactNode;
@@ -158,29 +101,18 @@ export function App({
   /** Opens the embedding product feedback flow for this exact conversation. */
   onReportSession?(sessionId: string, initialDescription?: string): void;
 }) {
-  const [endpoint, setEndpoint] = useState<Endpoint | null | "loading">(
-    "loading",
-  );
-  // Null means "wherever the shell points by default", which on the desktop is
-  // this computer and in a browser is the address it was opened with. It only
-  // becomes an id when someone picks a *remote* machine, because from then on
-  // the shell's default is the wrong answer and has to stop being consulted.
+  const [endpoint, setEndpoint] = useState<Endpoint | null | "loading">("loading");
+  // Null follows the shell's current default endpoint.
   const [target, setTarget] = useState<string | null>(null);
-  // Decided during the first render, not in an effect. An effect would run
-  // after the one below it has already resolved an endpoint, and the page
-  // would connect uncredentialed while the pairing was still in flight.
-  const [claiming, setClaiming] = useState<
-    "idle" | "working" | { error: string }
-  >(() => (host.pendingPairing?.() ? "working" : "idle"));
-  const {sessionsOpen, setSessionsOpen, section, setSection, back: backPage, replaceNextPage,
-    rootNextPage, nested, overviewSurface, setOverviewSurface} = usePageNavigation();
+  // Pairing must suppress the first endpoint connection until it has credentials.
+  const [claiming, setClaiming] = useState<"idle" | "working" | { error: string }>(() =>
+    host.pendingPairing?.() ? "working" : "idle");
+  const { sessionsOpen, setSessionsOpen, section, setSection, back: backPage, replaceNextPage,
+    rootNextPage, nested, overviewSurface, setOverviewSurface } = usePageNavigation();
   const expertCreator = useRef<OpenWorkspaceHandle>(null);
   const [composerHeight, setComposerHeight] = useState(128);
   const [composerMinimized, setComposerMinimized] = useState(false);
-  // Two different questions. `sessionsOpen` is the phone's drawer, which starts
-  // shut because it covers the conversation; `sidebarHidden` is someone on a
-  // desktop asking for the room back, which starts false because the left
-  // column is how the workbench is read.
+  // The phone drawer starts closed and the desktop sidebar starts visible.
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const pickedMachine = useRef<Target | null>(null);
   const connections = useMemo(() => new MachineConnections({
@@ -207,13 +139,6 @@ export function App({
     if (timer) clearTimeout(timer);
     pending.delete(connections);
     return () => { pending.set(connections, setTimeout(() => { directory.close(); connections.close(); pending.delete(connections); }, 0)); };
-  }, [connections]);
-  useEffect(() => {
-    const media = window.matchMedia?.(`(min-width: ${WORKBENCH_SPLIT_WIDTH}px)`);
-    // Each open directory source holds one client for its live subscription.
-    const update = () => connections.setLimit(media?.matches === false ? 4 : 8);
-    update(); media?.addEventListener?.("change", update);
-    return () => media?.removeEventListener?.("change", update);
   }, [connections]);
   const directoryView = useSyncExternalStore(directory.subscribe, directory.snapshot, directory.snapshot);
   const [draftChooser, setDraftChooser] = useState(false);
@@ -254,26 +179,26 @@ export function App({
     // The local machine goes back to following the shell, which is the only
     // thing that knows where its daemon moved to.
     setTarget(picked.kind === "local" ? null : picked.id);
-    // Keeping the object when the address did not move, so that picking the
-    // machine you are already on does not tear the connection down and build
-    // an identical one.
-    setEndpoint((current) =>
-      current !== "loading" && current?.url === next.url ? current : next,
-    );
+    // Reuse an unchanged endpoint to keep its connection.
+    setEndpoint((current) => current !== "loading" && current?.url === next.url ? current : next, );
   }, []);
 
   useEffect(() => host.onTargetRequested?.((picked, next) => {
     clearNavigation();
     pickTarget(picked, next);
   }), [host, pickTarget, clearNavigation]);
+  const reveal = (section: "sessions" | "spaces") => {
+    setSection(section);
+    setSessionsOpen(false);
+  };
   const workbench = useWorkbench();
   const timeline = useTimeline(workbench);
   const sessionsLoaded = catalogLoaded(useCatalog());
   const workspaces = useWorkspaces();
   const agents = useAgents();
   const visiblePage = usePageVisible();
-  const sessionId = workbench.activeSessionId;
-  const chatSource = sessionId && visiblePage && section === "sessions" && workbench.activeTabId === `chat:${sessionId}`
+  const { activeSessionId: sessionId, activeTabId, draft, client, connection } = workbench;
+  const chatSource = sessionId && visiblePage && section === "sessions" && activeTabId === `chat:${sessionId}`
     ? workbench.client : null;
   const sessionQuery = sessionId ? { sessionId } : undefined;
   const previewReview = useScope(chatSource, "session.previewAnnotations.get", sessionQuery);
@@ -291,71 +216,42 @@ export function App({
   useLayoutEffect(() => {
     const state = useWorkbench.getState();
     if (!state.client || state.client !== workbench.client ||
-        state.activeSessionId !== sessionId || state.activeTabId !== workbench.activeTabId) return;
+        state.activeSessionId !== sessionId || state.activeTabId !== activeTabId) return;
     if (chatSource === state.client) state.resumeSessionBody();
     else state.pauseSessionBody();
-  }, [workbench.client, chatSource, sessionId, workbench.activeTabId, workbench.connection, sessionsLoaded]);
-  // A background initial draft must not pull the user out of Space browsing.
-  // Explicit navigation here handles drafts; external session/tool jumps still
-  // reveal their destination (for example Preview feedback or a deep link).
-  const previousSession = useRef(workbench.activeSessionId);
+  }, [workbench.client, chatSource, sessionId, activeTabId, workbench.connection, sessionsLoaded]);
+  // Keep Space browsing stable during background hydration. Reveal explicit session or tool jumps.
+  const previousSession = useRef(sessionId);
   const firstSessionSeen = useRef(false);
-  const previousDraft = useRef(workbench.draft?.localId);
+  const previousDraft = useRef(draft?.localId);
   useEffect(() => {
-    const tab = workbench.tabs.find((item) => item.id === workbench.activeTabId);
-    if (workbench.activeSessionId && !firstSessionSeen.current) {
+    const tab = workbench.tabs.find((item) => item.id === activeTabId);
+    if (sessionId && !firstSessionSeen.current) {
       firstSessionSeen.current = true;
-      if (!previousDraft.current && !readWorkbenchLocation()?.sessionId) { previousSession.current = workbench.activeSessionId; return; }
+      if (!previousDraft.current && !readWorkbenchLocation()?.sessionId) { previousSession.current = sessionId; return; }
     }
-    if ((workbench.activeSessionId && workbench.activeSessionId !== previousSession.current) || (tab && tab.kind !== "chat")) {
-      setSection("sessions");
-      setSessionsOpen(false);
+    if ((sessionId && sessionId !== previousSession.current) || (tab && tab.kind !== "chat")) {
+      reveal("sessions");
     }
-    previousSession.current = workbench.activeSessionId;
-    previousDraft.current = workbench.draft?.localId;
-  }, [workbench.activeTabId, workbench.activeSessionId, workbench.draft?.localId]);
+    previousSession.current = sessionId;
+    previousDraft.current = draft?.localId;
+  }, [activeTabId, sessionId, draft?.localId]);
   const theme = useTheme((state) => state.resolved);
-  const activeTab = workbench.tabs.find(
-    (tab) => tab.id === workbench.activeTabId,
-  );
-  const session = useSessionSummary(workbench.activeSessionId);
+  const activeTab = workbench.tabs.find(tab => tab.id === activeTabId);
+  const session = useSessionSummary(sessionId);
   const interactionController = session && canHandleInteraction(session) ? session : undefined;
-  // `activeTurn` is learned from the live `turnStarted` event and deliberately
-  // is not part of a snapshot. The durable session status is: after leaving a
-  // chat and coming back while either the built-in agent or a third-party
-  // adapter is still working, the snapshot says `running` even though there is
-  // no turn id to restore. Using the transient id here used to turn Stop back
-  // into Send and made an in-flight turn look lost.
-  // Three states, not two. Between pressing send and the daemon reporting a
-  // turn there is nothing to interrupt — the agent process may still be
-  // starting — so that gap gets its own non-interactive treatment rather than a
-  // stop button that cannot work or a send button that only earns a refusal.
-  // `activeTurn` is safe to consult here, unlike on its own, because it is only
-  // asked about while this client is holding a message: a reconnect into a
-  // running session has no pending message and still resolves to `running`.
+  // A reconnect restores durable running status even before live events supply a turn ID.
   const durableInput = !!workbench.client?.identity && !session?.historyOnly;
-  const pending = timeline.pending;
   const phase = resolveComposerPhase({
-    pending,
-    timelineStatus: timeline.status,
-    activeTurn: timeline.activeTurn,
-    sessionStatus: session?.status,
+    pending: timeline.pending, timelineStatus: timeline.status, activeTurn: timeline.activeTurn, sessionStatus: session?.status,
   });
-  // A draft is a conversation with nothing in it yet, so the composer answers to
-  // the choices held on the draft until there is a session to hold them.
-  const draft = workbench.draft;
   const agentId = session?.agentId ?? draft?.agentId ?? null;
   const currentAgent = agents.find((agent) => agent.id === agentId);
-  const agentPreferences = normalizeAgentPreferences(
-    useAgentPreferences(),
-    agents,
-  );
+  const agentPreferences = normalizeAgentPreferences( useAgentPreferences(), agents, );
   const selectedTags = normalizeTags(
     session?.routingTags?.length
       ? session.routingTags
-      : draft?.tags?.length
-        ? draft.tags
-        : agentPreferences.selectedTags ?? ["Flash"],
+      : draft?.tags?.length ? draft.tags : agentPreferences.selectedTags ?? ["Flash"],
   );
   const automaticMediaTags = normalizeTags([
     ...(session?.mediaTags ?? []),
@@ -364,12 +260,9 @@ export function App({
   const importedReadOnly = session?.imported?.continuation === "readOnly";
   const historyOnly = session?.historyOnly === true;
   const sessionReadOnly = importedReadOnly || historyOnly;
-  const composing = Boolean(workbench.activeSessionId || draft);
-  // An unstarted conversation: no session on the machine, and so nothing a
-  // transcript could be drawn from.
-  const starting = Boolean(draft && !workbench.activeSessionId);
-  const deviceHandle =
-    workbench.client?.identity?.machineId ?? readWorkbenchLocation()?.deviceHandle ?? null;
+  const composing = Boolean(sessionId || draft);
+  const starting = Boolean(draft && !sessionId);
+  const deviceHandle = client?.identity?.machineId ?? readWorkbenchLocation()?.deviceHandle ?? null;
   const hrefLocation = useMemo(() => {
     if (!deviceHandle) return null;
     const current = readWorkbenchLocation();
@@ -379,8 +272,7 @@ export function App({
       sessionId: workbench.draft ? NEW_SESSION_ID : workbench.activeSessionId,
       preview: workbench.previewFloat?.path ?? null,
       dialog: current?.dialog ?? readWorkbenchDialog(),
-      tabs: workbench.tabs
-        .map((tab) => encodeTabToken(tab))
+      tabs: workbench.tabs .map((tab) => encodeTabToken(tab))
         .filter((token): token is string => token !== null),
     });
   }, [
@@ -392,32 +284,16 @@ export function App({
     workbench.previewFloat?.path,
     workbench.tabs,
   ]);
-  useWorkbenchDocumentTitle(
-    endpoint !== "loading" && endpoint !== null ? endpoint.label : null,
-  );
-  useWorkbenchHrefSync(
-    host.kind === "browser" &&
-      deviceHandle !== null &&
-      workbench.connection === "ready",
-    hrefLocation,
-    true,
-  );
+  useWorkbenchDocumentTitle( endpoint !== "loading" && endpoint !== null ? endpoint.label : null, );
+  useWorkbenchHrefSync(host.kind === "browser" && deviceHandle !== null && connection === "ready", hrefLocation, true);
 
   useEffect(() => {
     if (host.kind !== "browser") return;
-    const loc = readWorkbenchLocation();
-    setLandingIntent(
-      loc
-        ? {
-            workspaceId: loc.workspaceId,
-            localDraftId: window.history.state?.genehubPage?.draftLocalId,
-            localDraftWorkspaceId: window.history.state?.genehubPage?.workspaceId,
-            sessionId: loc.sessionId,
-            previewPath: loc.preview,
-            tabs: loc.tabs,
-          }
-        : null,
-    );
+    const loc = readWorkbenchLocation(), saved = window.history.state?.genehubPage;
+    setLandingIntent(loc ? {
+      workspaceId: loc.workspaceId, sessionId: loc.sessionId, previewPath: loc.preview, tabs: loc.tabs,
+      localDraftId: saved?.draftLocalId, localDraftWorkspaceId: saved?.workspaceId,
+    } : null);
   }, [host, target, endpoint]);
 
   useEffect(() => {
@@ -453,129 +329,69 @@ export function App({
         return;
       }
       if (saved) return;
-      const workspaceId = loc.workspaceId
-        ? expandLocator(
-            loc.workspaceId,
-            readWorkspaces(state.client).map((workspace) => workspace.id),
-          )
-        : null;
-      const sessionId =
-        loc.sessionId === NEW_SESSION_ID
-          ? NEW_SESSION_ID
-          : loc.sessionId
-            ? expandLocator(
-                loc.sessionId,
-                readSessions(state).map((session) => session.id),
-              )
-            : null;
-      if (loc.sessionId === NEW_SESSION_ID) {
-        if (workspaceId) state.newSession(workspaceId, null, { addressScope: "workspace" });
-        else if (loc.workspaceId) {
-          useWorkbench.setState({ notice: "这个地址对不上。" });
-        } else {
-          const home = state.activeWorkspaceId ?? readWorkspaces(state.client)[0]?.id;
-          if (home) state.newSession(home, null, { addressScope: "machine" });
-        }
-      } else if (loc.sessionId) {
-        if (!sessionId) {
-          useWorkbench.setState({ notice: "这个会话已经不在了。" });
-        } else if (!locatorsMatch(sessionId, state.activeSessionId)) {
-          void state.selectSession(sessionId).catch(() => {
-            useWorkbench.setState({ notice: "这个会话已经不在了。" });
-          });
-        }
+      const workspaces = readWorkspaces(state.client);
+      const workspaceId = loc.workspaceId ? expandLocator(loc.workspaceId, workspaces.map(workspace => workspace.id)) : null;
+      const namedSession = loc.sessionId && loc.sessionId !== NEW_SESSION_ID;
+      const sessionId = namedSession ? expandLocator(loc.sessionId!, readSessions(state).map(session => session.id)) : null;
+      if (namedSession) {
+        const missing = () => useWorkbench.setState({ notice: "这个会话已经不在了。" });
+        if (!sessionId) missing();
+        else if (!locatorsMatch(sessionId, state.activeSessionId)) void state.selectSession(sessionId).catch(missing);
       } else if (loc.workspaceId && !workspaceId) {
         useWorkbench.setState({ notice: "这个地址对不上。" });
-      } else if (workspaceId) {
-        state.newSession(workspaceId, null, { addressScope: "workspace" });
       } else {
-        const home = state.activeWorkspaceId ?? readWorkspaces(state.client)[0]?.id;
-        if (home) state.newSession(home, null, { addressScope: "machine" });
+        const home = workspaceId ?? state.activeWorkspaceId ?? workspaces[0]?.id;
+        if (home) state.newSession(home, null, { addressScope: workspaceId ? "workspace" : "machine" });
       }
       if (loc.tabs?.length) state.restoreStrip(loc.tabs);
       if (loc.preview) {
         const device = state.client?.identity?.machineId ?? loc.deviceHandle;
         const workspace = workspaceId ?? state.activeWorkspaceId;
-        const roots =
-          readWorkspaces(state.client)
-            .find((entry) => entry.id === workspace)
-            ?.folders.map((folder) => folder.rootHandle) ?? [];
+        const roots = workspaces.find(entry => entry.id === workspace)?.folders.map(folder => folder.rootHandle) ?? [];
         const path = expandPreviewPath(loc.preview, roots) ?? loc.preview;
-        if (device && workspace) {
-          state.openPreviewFloat({
-            deviceHandle: device,
-            workspaceHandle: workspace,
-            path,
-            sessionId: sessionId === NEW_SESSION_ID ? null : sessionId,
-          });
-        }
-      } else if (state.previewFloat) {
-        state.closePreviewFloat();
-      }
+        if (device && workspace) state.openPreviewFloat({ deviceHandle: device, workspaceHandle: workspace, path, sessionId });
+      } else if (state.previewFloat) state.closePreviewFloat();
     };
     window.addEventListener("popstate", apply);
     return () => window.removeEventListener("popstate", apply);
   }, [host, connections, pickTarget, navigate, clearNavigation]);
 
-  // The frame the compositor paints while a window is being resized is the
-  // shell's, not the page's, so it has to be told which palette is in force —
-  // otherwise a dark edge chases the pointer around a light workbench.
-  useEffect(() => {
-    host.window?.setBackground(theme === "dark");
-  }, [host, theme]);
+  // The native window needs the current palette during resize.
+  useEffect(() => { host.window?.setBackground(theme === "dark"); }, [host, theme]);
+
+  useEffect(() => setComposerMinimized(false), [workbench.activeSessionId, starting]);
 
   useEffect(() => {
-    setComposerMinimized(false);
-  }, [workbench.activeSessionId, starting]);
+    const media = window.matchMedia?.("(min-width: " + WORKBENCH_SPLIT_WIDTH + "px)");
+    const resize = () => {
+      connections.setLimit(media?.matches === false ? 4 : 8);
+      if (media) useWorkbench.getState().setTabLimit(media.matches ? 16 : 6);
+    };
+    resize();
+    media?.addEventListener?.("change", resize);
+    return () => media?.removeEventListener?.("change", resize);
+  }, [connections, workbench.client]);
 
-  // Tabs stay warm while they are open, so the device limit is the memory and
-  // connection budget. Keep that budget in one place and react when a window
-  // crosses the phone/desktop breakpoint.
-  useEffect(() => {
-    if (typeof window.matchMedia !== "function") return;
-    const media = window.matchMedia(`(min-width: ${WORKBENCH_SPLIT_WIDTH}px)`);
-    const syncLimit = () => useWorkbench.getState().setTabLimit(media.matches ? 16 : 6);
-    syncLimit();
-    media.addEventListener?.("change", syncLimit);
-    return () => media.removeEventListener?.("change", syncLimit);
-  }, [workbench.client]);
-
-  // Redeeming a pairing link happens before anything else and instead of
-  // connecting: the invite is one-time, and the credential it returns is what
-  // the connection will need a moment later.
+  // Redeem the one-use invite before resolving the normal endpoint.
   useEffect(() => {
     const invite = host.pendingPairing?.();
     if (!invite) return;
     let cancelled = false;
-    void claim(invite.endpoint, invite.code, deviceName())
-      .then((machine) => {
-        if (cancelled) return;
-        host.rememberPairing?.(machine);
-        setClaiming("idle");
-      })
-      .catch((error: unknown) => {
-        if (cancelled) return;
-        setClaiming({
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-    return () => {
-      cancelled = true;
-    };
+    void claim(invite.endpoint, invite.code, deviceName()).then(machine => {
+      if (cancelled) return;
+      host.rememberPairing?.(machine);
+      setClaiming("idle");
+    }).catch(error => { if (!cancelled) setClaiming({ error: errorMessage(error) }); });
+    return () => { cancelled = true; };
   }, [host, claim]);
 
-  // Read inside the listener below rather than closed over, because
-  // unsubscribing from the shell is not instant — Tauri's `unlisten` arrives a
-  // promise later — and an announcement already in flight would otherwise land
-  // after the user has moved to another machine.
+  // Native listeners can fire before asynchronous unsubscription finishes.
   const following = useRef(true);
   following.current = target === null;
 
   useEffect(() => {
     if (claiming !== "idle") return;
-    // A restarted daemon comes back on a new port, and following that is only
-    // right while we are on the machine it belongs to. Someone working on a
-    // remote machine must not be yanked home because the local daemon bounced.
+    // Only follow local port changes while using the default endpoint.
     if (target !== null) return;
     const look = () =>
       void host.endpoint().then((found) => {
@@ -585,45 +401,21 @@ export function App({
     return host.onEndpointChange?.(look);
   }, [host, claiming, target]);
 
-  useEffect(
-    () =>
-      host.onPairRequested?.(() => useWorkbench.getState().openTab("settings")),
-    [host],
-  );
-
-  useEffect(
-    () =>
-      host.onClaimRequested?.(() => {
-        // Minted first, shown second: the tray asks for this when someone has
-        // lost their way in, and landing on settings with nothing new on it
-        // would look like the menu item did nothing. A machine that was never
-        // connected to a Hub has no identity to hand out, and saying that is the
-        // difference between a menu item that failed and one that is broken.
-        void useWorkbench
-          .getState()
-          .claimLink()
-          .catch((error: unknown) =>
-            useWorkbench.setState({
-              notice: error instanceof Error ? error.message : String(error),
-            }),
-          );
-        useWorkbench.getState().openTab("settings");
-      }),
-    [host],
-  );
-
-  useEffect(
-    () =>
-      host.onUpdateRequested?.(() => {
-        // Asked first and shown second, for the same reason as the claim link
-        // above: arriving on settings with nothing happening reads as a menu item
-        // that did nothing. Every outcome, including 已是最新, lands in the
-        // version section.
-        void useWorkbench.getState().checkUpdates();
-        useWorkbench.getState().openTab("settings");
-      }),
-    [host],
-  );
+  useEffect(() => {
+    const open = (action?: "claimLink" | "checkUpdates") => () => {
+      const state = useWorkbench.getState();
+      if (action) void state[action]().catch(error => {
+        useWorkbench.setState({ notice: errorMessage(error) });
+      });
+      state.openTab("settings");
+    };
+    const stops = [
+      host.onPairRequested?.(open()),
+      host.onClaimRequested?.(open("claimLink")),
+      host.onUpdateRequested?.(open("checkUpdates")),
+    ];
+    return () => stops.forEach(stop => stop?.());
+  }, [host]);
 
   useEffect(() => {
     if (claiming !== "idle") return;
@@ -641,12 +433,14 @@ export function App({
       lease = opened;
       await useWorkbench.getState().attach(opened.client);
     }).catch((error: unknown) => {
-      if (!cancelled) useWorkbench.setState({ connection: "closed", notice: error instanceof Error ? error.message : String(error) });
+      if (!cancelled) useWorkbench.setState({ connection: "closed", notice: errorMessage(error) });
     });
     return () => {
       cancelled = true;
-      if (lease) useWorkbench.getState().detach(lease.client);
-      lease?.release();
+      if (lease) {
+        useWorkbench.getState().detach(lease.client);
+        lease.release();
+      }
     };
   }, [endpoint, connections, host, target, claiming]);
 
@@ -660,34 +454,26 @@ export function App({
     setPendingNavigation(undefined);
     rootNextPage();
     if (session) {
-      void useWorkbench.getState().selectSession(intent.sessionId).catch((error: unknown) => {
-        useWorkbench.setState({ notice: error instanceof Error ? error.message : String(error) });
-      });
+      void useWorkbench.getState().selectSession(intent.sessionId)
+        .catch(error => useWorkbench.setState({ notice: errorMessage(error) }));
     } else if (intent.addProject) expertCreator.current?.open();
     else if (intent.newDraft || intent.workspaceId) useWorkbench.getState().newSession(intent.workspaceId ?? null, null, { addressScope: intent.newDraft ? "machine" : "workspace", localId:intent.localId });
-    setSection(session ? "sessions" : "spaces"); setSessionsOpen(false);
+    reveal(session ? "sessions" : "spaces");
   }, [pendingNavigation, workbench.client, workbench.connection, sessionsLoaded]);
 
   const sourceMachineId = workbench.client?.identity?.machineId ?? "current";
-  const sourceMachine = useMemo<ForkMachineOption>(
-    () => ({
-      id: sourceMachineId,
-      routeId: target ?? sourceMachineId,
-      label:
-        endpoint !== "loading" && endpoint !== null ? endpoint.label : "当前机器",
-      kind: target === null && host.kind === "desktop" ? "local" : "remote",
-      online: workbench.connection === "ready",
-    }),
-    [endpoint, host.kind, sourceMachineId, target, workbench.connection],
-  );
+  const sourceMachine = useMemo<ForkMachineOption>(() => ({
+    id: sourceMachineId, routeId: target ?? sourceMachineId,
+    label: endpoint && endpoint !== "loading" ? endpoint.label : "当前机器",
+    kind: target === null && host.kind === "desktop" ? "local" : "remote", online: connection === "ready",
+  }), [endpoint, host.kind, sourceMachineId, target, connection]);
   const machineBroker = useMemo<MachineBroker | undefined>(() => {
     if (!host.targets || !host.openTarget) return undefined;
     const onMachine = <T,>(machine: ForkMachineOption, exchange: (client: Client) => Promise<T>, signal?: AbortSignal): Promise<T> =>
       connections.use({ id: machine.routeId, deviceHandle: machine.id === "current" ? undefined : machine.id,
         label: machine.label, kind: machine.kind }, exchange, signal);
     const jumpTo: MachineBroker["jumpTo"] = (machine, sessionId) => {
-      // The one navigation cross-machine flows still perform — deliberately
-      // chosen from the completion banner, never a side effect of confirming.
+      // Cross-machine navigation is an explicit action on the completion banner.
       const destination: Target = { id: machine.routeId, deviceHandle: machine.id, label: machine.label, kind: machine.kind, online: true };
       void navigate(destination, (target, lease) => {
         const previous = useWorkbench.getState().client;
@@ -714,25 +500,14 @@ export function App({
             client.readScope<import("@genehub/proto").WorkspaceInfo[]>("workspace-list"),
             client.readScope<Settings>("settings"),
           ]);
-          return {
-            agents,
-            workspaces,
-            agentPreferences: settings.agentPreferences,
-          };
+          return { agents, workspaces, agentPreferences: settings.agentPreferences, };
         }, signal);
       },
-      async loadSessions(machine, signal) {
-        return onMachine(machine, client => readRecentSessions(client, { signal }), signal);
-      },
+      loadSessions: (machine, signal) => onMachine(machine, client => readRecentSessions(client, { signal }), signal),
       async deliver(machine, target, capsule) {
         return onMachine(machine, async (client) => {
-          let sessionId: string;
-          if (target.kind === "session") {
-            sessionId = target.sessionId;
-          } else {
-            const created = await client.act("session.create", sessionCreateArgs(target.workspaceId, target.target));
-            sessionId = created.id;
-          }
+          const sessionId = target.kind === "session" ? target.sessionId
+            : (await client.act("session.create", sessionCreateArgs(target.workspaceId, target.target))).id;
           await client.act("session.send", { sessionId, text: capsule, attachments: [] });
           return { sessionId };
         });
@@ -751,9 +526,6 @@ export function App({
         const created = await onMachine(machine, client => client.act("session.fork", {
           source: { kind: "transfer", data: transfer }, destination: { target },
         }));
-        // Stay where the user is. Being yanked onto another machine the moment
-        // a Fork lands is what made cross-machine Fork feel broken; the jump
-        // is offered on the completion banner, not forced.
         useWorkbench.getState().setCompletionNotice({
           text: `已在「${selection.machine.label}」创建 Fork 会话`,
           actionLabel: "前往查看",
@@ -766,46 +538,28 @@ export function App({
   }, [connections, host.openTarget, host.targets, pickTarget, navigate, sourceMachine]);
 
   if (claiming === "working") return <Splash>正在和这台机器配对…</Splash>;
-  if (claiming !== "idle") {
-    return (
-      <Splash>
-        <p>配对没有完成。</p>
-        <p className="text-muted">{claiming.error}</p>
-        <p className="text-xs text-faint">
-          配对链接只能用一次，请在那台机器上重新生成一个。
-        </p>
-      </Splash>
-    );
-  }
+  if (claiming !== "idle") return (
+    <Splash>
+      <p>配对没有完成。</p>
+      <p className="text-muted">{claiming.error}</p>
+      <p className="text-xs text-faint">配对链接只能用一次，请在那台机器上重新生成一个。</p>
+    </Splash>
+  );
   if (endpoint === "loading") return <Splash>正在查找这台机器…</Splash>;
   if (!endpoint) {
     if (welcome) return <>{welcome()}</>;
-    // Inside the desktop app there is nothing for the user to choose: this
-    // machine is the machine, and its absence means the daemon did not start.
-    // Telling someone to "点桌面端「连接」" while they are looking at the
-    // desktop app is how a broken install reads as a missing step.
     if (host.kind === "desktop") return <DaemonTrouble host={host} />;
-    return (
-      <Splash>
-        <p>没有可连接的机器。</p>
-        <p className="text-muted">
-          在桌面端点「连接」，或者从「我的机器」页面打开工作台。
-        </p>
-      </Splash>
-    );
+    return <Splash>
+      <p>没有可连接的机器。</p>
+      <p className="text-muted">在桌面端点「连接」，或者从「我的机器」页面打开工作台。</p>
+    </Splash>;
   }
 
   const showChat = !activeTab || activeTab.kind === "chat";
   const kind = activeTab?.kind ?? "chat";
-  const workspace =
-    workspaces.find((entry) => entry.id === workbench.activeWorkspaceId) ??
-    workspaces[0];
-  const entryWorkspace = session
-    ? workspaces.find((entry) => entry.id === session.workspaceId) ?? workspace
-    : workspace;
-  const hasEntryStrip = Boolean(
-    entryWorkspace?.previewEntries?.length && entryWorkspace.folders[0] && workbench.client,
-  );
+  const workspace = workspaces.find(entry => entry.id === workbench.activeWorkspaceId) ?? workspaces[0];
+  const entryWorkspace = (session && workspaces.find(entry => entry.id === session.workspaceId)) ?? workspace;
+  const hasEntryStrip = Boolean(entryWorkspace?.previewEntries?.length && entryWorkspace.folders[0] && client);
 
   const openOverview = (id: string, surface = "sessions", localId?: string) => {
     setDraftChooser(false);
@@ -814,7 +568,8 @@ export function App({
     const existing = draftIdentities(machine).find(d => d.workspaceId === id && hasLocalDraftContent(`${machine}:${d.localId}`));
     const draftId = localId ?? (state.draft?.workspaceId === id ? state.draft.localId : existing?.localId);
     if (state.draft?.workspaceId !== id || state.activeSessionId || state.tabs.find(tab => tab.id === state.activeTabId)?.kind !== "chat" || (localId && localId !== state.draft?.localId)) state.newSession(id, null, { localId: draftId, addressScope: "workspace" });
-    setOverviewSurface(surface, true); setSessionsOpen(false); setSection("spaces");
+    setOverviewSurface(surface, true);
+    reveal("spaces");
   };
   const beginDraft = (machine?: Target, workspaceId?: string, keepDraft = false) => {
     const before = useWorkbench.getState();
@@ -824,7 +579,10 @@ export function App({
     setDraftChooser(true); setOverviewSurface("sessions");
     if (!machine || machine.deviceHandle === useWorkbench.getState().client?.identity?.machineId) {
       clearNavigation();
-      workbench.newSession(workspaceId ?? null, null, {localId}); rootNextPage(); setSessionsOpen(false); setSection("spaces"); return;
+      workbench.newSession(workspaceId ?? null, null, { localId });
+      rootNextPage();
+      reveal("spaces");
+      return;
     }
     void navigate(machine, (machine, lease) => {
       const destination = machine.deviceHandle ?? lease.client.identity!.machineId;
@@ -837,20 +595,51 @@ export function App({
       pickTarget(machine, lease.endpoint, { machineId: lease.client.identity!.machineId, workspaceId: workspaceId ?? null, newDraft: true, localId });
     }).catch(navigationProblem);
   };
+  const toolPanels: Partial<Record<typeof kind, React.ReactNode>> = {
+    files: <FilesPanel />,
+    terminal: <TerminalPanel />,
+    settings: <SettingsPanel host={host} endpoint={endpoint} />,
+    logs: <LogsPanel onOpenDirectory={host.openLogs} />,
+    devices: <DevicesPanel host={host} />,
+    processes: <ProcessesPanel />,
+  };
+  const panel = toolPanels[kind];
+  const panelClass = kind === "logs" ? "flex min-h-0 flex-1 flex-col"
+    : kind === "settings" || kind === "devices" ? "min-h-0 flex-1 overflow-y-auto" : "min-h-0 flex-1";
+  const chatDraft = showChat && starting;
+  const directorySection = section === "spaces" || section === "sessions";
+  const detailVisible = section === (chatDraft ? "spaces" : "sessions");
+  const { completionNotice, rightPanel } = workbench;
+  const { pendingPermission: permission, permissionProgress } = timeline;
+  const { imported } = session ?? {};
+  const headingKey = sourceMachineId + ":" + session?.id;
+  const timelineKey = (deviceHandle ?? endpoint.label) + ":" + (session?.id ?? "empty");
+  const composerKey = (workbench.client?.identity?.machineId ?? endpoint.label) + ":" +
+    (session?.id ?? draft?.localId ?? "empty");
+  const clearCompletion = () => workbench.setCompletionNotice(null);
+  const runCompletion = () => {
+    clearCompletion();
+    completionNotice?.onAction?.();
+  };
+
+  const { activeWorkspaceId } = workbench;
+  const speech = client && activeWorkspaceId && client.identity?.features?.includes("speech.transcribe.v2") ? {
+    client, workspaceId: activeWorkspaceId,
+    ...(sessionId ? { sessionId } : {}),
+    onOpenSettings: () => workbench.openTab("settings"),
+    onOpenLogs: () => workbench.openTab("logs"),
+    ...(onReportSpeechProblem ? { onReportProblem: onReportSpeechProblem } : {}),
+  } : undefined;
+
   return (
     <MachineConnectionsContext.Provider value={connections}><AgentDetailsEnvironment.Provider value={{ host, endpoint, onCreateExpert: () => expertCreator.current?.open(), onOverview: (id, surface, child) => { if (sessionsOpen && section === "spaces") rootNextPage(); else if (useWorkbench.getState().draft && !useWorkbench.getState().activeSessionId && !child) replaceNextPage(); openOverview(id, surface); }, workspaceTools: (id) => <div className="mt-3 flex flex-wrap gap-2">{extraTabs.filter(tab => !tab.scope || tab.scope === "workspace").map(tab => <button type="button" key={tab.id} className="min-h-11 rounded-lg border border-line px-3 text-sm" onClick={() => { useWorkbench.setState({activeWorkspaceId: id}); workbench.openTab(`extra:${tab.id}`, tab.label); }}>{tab.label}</button>)}</div> }}>
     <div className="genehub-ui flex h-full min-h-0 max-w-full flex-col overflow-hidden bg-bg">
       <OpenProject ref={expertCreator} host={host} endpoint={endpoint} variant="none" driveUrl onOpened={() => { const id = useWorkbench.getState().draft?.workspaceId; if (id) openOverview(id); }} />
-      <TitleBar
-        host={host}
-        endpoint={endpoint}
-        openProject={picker => expertCreator.current?.open(picker)}
-        sidebarHidden={sidebarHidden}
-        onToggleSidebar={() => setSidebarHidden((hidden) => !hidden)}
-      />
+      <TitleBar host={host} endpoint={endpoint} sidebarHidden={sidebarHidden}
+        openProject={picker => expertCreator.current?.open(picker)} onToggleSidebar={() => setSidebarHidden(hidden => !hidden)} />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
-        <WorkbenchNavigation detail={(section === "sessions" && !sessionsOpen) || (section === "spaces" && !sessionsOpen)} section={section === "sessions" && !showChat ? "tools" : section} onChange={(next) => {
+        <WorkbenchNavigation detail={directorySection && !sessionsOpen} section={section === "sessions" && !showChat ? "tools" : section} onChange={(next) => {
           rootNextPage();
           setSessionsOpen(next === "sessions" || next === "spaces");
           if (next === "sessions" && !showChat) {
@@ -862,30 +651,28 @@ export function App({
         }} />
         <MachineDirectoryLists connections={connections} directory={directory} view={directoryView}
           endpoint={endpoint} section={section === "spaces" ? "projects" : "sessions"}
-          open={sessionsOpen} hidden={sidebarHidden || !["sessions", "spaces"].includes(section) || section === "sessions" && !showChat}
+          open={sessionsOpen} hidden={sidebarHidden || !directorySection || section === "sessions" && !showChat}
           onOpen={(machine, sessionId, workspaceId, signal) =>
             navigate(machine, async (machine, lease, current) => {
               if (workspaceId) setDraftChooser(false);
               const previous = useWorkbench.getState().client;
-              // Align even a cached source with the latest intent: an older
-              // remote attachment may still be pending when the user returns.
+              // A previous remote attachment may still be pending when the user returns.
               const machineId = lease.client.identity!.machineId;
-              let intent: PendingNavigation | undefined;
-              if (previous !== lease.client) {
-                if (sessionId) intent = { machineId, sessionId, from: previous };
-                else if (workspaceId) intent = { machineId, workspaceId };
-              }
+              const same = previous === lease.client;
+              const intent = same ? undefined : sessionId ? { machineId, sessionId, from: previous }
+                : workspaceId ? { machineId, workspaceId } : undefined;
               pickTarget(machine, lease.endpoint, intent);
-              if (previous === lease.client) {
-                if (sessionId) {
-                  rootNextPage();
-                  const selecting = useWorkbench.getState().selectSession(sessionId);
-                  setSection("sessions"); setSessionsOpen(false);
-                  await selecting;
-                  return; // A late body reply cannot replace a newly opened page.
-                } else if (workspaceId) openOverview(workspaceId);
+              if (same && sessionId) {
+                rootNextPage();
+                const selecting = useWorkbench.getState().selectSession(sessionId);
+                reveal("sessions");
+                return selecting;
               }
-              if (!current.aborted) { rootNextPage(); setSessionsOpen(false); setSection(sessionId ? "sessions" : "spaces"); }
+              if (same && workspaceId) openOverview(workspaceId);
+              if (!current.aborted) {
+                rootNextPage();
+                reveal(sessionId ? "sessions" : "spaces");
+              }
             }, { signal, foreground: true })
           } onNewSession={beginDraft}
           onAddProject={machine => {
@@ -901,117 +688,61 @@ export function App({
         {section === "discover" ? <section style={{ paddingTop: "calc(1.5rem + var(--safe-area-top))" }} className="min-h-0 min-w-0 flex-1 overflow-y-auto p-6" aria-label="发现"><div className="mx-auto max-w-2xl py-8"><p className="text-xs text-muted">{endpoint.label}</p><h1 className="mt-3 text-2xl font-medium">发现</h1><p className="mt-6 text-base leading-relaxed text-muted">来自各个项目的新想法，将在这里与你见面。</p><p className="mt-3 text-sm leading-relaxed text-faint">自动发现尚未启用。你现在可以进入任一项目，让它基于已有内容提出建议。</p><button type="button" className="mt-6 min-h-11 rounded-xl bg-accent px-4 text-sm text-white" onClick={() => { setSessionsOpen(true); setSection("spaces"); }}>浏览项目</button></div></section> : null}
         {section === "tools" ? <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="全局设置"><header style={{ paddingTop: "calc(1rem + var(--safe-area-top))" }} className="border-b border-line px-6 py-4"><p className="text-xs text-muted">{endpoint.label}</p><h1 className="mt-1 text-xl font-medium">设置</h1><p className="mt-2 text-xs text-muted">文件、变更和终端位于所属项目。</p></header><ToolsMenu scope="global" density="phone" extraTabs={extraTabs} onNavigate={() => setSection("sessions")}><div>{sidebarMenu}</div><div className="md:hidden">{mobileTools}</div><div className="hidden md:block">{desktopTools}</div></ToolsMenu></section> : null}
 
-        {((section === "spaces" && (!starting || !showChat)) || (section === "sessions" && starting && showChat)) && <section aria-label="未选择内容" className="hidden min-w-0 flex-1 items-center justify-center bg-bg p-6 text-sm text-muted md:flex">{section === "spaces" ? "选择一个项目，查看会话与配置" : "选择会话，继续话题"}</section>}
-        <main className={(section === "sessions" && (!starting || !showChat)) || (section === "spaces" && starting && showChat) ? `${sessionsOpen ? "hidden md:flex" : "flex"} min-h-0 min-w-0 flex-1 flex-col` : "hidden"}>
-          {/* The phone's only permanent chrome. The edges are still the
-              two 44px targets — the session list and the tools drawer.
-              The title in the middle is where the open tabs live: one
-              line while closed, a list when there is a choice to make. */}
-          {!(showChat && starting) && <header
+        {directorySection && !detailVisible && <section aria-label="未选择内容" className="hidden min-w-0 flex-1 items-center justify-center bg-bg p-6 text-sm text-muted md:flex">{section === "spaces" ? "选择一个项目，查看会话与配置" : "选择会话，继续话题"}</section>}
+        <main className={detailVisible ? `${sessionsOpen ? "hidden md:flex" : "flex"} min-h-0 min-w-0 flex-1 flex-col` : "hidden"}>
+          {!chatDraft && <header
             className="relative flex shrink-0 items-center gap-1 border-b border-line bg-surface px-2"
-            style={{ paddingTop: "env(safe-area-inset-top)" }}
-          >
+            style={{ paddingTop: "env(safe-area-inset-top)" }} >
             <DetailBackButton label={nested ? "返回" : showChat ? "会话列表" : "返回"} listVisible={!nested && showChat && !sidebarHidden} onClick={backPage}/>
-            {showChat && session ? <SessionHeading key={`${sourceMachineId}:${session.id}`} session={session} workspace={workspaces.find(entry => entry.id === session.workspaceId)} onOpenExpert={openOverview} onReportSession={onReportSession} machineName={endpoint.label} /> : <div className="min-w-0 flex-1 px-2 py-2"><h1 className="truncate text-lg font-semibold">{activeTab?.title}</h1><p className="truncate text-xs text-muted">{endpoint.label}</p></div>}
-            {/* Only when it is not what it should be. A green tick on every
-                screen is one more thing to read past, and this bar has room
-                for exactly three things — but a phone that has quietly lost
-                the machine must say so, because nothing else here would. */}
-            {workbench.connection === "ready" ? null : (
-              <span
-                role="status"
-                className={`shrink-0 text-[11px] ${
-                  workbench.connection === "closed" ? "text-danger" : "text-accent-bright"
-                }`}
-                title={endpoint.label}
-              >
-                {workbench.connection === "closed" ? "已断开" : "连接中…"}
-              </span>
-            )}
+            {showChat && session ? <SessionHeading key={headingKey} session={session} workspace={workspaces.find(entry => entry.id === session.workspaceId)} onOpenExpert={openOverview} onReportSession={onReportSession} machineName={endpoint.label} /> : <div className="min-w-0 flex-1 px-2 py-2"><h1 className="truncate text-lg font-semibold">{activeTab?.title}</h1><p className="truncate text-xs text-muted">{endpoint.label}</p></div>}
+            {connection !== "ready" && <span role="status" title={endpoint.label}
+              className={"shrink-0 text-[11px] " + (connection === "closed" ? "text-danger" : "text-accent-bright")}>
+              {connection === "closed" ? "已断开" : "连接中…"}
+            </span>}
             <BackgroundBadge enabled={section === "sessions" && showChat} />
           </header>}
-          {!(showChat && starting) && <PreviewEntryStrip workspace={entryWorkspace} session={showChat && !starting ? session : undefined} />}
-          {!hasEntryStrip && showChat && !starting && session && <SessionCoordination key={`${sourceMachineId}:${session.id}`} session={session} />}
+          {!chatDraft && <PreviewEntryStrip workspace={entryWorkspace} session={showChat && !starting ? session : undefined} />}
+          {!hasEntryStrip && showChat && !starting && session && <SessionCoordination key={headingKey} session={session} />}
 
-          {workbench.completionNotice ? (
-            <p
-              role="status"
-              className="flex shrink-0 items-center gap-2 border-b border-line bg-raised px-3 py-1.5 text-xs text-fg"
-            >
-              <span className="min-w-0 flex-1">{workbench.completionNotice.text}</span>
-              {workbench.completionNotice.actionLabel &&
-              workbench.completionNotice.onAction ? (
-                <button
-                  type="button"
-                  className="shrink-0 text-accent underline decoration-dotted hover:text-fg"
-                  onClick={() => {
-                    const notice = workbench.completionNotice;
-                    useWorkbench.setState({ completionNotice: null });
-                    notice?.onAction?.();
-                  }}
-                >
-                  {workbench.completionNotice.actionLabel}
-                </button>
-              ) : null}
-              <button
-                type="button"
-                aria-label="关闭提示"
-                className="shrink-0 text-faint hover:text-fg"
-                onClick={() => useWorkbench.setState({ completionNotice: null })}
-              >
-                ×
-              </button>
+          {completionNotice && (
+            <p role="status" className="flex shrink-0 items-center gap-2 border-b border-line bg-raised px-3 py-1.5 text-xs text-fg">
+              <span className="min-w-0 flex-1">{completionNotice.text}</span>
+              {completionNotice.actionLabel && completionNotice.onAction && (
+                <button type="button" className="shrink-0 text-accent underline decoration-dotted hover:text-fg"
+                  onClick={runCompletion}>{completionNotice.actionLabel}</button>
+              )}
+              <button type="button" aria-label="关闭提示" className="shrink-0 text-faint hover:text-fg"
+                onClick={clearCompletion}>×</button>
             </p>
-          ) : null}
-          {session?.imported ? (
-            <div className="shrink-0 border-b border-line bg-raised px-3 py-1.5 text-xs text-muted">
-              <span>
-                已从 {session.imported.agentId} 导入 · {session.imported.continuation === "native" ? "可继续对话" : "只读历史"}
-              </span>
-              {session.imported.warnings.map((warning) => (
-                <span key={warning} className="ml-2 text-faint">
-                  {warning}
-                </span>
-              ))}
-              {session.imported.coverage ? (
-                <span className="ml-2 text-faint">
-                  {importCoverageLabel(session.imported.coverage)}
-                </span>
-              ) : null}
+          )}
+          {imported && (
+            <div className={historyNoticeClass}>
+              <span>已从 {imported.agentId} 导入 · {imported.continuation === "native" ? "可继续对话" : "只读历史"}</span>
+              {imported.warnings.map(warning => <span key={warning} className="ml-2 text-faint">{warning}</span>)}
+              {imported.coverage && <span className="ml-2 text-faint">{importCoverageLabel(imported.coverage)}</span>}
             </div>
-          ) : null}
-          {session?.historyOnly ? (
-            <div className="shrink-0 border-b border-line bg-raised px-3 py-1.5 text-xs text-muted">
-              历史会话 · 原执行机制已退役，可 fork 后继续
-            </div>
-          ) : null}
+          )}
+          {historyOnly && <div className={historyNoticeClass}>历史会话 · 原执行机制已退役，可 fork 后继续</div>}
 
           <div className="flex min-h-0 flex-1">
             <section className="relative flex min-w-0 flex-1 flex-col">
-              {showChat ? (
-                composing ? (
-                  <>
+              {showChat && !composing &&
+                <FirstRun host={host} endpoint={endpoint} onOpenAgentConfig={() => workbench.openAgentConfig()} />}
+              {showChat && composing && <>
                     <div className="min-h-0 flex-1 overflow-hidden">
-                      {/* A draft has no transcript to show, and the room it
-                          leaves is where the two decisions a new conversation
-                          still needs — which workspace, which Agent — are least
-                          hidden. */}
                       {starting ? (
                         <NewSessionPanel onOpenProject={(machine,id) => {
                           void navigate(machine, (machine, lease) => {
                             setDraftChooser(false);
                             pickTarget(machine, lease.endpoint, { machineId: lease.client.identity!.machineId, workspaceId: id });
-                            rootNextPage(); setSection("spaces"); setSessionsOpen(false);
+                            rootNextPage();
+                            reveal("spaces");
                           }, { foreground: true }).catch(navigationProblem);
                         }} draftPicker={draftChooser} sources={directoryView.sources} onPickDraftProject={(machine,id) => beginDraft(machine,id,true)} host={host} endpoint={endpoint} surface={overviewSurface} onSurface={setOverviewSurface} onBack={backPage} nested={nested} />
                       ) : (
-                        // Anchors the transcript's own furniture — the fade at
-                        // its cut edge, the way back to the newest message — to
-                        // the gap above the composer rather than to the window.
                         <div className="relative h-full">
                           <TimelineView
-                            key={`${deviceHandle ?? endpoint.label}:${session?.id ?? "empty"}`}
-                            readingKey={`${deviceHandle ?? endpoint.label}:${session?.id ?? "empty"}`}
+                            key={timelineKey} readingKey={timelineKey}
                             visible={section === "sessions" && (!sessionsOpen || window.innerWidth >= WORKBENCH_SPLIT_WIDTH)}
                             state={timeline}
                             {...(machineBroker ? { forkController: machineBroker, forwardController: machineBroker } : {})}
@@ -1021,248 +752,115 @@ export function App({
                               rootNextPage();
                               openOverview(workspaceId);
                             }}
-                            bottomInset={
-                              timeline.pendingPermission || timeline.permissionProgress ? 0 : composerHeight
-                            }
+                            bottomInset={permission || permissionProgress ? 0 : composerHeight}
                             onScrollBack={() => setComposerMinimized(true)}
-                            onReturnToBottom={() => setComposerMinimized(false)}
-                          />
+                            onReturnToBottom={() => setComposerMinimized(false)} />
                         </div>
                       )}
                     </div>
-                    {timeline.pendingPermission && historyOnly ? (
-                      <div className="z-20 shrink-0 px-4 pb-4 pt-2">
-                        <div
-                          role="status"
-                          className="mx-auto max-w-chat rounded-xl border border-line bg-raised px-3 py-2 text-xs text-muted"
-                        >
-                          工作节点有待处理问题，由上级 Agent 跟进；此会话只读。
-                          {interactionController && interactionController.id !== session?.id && <button type="button"
-                            className="ml-2 min-h-9 text-accent" onClick={() => void workbench.selectSession(interactionController.id)}>前往可交互会话</button>}
-                        </div>
+                    {(permission || permissionProgress) && (
+                      <div className={permission && !historyOnly ? "z-20 min-h-0 shrink overflow-y-auto px-4 pb-4 pt-2"
+                        : "z-20 shrink-0 px-4 pt-2 " + (permission ? "pb-4" : "pb-2")}>
+                        {!permission ? (
+                          <div role="status" className="mx-auto max-w-chat rounded-xl border border-accent/40 bg-raised px-3 py-2 text-sm text-fg">
+                            {permissionProgress?.message}
+                          </div>
+                        ) : historyOnly ? (
+                          <div role="status" className="mx-auto max-w-chat rounded-xl border border-line bg-raised px-3 py-2 text-xs text-muted">
+                            工作节点有待处理问题，由上级 Agent 跟进；此会话只读。
+                            {interactionController && interactionController.id !== session?.id &&
+                              <button type="button" className="ml-2 min-h-9 text-accent"
+                                onClick={() => void workbench.selectSession(interactionController.id)}>前往可交互会话</button>}
+                          </div>
+                        ) : (
+                          <div className="mx-auto max-w-chat">
+                            {permission.kind === "providerConfiguration" && session ?
+                              <ProviderConfigurationCard key={session.id + ":" + permission.id}
+                                request={permission} sessionId={session.id} /> :
+                              <PermissionCard request={permission}
+                                submitting={permissionProgress?.requestId === permission.id && permissionProgress.stage === "submitting"}
+                                onAnswer={workbench.answerPermission} />}
+                          </div>
+                        )}
                       </div>
-                    ) : timeline.pendingPermission ? (
-                      <div className="z-20 min-h-0 shrink overflow-y-auto px-4 pb-4 pt-2">
-                        <div className="mx-auto max-w-chat">
-                          {timeline.pendingPermission.kind === "providerConfiguration" && session ? (
-                            <ProviderConfigurationCard key={`${session.id}:${timeline.pendingPermission.id}`}
-                              request={timeline.pendingPermission} sessionId={session.id} />
-                          ) : <PermissionCard
-                            request={timeline.pendingPermission}
-                            submitting={
-                              timeline.permissionProgress?.requestId ===
-                                timeline.pendingPermission.id &&
-                              timeline.permissionProgress.stage === "submitting"
-                            }
-                            onAnswer={(outcome) =>
-                              void workbench.answerPermission(outcome)
-                            }
-                          />}
-                        </div>
-                      </div>
-                    ) : null}
-                    {!timeline.pendingPermission &&
-                    timeline.permissionProgress ? (
-                      <div className="z-20 shrink-0 px-4 pb-2 pt-2">
-                        <div
-                          role="status"
-                          className="mx-auto max-w-chat rounded-xl border border-accent/40 bg-raised px-3 py-2 text-sm text-fg"
-                        >
-                          {timeline.permissionProgress.message}
-                        </div>
-                      </div>
-                    ) : null}
-                    {session && durableInput ? <InputDelivery session={session} /> : null}
-                    {session && durableInput && timeline.pendingPermission ? (
-                      <p className="shrink-0 px-4 pb-1 text-xs leading-5 text-muted" role="status">
+                    )}
+                    {session && durableInput && <>
+                      <InputDelivery session={session} />
+                      {permission && <p className="shrink-0 px-4 pb-1 text-xs leading-5 text-muted" role="status">
                         输入框里发出去的是追问，不算回答；要回答请用上面的卡片。
-                      </p>
-                    ) : null}
-                    {(!timeline.pendingPermission || durableInput) && (!starting || overviewSurface === "sessions") ? (
+                      </p>}
+                    </>}
+                    {(!permission || durableInput) && (!starting || overviewSurface === "sessions") ? (
                       <Composer
-                        layout={starting || timeline.pendingPermission || timeline.permissionProgress ? "inline" : "overlay"}
-                        key={`${workbench.client?.identity?.machineId ?? endpoint.label}:${session?.id ?? draft?.localId ?? "empty"}`}
-                        persistenceKey={`${workbench.client?.identity?.machineId ?? endpoint.label}:${session?.id ?? draft?.localId ?? "empty"}`}
-                        phase={phase}
-                        durableInput={durableInput}
+                        layout={starting || permission || permissionProgress ? "inline" : "overlay"}
+                        key={composerKey} persistenceKey={composerKey}
+                        phase={phase} durableInput={durableInput}
                         fileUploadAllowed={Boolean(workbench.client?.identity?.features?.includes("session.file-upload.v1"))}
-                        lastActivityAtMs={session?.lastActivityAtMs ?? null}
-                        disabled={sessionReadOnly}
-                        disabledReason={
-                          historyOnly
-                            ? "原执行机制已退役；请 fork 为普通会话后继续。"
-                            : importedReadOnly
-                            ? "这是只读导入历史：原项目没有提供可恢复会话。"
-                            : undefined
-                        }
-                        agents={agents}
-                        preferences={agentPreferences}
-                        tags={selectedTags}
-                        mediaTags={automaticMediaTags}
-                        agentId={agentId}
+                        lastActivityAtMs={session?.lastActivityAtMs ?? null} disabled={sessionReadOnly}
+                        disabledReason={historyOnly ? "原执行机制已退役；请 fork 为普通会话后继续。"
+                          : importedReadOnly ? "这是只读导入历史：原项目没有提供可恢复会话。" : undefined}
+                        agents={agents} preferences={agentPreferences} tags={selectedTags}
+                        mediaTags={automaticMediaTags} agentId={agentId}
                         modelId={timeline.modelId ?? session?.modelId ?? draft?.modelId ?? null}
                         modeId={timeline.modeId ?? draft?.modeId ?? null}
-                        effortId={
-                          timeline.effortId ?? session?.effortId ?? draft?.effortId ?? null
-                        }
-                        fast={
-                          timeline.fast ?? draft?.fast ?? false
-                        }
-                        runtimeValues={
-                          workbench.activeSessionId
-                            ? timeline.runtimeValues
-                            : (draft?.runtimeValues ?? {})
-                        }
-                        commands={currentAgent?.catalog.commands}
-                        restoreDraft={workbench.restoreDraft}
-                        insertDraft={
-                          workbench.composerDraftInserts.find(
-                            (insert) => insert.sessionId === workbench.activeSessionId,
-                          ) ?? null
-                        }
-                        forwardDraft={
-                          workbench.forwardDraft?.sessionId === workbench.activeSessionId
-                            ? workbench.forwardDraft
-                            : null
-                        }
-                        drafts={drafts}
-                        previewReview={previewReview}
+                        effortId={ timeline.effortId ?? session?.effortId ?? draft?.effortId ?? null }
+                        fast={timeline.fast ?? draft?.fast ?? false}
+                        runtimeValues={sessionId ? timeline.runtimeValues : draft?.runtimeValues ?? {}}
+                        commands={currentAgent?.catalog.commands} restoreDraft={workbench.restoreDraft}
+                        insertDraft={workbench.composerDraftInserts.find(insert => insert.sessionId === sessionId) ?? null}
+                        forwardDraft={workbench.forwardDraft?.sessionId === sessionId ? workbench.forwardDraft : null}
+                        drafts={drafts} previewReview={previewReview}
                         onClearForwardDraft={() => void workbench.setForwardDraft(null)}
-                        onSaveDraft={workbench.saveComposerDraft}
-                        onRemoveDrafts={workbench.removeSessionDrafts}
+                        onSaveDraft={workbench.saveComposerDraft} onRemoveDrafts={workbench.removeSessionDrafts}
                         onConsumePreviewReview={workbench.consumePreviewAnnotations}
                         onUpdateDraft={workbench.updateSessionDraft}
-                        speech={
-                          workbench.client &&
-                          workbench.activeWorkspaceId &&
-                          workbench.client.identity?.features?.includes("speech.transcribe.v2")
-                            ? {
-                                client: workbench.client,
-                                workspaceId: workbench.activeWorkspaceId,
-                                ...(workbench.activeSessionId
-                                  ? { sessionId: workbench.activeSessionId }
-                                  : {}),
-                                onOpenSettings: () => workbench.openTab("settings"),
-                                onOpenLogs: () => workbench.openTab("logs"),
-                                ...(onReportSpeechProblem
-                                  ? { onReportProblem: onReportSpeechProblem }
-                                  : {}),
-                              }
-                            : undefined
-                        }
+                        speech={speech}
                         onRestoreDraft={workbench.restoredDraft}
-                        onInsertDraft={workbench.consumedComposerDraftInsert}
-                        onHeightChange={setComposerHeight}
+                        onInsertDraft={workbench.consumedComposerDraftInsert} onHeightChange={setComposerHeight}
                         minimized={composerMinimized}
                         onExpand={() => setComposerMinimized(false)}
                         onSend={async (text, attachments, videoFiles, files) => {
                           if (!await workbench.send(text, attachments, videoFiles, files)) throw new Error("消息尚未发送");
                         }}
                         onInterrupt={() => void workbench.interrupt()}
-                        onPickTarget={(target, tags) =>
-                          workbench.setAgentTarget(target, tags)
-                        }
-                      />
+                        onPickTarget={workbench.setAgentTarget} />
                     ) : null}
-                  </>
-                ) : (
-                  <FirstRun
-                    host={host}
-                    endpoint={endpoint}
-                    onOpenAgentConfig={() => workbench.openAgentConfig()}
-                  />
-                )
-              ) : null}
+              </>}
 
-              {kind === "files" ? (
-                <div className="min-h-0 flex-1">
-                  <FilesPanel />
-                </div>
-              ) : null}
-              {kind === "terminal" ? (
-                <div className="min-h-0 flex-1">
-                  <TerminalPanel />
-                </div>
-              ) : null}
-              {kind === "settings" ? (
-                <div className="min-h-0 flex-1 overflow-y-auto">
-                  <SettingsPanel host={host} endpoint={endpoint} />
-                </div>
-              ) : null}
-              {kind === "logs" ? (
-                <div className="flex min-h-0 flex-1 flex-col">
-                  <LogsPanel onOpenDirectory={host.openLogs} />
-                </div>
-              ) : null}
-              {kind === "devices" ? (
-                <div className="min-h-0 flex-1 overflow-y-auto">
-                  <DevicesPanel host={host} />
-                </div>
-              ) : null}
-              {kind === "processes" ? (
-                <div className="min-h-0 flex-1">
-                  <ProcessesPanel />
-                </div>
-              ) : null}
-              {extraTabs.map((tab) =>
-                kind === `extra:${tab.id}` ? (
-                  <div key={tab.id} className="min-h-0 flex-1 overflow-y-auto">
-                    {tab.render()}
-                  </div>
-                ) : null,
-              )}
+              {panel && <div key={kind} className={panelClass}>{panel}</div>}
+              {extraTabs.filter(tab => kind === "extra:" + tab.id).map(tab => (
+                <div key={tab.id} className="min-h-0 flex-1 overflow-y-auto">{tab.render()}</div>
+              ))}
             </section>
 
-            {workbench.rightPanel ? (
+            {rightPanel && (
               <aside className="hidden w-[22rem] shrink-0 flex-col border-l border-line bg-surface md:flex lg:w-[26rem]">
                 <div className="flex h-9 items-center justify-between gap-2 border-b border-line px-3">
-                  <span className="min-w-0 truncate text-xs text-muted">
-                    {workbench.rightPanel === "changes" ? "变更" : "文件"}
-                  </span>
-                  {workspace ? <WorkspaceAffordance workspace={workspace} /> : null}
-                  <button
-                    type="button"
-                    aria-label="关闭侧栏"
-                    className="rounded px-1.5 text-faint hover:bg-raised hover:text-fg"
-                    onClick={() => workbench.setRightPanel(null)}
-                  >
-                    ×
-                  </button>
+                  <span className="min-w-0 truncate text-xs text-muted">{rightPanel === "changes" ? "变更" : "文件"}</span>
+                  {workspace && <WorkspaceAffordance workspace={workspace} />}
+                  <button type="button" aria-label="关闭侧栏" className="rounded px-1.5 text-faint hover:bg-raised hover:text-fg"
+                    onClick={() => workbench.setRightPanel(null)}>×</button>
                 </div>
-                <div className="min-h-0 flex-1">
-                  {workbench.rightPanel === "changes" ? (
-                    <ChangesPanel />
-                  ) : (
-                    <FilesPanel />
-                  )}
-                </div>
+                <div className="min-h-0 flex-1">{rightPanel === "changes" ? <ChangesPanel /> : <FilesPanel />}</div>
               </aside>
-            ) : null}
+            )}
           </div>
         </main>
       </div>
 
-      {/* Outside every tab, because a finished download is not about whichever
-          panel happens to be open. */}
-      {/* An Agent-level request is for whoever is at this window, whatever tab. */}
       <AgentConfigDialog />
       <AgentRequestDialog />
-      {workbench.previewFloat ? (
-        <PreviewFloat
-          source={workbench.previewFloat}
-          host={host}
-          onClose={workbench.closePreviewFloat}
-        />
-      ) : null}
+      {workbench.previewFloat &&
+        <PreviewFloat source={workbench.previewFloat} host={host} onClose={workbench.closePreviewFloat} />}
     </div>
     </AgentDetailsEnvironment.Provider></MachineConnectionsContext.Provider>
   );
 }
 
+const historyNoticeClass = "shrink-0 border-b border-line bg-raised px-3 py-1.5 text-xs text-muted";
+
 function importCoverageLabel(coverage: HistoryCoverage): string {
-  if (coverage.omittedItemCount === 0) {
-    return `历史完整（${coverage.retainedItemCount} 条）`;
-  }
+  if (!coverage.omittedItemCount) return `历史完整（${coverage.retainedItemCount} 条）`;
   const source = coverage.sourceItemCount ?? coverage.retainedItemCount + coverage.omittedItemCount;
   const recovery = {
     genehub: "可在 GeneHub 继续检索",
@@ -1273,92 +871,42 @@ function importCoverageLabel(coverage: HistoryCoverage): string {
   return `保留 ${coverage.retainedItemCount}/${source} 条，省略 ${coverage.omittedItemCount} 条 · ${recovery}`;
 }
 
-/**
- * What a new install shows instead of a workbench with everything greyed out.
- */
-function FirstRun({
-  host,
-  endpoint,
-  onOpenAgentConfig,
-}: {
-  host: Host;
-  endpoint: Endpoint;
-  onOpenAgentConfig(): void;
-}) {
-  const {
-    activeWorkspaceId,
-    newSession,
-    connection,
-    client,
-    notice,
-  } = useWorkbench();
+function FirstRun({ host, endpoint, onOpenAgentConfig }: { host: Host; endpoint: Endpoint; onOpenAgentConfig(): void }) {
+  const { activeWorkspaceId, newSession, connection, client, notice } = useWorkbench();
   const workspaces = useWorkspaces();
   const agents = useAgents();
-  const workspace =
-    workspaces.find((entry) => entry.id === activeWorkspaceId) ?? workspaces[0];
+  const workspace = workspaces.find(entry => entry.id === activeWorkspaceId) ?? workspaces[0];
   const preferences = normalizeAgentPreferences(useAgentPreferences(), agents);
-  const route = resolveTagRoute(preferences, preferences.selectedTags ?? ["Flash"], agents);
-  const hasUsableAgent = agents.some(canStartAgent);
+  const tags = preferences.selectedTags ?? ["Flash"];
+  const route = resolveTagRoute(preferences, tags, agents);
 
-  // An empty catalog while the socket is still coming up (or already dead) is
-  // not "no workspace" — saying that sends people hunting for a folder when the
-  // real problem is they never reached the machine.
+  // Wait for transport before showing a missing-workspace prompt.
   if (connection !== "ready") {
-    // A refused handshake carries its own reason, and it is never "check the
-    // port": the credential was revoked, or the two sides are different
-    // versions. Showing the generic advice then sends people to fix the one
-    // thing that is already working.
+    // Surface authentication and compatibility errors from the handshake.
     const refused = connection === "closed" ? client?.failure ?? (notice ? { code: /身份验证|重新配对/.test(notice) ? "unauthorized" : "", message: notice } : null) : null;
+    const closed = connection === "closed";
+    const detail = refused?.message ?? (closed
+      ? "确认地址里的端口能从你这边通到 daemon，或者改用和页面同一个端口的代理地址。"
+      : "连上之后会直接进到一个会话。");
     return (
-      <Splash>
-        <p className="text-sm">
-          {connection === "closed" ? "连不上这台机器。" : "正在连这台机器…"}
-        </p>
-        <p className="mb-3 text-xs text-muted">
-          {refused
-            ? refused.message
-            : connection === "closed"
-              ? "确认地址里的端口能从你这边通到 daemon，或者改用和页面同一个端口的代理地址。"
-              : "连上之后会直接进到一个会话。"}
-        </p>
-        {refused?.code === "unauthorized" ? (
-          <p className="text-xs text-faint">
-            这台机器可能已经把这个设备撤销了。到「设备」页把它忘掉，再重新配对一次。
-          </p>
-        ) : null}
+      <Splash title={closed ? "连不上这台机器。" : "正在连这台机器…"} detail={detail}>
+        {refused?.code === "unauthorized" &&
+          <p className="text-xs text-faint">这台机器可能已经把这个设备撤销了。到「设备」页把它忘掉，再重新配对一次。</p>}
       </Splash>
     );
   }
 
-  if (!workspace) {
-    return (
-      <Splash>
-        <p className="text-sm">先打开一个项目。</p>
-        <p className="mb-3 text-xs text-muted">
-          为项目选择一个文件夹或 .code-workspace，执行引擎将在这些目录中工作。
-        </p>
-        <OpenProject host={host} endpoint={endpoint} />
-      </Splash>
-    );
-  }
-
-  if (!hasUsableAgent) {
-    return (
-      <Splash>
-        <p className="text-sm">还没有可用的模型。</p>
-        <p className="mb-3 text-xs text-muted">
-          添加一个模型 provider，或者登录一个 Agent；密钥和账号只保存在这台机器上。
-        </p>
-        <button
-          type="button"
-          className="rounded-md bg-accent px-3 py-1.5 text-xs text-white"
-          onClick={onOpenAgentConfig}
-        >
-          去配置
-        </button>
-      </Splash>
-    );
-  }
+  if (!workspace) return (
+    <Splash title="先打开一个项目。" detail="为项目选择一个文件夹或 .code-workspace，执行引擎将在这些目录中工作。">
+      <OpenProject host={host} endpoint={endpoint} />
+    </Splash>
+  );
+  if (!agents.some(canStartAgent)) return (
+    <Splash title="还没有可用的模型。" detail="添加一个模型 provider，或者登录一个 Agent；密钥和账号只保存在这台机器上。">
+      <button type="button" className="rounded-md bg-accent px-3 py-1.5 text-xs text-white"
+        onClick={onOpenAgentConfig}>去配置</button>
+    </Splash>
+  );
 
   return (
     <Splash>
@@ -1366,83 +914,49 @@ function FirstRun({
         <WorkspaceIcon workspace={workspace} />
         <span>{workspace.name} 已就绪。</span>
       </p>
-      <p className="mb-3 text-xs text-muted">
-        {route ? "开一个会话，直接说你想做什么。" : "当前标签没有匹配项；进入会话后可编辑这台机器的模型与 Agent。"}
-      </p>
+      <p className="mb-3 text-xs text-muted">{route ? "开一个会话，直接说你想做什么。" : "当前标签没有匹配项；进入会话后可编辑这台机器的模型与 Agent。"}</p>
       <button
         type="button"
         className="min-h-11 rounded-xl bg-accent px-4 text-sm text-white md:min-h-0 md:rounded-md md:px-3 md:py-1.5 md:text-xs"
-        onClick={() => newSession(workspace.id, null, { tags: preferences.selectedTags ?? ["Flash"] })}
-      >
+        onClick={() => newSession(workspace.id, null, { tags })} >
         {route ? "新建会话" : "配置 Agent 并新建会话"}
       </button>
     </Splash>
   );
 }
 
-function Splash({ children }: { children: React.ReactNode }) {
+function Splash({ children, title, detail }: { children: React.ReactNode; title?: string; detail?: string }) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-1 p-6 text-center">
+      {title && <p className="text-sm">{title}</p>}
+      {detail && <p className="mb-3 text-xs text-muted">{detail}</p>}
       {children}
     </div>
   );
 }
 
-/**
- * The desktop app when its daemon is not there.
- *
- * Everything this app does runs through that process, so this screen is the
- * whole product being down. It says what went wrong in the shell's own words —
- * a path, a port, a permission — because the person reading it is the only one
- * who can see that machine.
- */
 function DaemonTrouble({ host }: { host: Host }) {
   const [why, setWhy] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
 
-  useEffect(() => {
-    void host.problem?.().then(setWhy);
-  }, [host]);
+  useEffect(() => { void host.problem?.().then(setWhy); }, [host]);
 
+  const actionClass = "rounded-md border border-line px-3 py-1.5 text-xs text-fg hover:border-accent";
+  const retry = () => {
+    setRetrying(true);
+    void host.retry?.().then(() => host.problem?.().then(setWhy)).finally(() => setRetrying(false));
+  };
   return (
     <Splash>
       <p>本机的 daemon 没有起来。</p>
-      {why ? (
-        <p className="max-w-lg text-xs text-muted [overflow-wrap:anywhere]">{why}</p>
-      ) : null}
+      {why && <p className="max-w-lg text-xs text-muted [overflow-wrap:anywhere]">{why}</p>}
       <div className="mt-2 flex gap-2">
-        {host.retry ? (
-          <button
-            type="button"
-            disabled={retrying}
-            onClick={() => {
-              setRetrying(true);
-              void host
-                .retry?.()
-                .then(() => host.problem?.().then(setWhy))
-                .finally(() => setRetrying(false));
-            }}
-            className="rounded-md border border-line px-3 py-1.5 text-xs text-fg hover:border-accent disabled:opacity-50"
-          >
-            {retrying ? "正在重启…" : "重试"}
-          </button>
-        ) : null}
-        {/* The one screen where the workbench cannot fetch a log for you: there
-            is no daemon to ask. Opening the directory is the only way left, and
-            this is the screen where someone most needs it. */}
-        {host.openLogs ? (
-          <button
-            type="button"
-            onClick={() => host.openLogs?.()}
-            className="rounded-md border border-line px-3 py-1.5 text-xs text-fg hover:border-accent"
-          >
-            打开日志目录
-          </button>
-        ) : null}
+        {host.retry && <button type="button" disabled={retrying} className={actionClass + " disabled:opacity-50"}
+          onClick={retry}>{retrying ? "正在重启…" : "重试"}</button>}
+        {host.openLogs &&
+          <button type="button" onClick={() => host.openLogs?.()} className={actionClass}>打开日志目录</button>}
       </div>
-      <p className="pt-2 text-xs text-faint">
-        重启这个 App 也可以。一直是这样的话，日志目录里的 shell.log 与 daemon.log 说得出原因。
-      </p>
+      <p className="pt-2 text-xs text-faint">重启这个 App 也可以。一直是这样的话，日志目录里的 shell.log 与 daemon.log 说得出原因。</p>
     </Splash>
   );
 }

@@ -797,27 +797,21 @@ pub struct SessionDraftRow {
     pub version: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "operation",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts")]
-pub enum SessionDraftEdit {
-    Save {
-        draft: SessionDraft,
-        #[ts(optional)]
-        version: Option<String>,
-        #[serde(default)]
-        name_session: bool,
-    },
-    Remove {
-        versions: std::collections::BTreeMap<String, String>,
-    },
-}
-
 wire_types! {
+    #[wire_tag("operation")]
+    pub enum SessionDraftEdit {
+        Save {
+            draft: SessionDraft,
+            #[ts(optional)]
+            version: Option<String>,
+            #[serde(default)]
+            name_session: bool,
+        },
+        Remove {
+            versions: std::collections::BTreeMap<String, String>,
+        },
+    }
+
     /// Workspace root a preview annotation is anchored to.
     ///
     /// The first landing only accepts `primary`. Other roots stay in the schema so
@@ -839,51 +833,46 @@ wire_types! {
         pub relative_path: String,
         pub content_version: String,
     }
-}
 
-/// Where on a preview the person pointed. Coordinates are original-image pixels.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts")]
-pub enum PreviewAnnotationTarget {
-    VideoTime {
-        #[ts(type = "number")]
-        time_ms: u64,
-    },
-    MarkdownLines {
-        #[ts(type = "number")]
-        start_line: u32,
-        #[ts(type = "number")]
-        end_line: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        column: Option<u32>,
-        excerpt: String,
-    },
-    HtmlElement {
-        selector: String,
-        tag: String,
-        excerpt: String,
-        dom_fingerprint: String,
-    },
-    ImageRect {
-        #[ts(type = "number")]
-        x: u32,
-        #[ts(type = "number")]
-        y: u32,
-        #[ts(type = "number")]
-        width: u32,
-        #[ts(type = "number")]
-        height: u32,
-        #[ts(type = "number")]
-        natural_width: u32,
-        #[ts(type = "number")]
-        natural_height: u32,
-    },
+    #[wire_tag("kind")]
+    /// Where on a preview the person pointed. Coordinates are original-image pixels.
+    #[derive(Eq)]
+    pub enum PreviewAnnotationTarget {
+        VideoTime {
+            #[ts(type = "number")]
+            time_ms: u64,
+        },
+        MarkdownLines {
+            #[ts(type = "number")]
+            start_line: u32,
+            #[ts(type = "number")]
+            end_line: u32,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            column: Option<u32>,
+            excerpt: String,
+        },
+        HtmlElement {
+            selector: String,
+            tag: String,
+            excerpt: String,
+            dom_fingerprint: String,
+        },
+        ImageRect {
+            #[ts(type = "number")]
+            x: u32,
+            #[ts(type = "number")]
+            y: u32,
+            #[ts(type = "number")]
+            width: u32,
+            #[ts(type = "number")]
+            height: u32,
+            #[ts(type = "number")]
+            natural_width: u32,
+            #[ts(type = "number")]
+            natural_height: u32,
+        },
+    }
 }
 
 wire_types! {
@@ -904,30 +893,25 @@ wire_types! {
         #[ts(type = "number")]
         pub created_at_ms: i64,
     }
-}
 
-/// Edits the session's notes at a known revision. A confirmed send can remove
-/// the exact sent IDs without requiring that unrelated notes stay unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "operation",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts")]
-pub enum PreviewAnnotationEdit {
-    Upsert {
-        annotation: Box<PreviewAnnotation>,
-        #[ts(type = "number")]
-        expected_revision: u64,
-    },
-    Remove {
-        ids: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        #[ts(type = "number")]
-        expected_revision: Option<u64>,
-    },
+    #[wire_tag("operation")]
+    /// Edits the session's notes at a known revision. A confirmed send can remove
+    /// the exact sent IDs without requiring that unrelated notes stay unchanged.
+    #[derive(Eq)]
+    pub enum PreviewAnnotationEdit {
+        Upsert {
+            annotation: Box<PreviewAnnotation>,
+            #[ts(type = "number")]
+            expected_revision: u64,
+        },
+        Remove {
+            ids: Vec<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            #[ts(type = "number")]
+            expected_revision: Option<u64>,
+        },
+    }
 }
 
 wire_types! {
@@ -1683,39 +1667,32 @@ impl ModelCapabilities {
     pub fn overlay(&mut self, over: &ModelCapabilities) -> Vec<&'static str> {
         let mut set = Vec::new();
         macro_rules! take {
-            ($field:ident, $name:literal) => {
-                if over.$field.is_some() {
-                    self.$field = over.$field.clone();
+            ($target:ident, $source:ident; $($field:ident => $name:literal),+ $(,)?) => {
+                $(if $source.$field.is_some() {
+                    $target.$field.clone_from(&$source.$field);
                     set.push($name);
-                }
+                })+
             };
         }
-        take!(inputs, "inputs");
-        take!(context_window, "contextWindow");
-        take!(max_tokens, "maxTokens");
-        take!(reasoning, "reasoning");
-        take!(thinking, "thinking");
-        take!(efforts, "efforts");
+        take!(self, over;
+            inputs => "inputs",
+            context_window => "contextWindow",
+            max_tokens => "maxTokens",
+            reasoning => "reasoning",
+            thinking => "thinking",
+            efforts => "efforts",
+        );
         if let Some(over) = &over.compat {
             let compat = self.compat.get_or_insert_with(Default::default);
-            macro_rules! compat {
-                ($field:ident, $name:literal) => {
-                    if over.$field.is_some() {
-                        compat.$field = over.$field.clone();
-                        set.push($name);
-                    }
-                };
-            }
-            compat!(max_tokens_field, "compat.maxTokensField");
-            compat!(supports_reasoning_effort, "compat.supportsReasoningEffort");
-            compat!(supports_developer_role, "compat.supportsDeveloperRole");
-            compat!(
-                requires_reasoning_content,
-                "compat.requiresReasoningContent"
+            take!(compat, over;
+                max_tokens_field => "compat.maxTokensField",
+                supports_reasoning_effort => "compat.supportsReasoningEffort",
+                supports_developer_role => "compat.supportsDeveloperRole",
+                requires_reasoning_content => "compat.requiresReasoningContent",
+                thinking_format => "compat.thinkingFormat",
+                supports_cache_control => "compat.supportsCacheControl",
+                thinking_display => "compat.thinkingDisplay",
             );
-            compat!(thinking_format, "compat.thinkingFormat");
-            compat!(supports_cache_control, "compat.supportsCacheControl");
-            compat!(thinking_display, "compat.thinkingDisplay");
         }
         set
     }
@@ -1814,51 +1791,45 @@ wire_types! {
         /// evict every earlier clue from the bounded record.
         pub count: u32,
     }
-}
 
-/// Where this machine stands with a Hub.
-///
-/// One shape covers every stage of pairing so the UI polls a single call and
-/// renders from what it gets back, rather than tracking the flow itself and
-/// getting out of step with the daemon after a restart.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "state",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts")]
-pub enum HubStatus {
-    /// No Hub. Everything still works on this machine over loopback.
-    Unpaired,
-    /// A code is on screen, waiting for someone to approve it in a browser.
-    Pairing {
-        hub_url: String,
-        user_code: String,
-        verification_uri: String,
-        /// The same address with the code already filled in, for a QR code.
-        verification_uri_complete: String,
-        expires_at: String,
-        /// Proves the bearer is this machine, so the desktop shell can finish
-        /// the approval without anyone pressing a button.
-        ///
-        /// Defaulted because a Hub that predates it never sends the field, and
-        /// pairing has to keep working there — it just falls back to a human
-        /// approving the code.
-        #[serde(default)]
-        pair_proof: String,
-    },
-    Paired {
-        hub_url: String,
-        /// The Hub's id for this machine, which is what the owner sees listed.
-        machine_id: String,
-        /// True while the outbound connection to the Hub is up. False means
-        /// remote access is down even though pairing is intact.
-        online: bool,
-    },
-    /// Pairing was attempted and did not finish. Kept until the next attempt so
-    /// the reason stays on screen instead of reverting to "unpaired".
-    Failed { hub_url: String, message: String },
+    #[wire_tag("state")]
+    /// Where this machine stands with a Hub.
+    ///
+    /// One shape covers every stage of pairing so the UI polls a single call and
+    /// renders from what it gets back, rather than tracking the flow itself and
+    /// getting out of step with the daemon after a restart.
+    pub enum HubStatus {
+        /// No Hub. Everything still works on this machine over loopback.
+        Unpaired,
+        /// A code is on screen, waiting for someone to approve it in a browser.
+        Pairing {
+            hub_url: String,
+            user_code: String,
+            verification_uri: String,
+            /// The same address with the code already filled in, for a QR code.
+            verification_uri_complete: String,
+            expires_at: String,
+            /// Proves the bearer is this machine, so the desktop shell can finish
+            /// the approval without anyone pressing a button.
+            ///
+            /// Defaulted because a Hub that predates it never sends the field, and
+            /// pairing has to keep working there — it just falls back to a human
+            /// approving the code.
+            #[serde(default)]
+            pair_proof: String,
+        },
+        Paired {
+            hub_url: String,
+            /// The Hub's id for this machine, which is what the owner sees listed.
+            machine_id: String,
+            /// True while the outbound connection to the Hub is up. False means
+            /// remote access is down even though pairing is intact.
+            online: bool,
+        },
+        /// Pairing was attempted and did not finish. Kept until the next attempt so
+        /// the reason stays on screen instead of reverting to "unpaired".
+        Failed { hub_url: String, message: String },
+    }
 }
 
 wire_types! {

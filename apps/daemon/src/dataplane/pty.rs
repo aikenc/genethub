@@ -5,7 +5,7 @@ use genehub_proto::{
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::endpoint::{require_request, send_error, PeerServices, ServerStream, StreamInput};
+use super::endpoint::{require_request, PeerServices, ServerStream, StreamInput};
 use crate::authz::StreamMethod;
 use crate::pty::PtyMessage;
 
@@ -23,7 +23,9 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             let workspace = match services.state.workspaces.get(&workspace_id).await {
                 Ok(workspace) => workspace,
                 Err(error) => {
-                    return send_error(stream, ErrorCode::NotFound, error.to_string()).await
+                    return stream
+                        .send_error(ErrorCode::NotFound, error.to_string())
+                        .await
                 }
             };
             match terminals
@@ -32,13 +34,19 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             {
                 Ok(terminal) => terminal,
                 Err(error) => {
-                    return send_error(stream, ErrorCode::BadRequest, error.to_string()).await
+                    return stream
+                        .send_error(ErrorCode::BadRequest, error.to_string())
+                        .await
                 }
             }
         }
         PtyAttach::Resume { pty_id } => match terminals.observe(&pty_id).await {
             Ok(receiver) => (pty_id, receiver),
-            Err(error) => return send_error(stream, ErrorCode::NotFound, error.to_string()).await,
+            Err(error) => {
+                return stream
+                    .send_error(ErrorCode::NotFound, error.to_string())
+                    .await
+            }
         },
     };
     stream.respond_messages(json!({ "ptyId": pty_id })).await?;

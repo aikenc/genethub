@@ -7,9 +7,10 @@
 
 // Shared wire types use the same base derives and TypeScript export.
 // A wire_optional field is omitted when absent and optional in TypeScript.
+// wire_tag sets the serde tag and camelCase variants and fields.
 macro_rules! wire_types {
-    ($($(#[$attribute:meta])* pub $kind:ident $name:ident $fields:tt)*) => {
-        $(wire_types!(@$kind [$(#[$attribute])*] $name $fields);)*
+    ($($(#[$($attribute:tt)*])* pub $kind:ident $name:ident $fields:tt)*) => {
+        $(wire_types!(@$kind [$(#[$($attribute)*])*] $name $fields);)*
     };
     (@struct [$($attribute:tt)*] $name:ident $fields:tt) => {
         wire_types!(@fields [
@@ -17,6 +18,14 @@ macro_rules! wire_types {
             #[serde(rename_all = "camelCase")]
             pub struct $name
         ] [] $fields);
+    };
+    (@enum [#[wire_tag($tag:literal $(, $ts_fields:literal)?)] $($attribute:tt)*] $name:ident $variants:tt) => {
+        wire_types!(@wire
+            $($attribute)*
+            #[serde(tag = $tag, rename_all = "camelCase", rename_all_fields = "camelCase")]
+            $(#[ts(rename_all_fields = $ts_fields)])?
+            pub enum $name $variants
+        );
     };
     (@enum [$($attribute:tt)*] $name:ident $variants:tt) => {
         wire_types!(@wire $($attribute)* pub enum $name $variants);

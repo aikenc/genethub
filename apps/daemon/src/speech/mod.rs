@@ -12,7 +12,7 @@ use genehub_proto::{
     decode_speech_audio, decode_speech_json, encode_speech_json, SpeechAudioFormat,
     SpeechCancelReason, SpeechCandidate, SpeechCapabilities, SpeechCompleted, SpeechContextLimits,
     SpeechContextPack, SpeechContextUpdate, SpeechFailure, SpeechFailureCode,
-    SpeechFeedbackReceipt, SpeechFeedbackScope, SpeechFrame, SpeechFrameDecoder, SpeechFrameKind,
+    SpeechFeedbackReceipt, SpeechFrame, SpeechFrameDecoder, SpeechFrameKind,
     SpeechNBestCapabilities, SpeechPartial, SpeechReady, SpeechRuntimeCapabilities,
     SpeechRuntimeDescriptor, SpeechRuntimeStatus, SpeechScoreKind, SpeechSegment,
     SpeechSegmentationCapabilities, SpeechSettings, SpeechStart, MAX_SPEECH_CANDIDATES,
@@ -622,17 +622,9 @@ pub async fn compile_context_for_state(
     context::compile(state, workspace_id, session_id, draft).await
 }
 
-pub(crate) struct FeedbackSubmission {
-    pub workspace_id: String,
-    pub request_id: String,
-    pub selected_candidate_id: String,
-    pub rejected_candidate_id: Option<String>,
-    pub scope: Option<SpeechFeedbackScope>,
-}
-
 pub(crate) async fn record_feedback_for_state(
     state: &crate::state::Shared,
-    submission: FeedbackSubmission,
+    submission: genehub_proto::SpeechSelection,
 ) -> Result<SpeechFeedbackReceipt> {
     let request_id = submission.request_id.clone();
     let level = submission
@@ -709,12 +701,12 @@ pub(crate) async fn record_feedback_for_state(
 
 pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -> Result<()> {
     if stream.head.body_length.is_some() {
-        return crate::dataplane::endpoint::send_error(
-            stream,
-            genehub_proto::ErrorCode::BadRequest,
-            "speech.transcribe must be an open-ended duplex stream",
-        )
-        .await;
+        return stream
+            .send_error(
+                genehub_proto::ErrorCode::BadRequest,
+                "speech.transcribe must be an open-ended duplex stream",
+            )
+            .await;
     }
 
     let mut decoder = SpeechFrameDecoder::default();
@@ -727,22 +719,22 @@ pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
                     continue;
                 };
                 if frame.kind != SpeechFrameKind::Start {
-                    return crate::dataplane::endpoint::send_error(
-                        stream,
-                        genehub_proto::ErrorCode::BadRequest,
-                        "Start must be the first speech message",
-                    )
-                    .await;
+                    return stream
+                        .send_error(
+                            genehub_proto::ErrorCode::BadRequest,
+                            "Start must be the first speech message",
+                        )
+                        .await;
                 }
                 break decode_speech_json::<SpeechStart>(&frame)?;
             }
             StreamInput::Fin | StreamInput::Reset(_) => {
-                return crate::dataplane::endpoint::send_error(
-                    stream,
-                    genehub_proto::ErrorCode::BadRequest,
-                    "speech stream ended before Start",
-                )
-                .await
+                return stream
+                    .send_error(
+                        genehub_proto::ErrorCode::BadRequest,
+                        "speech stream ended before Start",
+                    )
+                    .await
             }
         }
     };
@@ -754,15 +746,15 @@ pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             request_id_bytes = start.request_id.len(),
             "speech request used an invalid id; content was withheld"
         );
-        return crate::dataplane::endpoint::send_error(
-            stream,
-            genehub_proto::ErrorCode::BadRequest,
-            format!(
-                "speech request id is invalid（错误编号 {}）",
-                diagnostics.correlation_id
-            ),
-        )
-        .await;
+        return stream
+            .send_error(
+                genehub_proto::ErrorCode::BadRequest,
+                format!(
+                    "speech request id is invalid（错误编号 {}）",
+                    diagnostics.correlation_id
+                ),
+            )
+            .await;
     }
     let context_bytes = serde_json::to_vec(&start.context)
         .map(|encoded| encoded.len())
@@ -791,12 +783,12 @@ pub(crate) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
             false,
         );
         diagnostics.log_failure("validate_start", &diagnostic_error);
-        return crate::dataplane::endpoint::send_error(
-            stream,
-            genehub_proto::ErrorCode::BadRequest,
-            format!("{error:#}（错误编号 {}）", diagnostics.correlation_id),
-        )
-        .await;
+        return stream
+            .send_error(
+                genehub_proto::ErrorCode::BadRequest,
+                format!("{error:#}（错误编号 {}）", diagnostics.correlation_id),
+            )
+            .await;
     }
 
     stream

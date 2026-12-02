@@ -1,14 +1,9 @@
-//! Pairing with another machine, and saying who may pair with this one.
-//!
-//! Two commands that read as opposites and are: `genet machine …` is about
-//! machines this installation can reach, `genet device …` is about clients that
-//! may reach this machine. Keeping the two vocabularies apart is the whole
-//! reason `--machine` exists and `--device` is refused
-//! (`genet-remote-execution.md` §3).
+//! CLI commands for outgoing machine pairings and discovery.
 
 use genehub_proto::HubStatus;
-use serde_json::json;
+use serde_json::{json, Value};
 
+use super::generic::reject_args;
 use super::machines::{self, PairedMachine};
 use super::output::{self, CliFailure};
 use super::rpc::{Pairing, Rpc};
@@ -22,46 +17,45 @@ pub async fn machine(args: &[String]) -> i32 {
         Some("pair") => pair(&args[1..]).await,
         Some("forget") => forget(&args[1..]),
         Some("show") => show(&args[1..]).await,
-        other => Err(unknown("machine", other, "list, pair, forget, show")),
+        other => Err(unknown(other)),
     };
     outcome.map_or_else(output::fail, |value| {
         output::succeed(&format!("machine.{}", verb.unwrap_or_default()), value)
     })
 }
 
-fn unknown(group: &str, given: Option<&str>, expected: &str) -> CliFailure {
+fn unknown(given: Option<&str>) -> CliFailure {
+    let expected = "list, pair, forget, show";
     CliFailure::invalid_args(match given {
-        Some(word) => format!("`{group} {word}` is not a command; expected one of {expected}"),
-        None => format!("`{group}` needs a subcommand; expected one of {expected}"),
+        Some(word) => format!("`machine {word}` is not a command; expected one of {expected}"),
+        None => format!("`machine` needs a subcommand; expected one of {expected}"),
     })
 }
 
-async fn list(args: &[String]) -> Result<serde_json::Value, CliFailure> {
-    if args.is_empty() || args == ["--reachable"] {
-        let machines = reachable().await?;
-        return Ok(json!({"scope": "reachable", "complete": true, "machines": machines}));
-    }
-    if args != ["--paired"] {
-        return Err(CliFailure::invalid_args(
+async fn list(args: &[String]) -> Result<Value, CliFailure> {
+    match args {
+        [flag] if flag == "--paired" => {
+            let store = machines::file()?;
+            Ok(list_json(&machines::load_file(&store)?, &store))
+        }
+        args if args.is_empty() || args == ["--reachable"] => {
+            Ok(json!({"scope": "reachable", "complete": true, "machines": reachable().await?}))
+        }
+        _ => Err(CliFailure::invalid_args(
             "machine list accepts --paired or --reachable, not both",
-        ));
+        )),
     }
-    let machines = machines::load()?;
-    Ok(list_json(
-        &machines,
-        machines::file()?.display().to_string(),
-    ))
 }
 
 /// What `machine list` prints for the direct-pairing store.
 ///
 /// This is the explicit `--paired` view, not the default machine directory.
-fn list_json(machines: &[PairedMachine], store: String) -> serde_json::Value {
+fn list_json(machines: &[PairedMachine], store: &std::path::Path) -> Value {
     let mut value = json!({
         "scope": "paired",
         "complete": true,
         "machines": machines.iter().map(PairedMachine::public).collect::<Vec<_>>(),
-        "store": store,
+        "store": store.display().to_string(),
     });
     if machines.is_empty() {
         value["hint"] = json!(
@@ -74,13 +68,12 @@ fn list_json(machines: &[PairedMachine], store: String) -> serde_json::Value {
 
 /// Default discovery: self + direct credentials + this identity's Hub directory.
 /// An unavailable Hub is an error, never a partial directory presented as complete.
-async fn reachable() -> Result<Vec<serde_json::Value>, CliFailure> {
-    let paired = machines::load()?;
-    let direct: Vec<_> = paired
+async fn reachable() -> Result<Vec<Value>, CliFailure> {
+    let direct: Vec<_> = machines::load()?
         .iter()
-        .map(|m| {
-            let mut row = m.public();
-            row["online"] = json!(null);
+        .map(|machine| {
+            let mut row = machine.public();
+            row["online"] = Value::Null;
             row["source"] = json!("paired");
             row
         })
@@ -91,25 +84,24 @@ async fn reachable() -> Result<Vec<serde_json::Value>, CliFailure> {
     let hello = rpc.hello();
     let (local_id, local_name) = (&hello.machine_id, &hello.machine_name);
     let known = || merge_directory(local_id, local_name, direct.clone(), []);
-    let hub_status = rpc
-        .read_data::<HubStatus>("hub-status", None)
+    let directory_failure = |source, error| directory_error(error, source, &known());
+    let hub_status = super::hub::status(&rpc)
         .await
-        .map_err(|error| directory_error(CliFailure::from(error), "hubStatus", &known()))?;
-    let hub_machines = match hub_status {
+        .map_err(|error| directory_failure("hubStatus", error.into()))?;
+    let hub_machines: Vec<genehub_proto::HubMachine> = match hub_status {
         HubStatus::Unpaired => Vec::new(),
         HubStatus::Paired { .. } => rpc
-            .read_data::<Vec<genehub_proto::HubMachine>>("hub-machines", None)
+            .read_data("hub-machines", None)
             .await
-            .map_err(|error| directory_error(CliFailure::from(error), "hub", &known()))?,
+            .map_err(|error| directory_failure("hub", error.into()))?,
         _ => {
-            return Err(directory_error(
+            return Err(directory_failure(
+                "hubStatus",
                 CliFailure::business(
                     "machineDirectoryUnavailable",
                     "Hub pairing is not ready; retry after it settles",
                     None,
                 ),
-                "hubStatus",
-                &known(),
             ))
         }
     };
@@ -121,7 +113,7 @@ async fn reachable() -> Result<Vec<serde_json::Value>, CliFailure> {
     Ok(merge_directory(local_id, local_name, direct, hub))
 }
 
-fn directory_error(mut error: CliFailure, source: &str, known: &[serde_json::Value]) -> CliFailure {
+fn directory_error(mut error: CliFailure, source: &str, known: &[Value]) -> CliFailure {
     error.details = Some(json!({
         "complete": false, "source": source, "machines": known,
         "upstream": {"code": error.code, "details": error.details},
@@ -133,9 +125,9 @@ fn directory_error(mut error: CliFailure, source: &str, known: &[serde_json::Val
 fn merge_directory(
     local_id: &str,
     local_name: &str,
-    direct: Vec<serde_json::Value>,
-    hub: impl IntoIterator<Item = serde_json::Value>,
-) -> Vec<serde_json::Value> {
+    direct: Vec<Value>,
+    hub: impl IntoIterator<Item = Value>,
+) -> Vec<Value> {
     let mut entries = std::collections::BTreeMap::from([(
         local_id.to_string(),
         json!({
@@ -162,7 +154,7 @@ fn merge_directory(
         {
             sources.push(source.clone());
         }
-        let serde_json::Value::Object(fields) = entry else {
+        let Value::Object(fields) = entry else {
             unreachable!("machine entry");
         };
         previous
@@ -176,29 +168,20 @@ fn merge_directory(
     entries.into_values().collect()
 }
 
-async fn show(args: &[String]) -> Result<serde_json::Value, CliFailure> {
+async fn show(args: &[String]) -> Result<Value, CliFailure> {
     let id = args
         .first()
         .ok_or_else(|| CliFailure::invalid_args("machine show needs a machine id"))?;
-    if id.starts_with('-') || (args.len() != 1 && !(args.len() == 2 && args[1] == "--paired")) {
-        return Err(CliFailure::invalid_args(
-            "machine show needs <machineId> [--paired]",
-        ));
-    }
+    reject_args!(id.starts_with('-') || (args.len() != 1 && !(args.len() == 2 && args[1] == "--paired")) => "machine show needs <machineId> [--paired]");
     if args.len() == 2 {
         return machines::show_paired(id);
     }
     let rows = reachable().await?;
-    let exact = rows
-        .iter()
-        .find(|row| row["machineId"] == id.as_str() || row["deviceHandle"] == id.as_str());
-    if let Some(row) = exact {
+    if let Some(row) = rows.iter().find(|row| row["machineId"] == id.as_str() || row["deviceHandle"] == id.as_str()) {
         return Ok(row.clone());
     }
     crate::hub::unique_machine_handle(rows, id, |row| {
-        row.get("deviceHandle")
-            .and_then(|value| value.as_str())
-            .unwrap_or_else(|| row["machineId"].as_str().unwrap_or(""))
+        row["deviceHandle"].as_str().or_else(|| row["machineId"].as_str()).unwrap_or("")
     })
     .map_err(|()| {
         CliFailure::business(
@@ -210,15 +193,12 @@ async fn show(args: &[String]) -> Result<serde_json::Value, CliFailure> {
     .ok_or_else(|| CliFailure::target_not_found("machine", id))
 }
 
-fn forget(args: &[String]) -> Result<serde_json::Value, CliFailure> {
+fn forget(args: &[String]) -> Result<Value, CliFailure> {
     let id = args
         .first()
         .ok_or_else(|| CliFailure::invalid_args("machine forget needs a machine id"))?;
     let removed = machines::forget(id)?;
-    // Forgetting is one-sided on purpose, and saying so matters: the other
-    // machine still lists this device as authorized until someone revokes it
-    // there, and a caller who believes otherwise has a false sense of having
-    // cleaned up.
+    // Only the peer can revoke the authorization.
     Ok(json!({
         "machineId": id,
         "forgotten": removed,
@@ -227,7 +207,7 @@ fn forget(args: &[String]) -> Result<serde_json::Value, CliFailure> {
     }))
 }
 
-async fn pair(args: &[String]) -> Result<serde_json::Value, CliFailure> {
+async fn pair(args: &[String]) -> Result<Value, CliFailure> {
     #[derive(serde::Deserialize)]
     struct Arguments {
         code: String,
@@ -262,31 +242,30 @@ async fn pair(args: &[String]) -> Result<serde_json::Value, CliFailure> {
         )
     })?;
 
+    let name_on_peer = if credential.machine_name.is_empty() {
+        credential.machine_id.clone()
+    } else {
+        credential.machine_name
+    };
     let machine = PairedMachine {
-        machine_id: credential.machine_id.clone(),
-        name: if credential.machine_name.is_empty() {
-            credential.machine_id.clone()
-        } else {
-            credential.machine_name.clone()
-        },
-        fingerprint: credential.fingerprint.clone(),
-        endpoint: endpoint.clone(),
-        device_id: credential.device_id.clone(),
-        secret: credential.secret.clone(),
+        machine_id: credential.machine_id,
+        name: name_on_peer,
+        fingerprint: credential.fingerprint,
+        endpoint,
+        device_id: credential.device_id,
+        secret: credential.secret,
         paired_at: chrono::Utc::now().to_rfc3339(),
     };
-    machines::remember(machine.clone())?;
+    let public = machine.public();
+    machines::remember(machine)?;
     Ok(json!({
-        "machine": machine.public(),
+        "machine": public,
         "deviceName": name,
         "storedIn": machines::file()?.display().to_string(),
     }))
 }
 
-/// What this installation calls itself when it pairs.
-///
-/// The hostname, because the list this ends up in is read by a person deciding
-/// what to revoke, and "the CLI" on six lines helps nobody.
+/// Human-readable name shown in the peer’s authorized-device list.
 fn default_device_name() -> String {
     let host = std::env::var("HOSTNAME")
         .ok()
@@ -378,7 +357,7 @@ mod tests {
 
     #[test]
     fn an_empty_direct_store_says_which_command_asks_the_hub() {
-        let value = list_json(&[], "/home/a/.local/share/GeneHub/machines.json".into());
+        let value = list_json(&[], std::path::Path::new("/home/a/.local/share/GeneHub/machines.json"));
         assert_eq!(value["machines"], json!([]));
         let hint = value["hint"].as_str().expect("no hint on an empty list");
         assert!(hint.contains("genet machine list"), "{hint}");
@@ -396,7 +375,7 @@ mod tests {
             secret: "never printed".into(),
             paired_at: "2026-10-24T00:00:00Z".into(),
         };
-        let value = list_json(&[machine], "/tmp/machines.json".into());
+        let value = list_json(&[machine], std::path::Path::new("/tmp/machines.json"));
         assert_eq!(value["machines"].as_array().unwrap().len(), 1);
         assert!(value.get("hint").is_none(), "{value}");
     }

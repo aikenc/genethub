@@ -8,7 +8,7 @@ pub(super) fn operation_args(
 ) -> Result<Value, CliFailure> {
     let session = fields.remove("sessionId").expect("required sessionId");
     let action_id = fields.remove("actionId").expect("required actionId");
-    let operation = match command {
+    Ok(match command {
         "provider.configure" => {
             let mut capabilities =
                 std::collections::BTreeMap::<String, genehub_proto::ModelCapabilities>::new();
@@ -28,8 +28,7 @@ pub(super) fn operation_args(
         }
         "provider.verify" => json!({"sessionId": session, "type":"verify", "actionId": action_id}),
         _ => unreachable!("non-mutating provider commands use the view registry"),
-    };
-    Ok(operation)
+    })
 }
 
 /// `<model>:<field>=<value>`, e.g. `claude-opus-5-5:thinking=adaptive`. The

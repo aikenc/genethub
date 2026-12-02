@@ -54,96 +54,90 @@ wire_types! {
         pub visitor_key: Option<String>,
         pub operation: PreviewFeedbackOperation,
     }
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-#[ts(export, export_to = "index.ts")]
-pub enum PreviewFeedbackOperation {
-    Share {
-        path: String,
-        ttl_seconds: u32,
-        #[serde(default)]
-        resources: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        view_only: Option<bool>,
-    },
-    ShareStatic {
-        path: String,
-        ttl_seconds: u32,
-        #[serde(default)]
-        resources: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        view_only: Option<bool>,
-    },
-    OpenStatic {
-        path: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        document_suffix: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        service_run_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        player_allow_turn: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        review: Option<bool>,
-    },
-    Revoke {
-        share_id: String,
-    },
-    Open {
-        path: String,
-        version: String,
-    },
-    Upsert {
-        id: String,
-        annotation: PreviewAnnotation,
-        #[ts(type = "number")]
-        expected_revision: u64,
-    },
-    Remove {
-        id: String,
-        ids: Vec<String>,
-        #[ts(type = "number")]
-        expected_revision: u64,
-    },
-    BeginArtifact {
-        id: String,
-        files: Vec<SessionArtifactFile>,
-        metadata: serde_json::Value,
-    },
-    Chunk {
-        id: String,
-        upload_id: String,
-        file_index: u32,
-        #[ts(type = "number")]
-        offset: u64,
-        data_base64: String,
-    },
-    FinishArtifact {
-        id: String,
-        upload_id: String,
-    },
-    AbortArtifact {
-        id: String,
-        upload_id: String,
-    },
-    Submit {
-        id: String,
-        description: String,
-        annotation_ids: Vec<String>,
-        bundle_paths: Vec<String>,
-    },
-}
-wire_types! {
+
+    #[wire_tag("kind")]
+    pub enum PreviewFeedbackOperation {
+        Share {
+            path: String,
+            ttl_seconds: u32,
+            #[serde(default)]
+            resources: Vec<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            view_only: Option<bool>,
+        },
+        ShareStatic {
+            path: String,
+            ttl_seconds: u32,
+            #[serde(default)]
+            resources: Vec<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            view_only: Option<bool>,
+        },
+        OpenStatic {
+            path: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            document_suffix: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            service_run_id: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            player_allow_turn: Option<bool>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            review: Option<bool>,
+        },
+        Revoke {
+            share_id: String,
+        },
+        Open {
+            path: String,
+            version: String,
+        },
+        Upsert {
+            id: String,
+            annotation: PreviewAnnotation,
+            #[ts(type = "number")]
+            expected_revision: u64,
+        },
+        Remove {
+            id: String,
+            ids: Vec<String>,
+            #[ts(type = "number")]
+            expected_revision: u64,
+        },
+        BeginArtifact {
+            id: String,
+            files: Vec<SessionArtifactFile>,
+            metadata: serde_json::Value,
+        },
+        Chunk {
+            id: String,
+            upload_id: String,
+            file_index: u32,
+            #[ts(type = "number")]
+            offset: u64,
+            data_base64: String,
+        },
+        FinishArtifact {
+            id: String,
+            upload_id: String,
+        },
+        AbortArtifact {
+            id: String,
+            upload_id: String,
+        },
+        Submit {
+            id: String,
+            description: String,
+            annotation_ids: Vec<String>,
+            bundle_paths: Vec<String>,
+        },
+    }
+
     pub struct PreviewShareLink {
         pub share_id: String,
         pub token: String,

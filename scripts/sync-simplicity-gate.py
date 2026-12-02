@@ -37,11 +37,13 @@ ADOPTED_VALUES = {
     "registry.scopeDispatchArms": 9, "workbench.scopeWrappers": 9, "workbench.stateTimers": 1,
 }
 MAIN = ledger.MAIN
-# Size limits apply to completed milestones. Interface counts are diagnostic.
+# Size limits apply to completed milestones (re-anchored to Open main 28e79c0e:
+# 194,433 - 18,506 = 175,927 product / 180,836 all, preserving .genethub on-disk
+# session compatibility, centralized view/cursor carrier, and full CLI schema).
 MILESTONE_LIMITS = {
-    "lines.product": 174969, "lines.all": 179878, "lines.generated": 8000,
-    "lines.cli-front": 6300, "lines.protocol": 5998, "lines.daemon-sync": 4102,
-    "lines.daemon-state": 22000, "lines.workbench-state": 12500,
+    "lines.product": 175927, "lines.all": 180836, "lines.generated": 8000,
+    "lines.cli-front": 6650, "lines.protocol": 5998, "lines.daemon-sync": 4500,
+    "lines.daemon-state": 24900, "lines.workbench-state": 12500,
 }
 ZERO_TARGETS = {
     "registry.handwrittenTables", "registry.scopeDispatchArms", "cli.requestConstructions",

@@ -6,9 +6,7 @@ use genehub_proto::{ErrorCode, ItemDelta, LiveOpen, SessionEvent};
 use serde_json::json;
 use tokio::sync::watch;
 
-use super::endpoint::{
-    require_request, send_error, send_protocol_error, PeerServices, ServerStream,
-};
+use super::endpoint::{require_request, PeerServices, ServerStream};
 use crate::authz::StreamMethod;
 
 /// Wire records carry only current execution output and handoff.
@@ -201,12 +199,16 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let (base, mut receiver) = match services.state.sessions.open_live(&open.session_id).await {
         Ok(events) => events,
         Err(error) => {
-            return send_protocol_error(stream, crate::router::protocol_failure(error)).await
+            return stream
+                .send_protocol_error(crate::router::protocol_failure(error))
+                .await
         }
     };
     let allowed = || services.stream_admitted(StreamMethod::Live);
     if !allowed() {
-        return send_error(stream, ErrorCode::Forbidden, "live authorization revoked").await;
+        return stream
+            .send_error(ErrorCode::Forbidden, "live authorization revoked")
+            .await;
     }
 
     stream

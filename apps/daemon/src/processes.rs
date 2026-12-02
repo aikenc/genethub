@@ -1,35 +1,8 @@
-//! What an agent left running, and whose it is.
-//!
-//! An agent is a thing that runs commands, so by the end of a turn it has
-//! usually started and finished dozens. Some do not finish: `npm run dev`,
-//! `cargo watch`, a test server the model started in order to curl it once.
-//! Nobody decided those should keep running — the turn simply ended while they
-//! were still going, and on a machine people leave running they stay up until
-//! somebody notices a port is taken.
-//!
-//! Noticing is the entire feature. This does not stop anything on its own; it
-//! answers "what is still running, and which conversation started it" so that
-//! a person can see it and decide. That ordering is deliberate — the right to
-//! let a process outlive its turn is worth having only once there is a way to
-//! see it and end it.
-//!
-//! **Whose is it.** We do not run the commands; the agent CLI does, inside its
-//! own process. So ownership is inferred from the operating system rather than
-//! recorded at spawn, by two rules that cover each other's gaps:
-//!
-//! - Still in the agent's **process group**. The agent is started in a group of
-//!   its own (`crate::adapter::owned_child`), and children inherit it. This
-//!   still finds a process whose parent has died and which init has adopted.
-//! - Still **descended** from the agent. This finds a process that left the
-//!   group by starting a session of its own, which is what a well-behaved
-//!   runner of commands does to its children.
-//!
-//! What escapes both has detached twice over, and a process that has done that
-//! has said as clearly as POSIX allows that it intends to outlive whoever
-//! started it.
+//! Observes processes that outlive an Agent turn. Ownership is inferred from
+//! either process-group membership or descent from a verified live Agent.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use genehub_proto::BackgroundProcess;
@@ -139,14 +112,14 @@ impl Processes {
             error: None,
             completed: false,
         };
-        let Some(agent) = self.agents.read().await.get(session_id).cloned() else {
+        let Some(agent) = self.owner(session_id).await else {
             return receipt;
         };
         let Some(rows) = census().await else {
             receipt.error = Some("process census unavailable before shutdown; descendant cleanup remains unconfirmed".into());
             return receipt;
         };
-        let owned = claimed_by(&rows, &agent, agent.watched_at.elapsed().as_secs(), true);
+        let owned = agent.claimed(&rows, true);
         if owned.len() > 4096 {
             receipt.error =
                 Some("process cleanup exceeds the 4096-process observation bound".into());
@@ -191,9 +164,7 @@ impl Processes {
         workspace: Option<&str>,
     ) -> (Vec<BackgroundProcess>, HashMap<u32, Vec<BackgroundProcess>>) {
         let mut agents = self.agents.read().await.clone();
-        if let Some(workspace) = workspace {
-            agents.retain(|_, agent| agent.workspace_id == workspace);
-        }
+        agents.retain(|_, agent| workspace.is_none_or(|id| agent.workspace_id == id));
         if agents.is_empty() && roots.is_empty() {
             return Default::default();
         }
@@ -206,52 +177,44 @@ impl Processes {
             .expect("process census query is infallible");
         let mut found = Vec::new();
         for (session_id, agent) in agents {
-            for row in claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs(), false) {
+            for row in agent.claimed(&census, false) {
                 let mut process = row.observed(session_id.clone(), row.parent);
                 process.workspace_id = Some(agent.workspace_id.clone());
                 found.push(process);
             }
         }
-        // Oldest first: the one that has been running longest is the one most
-        // likely to have been forgotten.
         found.sort_by(|left, right| {
-            right
-                .running_for_seconds
-                .cmp(&left.running_for_seconds)
-                .then(left.pid.cmp(&right.pid))
-                .then(left.session_id.cmp(&right.session_id))
+            (
+                Reverse(left.running_for_seconds),
+                left.pid,
+                &left.session_id,
+            )
+                .cmp(&(
+                    Reverse(right.running_for_seconds),
+                    right.pid,
+                    &right.session_id,
+                ))
         });
         (found, registered_trees(&census, roots))
     }
 
-    /// Ends one process and everything below it.
-    ///
-    /// The pid is checked against the session that claims it first. A pid is
-    /// not a capability — it is a small integer that the caller may have
-    /// guessed, may have read somewhere else, or may have learned before the
-    /// process exited and the number was reused. Only a pid this session's
-    /// agent is currently answerable for may be ended through here.
+    /// Ends a process and its descendants after verifying session ownership.
     pub async fn stop(&self, session_id: &str, pid: u32) -> Stopped {
-        let Some(agent) = self.agents.read().await.get(session_id).cloned() else {
+        let Some(agent) = self.owner(session_id).await else {
             return Stopped::NotThisSession;
         };
         let Some(census) = census().await else {
             tracing::warn!(session = %session_id, pid, "cannot end a process: the operating system did not answer");
             return Stopped::Unknown;
         };
-        let claimed = claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs(), false);
+        let claimed = agent.claimed(&census, false);
         let Some(row) = claimed.iter().find(|row| row.pid == pid) else {
             tracing::warn!(session = %session_id, pid, "refused to end a process this session does not own");
             return Stopped::NotThisSession;
         };
         tracing::info!(session = %session_id, pid, command = %row.command, "ending a process left running");
-        let ids = descendants(claimed.iter().copied(), row.pid);
-        let owned: Vec<_> = claimed
-            .into_iter()
-            .filter(|row| ids.contains(&row.pid))
-            .collect();
-        let stopped = self.terminate(&owned).await;
-        if stopped {
+        let owned = subtree(claimed.into_iter(), pid).collect::<Vec<_>>();
+        if self.terminate(&owned).await {
             Stopped::Yes
         } else {
             Stopped::Unknown
@@ -264,11 +227,11 @@ impl Processes {
     }
 
     async fn stop_session(&self, session_id: &str, verify: bool) -> anyhow::Result<usize> {
-        let Some(agent) = self.agents.read().await.get(session_id).cloned() else {
+        let Some(agent) = self.owner(session_id).await else {
             return Ok(0);
         };
         let before = required_census("process census unavailable; cleanup is unconfirmed").await?;
-        let claimed = claimed_by(&before, &agent, agent.watched_at.elapsed().as_secs(), false);
+        let claimed = agent.claimed(&before, false);
         // Signal each verified pid, never its whole group: a row still in the
         // Agent's group must not take the Agent down before its own abort
         // protocol runs.
@@ -277,25 +240,20 @@ impl Processes {
             return Ok(if stopped { claimed.len() } else { 0 });
         }
         let after = required_census("process cleanup could not be verified").await?;
-        let remaining = claimed_by(&after, &agent, agent.watched_at.elapsed().as_secs(), false);
+        let remaining = agent.claimed(&after, false);
         let known_remaining = claimed
             .iter()
             .filter(|old| CleanupIdentity::from_row(old).present_in(&after, 0))
             .count();
-        if !remaining.is_empty() || known_remaining > 0 {
-            anyhow::bail!(
-                "{} session processes have not stopped",
-                remaining.len().max(known_remaining)
-            );
-        }
+        let remaining = remaining.len().max(known_remaining);
+        anyhow::ensure!(
+            remaining == 0,
+            "{remaining} session processes have not stopped"
+        );
         Ok(claimed.len())
     }
 
-    /// Ends detached descendants for several sessions in one census.
-    ///
-    /// Shutdown closes many Agents; paying for a process census per session
-    /// both slows the drain and starves the host's exit budget. One snapshot
-    /// is enough to find the processes that left the Agent's own group.
+    /// Ends descendants outside their Agent groups using one shared census.
     pub(crate) async fn stop_detached_for(&self, session_ids: &[String]) -> usize {
         let Some(census) = census().await else {
             tracing::warn!(
@@ -304,14 +262,15 @@ impl Processes {
             return 0;
         };
         let agents = self.owners(session_ids).await;
-        let mut owned = Vec::new();
-        for agent in agents {
-            owned.extend(
-                claimed_by(&census, &agent, agent.watched_at.elapsed().as_secs(), false)
+        let owned: Vec<_> = agents
+            .iter()
+            .flat_map(|agent| {
+                agent
+                    .claimed(&census, false)
                     .into_iter()
-                    .filter(|row| row.group != agent.pid),
-            );
-        }
+                    .filter(|row| row.group != agent.pid)
+            })
+            .collect();
         self.terminate(&owned).await;
         owned.len()
     }
@@ -353,6 +312,10 @@ impl Processes {
             tracing::warn!(session = %session_id, %error, "cannot end what a session left running");
             0
         })
+    }
+
+    async fn owner(&self, session_id: &str) -> Option<Agent> {
+        self.agents.read().await.get(session_id).cloned()
     }
 
     async fn owners(&self, session_ids: &[String]) -> Vec<Agent> {
@@ -403,17 +366,18 @@ impl Row {
     }
 }
 
-/// The processes of a session's agent. Inventory and direct termination select
-/// descendants only. The durable cleanup receipt also records the Agent itself.
-///
-/// **Nothing is claimed unless the agent is still there to answer for it.** A
-/// pid is a small integer the operating system hands out again, and an agent
-/// that exited an hour ago may have had its number taken by something
-/// unrelated. Claiming that thing's group would mean listing a stranger's
-/// processes under somebody's conversation and offering a button that ends
-/// them. The cost of the rule is that an agent which crashed takes the
-/// visibility of its leftovers with it; the alternative cost is ending
-/// processes that were never ours, which is not a trade.
+// Claim rows only while the recorded Agent is live. Its PID can be reused.
+impl Agent {
+    fn claimed<'a>(&self, rows: &'a [Row], include_root: bool) -> Vec<&'a Row> {
+        claimed_by(
+            rows,
+            self,
+            self.watched_at.elapsed().as_secs(),
+            include_root,
+        )
+    }
+}
+
 fn claimed_by<'a>(
     census: &'a [Row],
     agent: &Agent,
@@ -455,14 +419,7 @@ fn descendants<'a>(rows: impl Iterator<Item = &'a Row> + Clone, root: u32) -> Ha
     descendants
 }
 
-/// Asks the operating system what is running.
-///
-/// Through `ps` rather than `/proc`, because the answer is needed on macOS as
-/// well and one implementation that is exercised on both beats two of which
-/// only one is ever run by a test. The fields chosen are the portable ones:
-/// `stat` excludes exited children that are still awaiting reap,
-/// `etime` rather than `lstart`, and `args` last because it is the only one
-/// that contains spaces.
+/// POSIX census uses portable ps columns and leaves command arguments last.
 async fn census() -> Option<Vec<Row>> {
     if crate::guest_paths::windows_host() {
         return windows_census().await;
@@ -473,10 +430,7 @@ async fn census() -> Option<Vec<Row>> {
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    // Every failure below leaves the caller unable to answer, so each is worth
-    // telling apart in a log we read after release: a machine where `ps` is
-    // missing, one where it is too slow, and one where it refuses are three
-    // different bug reports.
+    // Log timeout, launch, and exit failures separately.
     let output = match tokio::time::timeout(CENSUS_TIMEOUT, command.output()).await {
         Err(_) => {
             tracing::warn!(
@@ -541,24 +495,18 @@ fn parse_elapsed(field: &str) -> Option<u64> {
         Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
         None => (0, field),
     };
-    let mut fields = clock.rsplit(':');
-    let seconds = fields.next()?.parse::<u64>().ok()?;
-    let minutes = fields.next()?.parse::<u64>().ok()?;
-    let hours = fields
-        .next()
-        .map(str::parse::<u64>)
-        .transpose()
-        .ok()?
-        .unwrap_or(0);
+    let mut fields = clock.rsplit(':').map(str::parse::<u64>);
+    let seconds = fields.next()?.ok()?;
+    let minutes = fields.next()?.ok()?;
+    let hours = fields.next().transpose().ok()?.unwrap_or(0);
     if fields.next().is_some() {
         return None;
     }
-    days.checked_mul(24)?
-        .checked_add(hours)?
-        .checked_mul(60)?
-        .checked_add(minutes)?
-        .checked_mul(60)?
-        .checked_add(seconds)
+    [(24, hours), (60, minutes), (60, seconds)]
+        .into_iter()
+        .try_fold(days, |total, (scale, part)| {
+            total.checked_mul(scale)?.checked_add(part)
+        })
 }
 
 #[cfg(test)]
@@ -610,23 +558,15 @@ async fn terminate_snapshot(owned: &[&Row]) -> bool {
             if !present(&current, row, true) {
                 continue;
             }
-            let mut command = if crate::guest_paths::windows_host() {
-                let mut c = crate::os_process::Command::new("taskkill.exe");
-                c.args(["/PID", &row.pid.to_string()]);
-                if force {
-                    c.arg("/F");
-                }
-                c
-            } else {
-                let mut c = crate::os_process::Command::new("kill");
-                c.args([
-                    if force { "-KILL" } else { "-TERM" },
-                    "--",
-                    &row.pid.to_string(),
-                ]);
-                c
+            let pid = row.pid.to_string();
+            let (program, args): (_, &[_]) = match (crate::guest_paths::windows_host(), force) {
+                (true, false) => ("taskkill.exe", &["/PID", pid.as_str()]),
+                (true, true) => ("taskkill.exe", &["/PID", pid.as_str(), "/F"]),
+                (false, false) => ("kill", &["-TERM", "--", pid.as_str()]),
+                (false, true) => ("kill", &["-KILL", "--", pid.as_str()]),
             };
-            command.kill_on_drop(true);
+            let mut command = crate::os_process::Command::new(program);
+            command.args(args.iter().copied()).kill_on_drop(true);
             if tokio::time::timeout(CENSUS_TIMEOUT, command.output())
                 .await
                 .is_err()
@@ -638,10 +578,17 @@ async fn terminate_snapshot(owned: &[&Row]) -> bool {
             tokio::time::sleep(crate::process::GRACE).await;
         }
     }
-    let Some(current) = census().await else {
-        return false;
-    };
-    !owned.iter().any(|row| present(&current, row, false))
+    census()
+        .await
+        .is_some_and(|current| !owned.iter().any(|row| present(&current, row, false)))
+}
+
+fn subtree<'a>(
+    rows: impl Iterator<Item = &'a Row> + Clone,
+    root: u32,
+) -> impl Iterator<Item = &'a Row> {
+    let ids = descendants(rows.clone(), root);
+    rows.filter(move |row| ids.contains(&row.pid))
 }
 
 /// Diagnostic ancestry for explicitly authenticated application roots. These rows
@@ -650,12 +597,9 @@ fn registered_trees(current: &[Row], roots: &HashSet<u32>) -> HashMap<u32, Vec<B
     roots
         .iter()
         .map(|&root| {
-            let ids = descendants(current.iter(), root);
             (
                 root,
-                current
-                    .iter()
-                    .filter(|r| ids.contains(&r.pid))
+                subtree(current.iter(), root)
                     .map(|row| {
                         row.observed(String::new(), if row.pid == root { 0 } else { row.parent })
                     })

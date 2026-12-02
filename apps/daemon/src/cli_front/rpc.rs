@@ -9,6 +9,7 @@ use genehub_proto::{
     Call, HelloResult, HubClaimResult, HubTicket, LiveOpen, PeerAuth, PeerHello, ProtocolError,
     SyncBatch, SyncOp, SyncRead, LIVE_METHOD,
 };
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use super::machines::PairedMachine;
@@ -62,14 +63,13 @@ impl ConnectError {
     }
 }
 
+pub(super) use crate::dataplane::endpoint::JSON_CODEC;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) type OpenStream<S = ClientStream> = (genehub_proto::ExchangeResponseHead, S);
 
 pub struct Rpc {
     endpoint: ClientEndpoint,
-    // This monitor owns the Fabric pump until the endpoint has sent CLOSE.
-    // Dropping its handle detaches it; aborting it on normal RPC drop would
-    // tear down the carrier before the local stream cancellation is observed.
+    // Let the detached monitor keep the carrier alive through stream cancellation.
     transport_monitor: tokio::task::JoinHandle<()>,
     hello: HelloResult,
     live_allowed: bool,
@@ -90,19 +90,53 @@ impl Rpc {
         let state = super::local_state().map_err(ConnectError::Unavailable)?;
         let (endpoint, monitor) =
             crate::dataplane::endpoint::cli_endpoint(state, super::caller_principal());
-        Self::connected(endpoint, monitor).await.map(Arc::new)
+        Self::connected(endpoint, monitor, true).await.map(Arc::new)
     }
 
     pub async fn connect_remote(machine: &PairedMachine) -> Result<Arc<Self>, ConnectError> {
         let machine = machine.clone();
-        Self::on_carrier(async move { Self::dial_paired(&machine).await }).await
+        Self::on_carrier(async move {
+            let (endpoint, monitor) = link_up(
+                &machine.endpoint,
+                route_of(&machine.endpoint)?,
+                &machine.secret,
+                crate::channel_auth::device_context(&machine.device_id),
+                |nonce, proof| PeerAuth::Device {
+                    device_id: machine.device_id.clone(),
+                    nonce,
+                    proof,
+                },
+            )
+            .await?;
+            let rpc = Self::connected(endpoint, monitor, true).await?;
+            verify_remote_identity(&rpc.hello, &machine)?;
+            Ok(rpc)
+        })
+        .await
     }
 
     pub(super) async fn dial_hosted(
         ticket: HubTicket,
         dedicated: bool,
     ) -> Result<Arc<Self>, ConnectError> {
-        Self::on_carrier(async move { Self::connect_hosted(&ticket, dedicated).await }).await
+        Self::on_carrier(async move {
+            let (endpoint, monitor) = link_up(
+                &ticket.url,
+                &ticket.fabric_route_ticket,
+                &ticket.channel_secret,
+                crate::channel_auth::hosted_context(&ticket.channel_capability),
+                |nonce, proof| PeerAuth::Hosted {
+                    capability_id: ticket.channel_capability.clone(),
+                    nonce,
+                    proof,
+                },
+            )
+            .await?;
+            // The hosted ticket and proof authenticate the peer. The Hello fingerprint
+            // uses a different digest than the Hub's enrollment fingerprint.
+            Self::connected(endpoint, monitor, dedicated).await
+        })
+        .await
     }
 
     async fn on_carrier(
@@ -116,58 +150,10 @@ impl Rpc {
             .map(Arc::new)
     }
 
-    /// Connects to a machine this installation has already paired with.
-    ///
-    /// The relay in the middle is asked for a route and nothing else. It never
-    /// learns whether this device is allowed in, because it could not answer:
-    /// the authorized-device list lives on the machine being called.
-    async fn dial_paired(machine: &PairedMachine) -> Result<Self, ConnectError> {
-        let (endpoint, monitor) = link_up(
-            &machine.endpoint,
-            route_of(&machine.endpoint)?,
-            &machine.secret,
-            crate::channel_auth::device_context(&machine.device_id),
-            |nonce, proof| PeerAuth::Device {
-                device_id: machine.device_id.clone(),
-                nonce,
-                proof,
-            },
-        )
-        .await?;
-        let rpc = Self::connected(endpoint, monitor).await?;
-        verify_remote_identity(&rpc.hello, machine)?;
-        Ok(rpc)
-    }
-
-    /// Connects with a capability a Hub issued for this machine.
-    async fn connect_hosted(ticket: &HubTicket, dedicated: bool) -> Result<Self, ConnectError> {
-        let (endpoint, monitor) = link_up(
-            &ticket.url,
-            &ticket.fabric_route_ticket,
-            &ticket.channel_secret,
-            crate::channel_auth::hosted_context(&ticket.channel_capability),
-            |nonce, proof| PeerAuth::Hosted {
-                capability_id: ticket.channel_capability.clone(),
-                nonce,
-                proof,
-            },
-        )
-        .await?;
-        let mut rpc = Self::connected(endpoint, monitor).await?;
-        // Hub tickets hash the enrollment public key (`publicKeyFingerprint`).
-        // `Hello.fingerprint` hashes `machine_id:secret` for local display.
-        // Those strings never match; treating them as the same identity key
-        // made every `genet --machine` hosted hop fail after a ticket was
-        // issued. The ticket plus channel proof already named the peer.
-        // A later Hello field that carries the public-key digest can restore
-        // this comparison without blocking remote shell.
-        rpc.live_allowed = dedicated;
-        Ok(rpc)
-    }
-
     async fn connected(
         data: ClientEndpoint,
         monitor: tokio::task::JoinHandle<()>,
+        live_allowed: bool,
     ) -> Result<Self, ConnectError> {
         let identity = exchange(&data, genehub_proto::PROTOCOL_IDENTITY_METHOD, Vec::new())
             .await
@@ -180,7 +166,7 @@ impl Rpc {
             endpoint: data,
             transport_monitor: monitor,
             hello: decode_identity(&identity)?,
-            live_allowed: true,
+            live_allowed,
         })
     }
 
@@ -194,21 +180,12 @@ impl Rpc {
         !self.transport_monitor.is_finished()
     }
 
-    pub(super) async fn action<T: serde::de::DeserializeOwned>(
+    pub(super) async fn action<T: DeserializeOwned>(
         &self,
         name: &str,
         args: Value,
     ) -> Result<T, RpcError> {
-        let call = Call::from_arguments(name, args).map_err(encode_error)?;
-        self.call_result(&call, None).await
-    }
-
-    pub(super) async fn call_result<T: serde::de::DeserializeOwned>(
-        &self,
-        call: &Call,
-        wrong_kind: Option<&str>,
-    ) -> Result<T, RpcError> {
-        action_data(self.call_envelope(call).await?, wrong_kind)
+        action_on(&self.endpoint, name, args).await
     }
 
     pub(super) async fn hub_claim(&self) -> Result<HubClaimResult, RpcError> {
@@ -223,24 +200,18 @@ impl Rpc {
         }
         let body = serde_json::to_vec(&open)
             .map_err(|error| RpcError::Transport(format!("encode live scope: {error}")))?;
-        tokio::time::timeout(CALL_TIMEOUT, async {
-            let (head, stream) = self.open_exchange(LIVE_METHOD, Value::Null, body).await?;
-            if head.metadata["codec"] != "json-u32be"
-                || head.metadata["sessionId"] != open.session_id
-            {
-                return Err(RpcError::Transport("invalid live response".into()));
-            }
-            let base = head.metadata["baseRevision"]
-                .as_u64()
-                .ok_or_else(|| RpcError::Transport("missing live base revision".into()))?;
-            Ok((base, JsonFrames::new(stream)))
-        })
-        .await
-        .map_err(|_| RpcError::Transport("timed out opening live updates".into()))?
+        let (head, stream) = self.open_with_deadline(LIVE_METHOD, Value::Null, body, || "timed out opening live updates".into()).await?;
+        if head.metadata["codec"] != JSON_CODEC || head.metadata["sessionId"] != open.session_id {
+            return Err(RpcError::Transport("invalid live response".into()));
+        }
+        let base = head.metadata["baseRevision"]
+            .as_u64()
+            .ok_or_else(|| RpcError::Transport("missing live base revision".into()))?;
+        Ok((base, JsonFrames::new(stream)))
     }
 
     pub async fn call_envelope(&self, call: &Call) -> Result<Value, RpcError> {
-        call_envelope(&self.endpoint, call).await
+        json_exchange(&self.endpoint, genehub_proto::CALL_METHOD, call).await
     }
 
     pub(super) async fn read_content(
@@ -256,12 +227,9 @@ impl Rpc {
         scope: &str,
         query: Option<Value>,
     ) -> Result<HashMap<String, Value>, RpcError> {
-        let request =
-            serde_json::to_vec(&initial_scope(scope, query, false)).map_err(encode_error)?;
+        let request = scope_body(scope, query, false)?;
         let body = exchange(&self.endpoint, genehub_proto::SYNC_METHOD, request).await?;
-        let maximum = crate::dataplane::sync_publication::frame_limit(
-            genehub_proto::registry::view_registration(scope),
-        );
+        let maximum = scope_frame_limit(scope);
         decode_sync_snapshot(&body, maximum, genehub_proto::MAX_SYNC_READ_BYTES)
             .map_err(|error| RpcError::Transport(format!("decode sync view {scope}: {error:#}")))
     }
@@ -271,20 +239,13 @@ impl Rpc {
         scope: &str,
         query: Option<Value>,
     ) -> Result<OpenStream<JsonFrames>, RpcError> {
-        let body = serde_json::to_vec(&initial_scope(scope, query, true)).map_err(encode_error)?;
+        let body = scope_body(scope, query, true)?;
         let (head, stream) = self
             .open_exchange(genehub_proto::SYNC_METHOD, Value::Null, body)
             .await?;
-        let maximum = crate::dataplane::sync_publication::frame_limit(
-            genehub_proto::registry::view_registration(scope),
-        );
-        Ok((
-            head,
-            JsonFrames {
-                maximum,
-                ..JsonFrames::new(stream)
-            },
-        ))
+        let mut frames = JsonFrames::new(stream);
+        frames.maximum = scope_frame_limit(scope);
+        Ok((head, frames))
     }
 
     pub async fn read_object(&self, scope: &str, query: Option<Value>) -> Result<Value, RpcError> {
@@ -298,7 +259,7 @@ impl Rpc {
         genehub_proto::session_views::restore_rows(value, objects).map_err(decode_error)
     }
 
-    pub async fn read_data<T: serde::de::DeserializeOwned>(
+    pub async fn read_data<T: DeserializeOwned>(
         &self,
         scope: &str,
         query: Option<Value>,
@@ -312,27 +273,33 @@ impl Rpc {
         metadata: Value,
         body: Vec<u8>,
     ) -> Result<OpenStream, RpcError> {
-        let exchange = async {
+        self.open_with_deadline(method, metadata, body, || format!("timed out waiting for {method}")).await
+    }
+
+    async fn open_with_deadline(
+        &self,
+        method: &str,
+        metadata: Value,
+        body: Vec<u8>,
+        timeout_message: impl FnOnce() -> String,
+    ) -> Result<OpenStream, RpcError> {
+        let open = async {
             let mut stream = if method == genehub_proto::PTY_METHOD {
-                self.endpoint
-                    .open_unfinished_stream(method, metadata, body)
-                    .await
+                self.endpoint.open_unfinished_stream(method, metadata, body).await
             } else {
-                self.endpoint
-                    .open_stream(method, metadata, body, None)
-                    .await
+                self.endpoint.open_stream(method, metadata, body, None).await
             }
             .map_err(|error| RpcError::Transport(format!("open {method}: {error:#}")))?;
-            let head = stream
+            let mut head = stream
                 .response_head()
                 .await
                 .map_err(|error| RpcError::Transport(format!("{method} head: {error:#}")))?;
-            check_status(&head)?;
+            check_status(&mut head)?;
             Ok((head, stream))
         };
-        tokio::time::timeout(CALL_TIMEOUT, exchange)
+        tokio::time::timeout(CALL_TIMEOUT, open)
             .await
-            .map_err(|_| RpcError::Transport(format!("timed out waiting for {method}")))?
+            .map_err(|_| RpcError::Transport(timeout_message()))?
     }
 }
 
@@ -355,15 +322,9 @@ impl JsonFrames {
         self.stream.next_chunk().await.transpose()
     }
 
-    pub(super) async fn next<T: serde::de::DeserializeOwned>(
-        &mut self,
-    ) -> anyhow::Result<Option<T>> {
+    pub(super) async fn next<T: DeserializeOwned>(&mut self) -> anyhow::Result<Option<T>> {
         loop {
-            if let Some(frame) = crate::dataplane::frame::json_message(
-                &mut self.buffer,
-                self.maximum,
-                "invalid JSON frame length",
-            )? {
+            if let Some(frame) = crate::dataplane::frame::json_message(&mut self.buffer, self.maximum, "invalid JSON frame length")? {
                 return Ok(Some(frame));
             }
             let Some(chunk) = self.chunk().await? else {
@@ -375,19 +336,11 @@ impl JsonFrames {
     }
 }
 
-/// The route a rendezvous URL is asking for.
-///
-/// Self-hosted endpoints carry it in the URL because that is the whole address
-/// someone copies; a hosted ticket carries it separately, since the Hub issues
-/// the route and the address independently.
+/// Extracts the first route parameter from a self-hosted rendezvous URL.
 fn route_of(endpoint: &str) -> Result<&str, ConnectError> {
-    let query = endpoint
+    endpoint
         .split_once('?')
-        .map(|(_, query)| query)
-        .unwrap_or("");
-    query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("route="))
+        .and_then(|(_, query)| query.split('&').find_map(|pair| pair.strip_prefix("route=")))
         .filter(|route| !route.is_empty())
         .ok_or_else(|| {
             ConnectError::Unavailable(
@@ -397,12 +350,7 @@ fn route_of(endpoint: &str) -> Result<&str, ConnectError> {
         })
 }
 
-/// A connection that may do exactly one thing: redeem the invitation it was
-/// opened with.
-///
-/// Its own type rather than an `Rpc` with a note attached, because the machine
-/// refuses everything else on such a connection. A caller that cannot express
-/// the mistake cannot make it.
+/// Bootstrap connection limited to redeeming its invitation.
 pub struct Pairing {
     endpoint: ClientEndpoint,
     _link: tokio::task::JoinHandle<()>,
@@ -437,19 +385,25 @@ impl Pairing {
         invite_id: &str,
         device_name: &str,
     ) -> Result<genehub_proto::DeviceCredential, RpcError> {
-        let call = Call::from_arguments(
+        action_on(
+            &self.endpoint,
             "device.claim",
             json!({"code": invite_id, "deviceName": device_name}),
         )
-        .map_err(encode_error)?;
-        action_data(call_envelope(&self.endpoint, &call).await?, None)
+        .await
     }
 }
 
-/// Dials, proves both directions, and starts the encrypted endpoint.
-///
-/// The returned task owns the socket pumps, so the link lives exactly as long
-/// as whoever is speaking over it.
+async fn action_on<T: DeserializeOwned>(
+    endpoint: &ClientEndpoint,
+    name: &str,
+    args: Value,
+) -> Result<T, RpcError> {
+    let call = Call::from_arguments(name, args).map_err(encode_error)?;
+    action_data(json_exchange(endpoint, genehub_proto::CALL_METHOD, &call).await?, None)
+}
+
+/// Starts an encrypted endpoint after mutual proof. The monitor owns its carrier.
 async fn link_up(
     endpoint: &str,
     route_ticket: &str,
@@ -457,7 +411,7 @@ async fn link_up(
     context: String,
     authenticate: impl FnOnce(String, String) -> PeerAuth,
 ) -> Result<(ClientEndpoint, tokio::task::JoinHandle<()>), ConnectError> {
-    let nonce = fresh_nonce();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
     let proof = crate::channel_auth::client_proof(secret, &context, &nonce);
     let hello = PeerHello {
         version: genehub_proto::DATA_PLANE_VERSION,
@@ -467,16 +421,14 @@ async fn link_up(
     };
     let mut transport_url = crate::http::Url::parse(endpoint)
         .map_err(|error| ConnectError::Protocol(error.to_string()))?;
-    let (routes, other): (Vec<_>, Vec<_>) = transport_url
-        .query_pairs()
-        .into_owned()
-        .partition(|(name, _)| name == "route");
-    if routes.len() > 1
-        || routes
-            .first()
-            .is_some_and(|(_, value)| value != route_ticket)
-    {
-        return Err(ConnectError::Protocol("ambiguous rendezvous route".into()));
+    let mut route_seen = false;
+    let mut other = Vec::new();
+    for (key, value) in transport_url.query_pairs().into_owned() {
+        if key != "route" {
+            other.push((key, value));
+        } else if std::mem::replace(&mut route_seen, true) || value != route_ticket {
+            return Err(ConnectError::Protocol("ambiguous rendezvous route".into()));
+        }
     }
     transport_url.set_query(None);
     if !other.is_empty() {
@@ -490,9 +442,7 @@ async fn link_up(
             "that machine uses a different data-plane version".into(),
         ));
     }
-    // The proof is what makes the relay uninteresting: whoever is holding the
-    // other end of this route either knows the secret or does not, and
-    // occupying the slot in front of the machine proves nothing.
+    // Verify the peer's secret even when the relay accepted the route.
     let expected =
         crate::channel_auth::server_proof(secret, &context, &nonce, &link.welcome.server_nonce);
     crate::channel_auth::verify_proof(&expected, &link.welcome.proof).map_err(|_| {
@@ -520,11 +470,6 @@ fn dial_refusal(error: crate::transport::fabric::DialError) -> ConnectError {
     }
 }
 
-/// The 16 random bytes a peer challenge has to be.
-fn fresh_nonce() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
-}
-
 fn decode_identity(identity: &[u8]) -> Result<HelloResult, ConnectError> {
     // Report an upgrade for an older or newer peer even if its other fields
     // cannot be decoded by this generation of the CLI.
@@ -542,11 +487,7 @@ fn decode_identity(identity: &[u8]) -> Result<HelloResult, ConnectError> {
         .map_err(|error| ConnectError::Protocol(format!("invalid peer identity: {error}")))
 }
 
-/// Checks that the machine that answered is the one that was called.
-///
-/// A mutually authenticated identity withholds the machine's public fields —
-/// the key exchange already proved who this is, and repeating them would tell
-/// a relay who is on the other end. Only a filled-in field is checked.
+/// Check nonempty identity fields when a directly paired peer advertises them.
 fn verify_remote_identity(
     hello: &HelloResult,
     machine: &PairedMachine,
@@ -566,21 +507,24 @@ fn verify_remote_identity(
     Ok(())
 }
 
-fn initial_scope(scope: &str, query: Option<Value>, watch: bool) -> SyncRead {
-    SyncRead {
+fn scope_frame_limit(scope: &str) -> usize {
+    crate::dataplane::sync_publication::frame_limit(genehub_proto::registry::view_registration(
+        scope,
+    ))
+}
+
+fn scope_body(scope: &str, query: Option<Value>, watch: bool) -> Result<Vec<u8>, RpcError> {
+    serde_json::to_vec(&SyncRead {
         scope: scope.into(),
         query,
         watch,
         known: None,
         known_items: None,
-    }
+    })
+    .map_err(encode_error)
 }
 
-async fn call_envelope(endpoint: &ClientEndpoint, call: &Call) -> Result<Value, RpcError> {
-    json_exchange(endpoint, genehub_proto::CALL_METHOD, call).await
-}
-
-pub(super) fn action_data<T: serde::de::DeserializeOwned>(
+pub(super) fn action_data<T: DeserializeOwned>(
     mut reply: Value,
     wrong_kind: Option<&str>,
 ) -> Result<T, RpcError> {
@@ -604,7 +548,7 @@ fn decode_error(error: serde_json::Error) -> RpcError {
     RpcError::Transport(format!("decode reply: {error}"))
 }
 
-async fn json_exchange<T: serde::de::DeserializeOwned>(
+async fn json_exchange<T: DeserializeOwned>(
     endpoint: &ClientEndpoint,
     method: &str,
     request: &impl serde::Serialize,
@@ -629,7 +573,7 @@ async fn exchange(
     } else {
         payload + crate::dataplane::frame::MESSAGE_PREFIX_BYTES
     };
-    let response = tokio::time::timeout(
+    let mut response = tokio::time::timeout(
         CALL_TIMEOUT,
         endpoint.exchange_bounded(
             method,
@@ -642,21 +586,18 @@ async fn exchange(
     .await
     .map_err(|_| RpcError::Transport("timed out waiting for a reply".into()))?
     .map_err(|error| RpcError::Transport(format!("data-plane RPC failed: {error:#}")))?;
-    check_status(&response.head)?;
+    check_status(&mut response.head)?;
     Ok(response.body)
 }
 
-fn check_status(head: &genehub_proto::ExchangeResponseHead) -> Result<(), RpcError> {
-    if let Some(error) = &head.error {
-        return Err(RpcError::Remote(error.clone()));
+fn check_status(head: &mut genehub_proto::ExchangeResponseHead) -> Result<(), RpcError> {
+    match (head.status, head.error.take()) {
+        (_, Some(error)) => Err(RpcError::Remote(error)),
+        (200, None) => Ok(()),
+        (status, None) => Err(RpcError::Transport(format!(
+            "daemon returned HTTP-like status {status} without a protocol error"
+        ))),
     }
-    if head.status != 200 {
-        return Err(RpcError::Transport(format!(
-            "daemon returned HTTP-like status {} without a protocol error",
-            head.status
-        )));
-    }
-    Ok(())
 }
 
 fn decode_sync_snapshot(
@@ -664,14 +605,17 @@ fn decode_sync_snapshot(
     maximum_frame: usize,
     mut remaining: usize,
 ) -> anyhow::Result<HashMap<String, Value>> {
-    use crate::dataplane::frame::{json_message, MESSAGE_PREFIX_BYTES};
+    use crate::dataplane::frame::MESSAGE_PREFIX_BYTES;
 
     let mut version = None;
     let mut objects = HashMap::new();
     loop {
         let before = body.len();
-        let Some(batch) =
-            json_message::<SyncBatch>(&mut body, maximum_frame, "invalid JSON frame length")?
+        let Some(batch) = crate::dataplane::frame::json_message::<SyncBatch>(
+            &mut body,
+            maximum_frame,
+            "invalid JSON frame length",
+        )?
         else {
             anyhow::bail!(if body.len() < MESSAGE_PREFIX_BYTES {
                 "missing sync length prefix"
@@ -698,10 +642,9 @@ fn decode_sync_snapshot(
         }
         if batch.complete {
             anyhow::ensure!(body.is_empty(), "multiple sync snapshots");
-            break;
+            return Ok(objects);
         }
     }
-    Ok(objects)
 }
 
 #[cfg(test)]

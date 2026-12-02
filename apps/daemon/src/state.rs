@@ -284,35 +284,23 @@ impl AppState {
         )
     }
 
-    /// Providers as everything downstream should see them: address filled in,
-    /// models known.
-    ///
-    /// Resolved here rather than by each adapter and by the agent, because that
-    /// is how a DeepSeek key ended up at OpenAI — three places deciding what a
-    /// missing address means, one of them by falling back to a vendor URL. What
-    /// comes out of here either has an address or has no models, and an adapter
-    /// never has to guess.
+    /// Resolves endpoint identity and discovery centrally, before adapters use credentials.
     pub async fn providers(&self) -> ProviderMap {
         let (stored, discovered, _) = self.observed_settings().await;
         stored
             .into_iter()
             .map(|(id, mut config)| {
                 let resolved = crate::provider::resolve(&id, &config);
-                let credential_problem =
-                    if config.api_key.as_deref().is_some_and(|key| !key.is_empty()) {
-                        resolved
-                            .base_url
-                            .as_deref()
-                            .and_then(|url| crate::provider::validate_credential_url(url).err())
-                            .map(|error| format!("{error:#}"))
-                    } else {
-                        None
-                    };
+                let credential_problem = resolved
+                    .base_url
+                    .as_deref()
+                    .filter(|_| config.api_key.as_deref().is_some_and(|key| !key.is_empty()))
+                    .and_then(|url| crate::provider::validate_credential_url(url).err());
                 config.discovered.clear();
                 if let Some(problem) = credential_problem {
                     config.base_url = None;
                     config.models.clear();
-                    config.problem = Some(problem);
+                    config.problem = Some(format!("{problem:#}"));
                 } else {
                     config.base_url = resolved.base_url;
                     apply_discovery(&mut config, discovered.get(&id));
@@ -509,15 +497,7 @@ impl AppState {
         .await
     }
 
-    /// Asks every configured provider for its models, once per set of details.
-    ///
-    /// Cached against the key, address and dialect it was asked with, so editing
-    /// any of them asks again and nothing else does. That is also why there is no
-    /// "refresh" button and no expiry to tune: the answer only changes when the
-    /// question does, or when the provider adds a model — and for that, restart.
-    ///
-    /// A failure is cached too, for a minute. Otherwise a rejected key means
-    /// every settings page load and every session start pays a timeout again.
+    /// Caches discovery by key, address and dialect. Failed queries expire after a minute.
     async fn discover(&self, revision: u64, stored: &ProviderMap) -> ProviderDiscoveries {
         let queries = stored.iter().filter(|(_, config)| config.models.is_empty());
         let observations = futures_util::future::join_all(queries.map(|(id, config)| async move {
@@ -557,15 +537,20 @@ impl AppState {
         observations.into_iter().collect()
     }
 
-    /// Stores a provider credential and persists it.
-    ///
-    /// An empty key clears the entry rather than storing a blank one: a stored
-    /// empty string would read as "configured" everywhere and fail only at the
-    /// moment the user runs a task.
+    /// Applies provider edits. An empty credential clears the stored key.
     pub(crate) async fn change_provider(&self, change: ProviderSettingsChange) -> Result<()> {
-        match change {
+        self.write_settings(|config| match change {
             ProviderSettingsChange::Forget { provider_id } => {
-                self.forget_provider(&provider_id).await
+                let providers = &mut config.agents.providers;
+                // Built-in entries would be restored at startup.
+                if providers
+                    .get(&provider_id)
+                    .is_some_and(|entry| !crate::provider::resolve(&provider_id, entry).custom)
+                {
+                    anyhow::bail!("{provider_id} 是内置的，只能清空它的 Key");
+                }
+                providers.remove(&provider_id);
+                Ok(())
             }
             ProviderSettingsChange::Set {
                 provider_id,
@@ -577,95 +562,69 @@ impl AppState {
                 model_inputs,
                 model_capabilities,
             } => {
-                self.write_settings(|config| {
-                    let mut entry = config
-                        .agents
-                        .providers
-                        .get(&provider_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    let old_endpoint = crate::provider::resolve(&provider_id, &entry);
-                    let supplied_key = api_key.is_some();
-                    if let Some(key) = api_key {
-                        entry.api_key = (!key.is_empty()).then_some(key);
+                let entry = config.agents.providers.entry(provider_id.clone()).or_default();
+                let old_endpoint = crate::provider::resolve(&provider_id, entry);
+                let supplied_key = api_key.is_some();
+                for (field, value) in [
+                    (&mut entry.api_key, api_key),
+                    (&mut entry.base_url, base_url),
+                    (&mut entry.label, label),
+                    (&mut entry.dialect, dialect),
+                ] {
+                    if let Some(value) = value {
+                        *field = (!value.is_empty()).then_some(value);
                     }
-                    if let Some(url) = base_url {
-                        entry.base_url = (!url.is_empty()).then_some(url);
+                }
+                if let Some(models) = models {
+                    entry.models = models.into_iter().filter(|m| !m.is_empty()).collect();
+                }
+                // The older field, from clients that only know the media boxes.
+                for (model, inputs) in model_inputs.into_iter().flatten() {
+                    entry.model_capabilities.entry(model).or_default().inputs = Some(inputs);
+                }
+                for (model, capabilities) in model_capabilities.into_iter().flatten() {
+                    if capabilities.is_empty() {
+                        entry.model_capabilities.remove(&model);
+                    } else {
+                        entry.model_capabilities.insert(model, capabilities);
                     }
-                    if let Some(label) = label {
-                        entry.label = (!label.is_empty()).then_some(label);
+                }
+                let new_endpoint = crate::provider::resolve(&provider_id, entry);
+                if !supplied_key
+                    && (new_endpoint.base_url != old_endpoint.base_url
+                        || new_endpoint.dialect != old_endpoint.dialect)
+                {
+                    // A metadata-only update must never move an existing key to another endpoint.
+                    crate::capabilities::retarget(entry);
+                }
+                crate::capabilities::validate(
+                    "*",
+                    &entry.model_defaults,
+                    new_endpoint.dialect,
+                )?;
+                for (model, caps) in &entry.model_capabilities {
+                    crate::capabilities::validate(model, caps, new_endpoint.dialect)?;
+                }
+                if entry.api_key.as_deref().is_some_and(|key| !key.is_empty()) {
+                    if let Some(url) = new_endpoint.base_url {
+                        crate::provider::validate_credential_url(&url)?;
                     }
-                    if let Some(dialect) = dialect {
-                        entry.dialect = (!dialect.is_empty()).then_some(dialect);
-                    }
-                    if let Some(models) = models {
-                        entry.models = models.into_iter().filter(|m| !m.is_empty()).collect();
-                    }
-                    // The older field, from clients that only know the media boxes.
-                    if let Some(model_inputs) = model_inputs {
-                        for (model, inputs) in model_inputs {
-                            entry.model_capabilities.entry(model).or_default().inputs =
-                                Some(inputs);
-                        }
-                    }
-                    if let Some(model_capabilities) = model_capabilities {
-                        for (model, capabilities) in model_capabilities {
-                            if capabilities.is_empty() {
-                                entry.model_capabilities.remove(&model);
-                            } else {
-                                entry.model_capabilities.insert(model, capabilities);
-                            }
-                        }
-                    }
-                    let new_endpoint = crate::provider::resolve(&provider_id, &entry);
-                    if !supplied_key
-                        && (new_endpoint.base_url != old_endpoint.base_url
-                            || new_endpoint.dialect != old_endpoint.dialect)
-                    {
-                        // A metadata-only update must never move an existing key to another endpoint.
-                        crate::capabilities::retarget(&mut entry);
-                    }
-                    let dialect = new_endpoint.dialect;
-                    crate::capabilities::validate("*", &entry.model_defaults, dialect)?;
-                    for (model, capabilities) in &entry.model_capabilities {
-                        crate::capabilities::validate(model, capabilities, dialect)?;
-                    }
-                    if entry.api_key.as_deref().is_some_and(|key| !key.is_empty()) {
-                        if let Some(url) = crate::provider::resolve(&provider_id, &entry).base_url {
-                            crate::provider::validate_credential_url(&url)?;
-                        }
-                    }
-                    config.agents.providers.insert(provider_id, entry);
-                    Ok(())
-                })
-                .await
+                }
+                Ok(())
             }
-        }
-    }
-
-    /// Drops a provider entirely. Only ones the user added: removing `deepseek`
-    /// would leave a row that comes back on the next start, which reads as a bug.
-    async fn forget_provider(&self, provider_id: &str) -> Result<()> {
-        self.write_settings(|config| {
-            if config
-                .agents
-                .providers
-                .get(provider_id)
-                .is_some_and(|entry| !crate::provider::resolve(provider_id, entry).custom)
-            {
-                anyhow::bail!("{provider_id} 是内置的，只能清空它的 Key");
-            }
-            config.agents.providers.remove(provider_id);
-            Ok(())
         })
         .await
     }
 
-    /// Publishes the loopback address and token for same-machine clients.
-    ///
-    /// A file rather than a fixed port because the port is chosen at startup,
-    /// and a fixed one collides the moment a second instance or another app
-    /// wants it.
+    pub(crate) fn input_origin(&self, session_id: impl Into<String>) -> genehub_proto::InputOrigin {
+        genehub_proto::InputOrigin {
+            machine_id: self.machine.machine_id.clone(),
+            machine_name: Some(crate::link::default_display_name()),
+            session_id: session_id.into(),
+        }
+    }
+
+    /// Publishes the bound loopback port and token for same-machine clients.
     pub fn publish_endpoint(&self, port: u16) -> Result<PathBuf> {
         let path = self.paths.endpoint_file();
         let body = serde_json::json!({
@@ -681,37 +640,47 @@ impl AppState {
 }
 
 fn validate_agent_preferences(preferences: &AgentSelectionPreferences) -> Result<()> {
-    if preferences.runtimes.len() > 64 {
-        anyhow::bail!("最多记住 64 个 Agent 的运行设置");
-    }
+    anyhow::ensure!(
+        preferences.runtimes.len() <= 64,
+        "最多记住 64 个 Agent 的运行设置"
+    );
     for (agent_id, runtime) in &preferences.runtimes {
         validate_id("Agent", agent_id, 128)?;
-        if let Some(effort_id) = &runtime.effort_id {
-            validate_id("思考强度", effort_id, 128)?;
+        for (label, value) in [("思考强度", &runtime.effort_id), ("权限", &runtime.mode_id)] {
+            if let Some(value) = value {
+                validate_id(label, value, 128)?;
+            }
         }
-        if let Some(mode_id) = &runtime.mode_id {
-            validate_id("权限", mode_id, 128)?;
-        }
-        if runtime.runtime_values.len() > 16 {
-            anyhow::bail!("一个 Agent 最多记住 16 个运行参数");
-        }
+        anyhow::ensure!(
+            runtime.runtime_values.len() <= 16,
+            "一个 Agent 最多记住 16 个运行参数"
+        );
         for (axis_id, value_id) in &runtime.runtime_values {
             validate_id("运行参数", axis_id, 128)?;
             validate_id("运行参数值", value_id, 128)?;
         }
     }
-    if preferences.model_profiles.len() > 512 {
-        anyhow::bail!("最多保存 512 组 Agent 与模型画像");
-    }
-    if preferences.disabled_agent_ids.len() > 64 {
-        anyhow::bail!("最多停用 64 个 Agent");
+    for (count, maximum, error) in [
+        (
+            preferences.model_profiles.len(),
+            512,
+            "最多保存 512 组 Agent 与模型画像",
+        ),
+        (
+            preferences.disabled_agent_ids.len(),
+            64,
+            "最多停用 64 个 Agent",
+        ),
+    ] {
+        anyhow::ensure!(count <= maximum, "{error}");
     }
     let mut disabled_agents = std::collections::BTreeSet::new();
     for agent_id in &preferences.disabled_agent_ids {
         validate_id("Agent", agent_id, 128)?;
-        if !disabled_agents.insert(agent_id.trim().to_lowercase()) {
-            anyhow::bail!("不能重复停用同一个 Agent");
-        }
+        anyhow::ensure!(
+            disabled_agents.insert(agent_id.trim().to_lowercase()),
+            "不能重复停用同一个 Agent"
+        );
     }
     validate_tag_groups(preferences)?;
     let mut profiles = std::collections::BTreeSet::new();
@@ -724,29 +693,24 @@ fn validate_agent_preferences(preferences: &AgentSelectionPreferences) -> Result
             validate_id("模型", model_id, 512)?;
         }
         if let Some(display_name) = &profile.display_name {
-            let display_name = display_name.trim();
-            if display_name.is_empty()
-                || display_name.chars().count() > 80
-                || display_name.chars().any(char::is_control)
-            {
-                anyhow::bail!("模型显示名不能为空、不能包含控制字符且不能超过 80 个字符");
-            }
+            anyhow::ensure!(
+                valid_display_text(display_name.trim(), 80),
+                "模型显示名不能为空、不能包含控制字符且不能超过 80 个字符"
+            );
         }
         validate_tags(&profile.tags, true)?;
         validate_tag_group_selection(&profile.tags, preferences)?;
-        if !profiles.insert((&profile.agent_id, &profile.model_id)) {
-            anyhow::bail!("不能重复保存同一个 Agent 与模型画像");
-        }
+        anyhow::ensure!(
+            profiles.insert((&profile.agent_id, &profile.model_id)),
+            "不能重复保存同一个 Agent 与模型画像"
+        );
     }
     validate_tags(&preferences.selected_tags, false)?;
-    validate_tag_group_selection(&preferences.selected_tags, preferences)?;
-    Ok(())
+    validate_tag_group_selection(&preferences.selected_tags, preferences)
 }
 
 fn validate_tag_groups(preferences: &AgentSelectionPreferences) -> Result<()> {
-    if preferences.tag_groups.len() > 32 {
-        anyhow::bail!("最多配置 32 个标签组");
-    }
+    anyhow::ensure!(preferences.tag_groups.len() <= 32, "最多配置 32 个标签组");
     let mut ids = std::collections::BTreeSet::new();
     let mut grouped_tags = std::collections::BTreeSet::new();
     for group in &preferences.tag_groups {
@@ -755,12 +719,11 @@ fn validate_tag_groups(preferences: &AgentSelectionPreferences) -> Result<()> {
         if group.id.trim().eq_ignore_ascii_case("builtin-intelligence") {
             anyhow::bail!("自定义标签组不能使用内置标签组标识");
         }
-        if !ids.insert(group.id.trim().to_lowercase()) {
-            anyhow::bail!("标签组标识不能重复");
-        }
-        if group.tags.len() > 64 {
-            anyhow::bail!("一个标签组最多包含 64 个标签");
-        }
+        anyhow::ensure!(
+            ids.insert(group.id.trim().to_lowercase()),
+            "标签组标识不能重复"
+        );
+        anyhow::ensure!(group.tags.len() <= 64, "一个标签组最多包含 64 个标签");
         validate_tags(&group.tags, false)?;
         for tag in &group.tags {
             let key = canonical_tag(tag).to_lowercase();
@@ -770,9 +733,7 @@ fn validate_tag_groups(preferences: &AgentSelectionPreferences) -> Result<()> {
             {
                 anyhow::bail!("内置标签不能加入自定义标签组");
             }
-            if !grouped_tags.insert(key) {
-                anyhow::bail!("同一个标签只能属于一个标签组");
-            }
+            anyhow::ensure!(grouped_tags.insert(key), "同一个标签只能属于一个标签组");
         }
     }
     Ok(())
@@ -793,20 +754,21 @@ fn validate_tags(tags: &[String], required: bool) -> Result<()> {
     if required && tags.is_empty() {
         anyhow::bail!("每组 Agent 与模型至少需要 1 个标签");
     }
-    if tags.len() > 4 {
-        anyhow::bail!("最多选择 4 个标签");
-    }
+    anyhow::ensure!(tags.len() <= 4, "最多选择 4 个标签");
     let mut seen = std::collections::BTreeSet::new();
     for tag in tags {
         let tag = tag.trim();
-        if tag.is_empty() || tag.chars().count() > 40 || tag.chars().any(char::is_control) {
-            anyhow::bail!("标签不能为空、不能包含控制字符且不能超过 40 个字符");
-        }
-        if !seen.insert(tag.to_lowercase()) {
-            anyhow::bail!("同一组设置不能重复标签");
-        }
+        anyhow::ensure!(
+            valid_display_text(tag, 40),
+            "标签不能为空、不能包含控制字符且不能超过 40 个字符"
+        );
+        anyhow::ensure!(seen.insert(tag.to_lowercase()), "同一组设置不能重复标签");
     }
     Ok(())
+}
+
+fn valid_display_text(value: &str, max_chars: usize) -> bool {
+    !value.is_empty() && value.chars().count() <= max_chars && !value.chars().any(char::is_control)
 }
 
 fn validate_id(label: &str, value: &str, max_chars: usize) -> Result<()> {

@@ -1,13 +1,4 @@
-//! Machines this installation has been authorized to reach.
-//!
-//! The exact dual of the daemon's `devices.json`, which says who may reach
-//! *this* machine, and deliberately not named anything close to it: the two
-//! files sit in one directory, and reading one as the other would be a
-//! credential leak rather than a typo (`genet-remote-execution.md` §4.2).
-//!
-//! The shape mirrors `packages/workbench/src/devices/machines.ts`, because a phone
-//! and a terminal that pair with the same machine are holding the same thing
-//! and there is no reason for them to disagree about what it is called.
+//! Local credentials for outbound direct pairing, stored separately from authorized inbound devices.
 
 use std::path::{Path, PathBuf};
 
@@ -16,9 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::output::CliFailure;
 use crate::{dataplane::sync::Projection, state::Shared};
 
-/// How many machines one installation will remember. Generous next to the
-/// handful anyone actually pairs with, and bounded so a corrupt or hostile
-/// file cannot grow without limit.
+/// Bounds growth of the local credential store.
 const MAX_MACHINES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,12 +49,15 @@ struct Persisted {
 
 fn daemon_state() -> Result<Shared, CliFailure> {
     super::local_state().map_err(|error| {
-        CliFailure::business(
+        store_error(
             "storeUnavailable",
             format!("locate the daemon data directory: {error}"),
-            None,
         )
     })
+}
+
+fn store_error(code: &'static str, message: String) -> CliFailure {
+    CliFailure::business(code, message, None)
 }
 
 pub fn file() -> Result<PathBuf, CliFailure> {
@@ -76,38 +68,18 @@ pub fn load() -> Result<Vec<PairedMachine>, CliFailure> {
     load_file(&file()?)
 }
 
-fn load_file(path: &Path) -> Result<Vec<PairedMachine>, CliFailure> {
-    let Some(raw) =
-        crate::config::ignore_not_found(std::fs::read_to_string(path)).map_err(|error| {
-            CliFailure::business(
-                "storeUnreadable",
-                format!("read {}: {error}", path.display()),
-                None,
-            )
-        })?
-    else {
-        return Ok(Vec::new());
-    };
-    serde_json::from_str::<Persisted>(&raw)
-        .map(|file| file.machines)
-        .map_err(|error| {
-            CliFailure::business(
-                "storeUnreadable",
-                format!(
-                    "{} is not readable as a paired-machine list ({error}); move it aside and \
-                     pair again",
-                    path.display()
-                ),
-                None,
-            )
-        })
+pub(super) fn load_file(path: &Path) -> Result<Vec<PairedMachine>, CliFailure> {
+    let unreadable = |message| store_error("storeUnreadable", message);
+    let raw = crate::config::ignore_not_found(std::fs::read_to_string(path))
+        .map_err(|error| unreadable(format!("read {}: {error}", path.display())))?;
+    raw.map_or_else(|| Ok(Vec::new()), |raw| {
+        serde_json::from_str::<Persisted>(&raw).map(|file| file.machines).map_err(|error|
+            unreadable(format!("{} is not readable as a paired-machine list ({error}); move it aside and pair again", path.display()))
+        )
+    })
 }
 
-/// Looks up a machine by exact id.
-///
-/// No prefix matching and no "the only one you have". A selector that
-/// sometimes guesses is a selector that will eventually guess a different
-/// machine than the caller meant, and the caller will not be watching.
+/// Looks up the exact machine ID.
 pub fn lookup<'a>(machines: &'a [PairedMachine], machine_id: &str) -> Option<&'a PairedMachine> {
     machines
         .iter()
@@ -135,10 +107,7 @@ pub fn show_paired(machine_id: &str) -> Result<serde_json::Value, CliFailure> {
         })
 }
 
-/// Adds or replaces a machine. Re-pairing the same machine replaces the old
-/// credential rather than accumulating a second one, because two credentials
-/// for one machine means revoking one of them leaves the other working and
-/// nobody can tell which is which.
+/// Re-pairing replaces the credential for the same machine.
 pub fn remember(machine: PairedMachine) -> Result<(), CliFailure> {
     edit(|machines| {
         machines.retain(|existing| existing.machine_id != machine.machine_id);
@@ -182,37 +151,22 @@ fn edit_file(
 }
 
 fn save(path: &Path, machines: Vec<PairedMachine>) -> Result<(), CliFailure> {
+    let unavailable = |message| store_error("storeUnavailable", message);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            CliFailure::business(
-                "storeUnavailable",
-                format!("create {}: {error}", parent.display()),
-                None,
-            )
-        })?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| unavailable(format!("create {}: {error}", parent.display())))?;
     }
-    let body = serde_json::to_string_pretty(&Persisted { machines }).map_err(|error| {
-        CliFailure::business("storeUnavailable", format!("encode: {error}"), None)
-    })?;
-    // 0600, the same as every other file that holds a secret.
-    crate::config::save_private_confirmed(path, body.as_bytes()).map_err(|error| {
-        CliFailure::business(
-            "storeUnavailable",
-            format!("write {}: {error:#}", path.display()),
-            None,
-        )
-    })
+    let body = serde_json::to_string_pretty(&Persisted { machines })
+        .map_err(|error| unavailable(format!("encode: {error}")))?;
+    crate::config::save_private_confirmed(path, body.as_bytes())
+        .map_err(|error| unavailable(format!("write {}: {error:#}", path.display())))
 }
 
-/// Strips a rendezvous ticket from a URL before it is printed.
-///
-/// The ticket is single-use and short-lived, but it is still an admission, and
-/// `genet machine list` output lands in agent transcripts and CI logs.
+/// Strips the rendezvous ticket from printed URLs.
 pub(super) fn endpoint_without_ticket(endpoint: &str) -> String {
-    match endpoint.split_once('?') {
-        Some((base, _)) => format!("{base}?…"),
-        None => endpoint.to_string(),
-    }
+    endpoint
+        .split_once('?')
+        .map_or_else(|| endpoint.to_owned(), |(base, _)| format!("{base}?…"))
 }
 
 #[cfg(test)]

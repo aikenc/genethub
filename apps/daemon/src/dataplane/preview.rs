@@ -114,7 +114,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
     let stats = send_file(stream, file, services, &authorized).await?;
     tracing::debug!(
         event = "preview_stage_timing",
-        request_id = super::endpoint::diagnostic_id(&stream.head.metadata),
+        request_id = stream.diagnostic_id(),
         transport = services.carrier_kind.as_str(),
         source_mode = if stats.snapshot { "snapshot" } else { "file" },
         source_bytes = stats.source_bytes,
@@ -148,7 +148,7 @@ pub(super) async fn handle(stream: &mut ServerStream, services: &PeerServices) -
 fn trace_forbidden(stream: &ServerStream, services: &PeerServices, stage: &'static str) {
     tracing::debug!(
         event = "preview_forbidden",
-        request_id = super::endpoint::diagnostic_id(&stream.head.metadata),
+        request_id = stream.diagnostic_id(),
         transport = services.carrier_kind.as_str(),
         stage,
         "preview denied"
