@@ -1,4 +1,4 @@
-import { confirmHistorySnapshot, confirmNarrative, historyFor, timelineNarrative } from "../protocol/scopes";
+import { confirmHistorySnapshot, historyFor, timelineNarrative } from "../protocol/scopes";
 import { confirmLiveHistory, timelineExecution } from "../protocol/history-cache";
 import { sourceScopeCache, updateScopeObjects } from "../protocol/scope-cache";
 import type { Client } from "../protocol/client";
@@ -398,17 +398,19 @@ describe("the session timeline", () => {
     };
     const full = bubble("old", "full old body");
     const partial = bubble("middle", "first 2 KB");
-    const earlier = confirmNarrative(previous, {
+    const client = {} as Client;
+    const cache = sourceScopeCache(client);
+    confirmHistorySnapshot(cache, "s1", { ...previous, historyWindowed: true, historyBefore: "anchor" });
+    confirmHistorySnapshot(cache, "s1", {
       items: [full, partial, bubble("live", "earlier reply")],
-      historyExcerptIds: ["middle", "live"],
-    }, true, "anchor");
-
+      historyExcerptIds: ["middle", "live"], historyWindowed: true,
+    }, "anchor");
+    const earlier = timelineNarrative(client, "s1");
     expect(earlier.items).toEqual([full, partial, live, previous.items[2]]);
     expect(earlier.items[2]).toBe(live);
     expect(earlier.historyExcerptIds).toEqual(["middle"]);
-    expect(confirmNarrative({ ...previous, ...earlier }, {
-      items: [bubble("middle", "full middle body")],
-    }).historyExcerptIds).toEqual([]);
+    confirmHistorySnapshot(cache, "s1", { items: [bubble("middle", "full middle body")], historyWindowed: true });
+    expect(timelineNarrative(client, "s1").historyExcerptIds).toEqual([]);
   });
 
   it("keeps process cards already on screen when a reset snapshot has no expanded round", () => {

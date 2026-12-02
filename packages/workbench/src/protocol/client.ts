@@ -273,8 +273,7 @@ type SyncWatch = {
 
 interface Subscription {
   owned(): boolean;
-  pendingRead?: "initial" | "recovery";
-  retry: ReturnType<typeof retryScopeSource>;
+  install(initial?: boolean): Promise<TimelineSnapshot | undefined>;
   streams?: { updates: DataStream; history: DataStream; current(): boolean };
   historyCache: ScopeCache;
   onEvent(event: TimelineUpdate, before?: TimelineExecution): void;
@@ -899,16 +898,33 @@ export class Client {
     }
     signal?.throwIfAborted();
     this.subscriptions.get(sessionId)?.stop();
+    let installing = false;
+    const needsInstall = () => subscription.owned() && this.state === "ready" && !subscription.streams?.current();
+    const retry = retryScopeSource(() => void subscription.install());
     const subscription: Subscription = {
       onEvent, onSnapshot, executionModel,
       owned: () => this.subscriptions.get(sessionId) === subscription,
-      retry: retryScopeSource(() => void this.fillGap(subscription)),
+      install: async (initial = false) => {
+        if (installing || !initial && !needsInstall()) return;
+        installing = true;
+        retry.cancel();
+        try {
+          const snapshot = await this.installTimeline(subscription, initial);
+          retry.confirmed();
+          return snapshot;
+        } catch (error) {
+          if (initial) throw error;
+        } finally {
+          installing = false;
+          if (needsInstall()) retry.schedule(initial ? 0 : undefined);
+        }
+      },
       query: timeline, historyCache,
       stop: () => {
         if (!subscription.owned()) return;
         this.subscriptions.delete(sessionId);
         signal?.removeEventListener("abort", subscription.stop);
-        subscription.retry.cancel();
+        retry.cancel();
         subscription.stopViews?.();
         this.closeLive(subscription);
         this.diagnostic("operation", { operation: "live", phase: "stop", sessionId });
@@ -917,8 +933,8 @@ export class Client {
     this.subscriptions.set(sessionId, subscription);
     signal?.addEventListener("abort", subscription.stop, { once: true });
     try {
-      const snapshot = await this.readTimeline(subscription, "initial");
-      if (!subscription.streams?.current()) subscription.retry.schedule(0);
+      const snapshot = await subscription.install(true);
+      if (!snapshot) throw new DataPlaneError("live history admission was skipped");
       if (observeViews) subscription.stopViews = retainScopeObservation(subscription.owned, () => observeViews(this));
       signal?.throwIfAborted();
       if (!subscription.owned()) throw new DOMException("Cancelled", "AbortError");
@@ -927,27 +943,6 @@ export class Client {
       subscription.stop();
       throw error;
     }
-  }
-
-  private readTimeline(subscription: Subscription, phase: NonNullable<Subscription["pendingRead"]>): Promise<TimelineSnapshot> {
-    const { sessionId } = subscription.query;
-    const prefix = historyPrefix(sessionId);
-    const queued = scopeReadFence(subscription.historyCache, prefix, undefined, subscription.owned);
-    const bytes = encoder.encode(JSON.stringify(subscription.query)).byteLength;
-    let current = () => false;
-    subscription.pendingRead = phase;
-    return this.submit<TimelineSnapshot>("live", bytes, { sessionId }, {}, () => (endpoint, budget) => {
-      if (!subscription.owned()) throw new DOMException("Cancelled", "AbortError");
-      if (!queued()) throw new DataPlaneError("live history invalidated during read");
-      const source = this.identity?.daemonInstanceId;
-      current = scopeReadFence(subscription.historyCache, prefix, source,
-        () => subscription.owned() ? this.epoch ?? false : false);
-      if (!current()) throw new DataPlaneError("live history invalidated during read");
-      return this.openLive(endpoint, subscription, budget, source, current);
-    }).then(snapshot => {
-      if (!current()) throw new DataPlaneError("live stream admission was superseded");
-      return snapshot;
-    }).finally(() => { subscription.pendingRead = undefined; });
   }
 
   /** Warm the advertised data lane. Admission is best effort and globally bounded. */
@@ -1187,7 +1182,7 @@ export class Client {
     void this.prepareDataChannel();
     this.scheduleHeartbeat();
     this.flushQueue(epoch);
-    void Promise.allSettled([...this.subscriptions.values()].map(subscription => this.fillGap(subscription)));
+    void Promise.allSettled([...this.subscriptions.values()].map(subscription => subscription.install()));
     void this.startRtc(endpoint, epoch);
   }
 
@@ -1413,59 +1408,67 @@ export class Client {
     streams?.history.reset(DataReset.Cancelled);
   }
 
-  private async openLive(
-    endpoint: DataEndpoint,
-    subscription: Subscription,
-    budget: number,
-    source: string | undefined,
-    sourceCurrent: () => boolean,
-  ): Promise<TimelineSnapshot> {
-    const query = subscription.query;
-    const { sessionId } = query;
-    this.closeLive(subscription);
-    const full = () => new ProtocolError_({ code: "conflict", message: "live stream capacity reached" });
-    if (!endpoint.hasStreamCapacity(2)) throw full();
+  private installTimeline(subscription: Subscription, initial: boolean): Promise<TimelineSnapshot> {
+    const query = subscription.query, { sessionId } = query;
+    const prefix = historyPrefix(sessionId);
+    const queued = scopeReadFence(subscription.historyCache, prefix, undefined, subscription.owned);
     const body = encoder.encode(JSON.stringify({ sessionId } satisfies LiveOpen));
-    const stream = endpoint.open({
-      version: DATA_PLANE_VERSION, method: "live", metadata: null, bodyLength: body.byteLength,
-    });
-    // Claim both slots before yielding. The sync body waits for live
-    // admission so history cannot miss an update between the two opens.
     const history = scopeReadBody("session.history", query);
-    const snapshotStream = endpoint.open({
-      version: DATA_PLANE_VERSION, method: "sync", metadata: null, bodyLength: history.byteLength, timeoutMs: budget,
-    });
-    const ownsStream = () => !this.stopped && subscription.streams?.updates === stream;
-    const current = () => ownsStream() && sourceCurrent();
-    subscription.streams = { updates: stream, history: snapshotStream, current };
-    const operation = async (): Promise<TimelineSnapshot> => {
-      const head = await this.responseHead(stream, body);
-      const { codec, sessionId: owner, baseRevision } = asRecord(head.metadata);
-      if (head.status !== 200 || codec !== "json-u32be" || owner !== sessionId ||
-          typeof baseRevision !== "number" || !Number.isSafeInteger(baseRevision) || baseRevision < 0) {
-        throw new DataPlaneError("invalid live response");
-      }
-      const objects = await this.readSnapshot(snapshotStream, history, "session.history");
-      if (!current()) throw new DataPlaneError("live history invalidated during read");
-      const snapshot = scopeValue("session.history", objects) as SessionSnapshot;
-      if (snapshot.summary?.id !== sessionId || !Number.isSafeInteger(snapshot.seq) || snapshot.seq < baseRevision) {
-        throw new DataPlaneError("invalid live history revision");
-      }
-      const confirmed = { ...snapshot, source, observation: objects.get("catalog.revision") };
-      confirmLiveHistory(subscription.historyCache, sessionId, confirmed);
-      if (!current()) throw new DataPlaneError("live history invalidated during confirmation");
-      this.callListener(() => subscription.onSnapshot?.(confirmed, subscription.pendingRead === "initial"));
-      if (!current()) throw new DataPlaneError("live history invalidated during publication");
-      const model = subscription.executionModel ?? (() => confirmed.summary.modelId ?? null);
-      void this.consumeLive(subscription, stream, baseRevision, snapshot.seq, current, ownsStream, model);
-      return confirmed;
-    };
-    try {
-      return await withTimeout(operation(), budget, "live history timed out", () => stream.reset(DataReset.Timeout));
-    } catch (error) {
-      if (ownsStream()) this.closeLive(subscription);
-      throw error instanceof DataStreamResetError && error.code === DataReset.Refused ? full() : error;
-    }
+    let sourceCurrent = () => false;
+    return this.submit<TimelineSnapshot>("live", encoder.encode(JSON.stringify(query)).byteLength,
+      { sessionId }, {}, () => async (endpoint, budget) => {
+        if (!subscription.owned()) throw new DOMException("Cancelled", "AbortError");
+        if (!queued()) throw new DataPlaneError("live history invalidated during read");
+        const source = this.identity?.daemonInstanceId;
+        sourceCurrent = scopeReadFence(subscription.historyCache, prefix, source,
+          () => subscription.owned() ? this.epoch ?? false : false);
+        if (!sourceCurrent()) throw new DataPlaneError("live history invalidated during read");
+        this.closeLive(subscription);
+        const full = () => new ProtocolError_({ code: "conflict", message: "live stream capacity reached" });
+        if (!endpoint.hasStreamCapacity(2)) throw full();
+        const stream = endpoint.open({
+          version: DATA_PLANE_VERSION, method: "live", metadata: null, bodyLength: body.byteLength,
+        });
+        // Claim both slots before yielding. The sync body waits for live
+        // admission so history cannot miss an update between the two opens.
+        const snapshotStream = endpoint.open({
+          version: DATA_PLANE_VERSION, method: "sync", metadata: null, bodyLength: history.byteLength, timeoutMs: budget,
+        });
+        const ownsStream = () => !this.stopped && subscription.streams?.updates === stream;
+        const current = () => ownsStream() && sourceCurrent();
+        subscription.streams = { updates: stream, history: snapshotStream, current };
+        const operation = async (): Promise<TimelineSnapshot> => {
+          const head = await this.responseHead(stream, body);
+          const { codec, sessionId: owner, baseRevision } = asRecord(head.metadata);
+          if (head.status !== 200 || codec !== "json-u32be" || owner !== sessionId ||
+              typeof baseRevision !== "number" || !Number.isSafeInteger(baseRevision) || baseRevision < 0) {
+            throw new DataPlaneError("invalid live response");
+          }
+          const objects = await this.readSnapshot(snapshotStream, history, "session.history");
+          if (!current()) throw new DataPlaneError("live history invalidated during read");
+          const snapshot = scopeValue("session.history", objects) as SessionSnapshot;
+          if (snapshot.summary?.id !== sessionId || !Number.isSafeInteger(snapshot.seq) || snapshot.seq < baseRevision) {
+            throw new DataPlaneError("invalid live history revision");
+          }
+          const confirmed = { ...snapshot, source, observation: objects.get("catalog.revision") };
+          confirmLiveHistory(subscription.historyCache, sessionId, confirmed);
+          if (!current()) throw new DataPlaneError("live history invalidated during confirmation");
+          this.callListener(() => subscription.onSnapshot?.(confirmed, initial));
+          if (!current()) throw new DataPlaneError("live history invalidated during publication");
+          const model = subscription.executionModel ?? (() => confirmed.summary.modelId ?? null);
+          void this.consumeLive(subscription, stream, baseRevision, snapshot.seq, current, ownsStream, model);
+          return confirmed;
+        };
+        try {
+          return await withTimeout(operation(), budget, "live history timed out", () => stream.reset(DataReset.Timeout));
+        } catch (error) {
+          if (ownsStream()) this.closeLive(subscription);
+          throw error instanceof DataStreamResetError && error.code === DataReset.Refused ? full() : error;
+        }
+      }).then(snapshot => {
+        if (!sourceCurrent()) throw new DataPlaneError("live stream admission was superseded");
+        return snapshot;
+      });
   }
 
   private async consumeLive(
@@ -1489,17 +1492,9 @@ export class Client {
     } finally {
       if (ownsStream()) {
         this.closeLive(subscription);
-        if (this.state === "ready") void this.fillGap(subscription);
+        if (this.state === "ready") void subscription.install();
       }
     }
-  }
-
-  private async fillGap(subscription: Subscription): Promise<void> {
-    const needsRead = () => subscription.owned() && this.state === "ready" && !subscription.streams?.current();
-    if (!needsRead() || subscription.pendingRead) return;
-    subscription.retry.cancel();
-    if (await this.readTimeline(subscription, "recovery").catch(() => null)) subscription.retry.confirmed();
-    if (needsRead()) subscription.retry.schedule();
   }
 
   private flushQueue(epoch: symbol): void {

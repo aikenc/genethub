@@ -16,100 +16,26 @@ defineSpecialty({
   surfaces: ["daemon", "session"],
   productInterfaces: ["round.trunk.list"],
 }, async t => {
-  const { stdout } = await promisify(execFile)("cargo", [
-    "test", "--profile", "iterate", "-p", "genet-daemon", "--lib",
+  const checks = [
     "session::manager::tests::expanded_trunk_reads_summary_and_body_from_one_snapshot",
-    "--", "--exact", "--nocapture",
-  ], {
-    cwd: t.openRoot,
-    env: { ...process.env, CARGO_TERM_COLOR: "never" },
-    timeout: 170_000,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  const passed = stdout.match(/test result: ok\. ([1-9]\d*) passed; 0 failed/);
-  t.assertions.assert(Boolean(passed), `round revision guard did not run successfully:\n${stdout.slice(-3000)}`);
-  t.note(`expanded_trunk_reads_summary_and_body_from_one_snapshot passed=${passed![1]}`);
-
-  const { stdout: writeStdout } = await promisify(execFile)("cargo", [
-    "test", "--profile", "iterate", "-p", "genet-daemon", "--lib",
     "session::store::project_home_tests::failed_trunk_commit_keeps_old_or_complete_new_round_after_reopen",
-    "--", "--exact", "--nocapture",
-  ], {
-    cwd: t.openRoot,
-    env: { ...process.env, CARGO_TERM_COLOR: "never" },
-    timeout: 170_000,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  const writePassed = writeStdout.match(/test result: ok\. ([1-9]\d*) passed; 0 failed/);
-  t.assertions.assert(Boolean(writePassed), `atomic trunk write fault matrix failed:\n${writeStdout.slice(-3000)}`);
-  t.note(`failed_trunk_commit_keeps_old_or_complete_new_round_after_reopen passed=${writePassed![1]}`);
-
-  const { stdout: ledgerStdout } = await promisify(execFile)("cargo", [
-    "test", "--profile", "iterate", "-p", "genet-daemon", "--lib",
-    "session::manager::tests::round_ledger_", "--", "--nocapture",
-  ], {
-    cwd: t.openRoot,
-    env: { ...process.env, CARGO_TERM_COLOR: "never" },
-    timeout: 170_000,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  const ledgerPassed = ledgerStdout.match(/test result: ok\. ([1-9]\d*) passed; 0 failed/);
-  t.assertions.assert(Boolean(ledgerPassed), `RoundLedger confirmation and retry tests failed:\n${ledgerStdout.slice(-3000)}`);
-  t.note(`round_ledger_confirmation_and_retry passed=${ledgerPassed![1]}`);
-
-  const { stdout: turnStdout } = await promisify(execFile)("cargo", [
-    "test", "--profile", "iterate", "-p", "genet-daemon", "--lib",
+    "session::manager::tests::a_failed_terminal_trunk_is_not_reported_as_saved",
     "session::manager::tests::only_settled_non_prompt_items_are_written_at_the_end_of_a_turn",
-    "--", "--exact", "--nocapture",
-  ], {
-    cwd: t.openRoot,
-    env: { ...process.env, CARGO_TERM_COLOR: "never" },
-    timeout: 170_000,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  const turnPassed = turnStdout.match(/test result: ok\. ([1-9]\d*) passed; 0 failed/);
-  t.assertions.assert(Boolean(turnPassed), `turn append/metadata confirmation retry failed:\n${turnStdout.slice(-3000)}`);
-  t.note(`turn_append_metadata_confirmation_retry passed=${turnPassed![1]}`);
-
-  const { stdout: openTrunkStdout } = await promisify(execFile)("cargo", [
-    "test", "--profile", "iterate", "-p", "genet-daemon", "--lib",
     "session::manager::tests::an_open_trunk_failure_preserves_the_turn_until_the_save_retries",
-    "--", "--exact", "--nocapture",
-  ], {
-    cwd: t.openRoot,
-    env: { ...process.env, CARGO_TERM_COLOR: "never" },
-    timeout: 170_000,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  const openTrunkPassed = openTrunkStdout.match(/test result: ok\. ([1-9]\d*) passed; 0 failed/);
-  t.assertions.assert(Boolean(openTrunkPassed), `open-trunk failure recovery failed:\n${openTrunkStdout.slice(-3000)}`);
-  t.note(`open_trunk_failure_retry passed=${openTrunkPassed![1]}`);
-
-  const { stdout: reopenStdout } = await promisify(execFile)("cargo", [
-    "test", "--profile", "iterate", "-p", "genet-daemon", "--lib",
     "session::manager::tests::reopening_after_an_open_trunk_failure_sees_an_unsettled_round",
-    "--", "--exact", "--nocapture",
-  ], {
-    cwd: t.openRoot,
-    env: { ...process.env, CARGO_TERM_COLOR: "never" },
-    timeout: 170_000,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  const reopenPassed = reopenStdout.match(/test result: ok\. ([1-9]\d*) passed; 0 failed/);
-  t.assertions.assert(Boolean(reopenPassed), `reopened round state was not coherent:\n${reopenStdout.slice(-3000)}`);
-  t.note(`reopen_after_open_trunk_failure passed=${reopenPassed![1]}`);
-
-  const { stdout: appendStdout } = await promisify(execFile)("cargo", [
-    "test", "--profile", "iterate", "-p", "genet-daemon", "--lib",
     "session::manager::tests::confirmed_round_trunk_and_narrative_survive_an_append_error_after_sync",
-    "--", "--exact", "--nocapture",
-  ], {
-    cwd: t.openRoot,
-    env: { ...process.env, CARGO_TERM_COLOR: "never" },
-    timeout: 170_000,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  const appendPassed = appendStdout.match(/test result: ok\. ([1-9]\d*) passed; 0 failed/);
-  t.assertions.assert(Boolean(appendPassed), `confirmed trunk/narrative recovery failed:\n${appendStdout.slice(-3000)}`);
-  t.note(`confirmed_round_trunk_and_narrative_survive_append_error_after_sync passed=${appendPassed![1]}`);
+  ];
+  for (const check of checks) {
+    const { stdout } = await promisify(execFile)("cargo", [
+      "test", "--locked", "--profile", "iterate", "-p", "genet-daemon", "--lib",
+      check, "--", "--exact", "--nocapture",
+    ], {
+      cwd: t.openRoot,
+      env: { ...process.env, CARGO_TERM_COLOR: "never" },
+      timeout: 170_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    t.assertions.assert(/test result: ok\. 1 passed; 0 failed/.test(stdout), `${check} did not run successfully:\n${stdout.slice(-3000)}`);
+    t.note(`${check} passed=1`);
+  }
 });

@@ -227,6 +227,12 @@ export class FakeSocket implements WebSocketLike {
     this.background(source.pending);
   }
 
+  endLive(sessionId: string): void {
+    const source = this.live.get(sessionId);
+    if (!source) throw new Error("the client has not opened the session stream");
+    this.background(source.pending.then(() => source.stream.finish()));
+  }
+
   /** The last business request or exchange of a given type. */
   lastOf(type: string): Sent {
     const found = [...this.sent].reverse().find((message) => message.type === type);

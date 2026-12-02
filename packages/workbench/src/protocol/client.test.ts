@@ -29,7 +29,7 @@ import {
 import { timelineExecution } from "./history-cache";
 import { applySyncPart, confirmSyncBase, scopeQueryKey } from "./sync";
 import { confirmScopeObject, confirmScopeReadBatch, identifySourceScopeCache, retireScopeReads, scopeQueryCursor, scopeReadFence, sourceScopeCache, subscribeScopeCache, updateScopeObjects, type ScopeCache } from "./scope-cache";
-import { catalogSources, clearHistory, confirmHistorySnapshot, confirmRoundPage, historyFor, loadRoundTrunks, readBlobObjects, readSessionPage, sessionObject, timelineNarrative, updateTimelineNarrative } from "./scopes";
+import { catalogSources, clearHistory, confirmHistorySnapshot, confirmRoundPage, historyFor, loadRoundTrunks, readBlobObjects, readSessionPage, sessionObject, timelineNarrative } from "./scopes";
 
 describe("directory state updates", () => {
   it("keeps a newer confirmed blob and refuses to restore a cleared blob after a late stream read", async () => {
@@ -648,7 +648,7 @@ describe("the logical peer connection", () => {
       await waitFor(() => finiteReads().length === 1);
       socket.replyScope(finiteReads()[0]!.id, rows("first", confirmed).set(extra, { index: 1 }), "2");
       await expect(finite).resolves.toMatchObject({ trunks: [confirmed] });
-      updateTimelineNarrative(cache, "first", () => ({ items: [{ type: "assistantMessage", id: "history", text: "confirmed" }] }));
+      confirmHistorySnapshot(cache, "first", { items: [{ type: "assistantMessage", id: "history", text: "confirmed" }] });
 
       stopFirst();
       expect(first.snapshot()?.trunks).toEqual([{ index: 0, note: "first" }]);
@@ -1835,42 +1835,32 @@ describe("events, Preview and RTC use the same endpoint abstraction", () => {
     client.close();
   });
 
-  it("coalesces reconnect notifications while the live source already owns history", async () => {
+  it("resumes one live stream after EOF and delivers only later revisions", async () => {
     const { client, socket } = await connected();
     const onEvent = vi.fn(), onSnapshot = vi.fn();
     const opens = () => socket.sent.filter(message => message.type === "live");
+    const respond = (open: { id: string }, seq: number) => {
+      socket.reply(open.id, { type: "history", data: { seq, items: [], summary: { id: "s1" } } as never }, seq - 1);
+    };
     try {
       const opening = client.stream({ method: "live", timeline: { sessionId: "s1" }, onEvent, onSnapshot });
       await waitFor(() => opens().length === 1);
-      const subscription = client["subscriptions"].get("s1")!;
-      await client["fillGap"](subscription);
-      expect(opens()).toHaveLength(1);
-      socket.reply(opens()[0]!.id, {
-        type: "history", data: { seq: 4, items: [], summary: { id: "s1" } } as never,
-      });
+      respond(opens()[0]!, 4);
       await opening;
-
-      let settled = false;
-      const recovery = client["fillGap"](subscription).then(() => { settled = true; });
-      await waitFor(() => settled || opens().length > 1);
-      expect(opens()).toHaveLength(1);
-      await recovery;
-
-      socket.event("s1", { type: "turnStarted", turnId: "t1", startedAtMs: 1 });
+      socket.event("s1", { type: "turnStarted", turnId: "settled", startedAtMs: 1 });
+      socket.event("s1", { type: "turnStarted", turnId: "t1", startedAtMs: 2 });
       await waitFor(() => onEvent.mock.calls.length === 1);
-      expect(onSnapshot).toHaveBeenCalledTimes(1);
       expect(onEvent.mock.calls[0]![0]).toMatchObject({ seq: 5, sessionId: "s1" });
 
-      client["closeLive"](subscription);
-      const restoring = client["fillGap"](subscription);
+      socket.endLive("s1");
       await waitFor(() => opens().length === 2);
-      await client["fillGap"](subscription);
+      respond(opens()[1]!, 5);
+      socket.event("s1", { type: "turnStarted", turnId: "overlap", startedAtMs: 2 });
+      socket.event("s1", { type: "turnStarted", turnId: "t2", startedAtMs: 3 });
+      await waitFor(() => onEvent.mock.calls.length === 2);
       expect(opens()).toHaveLength(2);
-      socket.reply(opens()[1]!.id, {
-        type: "history", data: { seq: 5, items: [], summary: { id: "s1" } } as never,
-      });
-      await restoring;
       expect(onSnapshot.mock.calls.map(([, initial]) => initial)).toEqual([true, false]);
+      expect(onEvent.mock.calls[1]![0]).toMatchObject({ seq: 6, sessionId: "s1", event: { turnId: "t2" } });
     } finally {
       client.close();
     }

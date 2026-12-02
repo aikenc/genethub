@@ -2,15 +2,23 @@ import { publishCatalogFixture } from "./agent-inventory";
 import { catalogSourceSnapshot } from "../workspace/directory";
 import type { Client, TimelineEvent, TimelineSnapshot, TimelineStreamRequest } from "../protocol/client";
 import { sourceScopeCache, writeScopeValue } from "../protocol/scope-cache";
-import { applyExecutionEvent, applyNarrativeEvent, confirmLiveHistory, confirmLiveUpdate, historyKey, type TimelineExecution } from "../protocol/history-cache";
+import { applyExecutionEvent, confirmHistorySnapshot, confirmLiveHistory, confirmLiveUpdate, historyKey, installNarrativeEvent, timelineNarrative, type TimelineExecution, type TimelineNarrative } from "../protocol/history-cache";
 import { timelineControlChanges, type TimelineRuntime, type TimelineState } from "../session/timeline";
 
 export function applyTimelineFixture({ items, historyExcerptIds, ...runtime }: TimelineState, event: TimelineEvent): TimelineState {
   const { execution, controls } = splitTimelineFixture(runtime);
+  let body: TimelineNarrative = { items, historyExcerptIds };
+  if (event.type === "item" || event.type === "itemDelta") {
+    const client = {} as Client;
+    const cache = sourceScopeCache(client);
+    confirmHistorySnapshot(cache, "fixture", body);
+    installNarrativeEvent(cache, "fixture", event);
+    body = timelineNarrative(client, "fixture");
+  }
   return {
     ...controls, ...timelineControlChanges(controls, event, execution),
     ...applyExecutionEvent(execution, event, () => runtime.modelId),
-    ...applyNarrativeEvent({ items, historyExcerptIds }, event),
+    ...body,
   };
 }
 

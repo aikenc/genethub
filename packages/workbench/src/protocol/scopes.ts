@@ -2,8 +2,8 @@ import type { BlobPayload, BlobRef, CatalogScopeError, CatalogSessionRow, Catalo
 import type { RegisteredRawScope, RegisteredViews } from "@genehub/proto/sync-types";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { readBlobs, type ActionArgs, type Client, type RegisteredAction } from "./client";
-import { confirmNarrative, confirmedRoundEntry, historyKey, readCachedRoundLayer, roundLayerKey, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
-export { clearHistory, confirmHistorySnapshot, confirmNarrative, historyFor, readEarlierHistory, timelineNarrative, updateTimelineNarrative, type TimelineNarrative } from "./history-cache";
+import { confirmedRoundEntry, historyKey, installNarrativeItem, narrativeItem, readCachedRoundLayer, roundLayerKey } from "./history-cache";
+export { clearHistory, confirmHistorySnapshot, historyFor, readEarlierHistory, timelineNarrative, type TimelineNarrative } from "./history-cache";
 import { batchScopePublication, beginScopeRead, compatible, confirmScopeObject, confirmScopeReadBatch, notifyScopeCache, readScopeQuery, restoreScope, scheduleScopePersistence, scopeCacheEpoch, scopeQueryCursor, seedScopeObjects, reusableScopeRead, sourceScopeCache, scopeReadFence, subscribeScopeCache, updateScopeObjects, writeScopeValue, type ScopeCache } from "./scope-cache";
 import { historyPrefix } from "./history-cache";
 import { memoScopeProjection, readPages, scopeQueryKey, settleScopeRead } from "./sync";
@@ -131,16 +131,15 @@ export async function lookupNarrativeItem(client: Client, sessionId: string, ite
 
 export function readNarrativeItem(client: Client, id: string, itemId: string, source: () => boolean) {
   const cache = sourceScopeCache(client);
-  const currentItem = (narrative: TimelineNarrative) => narrative.items.find(item => item.id === itemId);
+  const current = () => narrativeItem(cache, id, itemId);
   return readScopeQuery(cache, {
     prefix: historyPrefix(id), source,
     read: async () => ({
-      before: currentItem(timelineNarrative(client, id)),
+      before: current(),
       item: await lookupNarrativeItem(client, id, itemId),
     }),
     confirm: ({ before, item }) => {
-      if (item) updateTimelineNarrative(cache, id, current =>
-        currentItem(current) === before ? confirmNarrative(current, { items: [item] }) : current);
+      if (item && current() === before) installNarrativeItem(cache, id, item);
     },
   });
 }

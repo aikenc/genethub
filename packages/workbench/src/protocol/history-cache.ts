@@ -6,38 +6,7 @@ import { memoScopeProjection } from "./sync";
 export const historyPrefix = (sessionId: string) => `${JSON.stringify(["session-history", sessionId]).slice(0, -1)},`;
 
 export type TimelineNarrative = Pick<SessionSnapshot, "items" | "historyExcerptIds">;
-type TimelineHistory = { narrative: TimelineNarrative; windowed?: boolean };
-
-/** Admit full bodies and excerpts from snapshots, earlier pages, and point reads. */
-export function confirmNarrative(
-  previous: TimelineNarrative | null,
-  incoming: TimelineNarrative,
-  retain = true,
-  beforeId?: string,
-): TimelineNarrative {
-  const known = new Map(previous?.items.map(item => [item.id, item]));
-  const excerpts = new Set(previous?.historyExcerptIds);
-  const partials = new Set(incoming.historyExcerptIds);
-  const order = retain ? [...known.keys()] : [];
-  const earlier = beforeId !== undefined;
-  let anchor = beforeId;
-  for (const item of earlier ? [...incoming.items].reverse() : incoming.items) {
-    const { id } = item;
-    const exists = known.has(id), partial = partials.has(id), wasExcerpt = excerpts.has(id);
-    if (!retain || !exists) {
-      if (anchor === undefined) order.push(id);
-      else order.splice(Math.max(order.indexOf(anchor), 0), 0, id);
-    }
-    const keep = exists && (earlier ? partial || !wasExcerpt : partial && !wasExcerpt);
-    if (!keep) {
-      known.set(id, item);
-      if (partial) excerpts.add(id);
-      else excerpts.delete(id);
-    }
-    if (earlier) anchor = id;
-  }
-  return { items: order.map(id => known.get(id)!), historyExcerptIds: order.filter(id => excerpts.has(id)) };
-}
+type TimelineHistory = { order: string[]; excerpts?: string[]; windowed?: boolean };
 
 export type HistoryObjects = {
   rounds: RoundSummary[];
@@ -58,6 +27,7 @@ export function readCachedRoundLayer(cache: ScopeCache, key: string) {
   return layer && { ...layer, nextCursor: scopeQueryCursor(cache, key) };
 }
 const historyWindowKey = (sessionId: string) => historyKey(sessionId, "window", "");
+const itemKey = (sessionId: string, id: string) => historyKey(sessionId, "items", id);
 const narrativeKey = (sessionId: string) => historyKey(sessionId, "narrative", "");
 const executionKey = (sessionId: string) => historyKey(sessionId, "execution", "");
 
@@ -134,7 +104,7 @@ export function confirmLiveUpdate(
     const before = readScopeValue<TimelineExecution>(cache, key) ?? idleTimelineExecution;
     const execution = applyExecutionEvent(before, event, model);
     if (execution !== before) writeScopeValue(cache, key, execution);
-    updateTimelineNarrative(cache, id, prior => applyNarrativeEvent(prior, event));
+    installNarrativeEvent(cache, id, event);
     notify(before);
   });
 }
@@ -148,7 +118,8 @@ export const historyFor = (client: Client | null, id: string): HistoryObjects =>
   const selection = historySelections.read(cache, cache.objects, () => new Map(), cache.clock);
   const known = selection.get(id)?.deref();
   if (known) return known;
-  const { objects } = cache, prefix = historyPrefix(id), blobPrefix = historyKindPrefix(id, "blobs");
+  const { objects } = cache, prefix = historyPrefix(id);
+  const blobs = historyKindPrefix(id, "blobs"), items = historyKindPrefix(id, "items");
   const trunks: RoundTrunk[] = [];
   const history: HistoryObjects = {
     rounds: [], layers: {}, trunks, before: scopeQueryCursor(cache, historyWindowKey(id)),
@@ -156,7 +127,7 @@ export const historyFor = (client: Client | null, id: string): HistoryObjects =>
     blob: blobId => objects.get(historyKey(id, "blobs", blobId)) as BlobPayload | undefined,
   };
   for (const [key, value] of objects) {
-    if (!key.startsWith(prefix) || key.startsWith(blobPrefix)) continue;
+    if (!key.startsWith(prefix) || key.startsWith(blobs) || key.startsWith(items)) continue;
     const [kind, item] = JSON.parse(`[${key.slice(prefix.length)}`) as [keyof HistoryObjects, string];
     if (kind === "rounds") history.rounds.push(value as RoundSummary);
     else if (kind === "layers") history.layers[item] = readCachedRoundLayer(cache, key)!;
@@ -176,30 +147,50 @@ function timelineHistory(cache: ScopeCache, id: string) {
   return readScopeValue<TimelineHistory>(cache, narrativeKey(id));
 }
 
+export function narrativeItem(cache: ScopeCache, sessionId: string, id: string) {
+  return readScopeValue<TimelineItem>(cache, itemKey(sessionId, id));
+}
+
+const narrativeViews = new WeakMap<TimelineHistory, TimelineNarrative>();
 export function timelineNarrative(client: Client | null, id: string | null): TimelineNarrative {
-  return (id ? timelineHistory(sourceScopeCache(client), id)?.narrative : undefined) ?? emptyNarrative;
+  if (!id) return emptyNarrative;
+  const cache = sourceScopeCache(client), layout = timelineHistory(cache, id);
+  if (!layout) return emptyNarrative;
+  const known = narrativeViews.get(layout);
+  if (known) return known;
+  const value = { items: layout.order.map(item => narrativeItem(cache, id, item)!), historyExcerptIds: layout.excerpts };
+  narrativeViews.set(layout, value);
+  return value;
 }
 
-export function updateTimelineNarrative(cache: ScopeCache, id: string, update: (prior: TimelineNarrative) => TimelineNarrative) {
-  const history = timelineHistory(cache, id), prior = history?.narrative ?? emptyNarrative;
-  const narrative = update(prior);
-  if (prior.items !== narrative.items || prior.historyExcerptIds !== narrative.historyExcerptIds) {
-    writeScopeValue(cache, narrativeKey(id), { ...history, narrative });
-  }
+export function installNarrativeItem(cache: ScopeCache, sessionId: string, item: TimelineItem) {
+  const prior = timelineHistory(cache, sessionId);
+  const key = itemKey(sessionId, item.id);
+  const exists = cache.objects.has(key);
+  updateScopeObjects(cache, [
+    [key, item],
+    [narrativeKey(sessionId), {
+      windowed: prior?.windowed,
+      order: exists && prior ? prior.order : [...(prior?.order ?? []), item.id],
+      excerpts: prior?.excerpts?.includes(item.id) ? prior.excerpts.filter(id => id !== item.id) : prior?.excerpts,
+    } satisfies TimelineHistory],
+  ], [], undefined, true);
 }
 
-/** Body updates are installed by the live stream's history cache. */
-export function applyNarrativeEvent(state: TimelineNarrative, event: SessionEvent): TimelineNarrative {
+export function installNarrativeEvent(cache: ScopeCache, id: string, event: SessionEvent): void {
   if (event.type === "item") {
-    return {
-      items: updateItem(state.items, event.item.id, existing => mergeItem(existing, event.item), event.item),
-      historyExcerptIds: state.historyExcerptIds?.includes(event.item.id)
-        ? state.historyExcerptIds.filter(id => id !== event.item.id) : state.historyExcerptIds,
-    };
+    const prior = narrativeItem(cache, id, event.item.id);
+    installNarrativeItem(cache, id, prior ? mergeItem(prior, event.item) : event.item);
+    return;
   }
-  if (event.type !== "itemDelta" || state.historyExcerptIds?.includes(event.itemId)) return state;
-  const items = updateItem(state.items, event.itemId, item => withDelta(item, event.delta));
-  return items === state.items ? state : { ...state, items };
+  if (event.type !== "itemDelta") return;
+  const layout = timelineHistory(cache, id);
+  if (!layout || layout.excerpts?.includes(event.itemId)) return;
+  const item = narrativeItem(cache, id, event.itemId);
+  if (!item) return;
+  const next = withDelta(item, event.delta);
+  if (next === item) return;
+  installNarrativeItem(cache, id, next);
 }
 
 function earlierMs(left?: number, right?: number): number | undefined {
@@ -215,18 +206,6 @@ function mergeItem(existing: TimelineItem, item: TimelineItem): TimelineItem {
     startedAtMs: earlierMs(item.startedAtMs, existing.startedAtMs),
     finishedAtMs: earlierMs(item.finishedAtMs, existing.finishedAtMs),
   };
-}
-
-function updateItem(
-  items: TimelineItem[], id: string, update: (item: TimelineItem) => TimelineItem, insert?: TimelineItem,
-): TimelineItem[] {
-  const index = items.findIndex(item => item.id === id);
-  if (index === -1) return insert ? [...items, insert] : items;
-  const item = items[index]!, updated = update(item);
-  if (updated === item) return items;
-  const next = items.slice();
-  next[index] = updated;
-  return next;
 }
 
 function withDelta(item: TimelineItem, delta: ItemDeltaOf): TimelineItem {
@@ -276,7 +255,7 @@ export function confirmHistorySnapshot(
   const earlier = before !== undefined;
   if (earlier && !windowed) throw new Error("此服务尚不支持历史窗口，请更新服务后重试。");
   const incoming = new Set(snapshot.items.map(item => item.id));
-  const overlaps = !earlier && windowed && prior?.windowed && prior.narrative.items.some(item => incoming.has(item.id));
+  const overlaps = !earlier && windowed && prior?.windowed && prior.order.some(item => incoming.has(item));
   const key = historyWindowKey(id);
   const query = !overlaps || !cache.pages?.has(key) ? {
     key, expectedCursor: before, nextCursor: snapshot.historyBefore ?? null,
@@ -291,10 +270,32 @@ export function confirmHistorySnapshot(
     ? [...cache.objects.keys()].filter(objectKey => objectKey.startsWith(prefix) && !rounds.has(objectKey))
     : [];
   const puts: [string, unknown][] = [...rounds];
+  const order = windowed ? [...(prior?.order ?? [])] : [];
+  const known = new Set(prior?.order), excerpts = new Set(prior?.excerpts);
+  const partial = new Set(snapshot.historyExcerptIds);
+  let anchor = before;
+  for (const item of earlier ? [...snapshot.items].reverse() : snapshot.items) {
+    const key = itemKey(id, item.id), exists = known.has(item.id);
+    const truncated = partial.has(item.id), wasExcerpt = excerpts.has(item.id);
+    if (!windowed || !exists) {
+      if (anchor === undefined) order.push(item.id);
+      else order.splice(Math.max(order.indexOf(anchor), 0), 0, item.id);
+    }
+    if (!exists || !(earlier ? truncated || !wasExcerpt : truncated && !wasExcerpt)) {
+      puts.push([key, item]);
+      known.add(item.id);
+      if (truncated) excerpts.add(item.id);
+      else excerpts.delete(item.id);
+    }
+    if (earlier) anchor = item.id;
+  }
+  if (!windowed) for (const previous of prior?.order ?? []) {
+    if (!incoming.has(previous)) removals.push(itemKey(id, previous));
+  }
   puts.push([narrativeKey(id), {
     windowed: earlier ? prior?.windowed : windowed,
-    narrative: confirmNarrative(prior?.narrative ?? null, snapshot, windowed, before),
-  }]);
+    order, excerpts: order.filter(item => excerpts.has(item)),
+  } satisfies TimelineHistory]);
   updateScopeObjects(cache, puts, removals, query);
 }
 

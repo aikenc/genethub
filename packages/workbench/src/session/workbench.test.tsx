@@ -1,6 +1,6 @@
 import { seedTimelineExecution, splitTimelineFixture } from "../fixtures/timeline";
 import { historyKey } from "../protocol/history-cache";
-import { clearHistory, confirmHistorySnapshot, confirmRoundPage, historyFor, updateTimelineNarrative } from "../protocol/scopes";
+import { clearHistory, confirmHistorySnapshot, confirmRoundPage, historyFor } from "../protocol/scopes";
 import { sourceScopeCache, updateScopeObjects, writeScopeValue } from "../protocol/scope-cache";
 import { publishCatalogFixture, setWorkbenchFixture } from "../fixtures/agent-inventory";
 import { setAgentFixtureState, setWorkspaceFixtureState } from "../fixtures/agent-inventory";
@@ -49,7 +49,7 @@ it("observes summary, execution and narrative with one timeline source listener"
   expect(cache.listeners?.size).toBe(before + 1);
 
   const message: TimelineItem = { type: "userMessage", id: "u-1", text: "confirmed", attachments: [] };
-  act(() => updateTimelineNarrative(cache, "s-view", () => ({ items: [message] })));
+  act(() => confirmHistorySnapshot(cache, "s-view", { items: [message] }));
   expect(result.current.items).toEqual([message]);
   unmount();
   expect(cache.listeners?.size).toBe(before);
@@ -240,7 +240,7 @@ function showRounds(state: TimelineState, layer: Partial<TimelineState> & {
     updateScopeObjects(cache, puts, []);
   }
   const { items, historyExcerptIds, ...status } = timeline;
-  updateTimelineNarrative(sourceScopeCache(client), id, () => ({ items, historyExcerptIds }));
+  confirmHistorySnapshot(sourceScopeCache(client), id, { items, historyExcerptIds, historyWindowed: true });
   const { execution, controls } = splitTimelineFixture(status);
   seedTimelineExecution(client, id, execution);
   const { pending, inputOutbox, permissionProgress, ...runtime } = controls;

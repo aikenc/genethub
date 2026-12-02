@@ -48,8 +48,10 @@ defineSpecialty({
       do {const value = await page(client, cursor); ids.push(...value.sessions.map(s => s.id)); cursor = value.nextCursor;} while (cursor);
       return ids;
     };
-    // External writers reconcile within the existing catalog interval.
-    await t.tools.waitUntil(async () => (await all(o.client)).length === expected.size, 15000);
+    // Cold homes are sampled within 30 seconds. Include the sweep and initial page reads.
+    const stagedAt = performance.now();
+    await t.tools.waitUntil(async () => (await all(o.client)).length === expected.size, 40_000);
+    t.note(`externalCatalogReadyMs=${Math.round(performance.now() - stagedAt)}`);
     clients.push(...await Promise.all(Array.from({length: 20}, (_, n) => t.flows.main.openSecondClient(o, `paged-history-${n}`))));
     const began = performance.now();
     const reads = clients.map(client => all(client));
