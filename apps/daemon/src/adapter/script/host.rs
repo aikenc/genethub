@@ -72,9 +72,9 @@ pub struct HostEnv {
     pub state: Arc<OnceLock<Weak<crate::state::AppState>>>,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PendingAction {
+pub(crate) struct PendingAction {
     request: AgentUserRequest,
     job: String,
     action: String,
@@ -98,6 +98,22 @@ struct PendingAction {
 }
 
 type PendingActions = BTreeMap<String, PendingAction>;
+#[derive(Clone)]
+pub(crate) enum RequestRow {
+    Live(AgentUserRequest),
+    Durable(PendingAction),
+}
+
+impl RequestRow {
+    pub(crate) fn visible(&self) -> Option<&AgentUserRequest> {
+        match self {
+            Self::Live(request) => Some(request),
+            Self::Durable(saved) if saved.stopped && !saved.claimed => Some(&saved.request),
+            Self::Durable(_) => None,
+        }
+    }
+}
+
 fn already_stopped() -> bool {
     true
 }
@@ -112,7 +128,6 @@ struct HostState {
     /// Why the script is not running, in the daemon's words.
     problem: Option<String>,
     starting: bool,
-    pending_actions: PendingActions,
     pending_load_failed: bool,
     crashes: VecDeque<Instant>,
     /// Consecutive failed starts. Automatic retries stop after a few; the
@@ -217,10 +232,7 @@ impl AgentHost {
         match loaded {
             Ok(actions) => {
                 snapshot.pending_load_failed = false;
-                for saved in actions.values() {
-                    if !saved.claimed && saved.stopped {
-                        self.put_request(saved.request.clone());
-                    }
+                if let Some(saved) = actions.values().next_back() {
                     snapshot.foreground_job = Some(saved.job.clone());
                     snapshot.agent.job = Some(AgentJobInfo {
                         id: saved.job.clone(),
@@ -250,7 +262,7 @@ impl AgentHost {
                             .then(|| "重启前的操作结果未知，不会自动重放".into()),
                     });
                 }
-                snapshot.pending_actions = actions;
+                self.install_pending(&self.pending_actions(), actions);
             }
             Err(_) => {
                 snapshot.pending_load_failed = true;
@@ -350,25 +362,61 @@ impl AgentHost {
         agent
     }
 
-    fn with_requests<R>(
-        &self,
-        read: impl FnOnce(&mut dyn Iterator<Item = &AgentUserRequest>) -> R,
-    ) -> R {
-        self.projection
-            .requests
-            .read(|rows| read(&mut rows.ordered().filter(|row| row.agent_id == self.id)))
+    fn request_key(&self, id: &str) -> (String, String) {
+        (self.id.clone(), id.to_owned())
     }
 
-    fn put_request(&self, request: AgentUserRequest) {
-        self.projection
-            .requests
-            .append((self.id.clone(), request.id.clone()), request);
+    fn requests<T>(&self, read: impl FnOnce(&mut dyn Iterator<Item = &RequestRow>) -> T) -> T {
+        self.projection.requests.read(|rows| {
+            read(&mut rows.ordered().filter(|row| match row {
+                RequestRow::Live(request) => request.agent_id == self.id,
+                RequestRow::Durable(saved) => saved.request.agent_id == self.id,
+            }))
+        })
     }
 
-    fn remove_request(&self, id: &str) -> Option<AgentUserRequest> {
-        self.projection
-            .requests
-            .remove((self.id.clone(), id.to_owned()))
+    fn pending_actions(&self) -> PendingActions {
+        self.requests(|rows| {
+            rows.filter_map(|row| match row {
+                RequestRow::Durable(saved) => Some((saved.request.id.clone(), saved.clone())),
+                RequestRow::Live(_) => None,
+            })
+            .collect()
+        })
+    }
+
+    // The caller serializes changes under HostState and publishes one confirmed view.
+    fn install_pending(&self, before: &PendingActions, after: PendingActions) {
+        for id in before.keys().filter(|id| !after.contains_key(*id)) {
+            self.projection.requests.remove(self.request_key(id));
+        }
+        for (id, saved) in after {
+            if before.get(&id) != Some(&saved) {
+                self.projection
+                    .requests
+                    .append(self.request_key(&id), RequestRow::Durable(saved));
+            }
+        }
+    }
+
+    fn confirm_pending(&self, before: &PendingActions, after: PendingActions) -> Result<()> {
+        FileTableAdapter(&self.pending_path()).replace(&after, false)?;
+        self.install_pending(before, after);
+        Ok(())
+    }
+
+    fn remove_live(&self, id: &str) -> Option<AgentUserRequest> {
+        let key = self.request_key(id);
+        if !matches!(
+            self.projection.requests.get(&key),
+            Some(RequestRow::Live(_))
+        ) {
+            return None;
+        }
+        match self.projection.requests.remove(key) {
+            Some(RequestRow::Live(request)) => Some(request),
+            _ => None,
+        }
     }
 
     pub fn logs(&self, count: usize) -> Vec<String> {
@@ -746,10 +794,19 @@ impl AgentHost {
         }
         let mut snapshot = self.state.lock().expect("never poisoned");
         self.projection.view.confirm_observation(|| {
-            let unconfirmed_stop = snapshot
-                .pending_actions
-                .values()
-                .any(|saved| !saved.stopped && !saved.claimed);
+            let (unconfirmed_stop, live) = self.requests(|rows| {
+                let mut unconfirmed_stop = false;
+                let mut live = Vec::new();
+                for row in rows {
+                    match row {
+                        RequestRow::Live(request) => live.push(request.id.clone()),
+                        RequestRow::Durable(saved) => {
+                            unconfirmed_stop |= !saved.stopped && !saved.claimed
+                        }
+                    }
+                }
+                (unconfirmed_stop, live)
+            });
             if let Some(job) = snapshot
                 .agent
                 .job
@@ -763,15 +820,10 @@ impl AgentHost {
                     job.message = Some("停止阶段被中断，待答记录已保留；请先核查进程".into());
                 }
             }
-            let removed = self.with_requests(|rows| {
-                rows.filter(|row| !snapshot.pending_actions.contains_key(&row.id))
-                    .map(|row| row.id.clone())
-                    .collect::<Vec<_>>()
-            });
-            for id in &removed {
-                self.remove_request(id);
+            for id in &live {
+                self.projection.requests.remove(self.request_key(id));
             }
-            !removed.is_empty()
+            !live.is_empty()
         });
     }
 
@@ -969,7 +1021,7 @@ impl AgentHost {
                 !snapshot.pending_load_failed,
                 "无法读取原待答记录；修复前不会覆盖它"
             );
-            if let Some(saved) = snapshot.pending_actions.values().find(|p| !p.claimed) {
+            if let Some(saved) = self.pending_actions().into_values().find(|p| !p.claimed) {
                 anyhow::ensure!(
                     saved.stopped,
                     "停止阶段未确认；请先核查进程和 agents/pending 记录，不会重复执行"
@@ -1030,8 +1082,9 @@ impl AgentHost {
         let target = {
             let mut snapshot = self.state.lock().expect("never poisoned");
             self.projection.view.confirm_change(|| {
-                let Some(saved) = snapshot.pending_actions.get(request_id) else {
-                    let request = self.remove_request(request_id)
+                let previous = self.pending_actions();
+                let Some(saved) = previous.get(request_id) else {
+                    let request = self.remove_live(request_id)
                         .ok_or_else(|| anyhow!("这个请求已经结束了"))?;
                     return Ok((AnswerTarget::Live(request), true));
                 };
@@ -1041,8 +1094,8 @@ impl AgentHost {
                 let current = self.layout.resolve(&self.id, snapshot.override_disabled).and_then(|resolved| {
                     layout::script_revision(&resolved.dir, &self.layout.sdk_dir()).ok()
                 });
-                let mut actions = snapshot.pending_actions.clone();
-                let target = if saved.revision.is_none()
+                let mut actions = previous.clone();
+                let (target, job) = if saved.revision.is_none()
                     || saved.revision != current
                     || (self.running() && snapshot.running_revision != saved.revision)
                 {
@@ -1051,11 +1104,8 @@ impl AgentHost {
                     }
                     let job = saved.job.clone();
                     actions.remove(request_id);
-                    FileTableAdapter(&self.pending_path()).replace(&actions, false)?;
-                    snapshot.pending_actions = actions;
-                    self.install_job(&json!({ "job": job, "done": true, "phase": "canceled",
-                        "message": "已取消旧版本待答事项；未恢复执行，已有外部结果不会撤回" }), &mut snapshot);
-                    AnswerTarget::Canceled
+                    (AnswerTarget::Canceled, json!({ "job": job, "done": true, "phase": "canceled",
+                        "message": "已取消旧版本待答事项；未恢复执行，已有外部结果不会撤回" }))
                 } else {
                     let saved = actions.get_mut(request_id).expect("present");
                     saved.claimed = true;
@@ -1069,15 +1119,13 @@ impl AgentHost {
                         });
                     }
                     saved.decision = Some(decision);
-                    let saved = saved.clone();
-                    // Secret answers are never stored. A claimed operation is
-                    // never replayed after an uncertain dispatch.
-                    FileTableAdapter(&self.pending_path()).replace(&actions, false)?;
-                    snapshot.pending_actions = actions;
-                    self.install_job(&json!({ "job": saved.job, "phase": "resume", "message": "已受理，正在恢复执行" }), &mut snapshot);
-                    AnswerTarget::Resume(saved)
+                    let job = json!({ "job": saved.job, "phase": "resume", "message": "已受理，正在恢复执行" });
+                    (AnswerTarget::Resume(saved.clone()), job)
                 };
-                self.remove_request(request_id);
+                // Secret answers are never stored. A claimed operation is
+                // never replayed after an uncertain dispatch.
+                self.confirm_pending(&previous, actions)?;
+                self.install_job(&job, &mut snapshot);
                 Ok((target, true))
             })?
         };
@@ -1105,12 +1153,15 @@ impl AgentHost {
                     )
                     .await;
                 if delivered.is_err() && self.current_peer().is_some() {
-                    let snapshot = self.state.lock().expect("never poisoned");
+                    let _snapshot = self.state.lock().expect("never poisoned");
                     self.projection.view.confirm_observation(|| {
-                        if snapshot.pending_actions.contains_key(request_id) {
+                        let key = self.request_key(request_id);
+                        if self.projection.requests.get(&key).is_some() {
                             return false;
                         }
-                        self.put_request(request);
+                        self.projection
+                            .requests
+                            .append(key, RequestRow::Live(request));
                         true
                     });
                 }
@@ -1417,10 +1468,10 @@ impl AgentHost {
                     return;
                 };
                 // Check for a durable obligation in the same cut as removing the row.
-                let snapshot = self.state.lock().expect("never poisoned");
-                self.projection.view.confirm_observation(|| {
-                    !snapshot.pending_actions.contains_key(id) && self.remove_request(id).is_some()
-                });
+                let _snapshot = self.state.lock().expect("never poisoned");
+                self.projection
+                    .view
+                    .confirm_observation(|| self.remove_live(id).is_some());
             }
             "live" | "session.event" => self.on_session_event(params),
             "session.persist" => {
@@ -1509,14 +1560,11 @@ impl AgentHost {
         if params.get("done").and_then(Value::as_bool) == Some(true)
             && params.get("error").is_none()
         {
-            let mut actions = snapshot.pending_actions.clone();
+            let previous = self.pending_actions();
+            let mut actions = previous.clone();
             actions.retain(|_, saved| saved.job != id || !saved.claimed);
-            if actions.len() != snapshot.pending_actions.len()
-                && FileTableAdapter(&self.pending_path())
-                    .replace(&actions, false)
-                    .is_ok()
-            {
-                snapshot.pending_actions = actions;
+            if actions.len() != previous.len() {
+                let _ = self.confirm_pending(&previous, actions);
             }
         }
         true
@@ -1538,10 +1586,17 @@ impl AgentHost {
                 .push(format!("[daemon] 用户请求不合规，已忽略：{why}"));
             return;
         }
-        let snapshot = self.state.lock().expect("never poisoned");
-        let full = self.with_requests(|rows| {
+        let _snapshot = self.state.lock().expect("never poisoned");
+        let key = self.request_key(&request.id);
+        if matches!(
+            self.projection.requests.get(&key),
+            Some(RequestRow::Durable(_))
+        ) {
+            return;
+        }
+        let full = self.requests(|rows| {
             let mut count = 0;
-            for row in rows {
+            for row in rows.filter_map(RequestRow::visible) {
                 if row.id == request.id {
                     return false;
                 }
@@ -1550,13 +1605,14 @@ impl AgentHost {
             count >= OPEN_REQUESTS_LIMIT
         });
         if full {
-            drop(snapshot);
             self.logs
                 .push("[daemon] 未答复的用户请求过多，已忽略新的请求".into());
             return;
         }
         self.projection.view.confirm_observation(|| {
-            self.put_request(request);
+            self.projection
+                .requests
+                .append(key, RequestRow::Live(request));
             true
         });
     }
@@ -1594,9 +1650,9 @@ impl AgentHost {
             "适配器或 SDK 文件已改变，需重新加载并确认"
         );
         saved.revision = Some(current);
+        let previous = self.pending_actions();
         if stopped {
-            let original = snapshot
-                .pending_actions
+            let original = previous
                 .get(&saved.request.id)
                 .ok_or_else(|| anyhow!("没有已确认落盘的准备记录"))?;
             anyhow::ensure!(
@@ -1611,17 +1667,12 @@ impl AgentHost {
             );
         } else {
             anyhow::ensure!(
-                snapshot
-                    .pending_actions
-                    .values()
-                    .filter(|p| !p.claimed)
-                    .count()
-                    < OPEN_REQUESTS_LIMIT
-                    && !snapshot.pending_actions.contains_key(&saved.request.id),
+                previous.values().filter(|p| !p.claimed).count() < OPEN_REQUESTS_LIMIT
+                    && !previous.contains_key(&saved.request.id),
                 "待答事项已存在或过多"
             );
         }
-        let mut actions = snapshot.pending_actions.clone();
+        let mut actions = previous.clone();
         actions.retain(|id, p| id == &saved.request.id || p.job != saved.job || !p.claimed);
         while actions.len() >= 64 && !actions.contains_key(&saved.request.id) {
             let old = actions
@@ -1636,12 +1687,8 @@ impl AgentHost {
         }
         actions.insert(saved.request.id.clone(), saved.clone());
         self.projection.view.confirm_change(|| {
-            FileTableAdapter(&self.pending_path()).replace(&actions, false)
+            self.confirm_pending(&previous, actions)
                 .map_err(|_| anyhow!("无法保存待答事项，未展示请求"))?;
-            snapshot.pending_actions = actions;
-            if stopped {
-                self.put_request(saved.request.clone());
-            }
             snapshot.foreground_job = Some(saved.job.clone());
             self.install_job(&json!({ "job": saved.job, "action": saved.action,
                 "phase": if stopped { "waiting" } else { "stopping" },
@@ -1766,7 +1813,6 @@ impl HostState {
             running_revision: None,
             problem: None,
             starting: false,
-            pending_actions: PendingActions::new(),
             pending_load_failed: false,
             crashes: VecDeque::new(),
             failures: 0,

@@ -23,7 +23,7 @@ use genehub_proto::{
 };
 
 use super::genet::GenetAdapter;
-use super::script::host::{AgentHost, HostEnv};
+use super::script::host::{AgentHost, HostEnv, RequestRow};
 use super::script::layout::{self, Layout};
 use super::script::runtime::Runtime;
 use super::script::{ScriptAdapter, SCRIPT_SETTLE_BUDGET};
@@ -43,7 +43,7 @@ struct Script {
 pub(crate) struct RegistryProjection {
     pub(crate) view: Projection,
     pub(crate) native: Projection,
-    pub(crate) requests: ObjectView<(String, String), u64, AgentUserRequest>,
+    pub(crate) requests: ObjectView<(String, String), u64, RequestRow>,
 }
 
 impl Default for RegistryProjection {
@@ -238,7 +238,7 @@ impl Registry {
         let mut infos = native.as_ref().clone();
         let mut pending = self.projection.requests.read(|rows| {
             let mut by_agent = BTreeMap::new();
-            for request in rows.ordered() {
+            for request in rows.ordered().filter_map(RequestRow::visible) {
                 by_agent
                     .entry(request.agent_id.clone())
                     .or_insert_with(Vec::new)
@@ -387,7 +387,12 @@ impl Registry {
     }
 
     pub fn requests(&self) -> Vec<AgentUserRequest> {
-        self.projection.requests.ordered().collect()
+        self.projection.requests.read(|rows| {
+            rows.ordered()
+                .filter_map(RequestRow::visible)
+                .cloned()
+                .collect()
+        })
     }
 
     /// Stops every script process, e.g. before the daemon reloads.
