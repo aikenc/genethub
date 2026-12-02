@@ -1,7 +1,6 @@
 //! Built-in Agent launch, session ownership and crash diagnostics.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -16,7 +15,7 @@ use genehub_proto::{
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use super::stdio::{CallError, LogRing, Peer, INITIALIZE_BUDGET};
+use super::stdio::{CallError, LogRing, Peer};
 use super::{find_executable, AgentAdapter, AgentSession, PromptInput, ProviderMap, SessionConfig};
 use crate::config::ProviderConfig;
 
@@ -273,13 +272,6 @@ impl AgentAdapter for GenetAdapter {
         if let Some(dir) = &config.skills_dir {
             command.env("GENEHUB_SKILLS_DIR", dir);
         }
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        super::owned_child(&mut command);
-
         // Under the daemon, `models.json` is the only source of models. The
         // agent also picks up provider keys straight from its environment when
         // it runs standalone, and inheriting those here would mean a key left
@@ -299,57 +291,53 @@ impl AgentAdapter for GenetAdapter {
         }
         let configure = configure_command(&session_arg, &config);
 
-        let child = command
-            .spawn()
-            .with_context(|| format!("spawning {describe}"))?;
         let events = LiveFeed::adapter(EVENT_CAPACITY);
         let turn = Arc::new(std::sync::Mutex::new(ActiveTurn::default()));
-        let peer = Peer::attach(child, "genet-agent".into(), Arc::new(LogRing::default()), {
-            let events = events.clone();
-            let turn = turn.clone();
-            let session_id = config.session_id.clone();
-            move |method, params, _| {
-                if method != LIVE_METHOD {
-                    return;
-                }
-                match serde_json::from_value::<AgentLiveEvent>(params) {
-                    Ok(live) if live.session_id == session_id => {
-                        turn.lock().expect("built-in turn").publish(live, &events);
+        let peer = Peer::launch(
+            command,
+            "genet-agent".into(),
+            Arc::new(LogRing::default()),
+            configure,
+            |reply| {
+                anyhow::ensure!(reply["ready"] == true, "invalid readiness reply");
+                Ok(())
+            },
+            {
+                let events = events.clone();
+                let turn = turn.clone();
+                let session_id = config.session_id.clone();
+                move |method, params, _| {
+                    if method != LIVE_METHOD {
+                        return;
                     }
-                    Ok(_) => {}
-                    Err(error) => tracing::warn!(%error, "invalid built-in Agent event"),
+                    match serde_json::from_value::<AgentLiveEvent>(params) {
+                        Ok(live) if live.session_id == session_id => {
+                            turn.lock().expect("built-in turn").publish(live, &events);
+                        }
+                        Ok(_) => {}
+                        Err(error) => tracing::warn!(%error, "invalid built-in Agent event"),
+                    }
                 }
-            }
-        });
-        match peer.call("initialize", configure, INITIALIZE_BUDGET).await {
-            Ok(reply) if reply["ready"] == true => {}
-            reply => {
-                peer.kill().await;
-                let why = peer
-                    .diagnose(crate::channel::AGENT_LABEL, peer.ending().await)
-                    .await;
-                let error = reply.err().map_or_else(
-                    || "invalid readiness reply".into(),
-                    |error| error.to_string(),
-                );
-                anyhow::bail!("configuring {describe}: {error}; {why}");
-            }
-        }
-        let closing = Arc::new(AtomicBool::new(false));
+            },
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("configuring {describe}: {error}"))?;
         let session = GenetSession {
             tasks: super::SessionTasks::default(),
             peer: peer.clone(),
             events: events.clone(),
             turn: turn.clone(),
             session_file,
-            closing: closing.clone(),
+            closing: Arc::new(AtomicBool::new(false)),
             exit_note: Mutex::new(exit_note),
         };
-
-        session
-            .tasks
-            .spawn(finish_process(events, turn, peer, closing, exit_note_file));
-
+        session.tasks.spawn(finish_process(
+            events,
+            turn,
+            peer,
+            session.closing.clone(),
+            exit_note_file,
+        ));
         Ok(Box::new(session))
     }
 }
@@ -591,45 +579,30 @@ async fn finish_process(
     note_file: PathBuf,
 ) {
     peer.exited().await;
-    // The process died. If a turn was in flight the client is still waiting for
-    // it, so fail it explicitly rather than leaving a spinner forever — and say
-    // what the process said, which is the part that can be acted on.
-    let ending = peer.ending().await;
-    if closing.load(Ordering::SeqCst) {
-        // The platform stopped it; there is nothing to explain.
+    let ending = peer.reap().await;
+    let (code, message) = if closing.load(Ordering::SeqCst) {
         tracing::info!(?ending, "agent stopped by the platform");
-        if let Some(turn_id) = turn.lock().expect("built-in turn").id.take() {
-            let _ = events.send(SessionEvent::TurnFailed {
-                turn_id,
-                error: TurnError {
-                    code: TurnErrorCode::Canceled,
-                    message: format!("{} 已由平台停止", crate::channel::AGENT_LABEL),
-                },
-            });
+        (
+            TurnErrorCode::Canceled,
+            format!("{} 已由平台停止", crate::channel::AGENT_LABEL),
+        )
+    } else {
+        let why = peer.diagnose(crate::channel::AGENT_LABEL, ending).await;
+        tracing::warn!("{why}");
+        if let Some(ending) = ending.filter(|ending| ending.by_signal()) {
+            if let Err(error) = std::fs::write(
+                &note_file,
+                exit_note(&ending.describe(crate::channel::AGENT_LABEL)),
+            ) {
+                tracing::warn!(%error, "could not leave the exit note");
+            }
         }
-        events.close();
-        return;
-    }
-    let why = peer.diagnose(crate::channel::AGENT_LABEL, ending).await;
-    tracing::warn!("{why}");
-    if ending.is_some_and(|ending| ending.by_signal()) {
-        // The next process resumes this conversation without knowing how
-        // the last one ended; the user, who saw it, should not have to say.
-        let reason = ending
-            .map(|e| e.describe(crate::channel::AGENT_LABEL))
-            .unwrap_or_default();
-        if let Err(error) = std::fs::write(&note_file, exit_note(&reason)) {
-            tracing::warn!(%error, "could not leave the exit note");
-        }
-    }
-    let mut state = turn.lock().expect("built-in turn");
-    if let Some(turn_id) = state.id.take() {
+        (TurnErrorCode::AgentCrashed, why)
+    };
+    if let Some(turn_id) = turn.lock().expect("built-in turn").id.take() {
         let _ = events.send(SessionEvent::TurnFailed {
             turn_id,
-            error: TurnError {
-                code: TurnErrorCode::AgentCrashed,
-                message: why,
-            },
+            error: TurnError { code, message },
         });
     }
     events.close();

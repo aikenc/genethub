@@ -32,7 +32,7 @@ use tokio::sync::Mutex;
 use super::layout::{self, Layout, Manifest, Resolved};
 use super::runtime::Runtime;
 use super::{ScriptSession, SessionBinding};
-use crate::adapter::stdio::{CallError, LogRing, Peer, INITIALIZE_BUDGET};
+use crate::adapter::stdio::{CallError, LogRing, Peer};
 use crate::adapter::SessionConfig;
 use crate::dataplane::file_table::FileTableAdapter;
 use crate::os_process::Command;
@@ -543,37 +543,10 @@ impl AgentHost {
             state.running_revision = revision;
         }
         let mut command = self.agent_command(&python, &resolved.dir, &state_dir, "serve");
-        command.stdin(Stdio::piped());
         crate::adapter::apply_process_identity(&mut command);
         if let Some(cli) = &self.env.front_door_cli {
             command.env("GENEHUB_CLI", cli);
         }
-        crate::adapter::owned_child(&mut command);
-        let child = command
-            .spawn()
-            .map_err(|error| anyhow!("无法启动 Agent 脚本：{error}"))?;
-
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.state.lock().expect("never poisoned").report_version = None;
-        let observer = Arc::downgrade(host);
-        let peer = Peer::attach(child, format!("agent:{}", self.id), self.logs.clone(), {
-            let observer = observer.clone();
-            move |method, params, origin| {
-                if let Some(host) = observer.upgrade() {
-                    if host.generation.load(Ordering::SeqCst) == generation {
-                        host.on_notification(method, params, origin);
-                    }
-                }
-            }
-        });
-        let exited = peer.exited();
-        tokio::spawn(async move {
-            exited.await;
-            if let Some(host) = observer.upgrade() {
-                host.on_exit(generation).await;
-            }
-        });
-
         let initialize = json!({
             "protocol": layout::PROTOCOL,
             "syncState": true,
@@ -588,23 +561,36 @@ impl AgentHost {
             "stateDir": crate::guest_paths::host_path(&state_dir),
             "frontDoorCli": self.env.front_door_cli,
         });
-        match peer.call("initialize", initialize, INITIALIZE_BUDGET).await {
-            Ok(reply) => {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.state.lock().expect("never poisoned").report_version = None;
+        let observer = Arc::downgrade(host);
+        let peer = Peer::launch(
+            command,
+            format!("agent:{}", self.id),
+            self.logs.clone(),
+            initialize,
+            |reply| {
                 let protocol = reply.get("protocol").and_then(Value::as_u64);
-                if protocol != Some(layout::PROTOCOL as u64) {
-                    peer.kill().await;
-                    anyhow::bail!(
-                        "Agent 脚本说的是协议 {:?}，这个 GeneHub 只支持 {}",
-                        protocol,
-                        layout::PROTOCOL
-                    );
+                anyhow::ensure!(
+                    protocol == Some(layout::PROTOCOL as u64),
+                    "Agent 脚本说的是协议 {:?}，这个 GeneHub 只支持 {}",
+                    protocol,
+                    layout::PROTOCOL
+                );
+                Ok(())
+            },
+            {
+                let observer = observer.clone();
+                move |method, params, origin| {
+                    if let Some(host) = observer.upgrade() {
+                        if host.generation.load(Ordering::SeqCst) == generation {
+                            host.on_notification(method, params, origin);
+                        }
+                    }
                 }
-            }
-            Err(error) => {
-                peer.kill().await;
-                anyhow::bail!("Agent 脚本没有完成握手：{error}{}", self.log_hint());
-            }
-        }
+            },
+        )
+        .await?;
         let published = {
             let mut current = self.peer.lock().expect("never poisoned");
             let publish = !self.closed.load(Ordering::SeqCst);
@@ -617,6 +603,14 @@ impl AgentHost {
             peer.kill().await;
             anyhow::bail!("GeneHub 正在退出");
         }
+        // The watch retains EOF while the coordinator installs the generation.
+        let exited = peer.exited();
+        tokio::spawn(async move {
+            exited.await;
+            if let Some(host) = observer.upgrade() {
+                host.on_exit(generation).await;
+            }
+        });
         if resolved.source == AgentSource::Override {
             self.layout.note_override_base(&self.id);
         }
@@ -647,15 +641,6 @@ impl AgentHost {
             .problem
             .clone()
             .unwrap_or_else(|| fallback.to_string())
-    }
-
-    fn log_hint(&self) -> String {
-        let tail = self.logs.tail(5);
-        if tail.is_empty() {
-            String::new()
-        } else {
-            format!("（{}）", tail.join(" / "))
-        }
     }
 
     fn record_crash(&self) {
@@ -735,20 +720,18 @@ impl AgentHost {
             }
             current.take().expect("current Agent process").1
         };
-        let ending = peer.ending().await;
-        peer.kill().await;
+        let ending = peer.reap().await;
         // A stop the platform asked for ends in its own SIGTERM; that is
         // recorded in `stopping` before it is sent, and is not "external".
         let ours = self.stopping.load(Ordering::SeqCst);
-        let why = match ending {
-            Some(ending) if ending.by_signal() && !ours => {
-                format!("{}{}", ending.describe("Agent 脚本"), self.log_hint())
-            }
+        let mut why = match ending {
+            Some(ending) if ending.by_signal() && !ours => ending.describe("Agent 脚本"),
             Some(crate::adapter::Ending::Code(code)) if code != 0 => {
-                format!("Agent 脚本退出了（退出码 {code}）{}", self.log_hint())
+                format!("Agent 脚本退出了（退出码 {code}）")
             }
-            _ => format!("Agent 脚本退出了{}", self.log_hint()),
+            _ => "Agent 脚本退出了".into(),
         };
+        self.logs.append_tail(&mut why, 5);
         self.process_gone(&why);
         if self.stopping.load(Ordering::SeqCst) {
             self.projection.view.invalidate();
@@ -1165,10 +1148,7 @@ impl AgentHost {
             .env("GENEHUB_AGENT_STATE", crate::guest_paths::host_path(state))
             .env_remove("GENEHUB_SESSION_ID")
             .env_remove("GENEHUB_CONTROLLER_TOKEN")
-            .env_remove("GENEHUB_CLI")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .env_remove("GENEHUB_CLI");
         command
     }
 
@@ -1189,7 +1169,7 @@ impl AgentHost {
         if live {
             command.arg("--live");
         }
-        command.stdin(Stdio::null());
+        command.stdin(Stdio::null()).kill_on_drop(true);
         crate::adapter::owned_child(&mut command);
         // The tests themselves stay inside the budget a CLI call gets, so
         // whoever asked sees the answer rather than a dropped request.

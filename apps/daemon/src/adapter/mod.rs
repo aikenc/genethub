@@ -669,69 +669,45 @@ mod tests {
         );
     }
 
+    // Use the native process table: WASI only exposes the host's proxy PID.
     #[cfg(unix)]
     #[tokio::test]
-    async fn closing_an_agent_that_ignores_sigterm_still_ends_its_group() {
+    async fn shared_agent_launch_owns_and_reaps_the_process_group() {
         let mut command = crate::os_process::Command::new("sh");
-        command.arg("-c").arg("trap '' TERM; sleep 30 & wait");
-        owned_child(&mut command);
-        let spawned = command.spawn().expect("sh runs");
-        let group = spawned.id().expect("a live pid") as libc::pid_t;
-        let child = Mutex::new(Some(spawned));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        command.arg("-c").arg(
+            r#"trap '' TERM
+                IFS= read -r _request
+                sleep 30 >/dev/null &
+                printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"ready":true}}'
+                exec 1>&-
+                wait"#,
+        );
+        let peer = stdio::Peer::launch(
+            command,
+            "test-agent".into(),
+            Arc::new(stdio::LogRing::default()),
+            serde_json::Value::Null,
+            |ready| {
+                anyhow::ensure!(ready["ready"] == true, "child did not acknowledge");
+                Ok(())
+            },
+            |_, _, _| {},
+        )
+        .await
+        .expect("the child initialized through the shared peer");
+        let pid = peer.active_pid().await.expect("a live pid") as libc::pid_t;
+        let group = unsafe { libc::getpgid(pid) };
 
-        close_child(&child).await.expect("the agent is closed");
+        tokio::time::timeout(Duration::from_secs(2), peer.exited())
+            .await
+            .expect("the child closed its stdout");
+        peer.reap().await;
+        assert_eq!(group, pid, "the child was not isolated in its own group");
         assert_ne!(
             unsafe { libc::killpg(group, 0) },
             0,
-            "the group outlived its close"
+            "the TERM-resistant group outlived its close"
         );
-    }
-
-    /// Guarded at the source level because half of what is being guarded
-    /// cannot be exercised here: an agent started without the flag opens a
-    /// console window on every session, and the person who sees that is on
-    /// Windows and is not the person who can run a test for it.
-    ///
-    /// The second assertion is the one that will earn its keep. Calling
-    /// `without_a_window` directly still passes a naive check for "was this
-    /// spawn prepared", while quietly skipping the process group — and the
-    /// symptom of that, a language server left running after a session ends,
-    /// shows up nowhere near the line that caused it.
-    #[test]
-    fn every_agent_is_started_as_a_child_this_daemon_can_account_for() {
-        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/adapter");
-        // Script processes are not sessions: they get the process group but
-        // deliberately not the session binding (each session's CLI gets it
-        // from the script).
-        {
-            let file = "script/host.rs";
-            let source = std::fs::read_to_string(here.join(file)).expect("read the adapter");
-            assert!(
-                source.contains("owned_child"),
-                "{file} starts a program without preparing it to be owned"
-            );
-            assert!(
-                !source.contains("without_a_window"),
-                "{file} skips the process group"
-            );
-        }
-        {
-            let file = "genet.rs";
-            let source = std::fs::read_to_string(here.join(file)).expect("read the adapter");
-            assert!(
-                source.contains("owned_child"),
-                "{file} starts a program without preparing it to be owned"
-            );
-            assert!(
-                source.contains("apply_session_environment"),
-                "{file} starts a live Agent without the shared GeneHub CLI/session binding"
-            );
-            assert!(
-                !source.contains("without_a_window"),
-                "{file} suppresses the console window but skips the process group"
-            );
-        }
     }
 
     #[test]

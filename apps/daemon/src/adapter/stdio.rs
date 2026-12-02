@@ -2,18 +2,20 @@
 //! determines which frames are replies and which are unsolicited updates.
 
 use std::collections::{HashMap, VecDeque};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::dataplane::stdio_sync::{write_frame, StdioSyncBridge};
-use crate::os_process::{Child, ChildStdin};
+use crate::os_process::{Child, ChildStdin, Command};
 
-pub(super) const INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
+const INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct LogRing(std::sync::Mutex<VecDeque<String>>);
@@ -34,6 +36,14 @@ impl LogRing {
             .skip(lines.len().saturating_sub(count))
             .cloned()
             .collect()
+    }
+    pub fn append_tail(&self, message: &mut String, count: usize) {
+        let tail = self.tail(count);
+        if !tail.is_empty() {
+            message.push('（');
+            message.push_str(&tail.join(" / "));
+            message.push('）');
+        }
     }
 }
 
@@ -84,6 +94,44 @@ pub(super) struct Peer {
 }
 
 impl Peer {
+    pub async fn launch(
+        mut command: Command,
+        target: String,
+        logs: Arc<LogRing>,
+        initialize: Value,
+        ready: impl FnOnce(Value) -> Result<()>,
+        on_notification: impl FnMut(&str, Value, &std::sync::Weak<Self>) + Send + 'static,
+    ) -> Result<Arc<Self>> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        super::owned_child(&mut command);
+        let child = command
+            .spawn()
+            .map_err(|error| anyhow!("无法启动 {target}：{error}"))?;
+        let peer = Self::attach(child, target, logs, on_notification);
+        let result = peer
+            .call("initialize", initialize, INITIALIZE_BUDGET)
+            .await
+            .map_err(|error| anyhow!("Agent 没有完成握手：{error}"))
+            .and_then(ready);
+        if let Err(error) = result {
+            peer.kill().await;
+            let mut message = error.to_string();
+            peer.logs.append_tail(&mut message, 5);
+            return Err(anyhow!(message));
+        }
+        Ok(peer)
+    }
+
+    pub async fn reap(&self) -> Option<super::Ending> {
+        let ending = self.ending().await;
+        self.kill().await;
+        ending
+    }
+
     pub fn attach(
         mut child: Child,
         target: String,
@@ -244,7 +292,7 @@ impl Peer {
 
     pub async fn kill(&self) {
         if let Err(error) = self.close().await {
-            tracing::warn!(%error, "could not confirm the Agent script exited");
+            tracing::warn!(%error, "could not confirm the Agent process exited");
         }
         settle(&self.stdout).await;
         settle(&self.stderr).await;
