@@ -69,6 +69,7 @@ pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
         "session artifact exceeds",
         "artifact upload incomplete",
         "invalid session label",
+        "invalid session metadata patch",
     ];
     // First match wins. Specific admission errors precede general wording.
     const FALLBACK: &[(&str, ErrorCode)] = &[

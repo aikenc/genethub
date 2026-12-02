@@ -524,6 +524,12 @@ pub type SessionPreviewEditArgs = SessionChange<PreviewAnnotationEdit>;
 pub type SessionDraftsArgs = SessionChange<crate::SessionDraftEdit>;
 pub type SessionMetaUpdateArgs = SessionChange<SessionMetaPatch>;
 
+fn deserialize_archive_flag<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
+}
+
 wire_types! {
     /// Updates session metadata in one durable write. Label removals precede additions.
     #[derive(Default, Eq)]
@@ -531,6 +537,7 @@ wire_types! {
         #[wire_optional]
         pub title: Option<String>,
         #[wire_optional]
+        #[serde(deserialize_with = "deserialize_archive_flag")]
         pub archived: Option<bool>,
         #[wire_optional]
         /// Empty text clears the description.

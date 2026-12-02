@@ -3635,6 +3635,10 @@ impl SessionManager {
         session_id: &str,
         patch: SessionMetaPatch,
     ) -> Result<SessionSummary> {
+        ensure!(
+            patch != SessionMetaPatch::default(),
+            "invalid session metadata patch: provide at least one field"
+        );
         let title = patch
             .title
             .map(|title| {
