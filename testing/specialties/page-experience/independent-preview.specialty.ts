@@ -320,9 +320,16 @@ mv "$dest/next.pem" "$dest/fullchain.pem"
       return;
     }
     const locator = [device, opened.workspaceId, opened.rootHandle, "index.html"].map(encodeURIComponent).join("/");
-    const legacy = `${origin}/assets/preview/v2/${locator}`;
+    const direct = new URL(`${origin}/assets/preview/v2/${locator}`);
+    const legacy = new URL(direct);
+    legacy.searchParams.set("previewCompatibility", "1");
     const plain = new URL(`${origin}/assets/independent-preview/v2/${locator}`);
-    await creator.goto(legacy);
+    if (withReview) {
+      await creator.goto(direct.href);
+      await creator.waitForURL(url => url.pathname === plain.pathname && url.searchParams.get("review") === "1");
+      await creator.frameLocator('iframe[title="独立 HTML 预览"]').getByText("Shared resource loaded").waitFor();
+    }
+    await creator.goto(legacy.href);
     const old = creator.frameLocator('iframe[title="HTML 文件预览"]');
     await old.getByText("Shared resource loaded").waitFor();
     if (withMedia) {
@@ -360,8 +367,9 @@ mv "$dest/next.pem" "$dest/fullchain.pem"
         (await fetch("/.well-known/genehub/preview-player-ice")).status) === 403, "static preview gained ICE access");
       const streamer = await owner.newPage();
       await startEnginePeer(streamer, streamerPort);
-      const playerLauncher = legacy.replace(/index\.html$/, "player.html");
-      await creator.goto(playerLauncher);
+      const playerLauncher = new URL(legacy);
+      playerLauncher.pathname = playerLauncher.pathname.replace(/index\.html$/, "player.html");
+      await creator.goto(playerLauncher.href);
       await creator.getByText("引擎串流", { exact: true }).waitFor();
       await exerciseEngineInput(t, old.locator("video"), streamer, 1);
       const stop = creator.getByRole("button", { name: "停止观看" });
@@ -392,7 +400,7 @@ mv "$dest/next.pem" "$dest/fullchain.pem"
       await streamer.locator('body[data-closed="3"]').waitFor({ state: "attached", timeout: 10_000 });
       await review.close();
       await streamer.close();
-      await creator.goto(legacy);
+      await creator.goto(legacy.href);
       await old.getByText("Shared resource loaded").waitFor();
     }
     if (withService) {
@@ -726,7 +734,7 @@ mv "$dest/next.pem" "$dest/fullchain.pem"
       t.assertions.assert(log.includes("preview started before load") && dom.includes("Shared resource loaded"), "source startup or DOM evidence was lost");
       t.assertions.assert(bundles[0]!.files.some(file => file.name.endsWith(".webp")), "screenshot was not retained with feedback");
       const authorReview = await owner.newPage();
-      await authorReview.goto(legacy);
+      await authorReview.goto(legacy.href);
       await authorReview.getByRole("button", { name: "反馈", exact: true }).click();
       await authorReview.getByText("收到的反馈", { exact: true }).click();
       await authorReview.getByRole("button", { name: /Private origin feedback/ }).click();
