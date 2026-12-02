@@ -59,7 +59,7 @@ function adminCase(
 adminCase(
   "is-built-and-registered-on-first-start",
   "a fresh machine has an administrator named after it, built, registered as one Space, with the timer hook in place",
-  "after the first start workspace.list holds <机器名>管理员 with no child Spaces under it (the administrator is one Space plus team-admin), the root has no rules while front/ does, the hook list shows team-front.timer valid and owned by SpaceBuilder, and every Skill is under 40 lines",
+  "after the first start workspace.list holds <机器名>管理员 with no child Spaces under it (the administrator is one Space plus team-admin), the root has no rules while front/ does, the hook list shows the valid 15-second team-front.timer owned by SpaceBuilder, and every Skill is under 40 lines",
   [
     "no administrator on a new machine",
     "the administrator carrying child Spaces it never uses",
@@ -91,7 +91,7 @@ adminCase(
       const rows = (hooks.envelope?.data as { hooks: Array<{ id: string; valid: boolean; owner?: string; everySeconds?: number }> }).hooks;
       const timer = rows.find((row) => row.id === "team-front.timer");
       t.assertions.assert(
-        timer?.valid === true && timer.owner === "spacebuilder:team-front/timer" && timer.everySeconds === 5,
+        timer?.valid === true && timer.owner === "spacebuilder:team-front/timer" && timer.everySeconds === 15,
         `hook rows ${JSON.stringify(rows)}`,
       );
     } finally {

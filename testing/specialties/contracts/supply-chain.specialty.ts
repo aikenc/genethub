@@ -131,8 +131,8 @@ defineSpecialty(
   {
     id: "specialty.contracts.native-wire-boundary",
     title: "Native runtime cannot take back business wire ownership",
-    oracle: "native crates do not import Request/Reply/ServerFrame",
-    catches: ["daemon owning the business codec"],
+    oracle: "native crates leave decoding and execution of registered business actions to the daemon component",
+    catches: ["native runtime regains business wire ownership", "guest no longer dispatches registered actions"],
     tags: ["core", "contract", "parity"],
     expectedDurationMs: 800,
     timeoutMs: 15_000,
@@ -143,6 +143,8 @@ defineSpecialty(
       "genehub_proto::Request",
       "genehub_proto::Reply",
       "genehub_proto::ServerFrame",
+      "genehub_proto::Call::decode",
+      "genehub_proto::registry::NativeAction",
       "use genehub_proto::{Request",
       "use genehub_proto::{Reply",
       "use genehub_proto::{ServerFrame",
@@ -161,6 +163,9 @@ defineSpecialty(
     const native = readOpen(t.openRoot, "apps/host/Cargo.toml");
     t.assertions.assert(!/^(genehub-proto|genet-daemon)\s*=/m.test(native), "thin native host linked business schema/runtime");
     const dispatcher = readOpen(t.openRoot, "apps/daemon/src/dataplane/endpoint.rs");
-    t.assertions.assert(dispatcher.includes("Request") && dispatcher.includes("Reply"), "guest lost business dispatcher");
+    t.assertions.assert(
+      dispatcher.includes("genehub_proto::Call::decode") && dispatcher.includes("router::views::execute_action"),
+      "guest lost registered business action decoding or dispatch",
+    );
   },
 );

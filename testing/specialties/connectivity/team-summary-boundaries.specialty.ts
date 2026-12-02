@@ -30,8 +30,24 @@ defineSpecialty({
     targets=[{id:"wrong-source",deviceHandle:"m_wrong_source",label:"Wrong source",kind:"remote" as const,online:true}];
     const mismatch=await directory.refresh();
     t.assertions.assert(!mismatch.complete&&mismatch.sources[0]!.state==="denied"&&mismatch.sources[0]!.sessions.length===0,"summary accepted a different authenticated source than its directory entry");
-    targets=Array.from({length:33},(_,i)=>({id:`offline-${i}`,label:`Offline ${i}`,kind:"remote" as const,online:false}));const budget=await directory.refresh();
-    t.assertions.assert(!budget.complete&&budget.checked===32&&budget.sources[32]?.state==="notChecked"&&sockets===2,"source read budget hid an unchecked source or dialed known-offline machines");
+    targets = Array.from({ length: 33 }, (_, i) => ({
+      id: `offline-${i}`, label: `Offline ${i}`, kind: "remote", online: false,
+    }));
+    const socketsBeforeBudget = sockets;
+    const budget = await directory.refresh();
+    const unchecked = budget.sources.filter(source => source.state === "notChecked");
+    t.assertions.assert(
+      !budget.complete && budget.checked === 32 && budget.sources.length === 33
+        && unchecked.length === 1 && budget.sources.filter(source => source.state === "offline").length === 32
+        && sockets === socketsBeforeBudget,
+      "source read budget hid an unchecked source or dialed known-offline machines",
+    );
+    const rotated = await directory.refresh();
+    t.assertions.assert(
+      rotated.checked === 32 && !rotated.complete && sockets === socketsBeforeBudget
+        && rotated.sources.find(source => source.target.id === unchecked[0]?.target.id)?.state === "offline",
+      "an unchecked source was not observed on the next scheduled pass",
+    );
     let resolve!:(v:typeof endpoint)=>void,opened=false,lateSockets=0;
     late=new MachineSummaryDirectory({targets:async()=>[{id:"late",label:"Late source",kind:"local" as const}],openTarget:()=>{opened=true;return new Promise(r=>resolve=r);}},{socketFactory:u=>{lateSockets++;return new WebSocket(u) as unknown as WebSocketLike;}});
     const collapsed=await late.refresh({ sourceIds: new Set() });
