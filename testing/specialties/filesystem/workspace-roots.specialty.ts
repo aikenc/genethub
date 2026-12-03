@@ -27,7 +27,7 @@ defineSpecialty(
       "open directory never receives confirmed preview pin changes",
       "parallel preview edits overwrite a confirmed entry",
       "CLI confirms a new preview pin beyond the directory's manifest limits",
-      "a malformed preview manifest breaks the directory or loses the CLI error",
+      "a malformed preview manifest hides confirmed pins or loses the CLI error",
       "a directory read racing a root change cannot confirm the workspace page",
     ],
     tags: ["core", "filesystem", "workspace-roots"],
@@ -135,11 +135,18 @@ defineSpecialty(
           const trimmed = await cli(["preview", "remove", "legacy", "--workspace", id]);
           t.assertions.assert(trimmed.code === 0 && cliEnvelope(trimmed.stdout)?.data?.total === 33,
             "an over-limit legacy manifest could no longer be repaired");
+          writeFileSync(manifest, original);
+          await t.tools.waitUntil(() => catalogRow?.workspace.previewEntries?.length === 2, 5000);
+          const confirmedPins = JSON.stringify(catalogRow?.workspace.previewEntries);
           writeFileSync(manifest, "{");
           const invalid = await cli(["preview", "list"]);
           t.assertions.assert(invalid.code !== 0 && cliEnvelope(invalid.stdout)?.error?.code === "previewEntryError",
             "CLI lost the invalid preview JSON error");
-          await t.tools.waitUntil(() => catalogRow?.workspace.id === id && !catalogRow.workspace.previewEntries?.length, 5000);
+          const renamed = "Workspace with an invalid preview manifest";
+          await act(opened.client, "workspace.rename", { workspaceId: id, name: renamed });
+          await t.tools.waitUntil(() => catalogRow?.workspace.name === renamed, 5000);
+          t.assertions.assert(JSON.stringify(catalogRow?.workspace.previewEntries) === confirmedPins,
+            "a malformed manifest hid the last confirmed pins on a new directory publication");
         } finally {
           writeFileSync(manifest, original);
         }
