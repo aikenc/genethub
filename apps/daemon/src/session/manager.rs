@@ -448,6 +448,17 @@ struct RoundState {
 }
 
 impl RoundState {
+    fn local_view(&self, record: &RoundRecord, owner: &Arc<CatalogSessionRef>) -> RoundView {
+        let active_trunks = self
+            .active
+            .as_ref()
+            .filter(|round| {
+                round.record.outcome.is_none() && round.record.round_id == record.round_id
+            })
+            .map(|round| round.record.trunk_count + u32::from(!self.open.items.is_empty()));
+        RoundView::from_record(record, owner, None, active_trunks)
+    }
+
     fn note_dialogue(&mut self) {
         self.dialogue_dirty = true;
         self.dialogue_generation = self.dialogue_generation.wrapping_add(1);
@@ -664,7 +675,10 @@ pub struct SessionManager {
 }
 
 fn validate_content_batch(count: usize, kind: &str) -> Result<()> {
-    ensure!(count <= MAX_BATCH_GET, "batch too large: {count} {kind} (max {MAX_BATCH_GET})");
+    ensure!(
+        count <= MAX_BATCH_GET,
+        "batch too large: {count} {kind} (max {MAX_BATCH_GET})"
+    );
     Ok(())
 }
 
@@ -795,7 +809,9 @@ impl SessionManager {
         operation: &str,
         parameters: &serde_json::Value,
     ) -> Result<Option<SessionSummary>> {
-        let (_, meta) = self.store.resolve_creation(workspace_id, operation, parameters, false)?;
+        let (_, meta) = self
+            .store
+            .resolve_creation(workspace_id, operation, parameters, false)?;
         match meta {
             Some(meta) => Ok(Some(self.project_meta(&meta, false).await)),
             None => Ok(None),
@@ -844,8 +860,7 @@ impl SessionManager {
         };
         let cwd = meta.cwd.to_string_lossy().into_owned();
         self.store.save_new_meta(&meta).await?;
-        let summary =
-            self.install_new_session(&mut *self.sessions.write().await, meta, Vec::new());
+        let summary = self.install_new_session(&mut *self.sessions.write().await, meta, Vec::new());
         let host = crate::guest_paths::host_form(&cwd);
         // Windows callers sometimes need both spellings to diagnose adapter paths.
         tracing::info!(
@@ -959,8 +974,11 @@ impl SessionManager {
         } else {
             false
         };
-        ensure!(explicit_target || source_adapter.capabilities().fork, "the {} agent does not support forking",
-                source_meta.agent_id);
+        ensure!(
+            explicit_target || source_adapter.capabilities().fork,
+            "the {} agent does not support forking",
+            source_meta.agent_id
+        );
         ensure!(
             explicit_target || checkpoint.is_some(),
             "that turn has no Agent fork checkpoint"
@@ -1308,7 +1326,10 @@ impl SessionManager {
         let owner = meta.catalog_ref();
         let result = (|| {
             self.store.append_history_confirmed(
-                None, (&owner.workspace_id, &owner.id), store::narrative_rows(&items), || {},
+                None,
+                (&owner.workspace_id, &owner.id),
+                store::narrative_rows(&items),
+                || {},
             )?;
             if let Some(seed) = seed {
                 self.store.save_seed(&owner, seed)?;
@@ -1457,7 +1478,11 @@ impl SessionManager {
             match self.store.confirmed_metadata(key) {
                 Some(meta) => Some(meta),
                 None if bound.is_some() => self.store.find_bound_meta(key).await.map(Arc::new),
-                None => self.store.load_meta(&key.workspace_id, &key.id).ok().map(Arc::new),
+                None => self
+                    .store
+                    .load_meta(&key.workspace_id, &key.id)
+                    .ok()
+                    .map(Arc::new),
             }
         } else {
             self.store.find_meta(session_id).await.map(Arc::new)
@@ -1501,7 +1526,12 @@ impl SessionManager {
         let enabled = meta.tag_routing || !meta.routing_tags.is_empty();
         let media_tags =
             crate::agent_routing::normalize_tags(meta.media_tags.into_iter().chain(historical));
-        Ok((enabled, meta.routing_tags, media_tags, meta.pending_agent_target.clone()))
+        Ok((
+            enabled,
+            meta.routing_tags,
+            media_tags,
+            meta.pending_agent_target.clone(),
+        ))
     }
 
     /// A route switch deliberately clears the old Agent's native handle. It
@@ -1674,7 +1704,7 @@ impl SessionManager {
         let (since, limit) = (query.since.as_deref(), query.limit as usize);
         let changes = self
             .store
-            .catalog_changes(read, workspaces, since, limit)
+            .catalog_changes(read, workspaces, query.include_archived, since, limit)
             .await?;
         let mut removed = changes.removed;
         let mut sessions = Vec::with_capacity(changes.changed.len());
@@ -1995,8 +2025,13 @@ impl SessionManager {
             let views = self.round_views(&live).await?;
             let through = match through_round_id {
                 None => views.len(),
-                Some(id) => views.iter().position(|view| view.summary.round_id == id)
-                    .with_context(|| format!("no such round: {id}"))? + 1,
+                Some(id) => {
+                    views
+                        .iter()
+                        .position(|view| view.summary.round_id == id)
+                        .with_context(|| format!("no such round: {id}"))?
+                        + 1
+                }
             };
             let rounds: Vec<_> = views[..through]
                 .iter()
@@ -2130,20 +2165,10 @@ impl SessionManager {
         let records = live.confirmed_round_records().await?;
         let mut views = {
             let state = live.round_state.lock().await;
-            let has_open_trunk = !state.open.items.is_empty();
-            let running = state
-                .active
-                .as_ref()
-                .filter(|round| round.record.outcome.is_none());
             // Opening and recovery install the round record before admitting it as active.
             records
                 .iter()
-                .map(|record| {
-                    let active_trunks = running
-                        .filter(|round| round.record.round_id == record.round_id)
-                        .map(|round| round.record.trunk_count + u32::from(has_open_trunk));
-                    RoundView::from_record(record, &owner, None, active_trunks)
-                })
+                .map(|record| state.local_view(record, &owner))
                 .collect::<Vec<_>>()
         };
         // A fork owns its new rounds, while its inherited narrative refers to
@@ -2276,8 +2301,7 @@ impl SessionManager {
                             "session.inherited-message-text",
                             || async { self.store.chat_version(&view.owner) },
                             || async {
-                                let texts =
-                                    self.store.load_message_text(&view.owner, false)?;
+                                let texts = self.store.load_message_text(&view.owner, false)?;
                                 Ok::<_, anyhow::Error>((texts, true))
                             },
                         )
@@ -2291,12 +2315,14 @@ impl SessionManager {
                     view.ord,
                     summary.index,
                     Some(&|id| {
-                        inherited.as_ref().and_then(|texts| texts.get(id)).cloned().or_else(|| {
-                            match live?.items.get(id)?.as_ref() {
+                        inherited
+                            .as_ref()
+                            .and_then(|texts| texts.get(id))
+                            .cloned()
+                            .or_else(|| match live?.items.get(id)?.as_ref() {
                                 TimelineItem::AssistantMessage { text, .. } => Some(text.clone()),
                                 _ => None,
-                            }
-                        })
+                            })
                     }),
                 )?
             }
@@ -2336,25 +2362,37 @@ impl SessionManager {
             "invalid view query"
         );
         let round_id = round_id.unwrap_or("latest");
+        let latest = round_id == "latest";
         let live = self.bound_live(session_id, bound).await?;
         live.read_history(None, || async {
-            let views = self.round_views(&live).await?;
-            let Some(view) = (if round_id == "latest" {
-                views.last()
+            let inherited = live.meta.lock().await.lineage.is_some();
+            let view = if inherited {
+                let views = self.round_views(&live).await?;
+                views
+                    .into_iter()
+                    .rfind(|view| latest || view.summary.round_id == round_id)
             } else {
-                views.iter().find(|view| view.summary.round_id == round_id)
-            }) else {
+                let records = live.confirmed_round_records().await?;
+                let record = if latest {
+                    records.iter().max_by_key(|r| (r.started_at_ms, r.ord))
+                } else {
+                    records.iter().find(|round| round.round_id == round_id)
+                };
+                let state = live.round_state.lock().await;
+                record.map(|round| state.local_view(round, &Arc::new(live.owner.clone())))
+            };
+            let Some(view) = view else {
                 ensure!(expand, "no such round: {round_id}");
                 return Ok(None);
             };
-            let (index, open) = self.trunk_index(&live, view).await?;
+            let (index, open) = self.trunk_index(&live, &view).await?;
             let mut round = view.summary.clone();
             round.trunk_count = index.len() as u32;
             let (mut trunks, next_cursor) = before_page(&index, cursor, limit.unwrap_or(20))?;
             let expanded_trunk = match (expand, trunks.last_mut()) {
                 (true, Some(summary)) => {
                     let trunk = self
-                        .build_round_trunk(view, summary, open.as_ref(), Some(&live))
+                        .build_round_trunk(&view, summary, open.as_ref(), Some(&live))
                         .await?;
                     *summary = trunk.summary.clone();
                     Some(trunk)
@@ -2425,7 +2463,9 @@ impl SessionManager {
                 .iter()
                 .map(|blob| self.store.get_blob(&workspace, session_id, blob))
                 .collect::<Result<_>>()?;
-            let mut missing: Vec<_> = payloads.iter().enumerate()
+            let mut missing: Vec<_> = payloads
+                .iter()
+                .enumerate()
                 .filter_map(|(index, payload)| payload.is_none().then_some(index))
                 .collect();
             if !missing.is_empty() {
@@ -2434,13 +2474,22 @@ impl SessionManager {
                 'views: for view in views.iter().filter(|view| view.inherited.is_some()) {
                     let CatalogSessionRef { workspace_id, id } = &*view.owner;
                     for summary in view.load_index(&self.store)? {
-                        let trunk = self.store.read_trunk(&view.owner, view.ord, summary.index, None)?;
-                        let addresses = trunk.batches.iter().flat_map(|batch| &batch.blobs)
+                        let trunk =
+                            self.store
+                                .read_trunk(&view.owner, view.ord, summary.index, None)?;
+                        let addresses = trunk
+                            .batches
+                            .iter()
+                            .flat_map(|batch| &batch.blobs)
                             .filter_map(|row| row.blob.as_ref());
                         for blob in addresses {
                             let mut matching = missing.extract_if(.., |slot| blobs[*slot] == *blob);
-                            let Some(first) = matching.next() else { continue };
-                            let payload = self.store.get_blob(workspace_id, id, blob)?
+                            let Some(first) = matching.next() else {
+                                continue;
+                            };
+                            let payload = self
+                                .store
+                                .get_blob(workspace_id, id, blob)?
                                 .with_context(|| format!("no such blob: {}", blob.id))?;
                             for slot in matching {
                                 payloads[slot] = Some(payload.clone());
@@ -2502,7 +2551,9 @@ impl SessionManager {
         let workspace_id = &live.owner.workspace_id;
         self.refuse_if_terminated(&workspace_id).await?;
         let meta = live.meta.lock().await.clone();
-        meta.require_resumable("this imported conversation is read-only because its Agent cannot resume it")?;
+        meta.require_resumable(
+            "this imported conversation is read-only because its Agent cannot resume it",
+        )?;
         let input_ids = prepared
             .as_ref()
             .and_then(|turn| turn.anchor.as_ref().map(|_| turn.inputs.clone()));
@@ -2605,7 +2656,9 @@ impl SessionManager {
                 };
                 live.commit_prompt(&item, Some(&live.projection), false, |next| {
                     let title = match next.title.as_deref() {
-                        Some(current) if next.title_locked || !is_catalog_noise_title(current) => None,
+                        Some(current) if next.title_locked || !is_catalog_noise_title(current) => {
+                            None
+                        }
                         _ => prompt_title(&text),
                     };
                     if let Some(title) = title {
@@ -2922,7 +2975,7 @@ impl SessionManager {
             .map(|draft| {
                 Ok(SessionDraftRow {
                     draft: draft.clone(),
-                    version: object_version(draft)?,
+                    version: meta.draft_version(draft)?,
                 })
             })
             .collect()
@@ -2945,35 +2998,42 @@ impl SessionManager {
                     !draft.text.trim().is_empty() || !draft.attachments.is_empty(),
                     "a draft needs text or an attachment"
                 );
-                if let Some(existing) = next.drafts.iter_mut().find(|row| row.id == draft.id) {
-                    if *existing == draft {
+                let id = draft.id.clone();
+                if let Some(existing) = next.drafts.iter_mut().find(|row| row.id == id) {
+                    let unchanged = *existing == draft;
+                    ensure!(
+                        unchanged && version.is_none()
+                            || version.as_deref() == Some(known.draft_version(existing)?.as_str()),
+                        DraftConflict
+                    );
+                    if unchanged {
                         return Ok(false);
                     }
-                    if version.as_deref() != Some(object_version(existing)?.as_str()) {
-                        return Err(DraftConflict.into());
-                    }
                     *existing = draft;
-                    return Ok(true);
-                }
-                ensure!(version.is_none(), DraftConflict);
-                ensure!(next.drafts.len() < 5, "每个会话最多保存 5 条草稿");
-                next.drafts.push(draft);
-                if name_session
-                    && (known.title.is_none() || known.title == draft_title(&known.drafts))
-                {
-                    if let Some(title) = draft_title(&next.drafts) {
+                } else {
+                    ensure!(version.is_none(), DraftConflict);
+                    ensure!(next.drafts.len() < 5, "每个会话最多保存 5 条草稿");
+                    next.drafts.push(draft);
+                    if let Some(title) = draft_title(&next.drafts).filter(|_| {
+                        name_session
+                            && (known.title.is_none() || known.title == draft_title(&known.drafts))
+                    }) {
                         next.title = Some(title);
                         next.title_locked = true;
                     }
                 }
+                let revision = next.draft_revisions.entry(id).or_default();
+                *revision = revision
+                    .checked_add(1)
+                    .context("draft revision exhausted")?;
                 Ok(true)
             }
             SessionDraftEdit::Remove { versions } => {
                 for (id, version) in versions {
                     if let Some(index) = next.drafts.iter().position(|draft| draft.id == id) {
-                        if object_version(&next.drafts[index])? != version {
-                            return Err(DraftConflict.into());
-                        }
+                        let stored = known.draft_version(&next.drafts[index])?;
+                        ensure!(stored == version, DraftConflict);
+                        // Retain the revision so a later draft with this ID cannot reuse its version.
                         next.drafts.remove(index);
                     }
                 }
@@ -3111,11 +3171,18 @@ impl SessionManager {
         let _interaction = live.interaction_lock.lock().await;
         let _retirement = live.retirement.lock().await;
         let status = live.status().await;
-        let next = live.edit_user_meta(|| Some(now_ms()), |known, next| {
-            known.require_resumable("this imported conversation is read-only and cannot switch Agent")?;
-            next.pending_agent_target = Some(target);
-            Ok(known.pending_agent_target != next.pending_agent_target)
-        }).await?;
+        let next = live
+            .edit_user_meta(
+                || Some(now_ms()),
+                |known, next| {
+                    known.require_resumable(
+                        "this imported conversation is read-only and cannot switch Agent",
+                    )?;
+                    next.pending_agent_target = Some(target);
+                    Ok(known.pending_agent_target != next.pending_agent_target)
+                },
+            )
+            .await?;
         Ok(next.summary(status))
     }
 
@@ -3136,7 +3203,8 @@ impl SessionManager {
         providers: &ProviderMap,
         routing: Option<(Vec<String>, Vec<String>)>,
     ) -> Result<SessionSummary> {
-        self.switch_agent_binding(session_id, target, providers, routing, false).await
+        self.switch_agent_binding(session_id, target, providers, routing, false)
+            .await
     }
 
     async fn switch_agent_binding(
@@ -3164,7 +3232,8 @@ impl SessionManager {
         }
 
         let source_meta = live.meta.lock().await.clone();
-        source_meta.require_resumable("this imported conversation is read-only and cannot switch Agent")?;
+        source_meta
+            .require_resumable("this imported conversation is read-only and cannot switch Agent")?;
         if apply_scheduled {
             ensure!(
                 source_meta.pending_agent_target.as_ref() == Some(&target),
@@ -3319,7 +3388,10 @@ impl SessionManager {
                     &value_id,
                     axis.values.iter().map(|value| value.id.as_str()),
                 )?;
-                apply_control!(set_runtime_axis(&axis_id, &value_id), RuntimeAxisChanged { axis_id, value_id })
+                apply_control!(
+                    set_runtime_axis(&axis_id, &value_id),
+                    RuntimeAxisChanged { axis_id, value_id }
+                )
             }
         };
         let confirmed = live
@@ -3507,7 +3579,8 @@ impl SessionManager {
             ensure!(existing == request, "同一请求标识不能改写问题");
             return Ok(());
         }
-        if request.kind == PermissionRequestKind::Question && live.execution.lock().await.is_none() {
+        if request.kind == PermissionRequestKind::Question && live.execution.lock().await.is_none()
+        {
             bail!("只能在当前执行中发起会话提问");
         }
         pause_for_human(&live, request, live.stop_pump()).await
@@ -4128,11 +4201,12 @@ impl Live {
             return Ok(false);
         }
         let can_refresh = ledger.can_refresh(self);
-        self.store.confirm_chat_item(&self.owner, item, source, retry, || {
-            if newly_visible {
-                self.items.append(item.id().into(), Arc::new(item.clone()));
-            }
-        })?;
+        self.store
+            .confirm_chat_item(&self.owner, item, source, retry, || {
+                if newly_visible {
+                    self.items.append(item.id().into(), Arc::new(item.clone()));
+                }
+            })?;
         if can_refresh {
             ledger.confirmed.as_mut().expect("confirmed cut").0 = self.chat_version();
         }
@@ -4204,7 +4278,11 @@ impl Live {
                     next.model_id = Some(model_id.clone());
                     if let Some(catalog) = catalog {
                         if let Some(model) = catalog_model(catalog, Some(model_id)) {
-                            repair_model_controls(next, Some(model), catalog.default_effort.as_ref());
+                            repair_model_controls(
+                                next,
+                                Some(model),
+                                catalog.default_effort.as_ref(),
+                            );
                         }
                     }
                 }
@@ -5089,7 +5167,11 @@ impl Live {
     ) -> Result<Option<RoundRecord>> {
         let round_id = {
             let mut state = self.round_state.lock().await;
-            let Some(round) = state.active.as_mut().filter(|round| round.record.outcome.is_none()) else {
+            let Some(round) = state
+                .active
+                .as_mut()
+                .filter(|round| round.record.outcome.is_none())
+            else {
                 return Ok(None);
             };
             if let Settling::Turn(turn_id) = by {
@@ -6659,7 +6741,10 @@ fn repair_model_controls(
     fallback_effort: Option<&String>,
 ) -> bool {
     let efforts = model.map_or(&[][..], |model| model.efforts.as_slice());
-    let repair_effort = meta.effort_id.as_ref().is_some_and(|id| !efforts.contains(id));
+    let repair_effort = meta
+        .effort_id
+        .as_ref()
+        .is_some_and(|id| !efforts.contains(id));
     let disable_fast = meta.fast == Some(true) && model.is_some_and(|model| !model.supports_fast);
     if repair_effort {
         meta.effort_id = fallback_effort.cloned();
@@ -6691,9 +6776,10 @@ fn normalize_runtime_selection(meta: &mut SessionMeta, catalog: &Catalog) -> boo
                 .as_deref()
                 .or(catalog.default_model.as_deref()),
         );
-        let fallback = catalog.default_effort.as_ref().filter(|id| {
-            model.is_some_and(|model| model.efforts.contains(id))
-        });
+        let fallback = catalog
+            .default_effort
+            .as_ref()
+            .filter(|id| model.is_some_and(|model| model.efforts.contains(id)));
         changed |= repair_model_controls(meta, model, fallback);
     }
 
@@ -6727,6 +6813,7 @@ mod tests {
             execution_cleanup: None,
             checkpoint: Default::default(),
             drafts: vec![],
+            draft_revisions: Default::default(),
             effort_id: None,
             fast: None,
             id: "s1".into(),
@@ -6821,18 +6908,17 @@ mod tests {
                 received_at_ms: 1,
                 digest: "handled-digest".into(),
                 source: "user".into(),
-                task_run_id: None,
                 state: "handled".into(),
                 turn_id: Some("turn-1".into()),
+                ..Default::default()
             },
             crate::session::store::InboxEntry {
                 message_id: "queued".into(),
                 received_at_ms: 2,
                 digest: "queued-digest".into(),
                 source: "user".into(),
-                task_run_id: None,
                 state: "queued".into(),
-                turn_id: None,
+                ..Default::default()
             },
         ];
         let items = vec![
@@ -7451,6 +7537,7 @@ mod tests {
                 "run it".into(),
                 vec![],
                 None,
+                None,
                 "user",
                 None,
             )
@@ -7469,6 +7556,7 @@ mod tests {
                 "run it".into(),
                 vec![],
                 None,
+                None,
                 "agent",
                 Some(origin.clone()),
             )
@@ -7481,8 +7569,9 @@ mod tests {
                 "something else".into(),
                 vec![],
                 None,
+                None,
                 "agent",
-                Some(origin),
+                Some(origin)
             )
             .await
             .is_err());
@@ -7749,6 +7838,83 @@ mod tests {
         let mut excess = draft;
         excess.id = "draft-6".into();
         assert!(restarted.edit_drafts("s1", save(excess)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn draft_versions_survive_content_reversion_and_id_reuse() {
+        let workspace = tempfile::tempdir().unwrap();
+        let sessions = manager(workspace.path());
+        let draft = SessionDraft {
+            id: "draft-1".into(),
+            text: "A".into(),
+            attachments: vec![],
+            forward: None,
+        };
+        sessions
+            .store
+            .save_meta(&SessionMeta {
+                drafts: vec![draft.clone()],
+                ..meta()
+            })
+            .unwrap();
+        let save = |draft: SessionDraft, version| SessionDraftEdit::Save {
+            draft,
+            version,
+            name_session: false,
+        };
+        let version = async |sessions: &SessionManager| {
+            sessions.drafts("s1", None).await.unwrap().remove(0).version
+        };
+        let initial = version(&sessions).await;
+        let mut changed = draft.clone();
+        changed.text = "B".into();
+        sessions
+            .edit_drafts("s1", save(changed, Some(initial.clone())))
+            .await
+            .unwrap();
+        let middle = version(&sessions).await;
+        sessions
+            .edit_drafts("s1", save(draft.clone(), Some(middle.clone())))
+            .await
+            .unwrap();
+        let reverted = version(&sessions).await;
+        assert_ne!(initial, reverted);
+        assert_ne!(middle, reverted);
+        let mut stale = draft.clone();
+        stale.text = "stale edit".into();
+        let error = sessions
+            .edit_drafts("s1", save(stale, Some(initial.clone())))
+            .await
+            .unwrap_err();
+        assert!(error.is::<DraftConflict>());
+        assert_eq!(
+            crate::router::protocol_failure(error).code,
+            genehub_proto::ErrorCode::Conflict
+        );
+
+        let remove = |version| SessionDraftEdit::Remove {
+            versions: [(draft.id.clone(), version)].into(),
+        };
+        sessions
+            .edit_drafts("s1", remove(reverted.clone()))
+            .await
+            .unwrap();
+        sessions.close("s1").await.unwrap();
+        drop(sessions);
+        let sessions = manager(workspace.path());
+        sessions
+            .edit_drafts("s1", save(draft.clone(), None))
+            .await
+            .unwrap();
+        let recreated = version(&sessions).await;
+        assert_ne!(recreated, initial);
+        assert_ne!(recreated, reverted);
+        let error = sessions
+            .edit_drafts("s1", remove(reverted))
+            .await
+            .unwrap_err();
+        assert!(error.is::<DraftConflict>());
+        assert_eq!(sessions.drafts("s1", None).await.unwrap()[0].draft, draft);
     }
 
     #[tokio::test]
@@ -8477,7 +8643,10 @@ mod tests {
                     runtime_values: Default::default(),
                 },
                 &ProviderMap::new(),
-                Some((vec!["Pro".into()], vec![crate::agent_routing::TAG_IMAGE.into()])),
+                Some((
+                    vec!["Pro".into()],
+                    vec![crate::agent_routing::TAG_IMAGE.into()],
+                )),
             )
             .await
             .unwrap();
@@ -8785,7 +8954,12 @@ mod tests {
             .replace_all(timeline_rows(inherited.clone()));
         sessions
             .store
-            .append_history_confirmed(None, ("w1", &source.id), store::narrative_rows(&inherited), || {})
+            .append_history_confirmed(
+                None,
+                ("w1", &source.id),
+                store::narrative_rows(&inherited),
+                || {},
+            )
             .unwrap();
 
         let HistoryRead::Inspection(inspection) = sessions
@@ -9184,7 +9358,12 @@ mod tests {
         let inherited = completed_turn(Some("native-checkpoint"));
         holder
             .store
-            .append_history_confirmed(None, ("w1", &source.id), store::narrative_rows(&inherited), || {})
+            .append_history_confirmed(
+                None,
+                ("w1", &source.id),
+                store::narrative_rows(&inherited),
+                || {},
+            )
             .unwrap();
 
         let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -9722,9 +9901,9 @@ mod tests {
                 received_at_ms: 1,
                 digest: String::new(),
                 source: "user".into(),
-                task_run_id: None,
                 state: "sent".into(),
                 turn_id: Some(turn.into()),
+                ..Default::default()
             });
         }
         let (live, _store_dir) = live_session(initial);
@@ -9732,7 +9911,12 @@ mod tests {
         live.checkpoint_meta(&mut current).unwrap();
         drop(current);
         live.store
-            .append_history_confirmed(Some(&live.projection), ("w1", "s1"), store::narrative_rows(&completed_turn(None)), || {})
+            .append_history_confirmed(
+                Some(&live.projection),
+                ("w1", "s1"),
+                store::narrative_rows(&completed_turn(None)),
+                || {},
+            )
             .unwrap();
         let revision = live.projection.revision();
 
@@ -10240,7 +10424,12 @@ mod tests {
         sessions.store.save_meta(&meta()).unwrap();
         sessions
             .store
-            .append_history_confirmed(None, ("w1", "s1"), store::narrative_rows(&[item("a", "hi")]), || {})
+            .append_history_confirmed(
+                None,
+                ("w1", "s1"),
+                store::narrative_rows(&[item("a", "hi")]),
+                || {},
+            )
             .unwrap();
         let scratch = sessions.store.scratch_dir("w1", "s1").unwrap();
         std::fs::create_dir_all(&scratch).unwrap();
@@ -10799,12 +10988,9 @@ mod tests {
                 .entries
                 .push(crate::session::store::InboxEntry {
                     message_id: "m_more".into(),
-                    received_at_ms: 0,
-                    digest: String::new(),
                     source: "user".into(),
-                    task_run_id: None,
                     state: "queued".into(),
-                    turn_id: None,
+                    ..Default::default()
                 });
             sessions.store.save_meta(&record).unwrap();
             let live = Arc::new(Live::new(record, sessions.store.clone()));
@@ -11188,10 +11374,9 @@ mod tests {
             message_id: "accepted".into(),
             digest: "durable".into(),
             source: "user".into(),
-            received_at_ms: 0,
-            task_run_id: None,
             state: "sent".into(),
             turn_id: Some("terminal".into()),
+            ..Default::default()
         });
         let (live, _root) = live_session(initial.clone());
         let store = &live.store;
@@ -12285,10 +12470,8 @@ mod tests {
             message_id: "queued-input".into(),
             digest: "durable".into(),
             source: "user".into(),
-            received_at_ms: 0,
-            task_run_id: None,
             state: "queued".into(),
-            turn_id: None,
+            ..Default::default()
         });
         let (live, _root) = live_session(initial.clone());
         live.store.save_meta(&initial).unwrap();
@@ -12894,6 +13077,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_round_layer_selects_by_timestamp_then_ordinal_or_exact_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = manager(dir.path());
+        sessions.store.save_meta(&meta()).unwrap();
+        assert!(sessions
+            .read_round_layer("s1", None, None, None, None)
+            .await
+            .unwrap()
+            .is_none());
+        for (ord, started_at_ms, id) in [(0, 20, "r-first"), (1, 20, "r-latest"), (2, 10, "r-last")]
+        {
+            sessions
+                .store
+                .append_round(
+                    "w1",
+                    "s1",
+                    &RoundRecord {
+                        schema_version: rounds::SCHEMA_VERSION,
+                        round_id: id.into(),
+                        ord,
+                        user_item_id: None,
+                        started_at_ms,
+                        ended_at_ms: started_at_ms + 1,
+                        outcome: Some(RoundOutcome::Completed),
+                        adapter_turn_ids: vec![],
+                        blocked_ms: 0,
+                        synthesized: false,
+                        trunk_count: 0,
+                        user_preview: None,
+                    },
+                )
+                .unwrap();
+        }
+        for (requested, expected, started_at_ms) in
+            [(None, "r-latest", 20), (Some("r-last"), "r-last", 10)]
+        {
+            let layer = sessions
+                .read_round_layer("s1", None, requested, None, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(layer.round.round_id, expected);
+            assert_eq!(layer.round.started_at_ms, started_at_ms);
+            assert_eq!(layer.round.outcome, RoundLayerOutcome::Completed);
+        }
+        assert!(sessions
+            .read_round_layer("s1", None, Some("missing"), None, None)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn trunk_index_pages_backward_without_repeating_the_round_payload() {
         let dir = tempfile::tempdir().unwrap();
         let (sessions, _events, _) = wired(dir.path()).await;
@@ -13206,7 +13441,12 @@ mod tests {
         };
         store.save_meta(&child).unwrap();
         store
-            .append_history_confirmed(None, (&child.workspace_id, &child.id), store::narrative_rows(&completed_turn(None)), || {})
+            .append_history_confirmed(
+                None,
+                (&child.workspace_id, &child.id),
+                store::narrative_rows(&completed_turn(None)),
+                || {},
+            )
             .unwrap();
         let local = store
             .put_blob(
@@ -13827,7 +14067,12 @@ mod tests {
         sessions.store.save_meta(&meta()).unwrap();
         sessions
             .store
-            .append_history_confirmed(None, ("w1", "s1"), store::narrative_rows(&[item("a", "hi")]), || {})
+            .append_history_confirmed(
+                None,
+                ("w1", "s1"),
+                store::narrative_rows(&[item("a", "hi")]),
+                || {},
+            )
             .unwrap();
 
         let home = workspace.path().join(".genethub");
@@ -13865,7 +14110,12 @@ mod tests {
         let beta = manager(workspace.path());
         beta.store.save_meta(&meta()).unwrap();
         beta.store
-            .append_history_confirmed(None, ("w1", "s1"), store::narrative_rows(&[item("a", "hi")]), || {})
+            .append_history_confirmed(
+                None,
+                ("w1", "s1"),
+                store::narrative_rows(&[item("a", "hi")]),
+                || {},
+            )
             .unwrap();
 
         let written = std::fs::read_to_string(

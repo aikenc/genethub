@@ -237,7 +237,7 @@ impl SessionInbox {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InboxEntry {
     pub message_id: String,
@@ -246,6 +246,8 @@ pub struct InboxEntry {
     pub digest: String,
     pub source: String,
     pub task_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues_round: Option<String>,
     /// receiving / queued / sent / handled; errors pause automatic processing.
     pub state: String,
     pub turn_id: Option<String>,
@@ -295,6 +297,8 @@ pub struct SessionMeta {
     pub inbox: SessionInbox,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drafts: Vec<genehub_proto::SessionDraft>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) draft_revisions: BTreeMap<String, u64>,
     pub id: String,
     /// Runtime-only workspace ID resolved from the durable project key.
     #[serde(default, skip)]
@@ -438,6 +442,11 @@ pub(super) fn interaction_summary<'a>(
 }
 
 impl SessionMeta {
+    pub(super) fn draft_version(&self, draft: &genehub_proto::SessionDraft) -> Result<String> {
+        let revision = self.draft_revisions.get(&draft.id).unwrap_or(&0);
+        object_version(&(revision, draft))
+    }
+
     pub(super) fn has_pending_interaction(&self) -> bool {
         self.interaction.pending().is_some()
     }
@@ -512,9 +521,10 @@ impl SessionMeta {
 
     pub(super) fn require_resumable(&self, read_only_message: &'static str) -> Result<()> {
         self.require_execution_history()?;
-        let read_only = self.imported.as_ref().is_some_and(|imported| {
-            imported.continuation == ImportContinuation::ReadOnly
-        });
+        let read_only = self
+            .imported
+            .as_ref()
+            .is_some_and(|imported| imported.continuation == ImportContinuation::ReadOnly);
         ensure!(!read_only, read_only_message);
         Ok(())
     }
@@ -723,6 +733,7 @@ fn open_history_file(path: &Path) -> Result<Option<File>> {
 enum HistoryRead {
     Legacy,
     LegacyIndex,
+    Committed,
     Recovery,
     Trunk(usize),
 }
@@ -746,7 +757,7 @@ fn history_rows<T: serde::de::DeserializeOwned>(
         let line = match line {
             Ok(line) => line,
             Err(error)
-                if matches!(mode, HistoryRead::LegacyIndex)
+                if matches!(mode, HistoryRead::Committed | HistoryRead::LegacyIndex)
                     && error.kind() == std::io::ErrorKind::InvalidData =>
             {
                 return None;
@@ -771,7 +782,7 @@ fn history_rows<T: serde::de::DeserializeOwned>(
                         path.display()
                     )
                 })),
-                HistoryRead::Legacy | HistoryRead::LegacyIndex => {
+                HistoryRead::Legacy | HistoryRead::LegacyIndex | HistoryRead::Committed => {
                     tracing::warn!(
                         "skipping unreadable line {} of {}: {error}",
                         index + 1,
@@ -1430,6 +1441,7 @@ struct PageCatalog {
     reconciled: Option<(u64, Instant)>,
     files: BTreeMap<PathBuf, CatalogFile>,
     pending: HashSet<CatalogSessionRef>,
+    counts: HashMap<String, [u32; 2]>,
     errors: BTreeMap<PathBuf, CatalogError>,
     error_revision: u64,
     /// One per physical `sessions/` directory, keyed by that directory.
@@ -1630,6 +1642,7 @@ impl PageCatalog {
             reconciled: None,
             files: BTreeMap::new(),
             pending: HashSet::new(),
+            counts: HashMap::new(),
             errors: BTreeMap::new(),
             error_revision: 0,
             homes: HashMap::new(),
@@ -1875,6 +1888,7 @@ impl PageCatalog {
         {
             self.pending.remove(&key);
             self.objects.remove(key);
+            self.count(&old, -1);
         }
         true
     }
@@ -1900,6 +1914,13 @@ impl PageCatalog {
             self.unindex(&path, meta.as_deref());
             if let Some(meta) = &meta {
                 let key = meta.catalog_ref();
+                let old = self.objects.get(&key);
+                if old.as_ref().is_none_or(|old| old.archived != meta.archived) {
+                    if let Some(old) = old {
+                        self.count(&old, -1);
+                    }
+                    self.count(meta, 1);
+                }
                 if meta.has_pending_interaction() {
                     self.pending.insert(key.clone());
                 } else {
@@ -1914,6 +1935,15 @@ impl PageCatalog {
         file.meta = meta;
         file.revision = Some(revision);
         file
+    }
+
+    fn count(&mut self, meta: &SessionMeta, delta: i32) {
+        let counts = self.counts.entry(meta.workspace_id.clone()).or_default();
+        let count = &mut counts[usize::from(meta.archived)];
+        *count = count.checked_add_signed(delta).expect("catalog count");
+        if *counts == [0; 2] {
+            self.counts.remove(&meta.workspace_id);
+        }
     }
     fn set_error(&mut self, path: &Path, next: Option<CatalogError>) {
         if self.errors.get(path) == next.as_ref() {
@@ -2071,7 +2101,10 @@ impl Store {
                 return Ok(None);
             }
             let meta = self.load_meta(workspace_id, &sid)?;
-            ensure!(meta.openable(), "creation was written by a newer session format");
+            ensure!(
+                meta.openable(),
+                "creation was written by a newer session format"
+            );
             Ok(Some(meta))
         };
         let meta = if Self::check_creation_intent(&intent, &expected)? {
@@ -2194,7 +2227,10 @@ impl Store {
         child: &str,
     ) -> Result<(PathBuf, Arc<SessionWriter>)> {
         let session_dir = self.session_dir(workspace, session)?;
-        let home = session_dir.parent().and_then(Path::parent).expect("session directory has a home");
+        let home = session_dir
+            .parent()
+            .and_then(Path::parent)
+            .expect("session directory has a home");
         let writer = self.homes.writer(workspace, session, Some(&session_dir))?;
         if writer.is_none() {
             self.establish_home(home)?;
@@ -2219,7 +2255,8 @@ impl Store {
         let writer = self.homes.claim(workspace, session, &session_dir)?;
         // A deleter can publish while we acquire the writer.
         if let Err(error) = Self::verify_live(home, session) {
-            self.homes.release_in(home.parent().expect("session home has a root"), session)?;
+            self.homes
+                .release_in(home.parent().expect("session home has a root"), session)?;
             return Err(error);
         }
         Ok((dir, writer))
@@ -2265,7 +2302,11 @@ impl Store {
             let body = Self::metadata_body(meta, &workspace.project_key)?;
             self.new_meta_writer.save(path.clone(), body).await?;
             let result = self.commit_metadata_with(
-                meta.clone(), None, None, None, |_| {},
+                meta.clone(),
+                None,
+                None,
+                None,
+                |_| {},
                 |destination, body| {
                     ensure!(
                         destination.parent() == path.parent() && fs::read(&path)? == body,
@@ -2316,7 +2357,14 @@ impl Store {
         authority: Option<&mut PageCatalog>,
         install: impl FnOnce(Arc<SessionMeta>),
     ) -> Result<()> {
-        self.commit_metadata_with(candidate, expected, additional_source, authority, install, config::save_private_confirmed)
+        self.commit_metadata_with(
+            candidate,
+            expected,
+            additional_source,
+            authority,
+            install,
+            config::save_private_confirmed,
+        )
     }
 
     fn metadata_body(meta: &SessionMeta, project_key: &str) -> Result<Vec<u8>> {
@@ -2397,7 +2445,12 @@ impl Store {
                     self.summary_source.revision() + 1,
                     sources,
                 );
-                let confirmed = indexed.meta.as_ref().filter(|_| shared).cloned().unwrap_or(confirmed);
+                let confirmed = indexed
+                    .meta
+                    .as_ref()
+                    .filter(|_| shared)
+                    .cloned()
+                    .unwrap_or(confirmed);
                 cache.wrote(&path);
                 install(confirmed);
             },
@@ -2554,13 +2607,12 @@ impl Store {
         &self,
         workspace: &str,
     ) -> Result<genehub_proto::SessionCounts> {
-        self.read_catalog(Some(workspace), |_, rows| {
-            let mut counts = genehub_proto::SessionCounts::default();
-            for meta in rows.ordered().filter(|meta| meta.workspace_id == workspace) {
-                counts.archived += u32::from(meta.archived);
-                counts.unarchived += u32::from(!meta.archived);
+        self.read_catalog(Some(workspace), |catalog, _| {
+            let [unarchived, archived] = catalog.counts.get(workspace).copied().unwrap_or_default();
+            genehub_proto::SessionCounts {
+                unarchived,
+                archived,
             }
-            counts
         })
         .await
     }
@@ -2580,7 +2632,11 @@ impl Store {
             catalog.invalidate_reconciliation();
             // Fence observations made before the durable deletion until the next sweep.
             let file = catalog.install_confirmed(
-                path, None, None, self.summary_source.revision() + 1, &[],
+                path,
+                None,
+                None,
+                self.summary_source.revision() + 1,
+                &[],
             );
             let now = Instant::now();
             if let Some(watch) = &mut file.watch {
@@ -2665,7 +2721,9 @@ impl Store {
     }
 
     pub(super) fn writes_session(&self, owner: &CatalogSessionRef) -> bool {
-        self.homes.writer(&owner.workspace_id, &owner.id, None).is_ok_and(|lease| lease.is_some())
+        self.homes
+            .writer(&owner.workspace_id, &owner.id, None)
+            .is_ok_and(|lease| lease.is_some())
     }
 
     /// Lets another daemon write a session this one only touched to stop it.
@@ -2713,14 +2771,33 @@ impl Store {
         &self,
         read: &SourceRead<'_>,
         workspaces: &HashSet<&str>,
+        include_archived: bool,
         since: Option<&str>,
         limit: usize,
     ) -> Result<ChangePage<CatalogSessionRef, Arc<SessionMeta>>> {
-        read.changes(since, async |since| {
+        let mut scope: Vec<_> = workspaces.iter().copied().collect();
+        scope.sort_unstable();
+        let digest = object_version(&(scope, include_archived))?;
+        let scope_tag = &digest[..24];
+        read.changes(since, async |baseline| {
+            let scoped = if let Some(((tag, epoch), revision)) =
+                baseline.and_then(|(epoch, revision)| Some((epoch.split_once('@')?, revision)))
+            {
+                ensure!(
+                    tag.len() == scope_tag.len() && tag.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "invalid session changes cursor"
+                );
+                (tag == scope_tag).then_some((epoch, revision))
+            } else {
+                None
+            };
             self.read_catalog(None, |_, rows| {
-                rows.page(since, limit, |key| {
+                let mut page = rows.page(scoped, limit, |key| {
                     workspaces.contains(key.workspace_id.as_str())
-                })
+                });
+                page.reset |= baseline.is_some() && scoped.is_none();
+                page.cursor = format!("{scope_tag}@{}", page.cursor);
+                page
             })
             .await
         })
@@ -2837,7 +2914,11 @@ impl Store {
             loop {
                 let revision = self.homes_revision();
                 let directory = workspace
-                    .map(|id| self.homes.workspace(id).map(|home| sessions_dir(&home.root)))
+                    .map(|id| {
+                        self.homes
+                            .workspace(id)
+                            .map(|home| sessions_dir(&home.root))
+                    })
                     .transpose()?;
                 {
                     let cache = self.catalog()?;
@@ -3279,7 +3360,10 @@ impl Store {
             match self.read_owned_metadata(&workspaces, session_id, &path) {
                 Ok(Some(meta)) => {
                     let _ = self.establish_home(home);
-                    if found.as_ref().is_none_or(|known| meta.updated_at_ms > known.updated_at_ms) {
+                    if found
+                        .as_ref()
+                        .is_none_or(|known| meta.updated_at_ms > known.updated_at_ms)
+                    {
                         found = Some(meta);
                     }
                 }
@@ -3482,7 +3566,7 @@ impl Store {
         (frame.is_some() || stamps.iter().any(Option::is_some)).then_some((path, frame, stamps))
     }
 
-    /// Replay history, tolerating unreadable rows only in the legacy chat file.
+    /// Replay confirmed history, skipping unreadable narrative rows.
     pub fn load_chat(&self, workspace_id: &str, session_id: &str) -> Result<ChatLog> {
         let mut items = IndexMap::new();
         let rounds = self.replay_chat(workspace_id, session_id, |item: TimelineItem| {
@@ -3548,7 +3632,7 @@ impl Store {
         let mut frames: Vec<_> = history_frames(&dir.join(HISTORY_DIR))?.collect::<Result<_>>()?;
         frames.sort_unstable_by_key(|(seq, _)| *seq);
         for (_, path) in frames {
-            read_history_rows(&path, HistoryRead::Recovery)?.try_for_each(&mut fold)?;
+            read_history_rows(&path, HistoryRead::Committed)?.try_for_each(&mut fold)?;
         }
         let mut rounds: Vec<_> = rounds.into_values().collect();
         rounds.sort_by_key(|round| round.ord);
@@ -3688,7 +3772,9 @@ impl Store {
         let path = archive.join(trunk_file_name(index));
         let mut fallback = None;
         let trunk = read_trunk_file(&path, index, None, |item_id| {
-            let Some(message) = message else { return Ok(None) };
+            let Some(message) = message else {
+                return Ok(None);
+            };
             if let Some(text) = message(item_id) {
                 return Ok(Some(text));
             }
@@ -3710,8 +3796,13 @@ impl Store {
         summary: &RoundTrunkSummary,
     ) -> Result<RoundTrunk> {
         self.read_trunk(
-            &CatalogSessionRef { workspace_id: workspace.into(), id: session.into() },
-            ord, summary.index, Some(&|_| None),
+            &CatalogSessionRef {
+                workspace_id: workspace.into(),
+                id: session.into(),
+            },
+            ord,
+            summary.index,
+            Some(&|_| None),
         )
     }
 
@@ -3724,7 +3815,9 @@ impl Store {
                 Ok((entry.1.summary.index == index).then_some(entry).or(last))
             })
         };
-        let read_stable = |summary: Option<&RoundTrunkSummary>| read_trunk_file(&stable, index, summary, |_| Ok(None));
+        let read_stable = |summary: Option<&RoundTrunkSummary>| {
+            read_trunk_file(&stable, index, summary, |_| Ok(None))
+        };
         for _ in 0..64 {
             if let Some(trunk) = read_stable(None)? {
                 return Ok(trunk);
@@ -3777,7 +3870,10 @@ impl Store {
         let bucket = &id[..2];
         let (dir, _writer) = self.prepare_write(workspace_id, session_id, "blobs")?;
         let path = dir.join(format!("b-{bucket}.jsonl"));
-        let line = serde_json::to_vec(&BlobPayload { id: id.clone(), value })?;
+        let line = serde_json::to_vec(&BlobPayload {
+            id: id.clone(),
+            value,
+        })?;
         let mut file = config::open_append(&path)?;
         config::restrict_to_owner(&path)?;
         let offset = file.metadata()?.len();
@@ -3789,7 +3885,11 @@ impl Store {
             file.sync_all()
         })?;
         let at = format!("{bucket}:{offset}:{}", line.len());
-        Ok(BlobRef { id, bytes: encoded.len() as u64, at })
+        Ok(BlobRef {
+            id,
+            bytes: encoded.len() as u64,
+            at,
+        })
     }
 
     /// Validate the client locator and payload ID before returning a bounded read.
@@ -4711,19 +4811,70 @@ mod project_home_tests {
 
         let first = message("first after upgrade");
         store
-            .append_history_confirmed(None, ("w1", "s1"), narrative_rows(std::slice::from_ref(&first)), || {})
+            .append_history_confirmed(
+                None,
+                ("w1", "s1"),
+                narrative_rows(std::slice::from_ref(&first)),
+                || {},
+            )
             .unwrap();
         drop(store);
         let second = message("second after restart");
         let reopened = open();
         reopened
-            .append_history_confirmed(None, ("w1", "s1"), narrative_rows(std::slice::from_ref(&second)), || {})
+            .append_history_confirmed(
+                None,
+                ("w1", "s1"),
+                narrative_rows(std::slice::from_ref(&second)),
+                || {},
+            )
             .unwrap();
         assert_eq!(
             reopened.load_chat("w1", "s1").unwrap().items,
             [old, first, second]
         );
         assert_eq!(fs::read(dir.join(LEGACY_CHAT)).unwrap(), legacy);
+    }
+
+    #[test]
+    fn committed_history_retains_rows_around_a_torn_line() {
+        let root = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", root.path());
+        let writer = Store::new(homes.clone());
+        writer.save_meta(&meta("s1", "w1", root.path())).unwrap();
+        let items = ["before", "repaired", "after"].map(|id| TimelineItem::UserMessage {
+            id: id.into(),
+            text: id.into(),
+            attachments: vec![],
+            origin: None,
+        });
+        writer
+            .append_history_confirmed(None, ("w1", "s1"), narrative_rows(&items), || {})
+            .unwrap();
+        let dir = writer.session_dir("w1", "s1").unwrap();
+        let (_, frame) = history_frames(&dir.join(HISTORY_DIR))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let clean = fs::read(&frame).unwrap();
+        let mut lines = clean.split_inclusive(|&byte| byte == b'\n');
+        let broken = [
+            lines.next().unwrap(),
+            b"{\"kind\":\"item\"\n",
+            &[0xc3, b'\n'],
+            lines.nth(1).unwrap(),
+        ]
+        .concat();
+        config::save_private_confirmed(&frame, &broken).unwrap();
+        drop(writer);
+
+        let reader = Store::new(homes);
+        let load = || reader.load_chat("w1", "s1").unwrap().items;
+        assert_eq!(load(), [items[0].clone(), items[2].clone()]);
+        config::save_private_confirmed(&frame, &clean).unwrap();
+        assert_eq!(load(), items);
     }
 
     #[test]
@@ -4997,6 +5148,7 @@ mod project_home_tests {
             execution_cleanup: None,
             checkpoint: Default::default(),
             drafts: vec![],
+            draft_revisions: Default::default(),
             id: id.into(),
             workspace_id: workspace_id.into(),
             format: SESSION_FORMAT,
@@ -5878,7 +6030,7 @@ mod project_home_tests {
     }
 
     #[tokio::test]
-    async fn a_change_cursor_returns_only_what_changed_since_it() {
+    async fn a_change_token_returns_only_what_changed_since_it() {
         let root = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let homes = WorkspaceHomes::default();
@@ -5888,33 +6040,63 @@ mod project_home_tests {
         for id in ["s_a", "s_b", "s_c"] {
             store.save_meta(&titled(id, id, root.path())).unwrap();
         }
-        store
-            .save_meta(&SessionMeta {
-                title: Some("elsewhere".into()),
-                ..meta("s_other", "w2", other.path())
-            })
-            .unwrap();
+        for id in ["s_other_a", "s_other_b"] {
+            store.save_meta(&meta(id, "w2", other.path())).unwrap();
+        }
         let scope = ["w1"].into();
         let read = SourceRead::test_source("root");
 
-        let first = store.catalog_changes(&read, &scope, None, 2).await.unwrap();
+        let first = store
+            .catalog_changes(&read, &scope, false, None, 2)
+            .await
+            .unwrap();
         assert_eq!(first.changed.len(), 2);
         assert!(!first.complete && !first.reset);
         let rest = store
-            .catalog_changes(&read, &scope, Some(&first.cursor), 2)
+            .catalog_changes(&read, &scope, false, Some(&first.cursor), 2)
             .await
             .unwrap();
-        assert!(rest.complete);
+        assert!(rest.complete && !rest.reset);
         let mut all: Vec<_> = ids(&first).into_iter().chain(ids(&rest)).collect();
         all.sort_unstable();
         assert_eq!(all, ["s_a", "s_b", "s_c"], "pages cover the scope once");
 
         let quiet = store
-            .catalog_changes(&read, &scope, Some(&rest.cursor), 50)
+            .catalog_changes(&read, &scope, false, Some(&rest.cursor), 50)
             .await
             .unwrap();
         assert!(quiet.changed.is_empty() && quiet.removed.is_empty());
         assert_eq!(quiet.cursor, rest.cursor);
+
+        let other_scope = ["w2"].into();
+        let switched = store
+            .catalog_changes(&read, &other_scope, false, Some(&quiet.cursor), 1)
+            .await
+            .unwrap();
+        assert!(!switched.complete && switched.reset);
+        assert_eq!(ids(&switched), ["s_other_a"]);
+        let continued = store
+            .catalog_changes(&read, &other_scope, false, Some(&switched.cursor), 1)
+            .await
+            .unwrap();
+        assert!(continued.complete && !continued.reset);
+        assert_eq!(ids(&continued), ["s_other_b"]);
+        let legacy = read.encode(
+            read.decode(Some(&quiet.cursor))
+                .unwrap()
+                .unwrap()
+                .split_once('@')
+                .unwrap()
+                .1,
+        );
+        for (include_archived, since) in [(true, &quiet.cursor), (false, &legacy)] {
+            let restarted = store
+                .catalog_changes(&read, &scope, include_archived, Some(since), 50)
+                .await
+                .unwrap();
+            assert!(restarted.complete && restarted.reset);
+            assert_eq!(ids(&restarted), ["s_a", "s_b", "s_c"]);
+        }
 
         store
             .save_meta(&titled("s_b", "edited", root.path()))
@@ -5939,7 +6121,7 @@ mod project_home_tests {
         assert_eq!(source.revision(), activity.1 + 2);
         store.delete("w1", "s_a").unwrap();
         let next = store
-            .catalog_changes(&read, &scope, Some(&quiet.cursor), 50)
+            .catalog_changes(&read, &scope, false, Some(&quiet.cursor), 50)
             .await
             .unwrap();
         assert_eq!(ids(&next), ["s_b", "s_c"]);
@@ -5954,18 +6136,66 @@ mod project_home_tests {
 
         let unrelated = SourceRead::test_source("other").encode("another-daemon:3");
         let foreign = store
-            .catalog_changes(&read, &scope, Some(&unrelated), 50)
+            .catalog_changes(&read, &scope, false, Some(&unrelated), 50)
             .await
             .unwrap();
         assert!(foreign.reset && foreign.removed.is_empty());
         let mut restarted = ids(&foreign);
         restarted.sort_unstable();
         assert_eq!(restarted, ["s_b", "s_c"]);
-        let malformed = read.encode("invalid");
-        assert!(store
-            .catalog_changes(&read, &scope, Some(&malformed), 50)
-            .await
-            .is_err());
+        for malformed in [
+            "invalid",
+            "bad-tag@epoch:3",
+            "0123456789abcdef01234567@epoch:bad",
+        ] {
+            assert!(store
+                .catalog_changes(&read, &scope, false, Some(&read.encode(malformed)), 50)
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_counts_follow_catalog_replacements_and_deletions() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let homes = WorkspaceHomes::default();
+        homes.attach("w1", first.path());
+        homes.attach("w2", second.path());
+        let writer = Store::new(homes.clone());
+        let mut active = meta("s1", "w1", first.path());
+        let archived = SessionMeta {
+            archived: true,
+            ..meta("s2", "w1", first.path())
+        };
+        writer.save_meta(&active).unwrap();
+        writer.save_meta(&archived).unwrap();
+        writer.save_meta(&meta("s3", "w2", second.path())).unwrap();
+        drop(writer);
+
+        let store = Store::new(homes);
+        let check = async |workspace, unarchived, archived| {
+            assert_eq!(
+                store.session_counts(workspace).await.unwrap(),
+                genehub_proto::SessionCounts {
+                    unarchived,
+                    archived
+                }
+            );
+        };
+        check("w1", 1, 1).await;
+        check("w2", 1, 0).await;
+        active.title = Some("new title".into());
+        store.save_meta(&active).unwrap();
+        check("w1", 1, 1).await;
+        active.archived = true;
+        store.save_meta(&active).unwrap();
+        check("w1", 0, 2).await;
+        store.delete("w1", "s1").unwrap();
+        check("w1", 0, 1).await;
+        store.delete("w1", "s2").unwrap();
+        check("w1", 0, 0).await;
+        check("w2", 1, 0).await;
     }
 
     #[tokio::test]
@@ -5985,7 +6215,7 @@ mod project_home_tests {
         let scopes = HashSet::from(["w1"]);
         let read = SourceRead::test_source("root");
         let initial = store
-            .catalog_changes(&read, &scopes, None, 10)
+            .catalog_changes(&read, &scopes, false, None, 10)
             .await
             .unwrap();
         let directory = store.summary_source.subscribe();
@@ -5997,7 +6227,7 @@ mod project_home_tests {
                     (&store, &read, &scopes, &initial, &key, &session);
                 async move {
                     let page = store
-                        .catalog_changes(read, scopes, Some(&initial.cursor), 10)
+                        .catalog_changes(read, scopes, false, Some(&initial.cursor), 10)
                         .await
                         .unwrap();
                     if revision == before {

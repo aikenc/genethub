@@ -151,7 +151,7 @@ impl SessionManager {
             if !has_inputs {
                 self.accept_input(&meta.id,format!("update-{:x}",Sha256::digest(c.request_id.as_bytes())),
                     format!("Software update {} has finished. Inspect its recorded result, then continue the original conversation goal. Do not repeat the installation.",c.request_id),
-                    Vec::new(),None,"system",None).await?;
+                    Vec::new(),None,None,"system",None).await?;
             }
             settle(&mut c, "ready")
         }.await;
@@ -163,12 +163,7 @@ impl SessionManager {
         live.update_waiting.store(blocked, Ordering::SeqCst);
         blocked
     }
-    pub(super) fn update_context(
-        &self,
-        state: &Shared,
-        session_id: &str,
-        text: String,
-    ) -> String {
+    pub(super) fn update_context(&self, state: &Shared, session_id: &str, text: String) -> String {
         let Ok(c) = read_continuation(state, session_id) else {
             return text;
         };

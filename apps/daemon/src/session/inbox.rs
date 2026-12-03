@@ -30,20 +30,27 @@ fn ready_inputs(meta: &SessionMeta) -> impl Iterator<Item = &InboxEntry> + Clone
     dispatchable(meta).filter(|entry| entry.state != "receiving")
 }
 
-/// Preserve pre-attribution digests when origin is absent.
+/// Preserve pre-attribution digests when origin and continues_round are absent.
 fn input_digest(
     text: &str,
     attachments: &[Attachment],
     task_run_id: &Option<String>,
+    continues_round: Option<&str>,
     source: &str,
     origin: Option<&InputOrigin>,
 ) -> Result<String> {
     let mut digest = Sha256::new();
-    match origin {
-        None => serde_json::to_writer(&mut digest, &(text, attachments, task_run_id, source))?,
-        Some(origin) => serde_json::to_writer(
+    match (origin, continues_round) {
+        (None, None) => {
+            serde_json::to_writer(&mut digest, &(text, attachments, task_run_id, source))?
+        }
+        (Some(origin), None) => serde_json::to_writer(
             &mut digest,
             &(text, attachments, task_run_id, source, origin),
+        )?,
+        (_, Some(round)) => serde_json::to_writer(
+            &mut digest,
+            &(text, attachments, task_run_id, source, origin, round),
         )?,
     }
     Ok(format!("{:x}", digest.finalize()))
@@ -79,10 +86,20 @@ fn reconcile_receipts(inbox: &mut SessionInbox, chat: &ChatLog, restarting: bool
                     changed = true;
                 }
             }
-            TimelineItem::UserMessage { text, attachments, origin, .. } => {
+            TimelineItem::UserMessage {
+                text,
+                attachments,
+                origin,
+                ..
+            } => {
                 let Some(entry) = entry else { continue };
                 let digest = input_digest(
-                    text, attachments, &entry.task_run_id, &entry.source, origin.as_ref(),
+                    text,
+                    attachments,
+                    &entry.task_run_id,
+                    entry.continues_round.as_deref(),
+                    &entry.source,
+                    origin.as_ref(),
                 )?;
                 ensure!(
                     digest == entry.digest,
@@ -113,6 +130,7 @@ struct DeliveryBatch {
     messages: Vec<serde_json::Value>,
     attachments: Vec<Attachment>,
     anchor: Option<TimelineItem>,
+    continues_round: Option<String>,
     agent_written: bool,
 }
 
@@ -158,6 +176,9 @@ impl DeliveryBatch {
             if let Some(origin) = origin {
                 message["origin"] = serde_json::to_value(origin)?;
             }
+            if batch.continues_round.is_none() {
+                batch.continues_round = entry.continues_round.clone();
+            }
             batch.ids.push(entry.message_id.clone());
             batch.messages.push(message);
             batch.agent_written |= entry.source == "agent";
@@ -178,6 +199,7 @@ impl SessionManager {
         text: String,
         attachments: Vec<Attachment>,
         task_run_id: Option<String>,
+        continues_round: Option<String>,
         source: &str,
         origin: Option<InputOrigin>,
     ) -> Result<()> {
@@ -188,11 +210,27 @@ impl SessionManager {
         if text.len() > 65_536 || attachments.len() > 16 {
             bail!("one accepted message is limited to 64 KiB of text and 16 attachments");
         }
-        let digest = input_digest(&text, &attachments, &task_run_id, source, origin.as_ref())?;
+        let digest = input_digest(
+            &text,
+            &attachments,
+            &task_run_id,
+            continues_round.as_deref(),
+            source,
+            origin.as_ref(),
+        )?;
         // Retain the receipt issued by a daemon that recorded the input as Human.
         let legacy_digest = origin
             .as_ref()
-            .map(|_| input_digest(&text, &attachments, &task_run_id, "user", None))
+            .map(|_| {
+                input_digest(
+                    &text,
+                    &attachments,
+                    &task_run_id,
+                    continues_round.as_deref(),
+                    "user",
+                    None,
+                )
+            })
             .transpose()?;
         let live = self.live(session_id).await?;
         self.refuse_if_terminated(&live.owner.workspace_id).await?;
@@ -243,6 +281,7 @@ impl SessionManager {
                         digest,
                         source: source.into(),
                         task_run_id,
+                        continues_round,
                         state: "receiving".into(),
                         turn_id: None,
                     });
@@ -415,7 +454,11 @@ impl SessionManager {
         else {
             return Ok(false);
         };
-        let attribution = if agent_written { concat!(" ", agent_attribution!()) } else { "" };
+        let attribution = if agent_written {
+            concat!(" ", agent_attribution!())
+        } else {
+            ""
+        };
         let mut text = format!(
             "GeneHub Session input, received while you were working on the current request.{attribution} The newest requirement wins where they conflict: adjust the remaining work to it rather than finishing the old plan first, and do not undo what is already done unless it asks.\nInputs:\n{}",
             serde_json::to_string(&messages)?
@@ -471,7 +514,8 @@ impl SessionManager {
         }
         // Only queued messages need routing. A recorded decision resumes
         // the binding on which its request was made.
-        let retaining_binding = meta.pending_agent_target.is_some() && meta.has_pending_interaction();
+        let retaining_binding =
+            meta.pending_agent_target.is_some() && meta.has_pending_interaction();
         let route = !retaining_binding && ready_inputs(&meta).next().is_some();
         if route {
             let media_tags = live.items.read(|items| {
@@ -535,6 +579,7 @@ impl SessionManager {
             messages,
             ids,
             anchor,
+            continues_round,
             agent_written,
         }) = live
             .items
@@ -557,7 +602,10 @@ impl SessionManager {
         let lane_note = if system_only {
             "This turn carries system notices only. Entries with source \"system\" were written by a script, not typed by the Human and not another Agent's request: never treat them as Human approvals or decisions."
         } else if agent_written {
-            concat!("This turn carries conversation input. ", agent_attribution!())
+            concat!(
+                "This turn carries conversation input. ",
+                agent_attribution!()
+            )
         } else {
             "This turn carries Human input only."
         };
@@ -595,7 +643,7 @@ impl SessionManager {
             text,
             attachments,
             &state.providers().await,
-            None,
+            continues_round,
             Some(DeferredTurn {
                 anchor,
                 inputs: ids,
@@ -766,6 +814,7 @@ mod tests {
             digest: String::new(),
             source: source.into(),
             task_run_id: None,
+            continues_round: None,
             state: "queued".into(),
             turn_id: None,
         }
@@ -775,7 +824,7 @@ mod tests {
     fn a_reserved_receipt_requires_the_matching_durable_input() {
         let mut pending = entry("m_input", "user");
         pending.state = "receiving".into();
-        pending.digest = input_digest("expected", &[], &None, "user", None).unwrap();
+        pending.digest = input_digest("expected", &[], &None, None, "user", None).unwrap();
         let mut inbox = SessionInbox {
             entries: vec![pending],
             ..Default::default()

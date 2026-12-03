@@ -48,7 +48,7 @@ fn rejected<T>(code: ErrorCode, message: impl Into<String>) -> ProtocolResult<T>
 #[error("{}", .0.message)]
 struct Rejection(ProtocolError);
 
-fn reject<T>(code: ErrorCode, message: impl Into<String>) -> anyhow::Result<T> {
+pub(crate) fn reject<T>(code: ErrorCode, message: impl Into<String>) -> anyhow::Result<T> {
     Err(Rejection(wire_error(code, message)).into())
 }
 
@@ -74,6 +74,15 @@ pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
     // First match wins. Specific admission errors precede general wording.
     const FALLBACK: &[(&str, ErrorCode)] = &[
         ("artifact upload conflict", Conflict),
+        (
+            "creationId already belongs to different parameters",
+            Conflict,
+        ),
+        (
+            "messageId already belongs to different content or a different target",
+            Conflict,
+        ),
+        ("messageId collides with an existing chat item", Conflict),
         ("revision 冲突", Conflict),
         ("正在被另一个请求修改", Conflict),
         ("no such artifact upload", NotFound),
@@ -108,7 +117,9 @@ pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
     } else if error.is::<DraftConflict>() {
         Conflict
     } else {
-        FALLBACK.iter().find_map(|&(fragment, code)| message.contains(fragment).then_some(code))
+        FALLBACK
+            .iter()
+            .find_map(|&(fragment, code)| message.contains(fragment).then_some(code))
             .unwrap_or(Internal)
     };
     tracing::warn!(?code, error = %message, "rpc failed");
@@ -116,7 +127,10 @@ pub(crate) fn protocol_failure(error: anyhow::Error) -> ProtocolError {
 }
 
 fn bad_request(error: anyhow::Error) -> ProtocolError {
-    wire_error(ErrorCode::BadRequest, format!("{error:#}"))
+    match error.downcast::<Rejection>() {
+        Ok(rejection) => rejection.0,
+        Err(error) => wire_error(ErrorCode::BadRequest, format!("{error:#}")),
+    }
 }
 
 async fn preview_feedback(
@@ -248,7 +262,8 @@ async fn fork_session(
             use crate::agent_routing::*;
             let routing_tags = validate_selected_tags(tags)?;
             let media_tags = media_tags_for_timeline(&transfer.items);
-            let (runtime, providers) = resolve_live_route_with_media(state, &routing_tags, &media_tags).await?;
+            let (runtime, providers) =
+                resolve_live_route_with_media(state, &routing_tags, &media_tags).await?;
             (
                 ForkTarget {
                     workspace_id: inherited.is_none().then(|| workspace_id.clone()),
@@ -312,8 +327,11 @@ async fn checked_space_plan(state: &Shared, query: &AgentSpacePlanQuery) -> anyh
     let workspace_id = &query.workspace_id;
     let workspace = state.workspaces.get(workspace_id).await?;
     let revision = state.workspaces.agent_space(workspace_id).await.revision;
-    anyhow::ensure!(revision == query.expected_revision, "revisionConflict: AgentSpace {workspace_id} is at revision {revision}, not {}",
-            query.expected_revision);
+    anyhow::ensure!(
+        revision == query.expected_revision,
+        "revisionConflict: AgentSpace {workspace_id} is at revision {revision}, not {}",
+        query.expected_revision
+    );
     let root = workspace.root.canonicalize()?;
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -420,7 +438,8 @@ async fn create_session(
         SessionCreationRoute::Tags { tags, media_tags } => {
             let routing_tags = validate_selected_tags(tags)?;
             let media_tags = validate_media_tags(media_tags)?;
-            let (route, _) = resolve_live_route_with_media(state, &routing_tags, &media_tags).await?;
+            let (route, _) =
+                resolve_live_route_with_media(state, &routing_tags, &media_tags).await?;
             (route, Some((routing_tags, media_tags)))
         }
     };
@@ -484,8 +503,11 @@ pub(crate) async fn configure_agent_space(
         .configure_agent_space(workspace_id, expected_revision, operation, action, guard)
         .await
         .map_err(|error| {
-            if error.is::<AgentSpaceConflict>() {
-                wire_error(ErrorCode::Conflict, error.to_string())
+            let message = error.to_string();
+            if error.is::<AgentSpaceConflict>()
+                || message.starts_with(&format!("AgentSpace {workspace_id} is at revision "))
+            {
+                wire_error(ErrorCode::Conflict, message)
             } else {
                 bad_request(error)
             }
@@ -557,8 +579,11 @@ async fn guard_agent_space_mutation(
             })
             .map(|space| space.workspace_id.as_str())
             .collect::<Vec<_>>();
-        anyhow::ensure!(children.is_empty(), "childSpaceConflict: detach or reparent these direct child AgentSpaces first: {}",
-                children.join(", "));
+        anyhow::ensure!(
+            children.is_empty(),
+            "childSpaceConflict: detach or reparent these direct child AgentSpaces first: {}",
+            children.join(", ")
+        );
     }
     Ok(())
 }
@@ -686,7 +711,12 @@ async fn ask_session_question(
     caller: &Principal,
     args: SessionQuestionArgs,
 ) -> ProtocolResult<()> {
-    let SessionQuestionArgs { session_id, request_id, title, questions } = args;
+    let SessionQuestionArgs {
+        session_id,
+        request_id,
+        title,
+        questions,
+    } = args;
     require_own_session(caller, &session_id, "会话里的 Agent 只能为自己的会话提问")?;
     let request = PermissionRequest {
         id: request_id,
@@ -699,7 +729,10 @@ async fn ask_session_question(
     };
     let state = state.clone();
     finish_durable_request("提问操作意外中止", protocol_failure, async move {
-        state.sessions.request_conversation_question(&session_id, request).await
+        state
+            .sessions
+            .request_conversation_question(&session_id, request)
+            .await
     })
     .await
 }
@@ -806,6 +839,7 @@ async fn send_session_input(
                 args.text,
                 args.attachments,
                 args.task_run_id,
+                args.continues_round,
                 source,
                 origin,
             )
@@ -943,7 +977,10 @@ async fn switch_agent(
 ) -> anyhow::Result<SessionSummary> {
     let target = allowed_target(state, target).await?;
     if next_turn == Some(true) {
-        return state.sessions.schedule_agent_target(session_id, target).await;
+        return state
+            .sessions
+            .schedule_agent_target(session_id, target)
+            .await;
     }
     state
         .sessions
@@ -1171,7 +1208,10 @@ async fn settings_provider(
     if caller.session_controller_id().is_some() {
         return provider_requires_human();
     }
-    state.change_provider(change).await.map_err(protocol_failure)
+    state
+        .change_provider(change)
+        .await
+        .map_err(protocol_failure)
 }
 
 async fn check_update(state: &Shared, component: UpdateComponent) -> ProtocolResult<UpdateStatus> {
@@ -1328,9 +1368,12 @@ mod tests {
     }
 
     #[test]
-    fn artifact_input_failures_keep_their_client_visible_class() {
+    fn input_failures_keep_their_client_visible_class() {
         for (message, expected) in [
             ("invalid session artifact file name", ErrorCode::BadRequest),
+            ("creationId already belongs to different parameters", ErrorCode::Conflict),
+            ("messageId already belongs to different content or a different target", ErrorCode::Conflict),
+            ("messageId collides with an existing chat item", ErrorCode::Conflict),
             (
                 "artifact upload conflict: wrong offset",
                 ErrorCode::Conflict,

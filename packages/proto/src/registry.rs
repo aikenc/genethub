@@ -49,7 +49,7 @@ macro_rules! native_sync_views {
             "provider.receipt" => (ProviderReceiptQuery, ((state, caller, input, _, _) { (provider_receipt(state, caller, input).await?, None) }) => ProviderOperationReceipt, "receipt", false);
             "preview.feedback.source" => (PreviewSourceQuery, ((state, caller, input, _, peer) { (crate::preview_feedback::read_source(state, caller, input, peer).await.map_err(super::bad_request)?, None) }) => PreviewSourceInfo, "source", false # true);
             "preview.feedback.draft" => (PreviewDraftQuery, ((state, caller, input, _, peer) { (crate::preview_feedback::read_draft(state, caller, input, peer).await.map_err(super::bad_request)?, None) }) => PreviewFeedbackDraft, "draft", false # true);
-            "preview.feedback.list" => (PreviewSourceQuery, ((state, caller, input, _, peer) { (crate::preview_feedback::read_list(state, caller, input, peer).await.map_err(super::bad_request)?, None) }) => Vec<PreviewFeedbackSummary>, "feedback", false);
+            "preview.feedback.list" => (PreviewSourceQuery, ((state, caller, input, _, peer) { (crate::preview_feedback::read_list(state, caller, input, peer).await.map_err(super::bad_request)?, None) }) => Vec<PreviewFeedbackSummary>, "feedback", false, NativeWatch: preview_feedback_sync; &[("", &["/id"])]);
             "preview.feedback.receipt" => (PreviewReceiptQuery, ((state, caller, input, _, peer) { (crate::preview_feedback::read_receipt(state, caller, input, peer).await.map_err(super::bad_request)?, None) }) => PreviewFeedbackRecord, "feedback", false);
             "session.creationReceipt" => (SessionCreateArgs, ((state, _, input, _, _) { (session_creation_receipt(state, input).await.map_err(protocol_failure)?, None) }), "receipt", false);
             "workspace-list" => ((), ((state, _, _, _, _) { (state.workspaces.confirmed_list().await.map_err(protocol_failure)?, None) }), "workspaces", false; &[("", &["/id"])]);
@@ -366,7 +366,13 @@ mod tests {
             125
         );
         assert!(view_registration("directory").unwrap().indexed);
-        for scope in ["agents", "settings", "session.drafts", "round.trunk.list"] {
+        for scope in [
+            "agents",
+            "settings",
+            "session.drafts",
+            "round.trunk.list",
+            "preview.feedback.list",
+        ] {
             assert_eq!(
                 view_registration(scope).unwrap().semantics(),
                 ViewSemantics::PersistentView,

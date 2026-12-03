@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
@@ -17,6 +17,7 @@ use crate::blocking::WorkBudget;
 use crate::config::{
     AgentSpaceEntry, AgentSpaceReceipt, Config, WorkspaceEntry, WorkspaceFolderEntry,
 };
+use crate::dataplane::object_versions::object_version;
 use crate::dataplane::sync::{ReconcileSnapshot, Snapshot};
 use crate::session::WorkspaceHomes;
 use crate::space_descriptor::DiscoveryCache;
@@ -150,6 +151,7 @@ pub struct Workspaces {
     discovery: tokio::sync::Mutex<Discovered>,
     /// Derived descriptor fields for the registered projects.
     descriptors: std::sync::Mutex<DescriptorCache>,
+    rows: Mutex<HashMap<String, Arc<WorkspaceRow>>>,
     /// The termination markers of registered roots, as the discovery owner
     /// last read them, for listing. Gates read the markers themselves.
     terminations: Arc<std::sync::Mutex<Arc<HashMap<PathBuf, i64>>>>,
@@ -157,15 +159,23 @@ pub struct Workspaces {
     pub(crate) views: crate::dataplane::workspace_views::WorkspaceViews,
 }
 
-// The encoding is derived from these immutable facts, so it shares their lifetime.
+struct WorkspaceRow {
+    roots: (PathBuf, PathBuf),
+    info: WorkspaceInfo,
+    encoded: Snapshot,
+}
+
 struct WorkspaceSummary {
-    workspaces: Vec<WorkspaceInfo>,
+    rows: Vec<Arc<WorkspaceRow>>,
     directory: OnceCell<Arc<Snapshot>>,
 }
 
 impl PartialEq for WorkspaceSummary {
     fn eq(&self, other: &Self) -> bool {
-        self.workspaces == other.workspaces
+        self.rows
+            .iter()
+            .map(|r| &r.info)
+            .eq(other.rows.iter().map(|r| &r.info))
     }
 }
 
@@ -246,7 +256,10 @@ pub fn list_directory(requested: Option<&Path>) -> Result<DirectoryListing> {
 /// Creates `parent/name` on the daemon machine.
 pub fn mkdir_directory(parent: &Path, name: &str) -> Result<()> {
     let name = validate_new_entry_name(name)?;
-    anyhow::ensure!(!parent.as_os_str().is_empty(), "cannot create a folder at the machine roots");
+    anyhow::ensure!(
+        !parent.as_os_str().is_empty(),
+        "cannot create a folder at the machine roots"
+    );
     let parent = crate::guest_paths::guest_path(parent)
         .canonicalize()
         .with_context(|| format!("no such directory: {}", parent.display()))?;
@@ -381,6 +394,7 @@ impl Workspaces {
             config,
             homes,
             descriptors: Default::default(),
+            rows: Default::default(),
             terminations,
             discovery: Default::default(),
             projection,
@@ -447,7 +461,11 @@ impl Workspaces {
         let projects: Vec<_> = config
             .registered_workspaces()
             .map(|entry| {
-                (entry.id.clone(), entry.root.clone(), Self::entry_descriptor_dir(entry).to_owned())
+                (
+                    entry.id.clone(),
+                    entry.root.clone(),
+                    Self::entry_descriptor_dir(entry).to_owned(),
+                )
             })
             .collect();
         drop(config);
@@ -749,21 +767,20 @@ impl Workspaces {
             .reconcile_snapshot(SUMMARY_SCOPE, mode, None::<&()>, None, |_| async {
                 let config = self.config.read().await;
                 let terminations = self.termination_markers();
-                let mut workspaces: Vec<_> = config
+                let mut rows: Vec<_> = config
                     .registered_workspaces()
-                    .map(|entry| self.project_workspace(entry, &config, &terminations))
+                    .map(|entry| self.observe_workspace(entry, &config, &terminations))
                     .collect();
                 drop(config);
-                workspaces.sort_by(|a, b| a.name.cmp(&b.name));
+                rows.sort_by(|a, b| a.info.name.cmp(&b.info.name));
                 Ok(WorkspaceSummary {
-                    workspaces,
+                    rows,
                     directory: OnceCell::new(),
                 })
             })
             .await
     }
 
-    /// Encode the directory rows once per confirmed workspace summary.
     pub(crate) async fn summary_objects(&self) -> Result<Arc<Snapshot>> {
         let summary = self
             .observe_summary(ReconcileSnapshot::Cached)
@@ -773,13 +790,8 @@ impl Workspaces {
             .directory
             .get_or_try_init(|| async {
                 let mut snapshot = Snapshot::default();
-                for workspace in &summary.workspaces {
-                    let key = serde_json::to_string(&["workspace", &workspace.id])?;
-                    let row = CatalogWorkspaceRow {
-                        workspace: workspace.clone(),
-                        version: crate::dataplane::object_versions::object_version(workspace)?,
-                    };
-                    snapshot.put(key, &row, row.version.as_str())?;
+                for row in &summary.rows {
+                    snapshot.include(&row.encoded);
                 }
                 Ok(Arc::new(snapshot))
             })
@@ -792,7 +804,7 @@ impl Workspaces {
             .observe_summary(ReconcileSnapshot::Refresh)
             .await?
             .expect("explicit workspace observation always reads");
-        Ok(summary.workspaces.clone())
+        Ok(summary.rows.iter().map(|row| row.info.clone()).collect())
     }
 
     /// Publish externally observed descriptors, markers, and preview entries
@@ -815,35 +827,12 @@ impl Workspaces {
     }
 
     fn entry_descriptor_dir(entry: &WorkspaceEntry) -> &Path {
-        entry.workspace_file.as_deref()
+        entry
+            .workspace_file
+            .as_deref()
             .filter(|file| is_space_descriptor_file(file))
             .and_then(Path::parent)
             .unwrap_or(&entry.root)
-    }
-
-    fn apply_descriptor(info: &mut WorkspaceInfo, directory: &Path, descriptors: &DescriptorCache) {
-        let Some(observation) = descriptors.get(directory) else {
-            return;
-        };
-        match &observation.parsed {
-            Ok(Some(descriptor)) if !descriptor.members.is_empty() => {
-                let space = info.agent_space.get_or_insert_with(|| {
-                    crate::agent_space::describe(&unregistered_space(&info.id))
-                });
-                space.members = Some(descriptor.members.clone());
-            }
-            Err(reason) => {
-                if let Some(space) = &mut info.agent_space {
-                    let health = space.health.get_or_insert_with(|| AgentSpaceHealth {
-                        status: "unhealthy".into(),
-                        reasons: Vec::new(),
-                    });
-                    health.status = "unhealthy".into();
-                    health.reasons.push(reason.clone());
-                }
-            }
-            _ => {}
-        }
     }
 
     pub(crate) async fn catalog_after(
@@ -917,8 +906,11 @@ impl Workspaces {
         guarded?;
         let entry = registered_entry(&config, workspace_id)?;
         let current = existing_or_unregistered(&config, workspace_id);
-        anyhow::ensure!(current.revision == expected_revision, "AgentSpace {workspace_id} is at revision {}, not {expected_revision}",
-                current.revision);
+        anyhow::ensure!(
+            current.revision == expected_revision,
+            "AgentSpace {workspace_id} is at revision {}, not {expected_revision}",
+            current.revision
+        );
         let mut proposed = crate::agent_space::apply(&current, operation)?;
         proposed.revision = current.revision.saturating_add(1);
         crate::agent_space::check_tree(&config.agent_spaces, &proposed)?;
@@ -940,35 +932,78 @@ impl Workspaces {
     }
 
     fn describe_with_space(&self, entry: &WorkspaceEntry, config: &Config) -> WorkspaceInfo {
-        self.project_workspace(entry, config, &self.termination_markers())
+        self.observe_workspace(entry, config, &self.termination_markers())
+            .info
+            .clone()
     }
 
     fn termination_markers(&self) -> Arc<HashMap<PathBuf, i64>> {
         self.terminations.lock().expect("never poisoned").clone()
     }
 
-    fn project_workspace(
+    fn observe_workspace(
         &self,
         entry: &WorkspaceEntry,
         config: &Config,
         terminations: &HashMap<PathBuf, i64>,
-    ) -> WorkspaceInfo {
+    ) -> Arc<WorkspaceRow> {
+        let roots = (entry.root.clone(), project_directory(entry).to_path_buf());
         let mut info = describe(entry);
         info.builtin = self
             .config_path
             .parent()
             .filter(|root| root.join("spaces").join("admin") == entry.root)
             .map(|_| true);
-        apply_agent_space(&mut info, config);
+        let (space, mut reasons) = agent_space_facts(config, &entry.id);
+        let descriptors = self.descriptors.lock().expect("never poisoned");
+        let parsed = descriptors
+            .get(Self::entry_descriptor_dir(entry))
+            .map(|o| &o.parsed);
+        info.agent_space = space.map(|space| {
+            if let Some(Err(reason)) = parsed {
+                reasons.push(reason.clone());
+            }
+            let status = if reasons.is_empty() {
+                "healthy"
+            } else {
+                "unhealthy"
+            }
+            .into();
+            genehub_proto::AgentSpaceInfo {
+                health: Some(AgentSpaceHealth { status, reasons }),
+                ..crate::agent_space::describe(space)
+            }
+        });
+        if let Some(Ok(Some(d))) =
+            parsed.filter(|d| matches!(d, Ok(Some(d)) if !d.members.is_empty()))
+        {
+            let s = info
+                .agent_space
+                .get_or_insert_with(|| crate::agent_space::describe(&unregistered_space(&info.id)));
+            s.members = Some(d.members.clone());
+        }
+        drop(descriptors);
         info.terminated_at_ms = observed_termination(config, &entry.id, terminations);
-        let preview_entries = read_preview_entries(entry);
-        info.preview_entries = (!preview_entries.is_empty()).then_some(preview_entries);
-        Self::apply_descriptor(
-            &mut info,
-            Self::entry_descriptor_dir(entry),
-            &self.descriptors.lock().expect("never poisoned"),
-        );
-        info
+        let mut rows = self.rows.lock().expect("never poisoned");
+        info.preview_entries = read_preview_entries(entry).unwrap_or_else(|_| {
+            rows.get(&entry.id)
+                .filter(|r| r.roots == roots)
+                .and_then(|r| r.info.preview_entries.clone())
+        });
+        if let Some(row) = rows
+            .get(&entry.id)
+            .filter(|row| row.roots == roots && row.info == info)
+        {
+            return row.clone();
+        }
+        let encoded = encode_workspace_row(&info).expect("workspace row");
+        let row = Arc::new(WorkspaceRow {
+            roots,
+            info,
+            encoded,
+        });
+        rows.insert(entry.id.clone(), row.clone());
+        row
     }
 
     /// Returns direct dispatch targets of an enabled executor component.
@@ -995,7 +1030,11 @@ impl Workspaces {
                 .filter_map(|space| {
                     registered_entry(&config, &space.workspace_id)
                         .ok()
-                        .map(|entry| self.project_workspace(entry, &config, &terminations))
+                        .map(|entry| {
+                            self.observe_workspace(entry, &config, &terminations)
+                                .info
+                                .clone()
+                        })
                 })
                 .collect(),
         )
@@ -1230,6 +1269,12 @@ impl Workspaces {
                         rebound.iter().any(|entry| entry.id == id)
                             || detached.iter().any(|removed| removed == id)
                     });
+                }
+                if !detached.is_empty() {
+                    let mut rows = self.rows.lock().expect("never poisoned");
+                    for id in &detached {
+                        rows.remove(id);
+                    }
                 }
             },
         )
@@ -1563,11 +1608,13 @@ fn observed_termination(
     terminated_by(lineage(config, id), |root| terminations.get(root).copied()).map(|(_, at)| at)
 }
 
-/// Describe the current registration and its tree health from the same lookup.
-fn apply_agent_space(info: &mut WorkspaceInfo, config: &Config) {
-    let mut chain = crate::agent_space::ancestors(&config.agent_spaces, &info.id);
+fn agent_space_facts<'a>(
+    config: &'a Config,
+    id: &'a str,
+) -> (Option<&'a AgentSpaceEntry>, Vec<String>) {
+    let mut chain = crate::agent_space::ancestors(&config.agent_spaces, id);
     let Some((mut root_id, Some(space))) = chain.next() else {
-        return;
+        return (None, Vec::new());
     };
     let mut reasons = Vec::new();
     let mut seen = HashSet::from([root_id]);
@@ -1583,24 +1630,12 @@ fn apply_agent_space(info: &mut WorkspaceInfo, config: &Config) {
         }
     }
     if !config
-        .workspaces
-        .iter()
-        .any(|workspace| workspace.id == root_id && !workspace.removed)
+        .registered_workspaces()
+        .any(|entry| entry.id == root_id)
     {
         reasons.push(format!("missingProjectRoot: {root_id}"));
     }
-    let status = if reasons.is_empty() {
-        "healthy"
-    } else {
-        "unhealthy"
-    };
-    info.agent_space = Some(genehub_proto::AgentSpaceInfo {
-        health: Some(AgentSpaceHealth {
-            status: status.into(),
-            reasons,
-        }),
-        ..crate::agent_space::describe(space)
-    });
+    (Some(space), reasons)
 }
 
 fn register_parent(config: &mut Config, workspace_id: &str, parent: Option<String>) -> bool {
@@ -1735,6 +1770,20 @@ fn describe(entry: &WorkspaceEntry) -> WorkspaceInfo {
     }
 }
 
+fn encode_workspace_row(info: &WorkspaceInfo) -> Result<Snapshot> {
+    let mut encoded = Snapshot::default();
+    let data = CatalogWorkspaceRow {
+        workspace: info.clone(),
+        version: object_version(info)?,
+    };
+    encoded.put(
+        serde_json::to_string(&["workspace", &info.id])?,
+        &data,
+        data.version.as_str(),
+    )?;
+    Ok(encoded)
+}
+
 /// What opening a directory gives: the directories its `agent-space.genet.json` declares in `folders` (the
 /// descriptor replaces a `.code-workspace` file, which keeps working for projects that have no such descriptor),
 /// otherwise the directory itself. An entry this machine cannot use (a URI, a missing directory, one already
@@ -1848,9 +1897,12 @@ fn folder_workspace(root: PathBuf, name: Option<String>) -> WorkspaceEntry {
 fn code_workspace(path: &Path) -> Result<WorkspaceEntry> {
     let metadata = std::fs::metadata(path)
         .with_context(|| format!("reading workspace file {}", path.display()))?;
-    anyhow::ensure!(metadata.len() <= MAX_WORKSPACE_FILE_BYTES, "workspace file is {} bytes, above the {} byte limit",
-            metadata.len(),
-            MAX_WORKSPACE_FILE_BYTES);
+    anyhow::ensure!(
+        metadata.len() <= MAX_WORKSPACE_FILE_BYTES,
+        "workspace file is {} bytes, above the {} byte limit",
+        metadata.len(),
+        MAX_WORKSPACE_FILE_BYTES
+    );
     let source = std::fs::read_to_string(path)
         .with_context(|| format!("reading workspace file {} as UTF-8", path.display()))?;
     parse_code_workspace(path, &source)
@@ -2123,27 +2175,22 @@ pub(crate) fn check_preview_entry(root: &Path, relative: &str) -> Result<()> {
     Ok(())
 }
 
-/// A malformed pin is omitted from the project preview list.
-fn read_preview_entries(entry: &WorkspaceEntry) -> Vec<PreviewEntryInfo> {
+/// Missing manifests confirm an empty list. Unreadable manifests confirm no change.
+fn read_preview_entries(entry: &WorkspaceEntry) -> Result<Option<Vec<PreviewEntryInfo>>> {
     let path = project_directory(entry).join(PREVIEW_ENTRIES_FILE);
-    let files = || {
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        if meta.file_type().is_symlink()
-            || !meta.is_file()
-            || meta.len() > MAX_PREVIEW_ENTRIES_FILE_BYTES
-        {
-            return None;
-        }
-        let file: PreviewEntriesFile =
-            read_preview_manifest::<_, anyhow::Error>(&path, Into::into, Into::into).ok()??;
-        let root = entry.folders.first()?.root.canonicalize().ok()?;
-        Some((file, root))
+    let Some(meta) = crate::config::ignore_not_found(std::fs::symlink_metadata(&path))? else {
+        return Ok(None);
     };
-    let Some((file, root)) = files() else {
-        return Vec::new();
-    };
-    file.entries
+    anyhow::ensure!(meta.is_file() && meta.len() <= MAX_PREVIEW_ENTRIES_FILE_BYTES);
+    let file =
+        read_preview_manifest::<PreviewEntriesFile, anyhow::Error>(&path, Into::into, Into::into)?;
+    let root = entry
+        .folders
+        .first()
+        .and_then(|folder| folder.root.canonicalize().ok());
+    let pins: Vec<_> = file
         .into_iter()
+        .flat_map(|file| file.entries)
         .take(MAX_PREVIEW_ENTRIES)
         .filter_map(|item| {
             let id = item.id.trim();
@@ -2152,26 +2199,23 @@ fn read_preview_entries(entry: &WorkspaceEntry) -> Vec<PreviewEntryInfo> {
             if id.is_empty() || id.len() > 64 || title.is_empty() || title.chars().count() > 120 {
                 return None;
             }
-            check_preview_entry(&root, &relative).ok()?;
-            let open_mode = if item.open_mode.as_deref() == Some("float") {
-                "float"
-            } else {
-                "fullscreen"
-            };
-            let kind = if item.kind.as_deref() == Some("service") {
-                "service"
-            } else {
-                "file"
-            };
+            check_preview_entry(root.as_deref()?, &relative).ok()?;
             Some(PreviewEntryInfo {
                 id: id.into(),
                 title: title.into(),
                 entry: relative,
-                open_mode: open_mode.into(),
-                kind: kind.into(),
+                open_mode: item
+                    .open_mode
+                    .filter(|mode| mode == "float")
+                    .unwrap_or_else(|| "fullscreen".into()),
+                kind: item
+                    .kind
+                    .filter(|kind| kind == "service")
+                    .unwrap_or_else(|| "file".into()),
             })
         })
-        .collect()
+        .collect();
+    Ok((!pins.is_empty()).then_some(pins))
 }
 
 /// Conversations belong to the project directory, which contains its definition if any.
@@ -3667,6 +3711,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renaming_one_workspace_reuses_the_other_projected_and_encoded_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaces = workspaces(dir.path()).await;
+        let mut ids = Vec::new();
+        for name in ["alpha", "bravo", "charlie"] {
+            let project = dir.path().join(name);
+            std::fs::create_dir(&project).unwrap();
+            ids.push(spaces.open(&project, None).await.unwrap().id);
+        }
+        let [alpha, bravo, charlie] = ids.as_slice() else {
+            unreachable!();
+        };
+        let before = spaces.summary_objects().await.unwrap();
+        let projected_row = |id: &str| spaces.rows.lock().unwrap()[id].clone();
+        let untouched = [alpha, charlie].map(|id| (id, projected_row(id)));
+        spaces.rename(bravo, "zulu").await.unwrap();
+        let after = spaces.summary_objects().await.unwrap();
+        let key = |id: &str| serde_json::to_string(&["workspace", id]).unwrap();
+        fn body<'a>(snapshot: &'a Snapshot, id: &str) -> &'a serde_json::Value {
+            snapshot
+                .values()
+                .find(|row| row["workspace"]["id"] == id)
+                .unwrap()
+        }
+        for (id, row) in untouched {
+            assert!(Arc::ptr_eq(&row, &projected_row(id)));
+            assert!(std::ptr::eq(body(&before, id), body(&after, id)));
+        }
+        let changes = after.changes_from(Some(&before));
+        let [genehub_proto::SyncOp::Put { key: changed, .. }] = changes.as_slice() else {
+            panic!("expected one changed workspace row");
+        };
+        assert_eq!(*changed, key(bravo));
+        let row = after
+            .value::<CatalogWorkspaceRow>(&key(bravo))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.workspace.name, "zulu");
+        assert_ne!(
+            body(&before, bravo)["version"],
+            body(&after, bravo)["version"]
+        );
+        assert_eq!(
+            spaces
+                .confirmed_list()
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "charlie", "zulu"]
+        );
+
+        let alpha_root = dir.path().join("alpha");
+        let discovery = dir.path().join("spaces");
+        std::fs::create_dir(&discovery).unwrap();
+        std::fs::write(
+            alpha_root.join(crate::space_descriptor::FILE),
+            r#"{"members":[{"machineId":"peer","workspaceId":"remote"}]}"#,
+        )
+        .unwrap();
+        spaces.scan_spaces(&discovery, true).await;
+        spaces.reconcile_visible_summary().await.unwrap();
+        let descriptor = spaces.summary_objects().await.unwrap();
+        let row = descriptor
+            .value::<CatalogWorkspaceRow>(&key(alpha))
+            .unwrap()
+            .unwrap();
+        let members = row.workspace.agent_space.unwrap().members.unwrap();
+        assert_eq!(members[0].workspace_id, "remote");
+        assert!(std::ptr::eq(
+            body(&after, charlie),
+            body(&descriptor, charlie)
+        ));
+
+        write_termination(&alpha_root, Some(123)).unwrap();
+        spaces.scan_spaces(&discovery, true).await;
+        assert_eq!(
+            spaces.confirmed_list().await.unwrap()[0].terminated_at_ms,
+            Some(123)
+        );
+        let terminated = spaces.summary_objects().await.unwrap();
+        let row = terminated
+            .value::<CatalogWorkspaceRow>(&key(alpha))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.workspace.terminated_at_ms, Some(123));
+        assert!(std::ptr::eq(
+            body(&descriptor, charlie),
+            body(&terminated, charlie)
+        ));
+
+        spaces
+            .remove_planned(bravo, &spaces.removal_plan(bravo).await.unwrap())
+            .await
+            .unwrap();
+        assert!(!spaces.rows.lock().unwrap().contains_key(bravo));
+        assert!(spaces
+            .summary_objects()
+            .await
+            .unwrap()
+            .value::<CatalogWorkspaceRow>(&key(bravo))
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn external_preview_facts_publish_once_without_changing_hub_revision() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
@@ -3688,6 +3839,10 @@ mod tests {
 
         let entries = project.join(PREVIEW_ENTRIES_FILE);
         std::fs::create_dir_all(entries.parent().unwrap()).unwrap();
+        std::fs::write(&entries, r#"{"entries":["#).unwrap();
+        assert!(spaces.confirmed_list().await.unwrap()[0]
+            .preview_entries
+            .is_none());
         std::fs::write(
             &entries,
             r#"{"entries":[{"id":"doc","title":"Doc","entry":"doc.md"}]}"#,
@@ -3716,7 +3871,28 @@ mod tests {
 
         spaces.reconcile_visible_summary().await.unwrap();
         assert!(!changes.has_changed().unwrap());
-        std::fs::remove_file(project.join("doc.md")).unwrap();
+
+        std::fs::write(&entries, r#"{"entries":[{"id":"#).unwrap();
+        assert_eq!(
+            spaces.confirmed_list().await.unwrap()[0]
+                .preview_entries
+                .as_ref()
+                .unwrap()[0]
+                .id,
+            "doc"
+        );
+        spaces.reconcile_visible_summary().await.unwrap();
+        assert!(!changes.has_changed().unwrap());
+        assert!(Arc::ptr_eq(
+            &snapshot,
+            &spaces.summary_objects().await.unwrap()
+        ));
+
+        std::fs::write(
+            &entries,
+            r#"{"entries":[{"id":"updated","title":"Updated","entry":"doc.md"}]}"#,
+        )
+        .unwrap();
         spaces.reconcile_visible_summary().await.unwrap();
         assert_eq!(*changes.borrow_and_update(), revision + 2);
         let snapshot = spaces.summary_objects().await.unwrap();
@@ -3724,7 +3900,44 @@ mod tests {
             .value::<CatalogWorkspaceRow>(&key)
             .unwrap()
             .unwrap();
+        assert_eq!(row.workspace.preview_entries.unwrap()[0].id, "updated");
+
+        std::fs::remove_file(&entries).unwrap();
+        spaces.reconcile_visible_summary().await.unwrap();
+        assert_eq!(*changes.borrow_and_update(), revision + 3);
+        let snapshot = spaces.summary_objects().await.unwrap();
+        let row = snapshot
+            .value::<CatalogWorkspaceRow>(&key)
+            .unwrap()
+            .unwrap();
         assert_eq!(row.workspace.preview_entries, None);
+
+        std::fs::write(
+            &entries,
+            r#"{"entries":[{"id":"doc","title":"Doc","entry":"doc.md"}]}"#,
+        )
+        .unwrap();
+        assert!(spaces.confirmed_list().await.unwrap()[0]
+            .preview_entries
+            .is_some());
+        std::fs::write(&entries, r#"{"entries":[]}"#).unwrap();
+        assert!(spaces.confirmed_list().await.unwrap()[0]
+            .preview_entries
+            .is_none());
+
+        std::fs::write(
+            &entries,
+            r#"{"entries":[{"id":"doc","title":"Doc","entry":"doc.md"}]}"#,
+        )
+        .unwrap();
+        assert!(spaces.confirmed_list().await.unwrap()[0]
+            .preview_entries
+            .is_some());
+        std::fs::remove_file(project.join("doc.md")).unwrap();
+        spaces.reconcile_visible_summary().await.unwrap();
+        assert!(spaces.confirmed_list().await.unwrap()[0]
+            .preview_entries
+            .is_none());
     }
 
     /// Opens the named directories as verified AgentSpaces and returns their

@@ -5,22 +5,32 @@
       const baseSet = Storage.prototype.setItem;
       const baseRemove = Storage.prototype.removeItem;
       const baseClear = Storage.prototype.clear;
-      let previous = "";
+      let previous;
+      let previousLength = -1;
       function saveStorage() {
+        const length = store.length;
+        if (length === previousLength) {
+          let n = 0;
+          for (; n < length; n += 1) {
+            const key = store.key(n);
+            if (store.getItem(key) !== previous[key]) break;
+          }
+          if (n === length) return;
+        }
         const snapshot = Object.create(null);
         let size = 0;
-        for (let n = 0; n < store.length; n += 1) {
+        for (let n = 0; n < length; n += 1) {
           const key = store.key(n);
           const value = store.getItem(key);
-          if (key.length > 1024 || value.length > 128000) return;
+          if (key === null || value === null || key.length > 1024 || value.length > 128000) return;
           size += key.length + value.length;
           if (size > 400000) return;
           snapshot[key] = value;
         }
         const serialized = JSON.stringify(snapshot);
-        if (serialized === previous) return;
-        previous = serialized;
         parent.postMessage({source:"genehub-preview-storage-native", snapshot:serialized}, reviewParentOrigin);
+        previous = snapshot;
+        previousLength = length;
       }
       function wrapStorage(method) {
         return function() {
@@ -33,6 +43,7 @@
       Storage.prototype.removeItem = wrapStorage(baseRemove);
       Storage.prototype.clear = wrapStorage(baseClear);
       window.addEventListener("pagehide", saveStorage);
+      document.addEventListener("visibilitychange", saveStorage);
       // Detect the property assignment form of the native Storage API.
       window.setInterval(saveStorage, 1000);
       saveStorage();

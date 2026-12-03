@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
-from .team import descriptor, open_env
+from .team import SYNC_MAX_PAGES, SYNC_MAX_WORKSPACES, descriptor, inbox_lock, open_env, read_json
 
 BOARD_HTML = r"""<!doctype html>
 <html lang="zh-CN">
@@ -187,6 +187,56 @@ def inspect_git_worktree(wt_dir):
             "dirtyCount": len(git("status", "--porcelain").splitlines())}
 
 
+def board_session_active(row):
+    # Match the daemon's active directory view. The changes window also
+    # includes idle history, which is only needed to evict former active rows.
+    work = row.get("coordination") or {}
+    return not row.get("archived") and (
+        row.get("status") in ("running", "waiting", "failed")
+        or (row.get("interactionSummary") or {}).get("count", 0) > 0
+        or work.get("active") or work.get("stale")
+        or any(work.get(key, 0) > 0 for key in ("pending", "ready", "unknown"))
+    )
+
+
+def pull_board_sessions(read, scope, since, rows):
+    flags = ["session", "list", "--lean"]
+    workspace_ids = set(scope)
+    for workspace_id in scope:
+        flags.extend(("--workspace", workspace_id))
+    for _ in range(SYNC_MAX_PAGES):
+        page = read(*flags, "--since", since)
+        next_since = page["cursor"]
+        if (not isinstance(next_since, str) or not next_since
+                or not isinstance(page["reset"], bool) or not isinstance(page["complete"], bool)
+                or not isinstance(page["removed"], list) or not isinstance(page["sessions"], list)):
+            raise ValueError("invalid board session continuation")
+        if page["reset"]:
+            rows.clear()
+        for row in page["removed"]:
+            rows.pop(json.dumps([row["workspaceId"], row["id"]]), None)
+        for row in page["sessions"]:
+            if row["workspaceId"] not in workspace_ids or not isinstance(row["id"], str):
+                raise ValueError("invalid board session scope")
+            key = json.dumps([row["workspaceId"], row["id"]])
+            if board_session_active(row):
+                summary = {field: row[field] for field in (
+                    "id", "workspaceId", "title", "description", "status", "coordination",
+                    "modelId", "effortId", "updatedAtMs",
+                ) if field in row}
+                summary["inputSummary"] = {"paused": (row.get("inputSummary") or {}).get("paused", False)}
+                summary["messagePreview"] = {"text": (row.get("messagePreview") or {}).get("text", "")}
+                rows[key] = summary
+            else:
+                rows.pop(key, None)
+        if page["complete"]:
+            return {"nextCursor": next_since, "sessions": rows}
+        if since == next_since:
+            raise ValueError("board session continuation did not advance")
+        since = next_since
+    raise ValueError("board session window did not complete")
+
+
 def query_daemon_spaces_and_sessions(team_root):
     """Use the caller's bound CLI and identity for both public summaries."""
     cli = os.environ.get("GENEHUB_CLI")
@@ -198,7 +248,6 @@ def query_daemon_spaces_and_sessions(team_root):
 
     try:
         workspaces = read("workspace", "list")["workspaces"]
-        sessions = read("session", "list", "--lean", "--active", "--include-archived")["sessions"]
     except (subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
         raise RuntimeError("看板会话来源无法核对，保留上次看板数据") from error
     real_root = os.path.realpath(team_root)
@@ -217,12 +266,33 @@ def query_daemon_spaces_and_sessions(team_root):
             rel = os.path.relpath(p, real_root).replace(os.sep, "/")
             if rel.startswith("spaces/") and "/" not in rel[7:]:
                 spaces_by_role[rel[7:]] = w
-    sessions_by_ws = {}
-    for s in sessions:
-        if s.get("archived"):
-            continue
-        wid = s.get("workspaceId") or ""
-        sessions_by_ws.setdefault(wid, []).append(s)
+    path = os.path.join(team_root, "datas", "board", ".sessions.json")
+    cache = read_json(path)
+    previous = cache.get("scopes") if isinstance(cache, dict) and cache.get("version") == 1 else None
+    ids = sorted({w["id"] for w in spaces_by_role.values() if w.get("id")})
+    scopes, sessions_by_ws = {}, {}
+    try:
+        for offset in range(0, len(ids), SYNC_MAX_WORKSPACES):
+            scope = ids[offset:offset + SYNC_MAX_WORKSPACES]
+            key = json.dumps(scope)
+            saved = previous.get(key) if isinstance(previous, dict) else None
+            if not isinstance(saved, dict):
+                saved = {}
+            since, rows = saved.get("nextCursor"), saved.get("sessions")
+            if isinstance(since, str) and since and isinstance(rows, dict):
+                try:
+                    scopes[key] = pull_board_sessions(read, scope, since, rows.copy())
+                except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+                    scopes[key] = pull_board_sessions(read, scope, "start", {})
+            else:
+                scopes[key] = pull_board_sessions(read, scope, "start", {})
+            for row in scopes[key]["sessions"].values():
+                sessions_by_ws.setdefault(row["workspaceId"], []).append(row)
+        confirmed = {"version": 1, "scopes": scopes}
+        if cache != confirmed:
+            write_atomic(path, json.dumps(confirmed, ensure_ascii=False))
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as error:
+        raise RuntimeError("看板会话来源无法核对，保留上次看板数据") from error
     return spaces_by_role, sessions_by_ws
 
 
@@ -400,14 +470,15 @@ def ensure_team_board(team_root):
     board_dir = os.path.join(os.path.realpath(team_root), "datas", "board")
     index_path = os.path.join(board_dir, "index.html")
     live_path = os.path.join(board_dir, "live.json")
-    live = build_board_live_data(team_root)
-    write_atomic(live_path, json.dumps(live, ensure_ascii=False, indent=2))
-    entry = read_text(index_path, 64 * 1024)
-    if not entry or '<meta name="genehub-board" content="snapshot">' in entry or (
-        hashlib.sha256(entry.encode()).hexdigest() in LEGACY_ENTRIES
-    ):
-        snapshot = json.dumps(live, ensure_ascii=False).replace("<", "\\u003c")
-        write_atomic(index_path, BOARD_HTML.replace("__BOARD_SNAPSHOT__", snapshot))
+    with inbox_lock(os.path.realpath(team_root), "board-refresh", purpose="看板刷新"):
+        live = build_board_live_data(team_root)
+        write_atomic(live_path, json.dumps(live, ensure_ascii=False, indent=2))
+        entry = read_text(index_path, 64 * 1024)
+        if not entry or '<meta name="genehub-board" content="snapshot">' in entry or (
+            hashlib.sha256(entry.encode()).hexdigest() in LEGACY_ENTRIES
+        ):
+            snapshot = json.dumps(live, ensure_ascii=False).replace("<", "\\u003c")
+            write_atomic(index_path, BOARD_HTML.replace("__BOARD_SNAPSHOT__", snapshot))
     return index_path, live
 
 

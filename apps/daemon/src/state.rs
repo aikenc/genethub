@@ -37,6 +37,7 @@ pub struct AppState {
     pub(crate) transfers: Arc<crate::cli_front::TransferRegistry>,
     pub(crate) hosted_routes: Arc<std::sync::Mutex<crate::cli_front::HostedRoutes>>,
     pub(crate) settings_sync: Projection,
+    pub(crate) preview_feedback_sync: Projection,
     pub(crate) hub_sync: crate::dataplane::sync::Projection,
     pub speech: Arc<crate::speech::SpeechBroker>,
     pub sessions: SessionManager,
@@ -239,6 +240,7 @@ impl AppState {
             registry,
             models: settings_sync.object_rows("provider.discovery"),
             settings_sync,
+            preview_feedback_sync: Default::default(),
             hub_sync: Default::default(),
             speech: Arc::new(crate::speech::SpeechBroker::new()),
             sessions,
@@ -562,7 +564,11 @@ impl AppState {
                 model_inputs,
                 model_capabilities,
             } => {
-                let entry = config.agents.providers.entry(provider_id.clone()).or_default();
+                let entry = config
+                    .agents
+                    .providers
+                    .entry(provider_id.clone())
+                    .or_default();
                 let old_endpoint = crate::provider::resolve(&provider_id, entry);
                 let supplied_key = api_key.is_some();
                 for (field, value) in [
@@ -597,11 +603,7 @@ impl AppState {
                     // A metadata-only update must never move an existing key to another endpoint.
                     crate::capabilities::retarget(entry);
                 }
-                crate::capabilities::validate(
-                    "*",
-                    &entry.model_defaults,
-                    new_endpoint.dialect,
-                )?;
+                crate::capabilities::validate("*", &entry.model_defaults, new_endpoint.dialect)?;
                 for (model, caps) in &entry.model_capabilities {
                     crate::capabilities::validate(model, caps, new_endpoint.dialect)?;
                 }
