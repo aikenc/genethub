@@ -110,10 +110,15 @@ defineSpecialty({
       messageId: "notice.1", digest: "opaque", source: "system", taskRunId: null,
       receivedAtMs: 111, state: "receiving", turnId: null,
     };
+    const stale = {
+      turnId: "old-turn",
+      receiptExecution: { state: "linked", turnId: "old-turn", outcome: "completed" },
+    };
     const cold = fixture("s_cold_receipts", JSON.stringify({
       ...seed, id: "s_cold_receipts", inbox: { entries: [
-        ...Array.from({ length: 4094 }, (_, index) => ({ ...record, messageId: `old.${index}`, state: "handled" })),
-        record,
+        ...Array.from({ length: 4093 }, (_, index) => ({ ...record, messageId: `old.${index}`, state: "handled" })),
+        { ...record, ...stale },
+        { ...record, ...stale, messageId: "queued.stale", state: "queued" },
         { ...record, messageId: "retry.pending", state: "sent", turnId: "old-turn",
           receiptExecution: { state: "pending" } },
       ], paused: true },
@@ -140,12 +145,16 @@ defineSpecialty({
       chat: readFileSync(chat, "utf8"),
     };
 
-    const messageIds = ["notice.1", "missing.1", "retry.pending",
-      ...Array.from({ length: 29 }, (_, index) => `old.${4093 - index}`)];
+    const messageIds = ["notice.1", "missing.1", "retry.pending", "queued.stale",
+      ...Array.from({ length: 28 }, (_, index) => `old.${4092 - index}`)];
     const reply = await lookup("s_cold_receipts", messageIds);
     const match = reply?.type === "sessionInputReceipts" ? reply.data.items[0] : undefined;
+    const queued = reply?.type === "sessionInputReceipts" ? reply.data.items[3] : undefined;
     t.assertions.assert(reply?.type === "sessionInputReceipts" && reply.data.paused === true
       && match?.lookup === "found" && match.delivery === "receiving" && match.receivedAtMs === 111
+      && match.turnId === null && match.turnOutcome === null && match.executionEvidence === "unknown"
+      && queued?.lookup === "found" && queued.delivery === "queued"
+      && queued.turnId === null && queued.turnOutcome === null && queued.executionEvidence === "unknown"
       && reply.data.items[1]?.lookup === "notFound" && reply.data.items[2]?.lookup === "found"
       && reply.data.items[2].turnId === null && reply.data.items[2].turnOutcome === null
       && reply.data.items.map(item => item.messageId).join(",") === messageIds.join(","),
@@ -421,28 +430,51 @@ for (const [outcome, profile] of [
   });
 }
 
-for (const file of ["chat.jsonl", "meta.json"] as const) {
+for (const [file, outcome, suffix] of [
+  ["chat.jsonl", "completed", "chat-write"],
+  ["meta.json", "completed", "meta-write"],
+  ["meta.json", "failed", "failed-meta-write"],
+] as const) {
   defineSpecialty({
-    id: `specialty.daemon.session-input-receipts-switch-${file === "chat.jsonl" ? "chat" : "meta"}-write`,
-    title: `Switching Agents recovers the receipt after a ${file} write failure`,
-    oracle: "An actual filesystem error stops terminal persistence. After restoring the file, switching the Agent flushes the original execution and its receipt together; no second prompt is delivered.",
-    catches: ["Agent switch discards the saving execution", "the terminal becomes durable without its receipt", "the completed original is reissued after switching"],
+    id: `specialty.daemon.session-input-receipts-switch-${suffix}`,
+    title: `Switching Agents recovers the ${outcome} round and receipt after a ${file} write failure`,
+    oracle: "A real filesystem error stops terminal persistence. After restoring the file, an Agent switch commits the round and its receipt once, with the original outcome and an end time.",
+    catches: ["Agent switch discards the saving execution", "the round stays running while the receipt is terminal", "a second save produces a second terminal round"],
     tags: ["core", "session-read", "recovery-depth"], llm: { default: "none" },
     requiredArtifacts: artifacts,
-    productInterfaces: ["session.send", "session.switchAgent", "session.inputReceipts", "meta.json on disk"],
+    productInterfaces: ["session.send", "session.switchAgent", "session.inputReceipts", "session.rounds", "meta.json on disk"],
     surfaces: ["daemon", "filesystem", "script-agent"],
     expectedDurationMs: 25_000, timeoutMs: 120_000,
   }, async t => {
     const replacement = registerControlledAgent(t.env, { id: "receipt-switch-target", profile: "normal" });
     const session = await t.flows.branches.openControlledAgentSession({
-      openRoot: t.openRoot, lease: t.env, agent: { id: "receipt-switch-source", profile: "normal", delayMs: 4500 },
+      openRoot: t.openRoot,
+      lease: t.env,
+      agent: {
+        id: "receipt-switch-source",
+        profile: outcome === "failed" ? "exit-without-terminal" : "normal",
+        delayMs: 4500,
+      },
     });
     const { client, sessionId } = session;
     const messageId = "receipt.switch";
     const cli = localGenetCli(t.openRoot, t.env);
-    const path = join(t.env.workspace, ".genethub", "sessions", sessionId, file);
+    const dir = join(t.env.workspace, ".genethub", "sessions", sessionId);
+    const path = join(dir, file);
     const backup = path + ".restore";
     let blocked = false;
+    let stopped = false;
+    const listRounds = async (connection = client) => {
+      const page = await connection.call({
+        type: "session.rounds", payload: { sessionId, limit: 10, throughRoundId: null, cursor: null },
+      });
+      if (page?.type !== "sessionRounds") throw new Error("missing round history after save retry");
+      return page.data.rounds;
+    };
+    const switchAgent = () => client.call({
+      type: "session.switchAgent",
+      payload: { sessionId, target: { agentId: replacement.agentId, runtimeValues: {} } },
+    });
     const unblock = () => {
       if (!blocked) return;
       rmSync(path, { recursive: true });
@@ -461,6 +493,8 @@ for (const file of ["chat.jsonl", "meta.json"] as const) {
         turnId = row.turnId;
         return turnId !== null;
       }, 15_000);
+      const [original] = await listRounds();
+      if (!original || original.outcome !== "running") throw new Error("missing original running round");
       renameSync(path, backup);
       mkdirSync(path);
       blocked = true;
@@ -468,24 +502,54 @@ for (const file of ["chat.jsonl", "meta.json"] as const) {
         const summary = await client.call({ type: "session.get", payload: { sessionId, summaryOnly: true } });
         return summary?.type === "session" && summary.data.status === "failed";
       }, 20_000);
+      if (outcome === "failed") {
+        let rejected = false;
+        try {
+          await switchAgent();
+        } catch (error) {
+          if (!(error instanceof ProtocolError_)) throw error;
+          rejected = true;
+        }
+        t.assertions.assert(rejected, "switch unexpectedly succeeded with the second metadata write still blocked");
+      }
+      const beforeRetryMs = Date.now();
       unblock();
 
-      const switched = await client.call({
-        type: "session.switchAgent",
-        payload: { sessionId, target: { agentId: replacement.agentId, runtimeValues: {} } },
-      });
+      const switched = await switchAgent();
       t.assertions.assert(switched?.type === "session" && switched.data.agentId === replacement.agentId,
         "Agent switch did not recover the pending save");
       const reply = await client.call({ type: "session.inputReceipts", payload });
       const row = reply?.type === "sessionInputReceipts" ? reply.data.items[0] : undefined;
-      t.assertions.assert(row?.lookup === "found" && row.delivery === "handled"
-        && row.turnId === turnId && row.turnOutcome === "completed",
-      "terminal persistence on Agent switch lost the original receipt");
+      t.assertions.assert(row?.lookup === "found" && row.delivery === (outcome === "failed" ? "sent" : "handled")
+        && row.turnId === turnId && row.turnOutcome === outcome
+        && (outcome !== "failed" || (reply?.type === "sessionInputReceipts" && reply.data.paused === true)),
+      "terminal persistence on Agent switch lost the original receipt or failure pause");
+      const rounds = await listRounds();
+      const final = rounds[0];
+      t.assertions.assert(rounds.length === 1 && final?.roundId === original.roundId && final.outcome === outcome
+        && final.endedAtMs >= original.startedAtMs && final.endedAtMs <= beforeRetryMs,
+      `the original round was lost or settled at the wrong time: ${JSON.stringify(rounds)}`);
+      const terminalRows = readFileSync(join(dir, "chat.jsonl"), "utf8").split("\n").filter(Boolean)
+        .map(line => JSON.parse(line)).filter(row => row.t === "round" && row.round.roundId === original.roundId && row.round.outcome);
+      t.assertions.assert(terminalRows.length === 1, "terminal writes settled the same round more than once");
       t.assertions.assert(session.journal().filter(entry => entry.event === "prompt").length === 1,
-        "a completed input ran again during the save retry");
+        "the original input was sent again during save retry");
+      if (outcome === "failed") {
+        await session.dispose();
+        stopped = true;
+        const reopened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+        try {
+          t.assertions.assert(isDeepStrictEqual(await listRounds(reopened.client), rounds),
+            "the failed round and end timestamp changed after daemon restart");
+        } finally {
+          reopened.client.close();
+          reopened.daemon.stop();
+          await reopened.mock.stop();
+        }
+      }
     } finally {
       unblock();
-      await session.dispose();
+      if (!stopped) await session.dispose();
     }
   });
 }

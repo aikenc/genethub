@@ -283,6 +283,7 @@ struct Execution {
     consultation: bool,
     input_ids: Vec<String>,
     input_terminal: Option<TurnOutcome>,
+    round_settlement: Option<RoundSettlement>,
     human_request_id: Option<String>,
     turn_id: Option<String>,
     cancel: tokio::sync::watch::Sender<bool>,
@@ -298,6 +299,7 @@ impl Execution {
             consultation: false,
             input_ids: Vec::new(),
             input_terminal: None,
+            round_settlement: None,
             human_request_id: None,
             turn_id: None,
             cancel: tokio::sync::watch::channel(false).0,
@@ -357,6 +359,14 @@ enum Settling<'a> {
     /// deaf agent, a channel that closed, an approval the user declined. There
     /// is no turn id to match against because no turn reported anything.
     Kernel,
+}
+
+/// The original round ending, retained while terminal writes are retryable.
+#[derive(Clone)]
+struct RoundSettlement {
+    turn_id: Option<String>,
+    outcome: RoundOutcome,
+    ended_at_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -5714,12 +5724,32 @@ impl Live {
     }
 
     async fn finish_saving_execution(&self, owner: &mut Option<Execution>) -> Result<()> {
-        if let Some(execution) = owner.as_ref() {
-            inbox::fence_failed_inputs(self, execution).await?;
-        }
-        flush_turn(self, &self.store, owner.as_ref()).await?;
+        self.save_execution_end(owner.as_ref(), None).await?;
         owner.take();
         Ok(())
+    }
+
+    async fn save_execution_end(
+        &self,
+        execution: Option<&Execution>,
+        standalone_round: Option<&RoundSettlement>,
+    ) -> Result<()> {
+        if let Some(execution) = execution {
+            inbox::fence_failed_inputs(self, execution).await?;
+        }
+        let settlement = execution
+            .and_then(|execution| execution.round_settlement.as_ref())
+            .or(standalone_round);
+        if let Some(settlement) = settlement {
+            let by = settlement
+                .turn_id
+                .as_deref()
+                .map_or(Settling::Kernel, Settling::Turn);
+            if let Some(round) = self.settle_round(by, settlement.outcome).await {
+                self.record_round_at(&round, settlement.ended_at_ms).await;
+            }
+        }
+        flush_turn(self, &self.store, execution).await
     }
 
     /// Called with the execution lock after event admission or resource
@@ -5740,8 +5770,18 @@ impl Live {
             _ if closed => Some(RoundOutcome::Canceled),
             _ => None, // A user can explicitly continue an interrupted round.
         };
+        let mut settlement = outcome.map(|outcome| RoundSettlement {
+            turn_id: if closed {
+                None
+            } else {
+                event_turn(&event).map(str::to_string)
+            },
+            outcome,
+            ended_at_ms: now_ms(),
+        });
         if let Some(execution) = owner.as_mut() {
             execution.phase = ExecutionPhase::Saving;
+            execution.round_settlement = settlement.take();
             execution.input_terminal = match &event {
                 SessionEvent::TurnCompleted { .. } => Some(TurnOutcome::Completed),
                 SessionEvent::TurnFailed { .. } => Some(TurnOutcome::Failed),
@@ -5751,25 +5791,9 @@ impl Live {
             execution.ready.send_replace(true);
             execution.terminal.send_replace(true);
         }
-        let saved = async {
-            if let Some(execution) = owner.as_ref() {
-                inbox::fence_failed_inputs(self, execution).await?;
-            }
-            if let Some(outcome) = outcome {
-                let by = if closed {
-                    Settling::Kernel
-                } else {
-                    event_turn(&event)
-                        .map(Settling::Turn)
-                        .unwrap_or(Settling::Kernel)
-                };
-                if let Some(round) = self.settle_round(by, outcome).await {
-                    persist_round(self, round).await;
-                }
-            }
-            flush_turn(self, &self.store, owner.as_ref()).await
-        }
-        .await;
+        let saved = self
+            .save_execution_end(owner.as_ref(), settlement.as_ref())
+            .await;
         if let Err(error) = saved {
             let notice = SessionEvent::Item {
                 turn_id: owner
@@ -6373,6 +6397,10 @@ impl Live {
     /// Writes a round's current state to `chat.jsonl` and to the in-memory
     /// list the session layer answers from. Last write per round wins in both.
     async fn record_round(&self, round: &ActiveRound) {
+        self.record_round_at(round, now_ms()).await;
+    }
+
+    async fn record_round_at(&self, round: &ActiveRound, ended_at_ms: i64) {
         let user_preview = if let Some(user_id) = round.user_item_id.as_deref() {
             let items = self.items.lock().await;
             items.iter().find_map(|item| match item {
@@ -6391,7 +6419,7 @@ impl Live {
             ord: round.ord,
             user_item_id: round.user_item_id.clone(),
             started_at_ms: round.started_at_ms,
-            ended_at_ms: if round.outcome.is_some() { now_ms() } else { 0 },
+            ended_at_ms: if round.outcome.is_some() { ended_at_ms } else { 0 },
             outcome: round.outcome,
             adapter_turn_ids: round.adapter_turn_ids.clone(),
             blocked_ms: round.blocked_ms,

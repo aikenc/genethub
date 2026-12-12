@@ -222,6 +222,9 @@ impl InboxEntry {
     }
 
     pub(super) fn confirmed_turn(&self) -> Option<(&str, Option<TurnOutcome>)> {
+        if !matches!(self.state.as_str(), "sent" | "handled") {
+            return None;
+        }
         match &self.receipt_execution {
             Some(InputReceiptExecution::Linked { turn_id, outcome })
                 if !turn_id.is_empty() && self.turn_id.as_ref() == Some(turn_id) =>
