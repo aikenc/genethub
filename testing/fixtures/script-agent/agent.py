@@ -49,6 +49,7 @@ PROFILES = (
     "provider-cli",
     "native-question",
     "native-plan",
+    "turn-failed",
     "exit-without-terminal",
     "grandchild-holds-stdio",
     "accept-then-silent",
@@ -444,6 +445,12 @@ class FixtureSession(Session):
                 if CONTROL.get("chunkIntervalMs", 0) > 0:
                     await asyncio.sleep(float(CONTROL["chunkIntervalMs"]) / 1000.0)
             self.complete(turn_id)
+            return
+
+        if profile == "turn-failed":
+            fire_fault("turn-failed")
+            self.pending = None
+            self.ctx.emit(events.turn_failed(turn_id, "fixture turn failed"))
             return
 
         if profile == "exit-without-terminal":

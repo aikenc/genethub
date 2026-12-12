@@ -430,16 +430,18 @@ for (const [outcome, profile] of [
   });
 }
 
-for (const [file, outcome, suffix] of [
-  ["chat.jsonl", "completed", "chat-write"],
-  ["meta.json", "completed", "meta-write"],
-  ["meta.json", "failed", "failed-meta-write"],
+for (const [file, outcome, recovery, suffix] of [
+  ["chat.jsonl", "completed", "switch", "chat-write"],
+  ["meta.json", "completed", "switch", "meta-write"],
+  ["meta.json", "failed", "switch", "failed-meta-write"],
+  ["chat.jsonl", "completed", "send", "chat-write"],
+  ["meta.json", "failed", "send", "failed-meta-write"],
 ] as const) {
   defineSpecialty({
-    id: `specialty.daemon.session-input-receipts-switch-${suffix}`,
-    title: `Switching Agents recovers the ${outcome} round and receipt after a ${file} write failure`,
-    oracle: "A real filesystem error stops terminal persistence. After restoring the file, an Agent switch commits the round and its receipt once, with the original outcome and an end time.",
-    catches: ["Agent switch discards the saving execution", "the round stays running while the receipt is terminal", "a second save produces a second terminal round"],
+    id: `specialty.daemon.session-input-receipts-${recovery}-${suffix}`,
+    title: `A ${recovery} recovers the ${outcome} round and receipt after a ${file} write failure`,
+    oracle: "A real filesystem error stops terminal persistence. After restoring the file, switching Agent or sending the next durable input commits the original round and receipt once.",
+    catches: ["the next user input waits forever behind a pending write", "the round stays running while the receipt is terminal", "a second save produces a second terminal round"],
     tags: ["core", "session-read", "recovery-depth"], llm: { default: "none" },
     requiredArtifacts: artifacts,
     productInterfaces: ["session.send", "session.switchAgent", "session.inputReceipts", "session.rounds", "meta.json on disk"],
@@ -452,7 +454,8 @@ for (const [file, outcome, suffix] of [
       lease: t.env,
       agent: {
         id: "receipt-switch-source",
-        profile: outcome === "failed" ? "exit-without-terminal" : "normal",
+        profile: outcome === "failed" ? (recovery === "send" ? "turn-failed" : "exit-without-terminal") : "normal",
+        once: recovery === "send" && outcome === "failed",
         delayMs: 4500,
       },
     });
@@ -502,7 +505,7 @@ for (const [file, outcome, suffix] of [
         const summary = await client.call({ type: "session.get", payload: { sessionId, summaryOnly: true } });
         return summary?.type === "session" && summary.data.status === "failed";
       }, 20_000);
-      if (outcome === "failed") {
+      if (outcome === "failed" && recovery === "switch") {
         let rejected = false;
         try {
           await switchAgent();
@@ -515,25 +518,41 @@ for (const [file, outcome, suffix] of [
       const beforeRetryMs = Date.now();
       unblock();
 
-      const switched = await switchAgent();
-      t.assertions.assert(switched?.type === "session" && switched.data.agentId === replacement.agentId,
-        "Agent switch did not recover the pending save");
+      if (recovery === "switch") {
+        const switched = await switchAgent();
+        t.assertions.assert(switched?.type === "session" && switched.data.agentId === replacement.agentId,
+          "Agent switch did not recover the pending save");
+      } else {
+        const sent = cli(["session", "send", sessionId, "Check the result", "--message-id", "receipt.followup", "--no-wait"]);
+        t.assertions.assert(sent.code === 0, "the next durable send was not accepted");
+        await t.tools.waitUntil(async () => {
+          const next = await client.call({
+            type: "session.inputReceipts", payload: { sessionId, messageIds: ["receipt.followup"] },
+          });
+          const item = next?.type === "sessionInputReceipts" ? next.data.items[0] : undefined;
+          return item?.lookup === "found" && item.delivery === "handled" && item.turnOutcome === "completed";
+        }, 25_000).catch(async error => {
+          const snapshot = await client.call({ type: "session.get", payload: { sessionId, summaryOnly: true } });
+          throw new Error(`the follow-up did not complete: ${JSON.stringify(snapshot?.type === "session" ? snapshot.data.inputSummary : snapshot)}`, { cause: error });
+        });
+      }
       const reply = await client.call({ type: "session.inputReceipts", payload });
       const row = reply?.type === "sessionInputReceipts" ? reply.data.items[0] : undefined;
-      t.assertions.assert(row?.lookup === "found" && row.delivery === (outcome === "failed" ? "sent" : "handled")
+      const paused = outcome === "failed" && recovery === "switch";
+      t.assertions.assert(row?.lookup === "found" && row.delivery === (paused ? "sent" : "handled")
         && row.turnId === turnId && row.turnOutcome === outcome
-        && (outcome !== "failed" || (reply?.type === "sessionInputReceipts" && reply.data.paused === true)),
-      "terminal persistence on Agent switch lost the original receipt or failure pause");
+        && reply?.type === "sessionInputReceipts" && reply.data.paused === paused,
+      "terminal persistence lost the original receipt or changed the expected pause");
       const rounds = await listRounds();
-      const final = rounds[0];
-      t.assertions.assert(rounds.length === 1 && final?.roundId === original.roundId && final.outcome === outcome
+      const final = rounds.find(round => round.roundId === original.roundId);
+      t.assertions.assert(rounds.length === (recovery === "send" ? 2 : 1) && final?.outcome === outcome
         && final.endedAtMs >= original.startedAtMs && final.endedAtMs <= beforeRetryMs,
       `the original round was lost or settled at the wrong time: ${JSON.stringify(rounds)}`);
       const terminalRows = readFileSync(join(dir, "chat.jsonl"), "utf8").split("\n").filter(Boolean)
         .map(line => JSON.parse(line)).filter(row => row.t === "round" && row.round.roundId === original.roundId && row.round.outcome);
       t.assertions.assert(terminalRows.length === 1, "terminal writes settled the same round more than once");
-      t.assertions.assert(session.journal().filter(entry => entry.event === "prompt").length === 1,
-        "the original input was sent again during save retry");
+      t.assertions.assert(session.journal().filter(entry => entry.event === "prompt").length === (recovery === "send" ? 2 : 1),
+        "the original input was replayed or the follow-up did not execute exactly once");
       if (outcome === "failed") {
         await session.dispose();
         stopped = true;

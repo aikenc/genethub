@@ -128,17 +128,25 @@ pub(super) fn project_settled_receipts(
     let outcomes = recorded_outcomes(items, |id| id == turn_id);
     let outcome = outcomes.get(turn_id.as_str()).copied().flatten();
     for entry in &mut inbox.entries {
-        if entry.state != "sent" || !execution.input_ids.contains(&entry.message_id) {
+        if !execution.input_ids.contains(&entry.message_id) {
             continue;
         }
         // A pending entry can be attributed here only by the live execution
-        // that owns it. Startup has no such proof and uses confirmed_turn.
-        let owns_binding = entry.confirmed_turn().is_some_and(|(id, _)| id == turn_id)
-            || (entry.turn_id.is_none()
-                && matches!(
-                    entry.receipt_execution,
-                    Some(InputReceiptExecution::Pending)
-                ));
+        // that owns it. A Human may already have retired a failed delivery
+        // while its write was pending; only fill missing evidence on those rows.
+        let confirmed = entry.confirmed_turn();
+        let owns_binding = match entry.state.as_str() {
+            "sent" => {
+                confirmed.is_some_and(|(id, _)| id == turn_id)
+                    || (entry.turn_id.is_none()
+                        && matches!(
+                            entry.receipt_execution,
+                            Some(InputReceiptExecution::Pending)
+                        ))
+            }
+            "handled" => matches!(confirmed, Some((id, None)) if id == turn_id),
+            _ => false,
+        };
         if !owns_binding {
             continue;
         }
@@ -149,7 +157,7 @@ pub(super) fn project_settled_receipts(
                 outcome: Some(outcome),
             });
         }
-        if execution.input_terminal == Some(TurnOutcome::Completed) {
+        if entry.state == "sent" && execution.input_terminal == Some(TurnOutcome::Completed) {
             entry.state = "handled".into();
         }
     }
@@ -734,8 +742,14 @@ impl SessionManager {
                     };
                     apply(&task_live, &event).await;
                     task_live.publish(event).await;
-                    if let Err(error) = flush_turn(&task_live, &state.sessions.store, None).await {
-                        tracing::error!(%error, "persisting input error");
+                    let owner = task_live.execution.lock().await;
+                    // A terminal write still owns its narrative and receipt.
+                    if owner.is_none() {
+                        if let Err(error) =
+                            flush_turn(&task_live, &state.sessions.store, None).await
+                        {
+                            tracing::error!(%error, "persisting input error");
+                        }
                     }
                 }
                 task_live
@@ -932,11 +946,24 @@ impl SessionManager {
                 }
             }
         }
-        let meta = live.meta.lock().await.clone();
-        if meta.inbox.paused || meta.history_only {
-            return Ok(());
-        }
-        let execution = live.execution.lock().await.clone();
+        let (execution, meta) = {
+            let mut owner = live.execution.lock().await;
+            let mut meta = live.meta.lock().await.clone();
+            if meta.inbox.paused || meta.history_only {
+                return Ok(());
+            }
+            if owner
+                .as_ref()
+                .is_some_and(|execution| execution.phase == ExecutionPhase::Saving)
+            {
+                live.finish_saving_execution(&mut owner).await?;
+                meta = live.meta.lock().await.clone();
+                if meta.inbox.paused {
+                    return Ok(());
+                }
+            }
+            (owner.clone(), meta)
+        };
         if let Some(execution) = execution {
             let user_waiting = meta.pending_agent_target.is_none()
                 && meta
