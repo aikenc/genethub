@@ -60,7 +60,7 @@ pub const RESERVED: [&str; 23] = [
     "preview",
 ];
 
-pub(crate) const ROUTABLE: [&str; 58] = [
+pub(crate) const ROUTABLE: [&str; 59] = [
     "context",
     "provider.list",
     "provider.configure",
@@ -80,6 +80,7 @@ pub(crate) const ROUTABLE: [&str; 58] = [
     "workspace.show",
     "session.list",
     "session.get",
+    "session.input-receipts",
     "session.inspect",
     "session.narrative",
     "session.rounds",

@@ -5,6 +5,7 @@
 ## Commands
 
 ```bash
+genet session input-receipts <session-id> <message-id>... [--machine <id>]
 genet session inspect <session-id> [--through-round <round-id>]
 genet session narrative <session-id> [--through-round <round-id>] [--item <item-id> | --cursor <cursor>] [--limit <n>]
 genet session rounds <session-id> [--through-round <round-id>] [--cursor <cursor>] [--limit <n>]
@@ -32,6 +33,8 @@ The existing `session.get` RPC accepts additive `summaryOnly: true` and returns
 the existing `session` reply; the target must advertise `session.summary.v1`.
 The CLI refuses unsupported targets instead of silently expanding history.
 `--summary` remains a compatibility alias. CLI `get` no longer returns `data.session`: callers needing only status migrate to `data.summary`; callers needing messages use the explicit narrative/round commands below. The workbench RPC snapshot contract is unchanged.
+
+For delivery recovery, use `genet session input-receipts` with the original session and 1–32 distinct message IDs. Send remote queries to the receiving machine with `--machine`. The target must advertise `session.input-receipts.v1`. Read `data.items` in request order and `data.paused` for the session pause. `receiving` records reservation, `queued` records admission, `sent` records entry into delivery, and `handled` records the end of a delivery obligation. A `linked` turn is a recorded association. Business results and any decision to retry still require the original task's evidence. `notFound` means the ID was absent from a readable snapshot. Legacy or ambiguous records report `unknown`, retired sessions report `historyOnly`, and unreadable sessions return an error. `turnOutcome` describes that exact turn when a persisted terminal summary is available: `completed`, `failed`, or `canceled`. A null outcome means terminal evidence is unavailable. The snapshot reads the receipt ledger without opening chat or waking an Agent.
 
 For existing JSON readers, replace `reply.data.session.summary` with `reply.data.summary`; do not catch a missing old field and substitute an empty session. `schema session.get` and `schema session.list` describe these output fields, including the two distinct list continuations: `nextCursor` is passed to `--cursor` for history pages; `cursor` is passed to `--since` for incremental sync. Never interchange them. A sync `reset` discards the old scoped snapshot before applying the returned changes.
 

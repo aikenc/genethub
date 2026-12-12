@@ -53,6 +53,10 @@ mod inbox;
 #[path = "managed_update.rs"]
 mod managed_update;
 
+pub(crate) use inbox::{
+    input_receipt_ids_valid, ReceiptLookupError, INPUT_RECEIPTS_FEATURE, MAX_INPUT_RECEIPT_IDS,
+};
+
 const BROADCAST_CAPACITY: usize = 1024;
 const IMPORT_CANDIDATE_TTL_MS: i64 = 10 * 60 * 1000;
 /// Upper bound for one `*.batchGet` call. Abuse control, not a security
@@ -3437,6 +3441,7 @@ impl SessionManager {
             for entry in &mut next.inbox.entries {
                 if ids.contains(&entry.message_id) {
                     entry.state = "sent".into();
+                    entry.receipt_execution = Some(store::InputReceiptExecution::Pending);
                 }
             }
             self.store.save_meta(&next)?;
@@ -3554,6 +3559,7 @@ impl SessionManager {
             for entry in &mut next.inbox.entries {
                 if execution.input_ids.contains(&entry.message_id) {
                     entry.turn_id = Some(turn_id.clone());
+                    entry.bind_receipt(&turn_id);
                 }
             }
             self.store.save_meta(&next)?;
@@ -4259,7 +4265,7 @@ impl SessionManager {
                 .as_ref()
                 .is_some_and(|current| current.phase == ExecutionPhase::Saving)
             {
-                flush_turn(&live, &self.store).await?;
+                flush_turn(&live, &self.store, None).await?;
                 execution.take();
             }
             if execution.is_some() {
@@ -5120,7 +5126,7 @@ impl SessionManager {
             };
             apply(live, &event).await;
             live.publish(event).await;
-            if let Err(save_error) = flush_turn(live, &self.store).await {
+            if let Err(save_error) = flush_turn(live, &self.store, None).await {
                 tracing::error!(%save_error, "could not persist continuation failure");
             }
         }
@@ -5690,7 +5696,7 @@ impl Live {
             .as_ref()
             .is_some_and(|execution| execution.phase == ExecutionPhase::Saving)
         {
-            flush_turn(self, &self.store).await?;
+            flush_turn(self, &self.store, owner.as_ref()).await?;
             owner.take();
         }
         if owner.is_some() || (!resume && *self.status.lock().await == SessionStatus::Waiting) {
@@ -5698,7 +5704,7 @@ impl Live {
         }
         // Recovered data or a failed final write must reach the log before a
         // new execution can replace its checkpoint.
-        flush_turn(self, &self.store).await?;
+        flush_turn(self, &self.store, None).await?;
         let execution = Execution::new(self.next_execution.fetch_add(1, Ordering::SeqCst));
         *owner = Some(execution.clone());
         *self.status.lock().await = SessionStatus::Running;
@@ -5744,7 +5750,7 @@ impl Live {
             execution.ready.send_replace(true);
             execution.terminal.send_replace(true);
         }
-        if let Err(error) = flush_turn(self, &self.store).await {
+        if let Err(error) = flush_turn(self, &self.store, owner.as_ref()).await {
             let notice = SessionEvent::Item {
                 turn_id: owner
                     .as_ref()
@@ -8326,7 +8332,7 @@ fn latest_reply(items: &[TimelineItem]) -> Option<genehub_proto::SessionReplyCur
 
 /// Writes what this turn produced, once, when the turn ends: narrative to the
 /// chat layer, work to the open trunk.
-async fn flush_turn(live: &Live, store: &Store) -> Result<()> {
+async fn flush_turn(live: &Live, store: &Store, execution: Option<&Execution>) -> Result<()> {
     let pending_rounds = live.unsaved_rounds.lock().await.clone();
     if !pending_rounds.is_empty() {
         let meta = live.meta.lock().await.clone();
@@ -8365,6 +8371,9 @@ async fn flush_turn(live: &Live, store: &Store) -> Result<()> {
     }
     if let Some(reply) = latest_reply(&settled) {
         meta.latest_reply = Some(reply);
+    }
+    if let Some(execution) = execution {
+        inbox::project_settled_receipts(&mut meta.inbox, execution, &settled);
     }
     store.save_meta(&meta)?;
     Ok(())
@@ -8555,6 +8564,7 @@ mod tests {
                 task_run_id: None,
                 state: "handled".into(),
                 turn_id: Some("turn-1".into()),
+                receipt_execution: None,
             },
             crate::session::store::InboxEntry {
                 message_id: "queued".into(),
@@ -8564,6 +8574,7 @@ mod tests {
                 task_run_id: None,
                 state: "queued".into(),
                 turn_id: None,
+                receipt_execution: None,
             },
         ];
         let items = vec![
@@ -11418,6 +11429,7 @@ mod tests {
                     task_run_id: None,
                     state: "queued".into(),
                     turn_id: None,
+                    receipt_execution: None,
                 });
             sessions.store.save_meta(&record).unwrap();
             let live = Arc::new(Live::new(record, sessions.store.clone()));
@@ -11743,7 +11755,7 @@ mod tests {
         ] {
             apply(&live, &event).await;
         }
-        flush_turn(&live, &store).await.unwrap();
+        flush_turn(&live, &store, None).await.unwrap();
 
         let written = store.load_chat("w1", "s1").unwrap().items;
         assert_eq!(written.len(), 1, "the prompt was persisted on arrival");

@@ -1234,6 +1234,61 @@ pub struct SessionInputSummary {
     pub error: Option<String>,
 }
 
+/// A bounded snapshot of the target session's input ledger, in request order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub struct SessionInputReceipts {
+    pub session_id: String,
+    /// Null when the session has no readable input ledger.
+    pub paused: Option<bool>,
+    pub items: Vec<SessionInputReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "lookup", rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub enum SessionInputReceipt {
+    #[serde(rename_all = "camelCase")]
+    Found {
+        message_id: String,
+        source: String,
+        /// Reservation time. A receiving entry may not yet have a body.
+        #[ts(type = "number | null")]
+        received_at_ms: Option<i64>,
+        delivery: SessionInputDelivery,
+        turn_id: Option<String>,
+        /// A link is a recorded association, not an execution acknowledgment.
+        execution_evidence: SessionInputExecutionEvidence,
+        turn_outcome: Option<crate::TurnOutcome>,
+    },
+    /// Absent from this snapshot. It is not permission to resend.
+    #[serde(rename_all = "camelCase")]
+    NotFound { message_id: String },
+    #[serde(rename_all = "camelCase")]
+    Unknown { message_id: String },
+    #[serde(rename_all = "camelCase")]
+    HistoryOnly { message_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub enum SessionInputDelivery {
+    Receiving,
+    Queued,
+    Sent,
+    Handled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "index.ts")]
+pub enum SessionInputExecutionEvidence {
+    Linked,
+    Unknown,
+}
+
 /// A session written by a newer build than this one.
 ///
 /// Both numbers travel so a client can tell the user which side is behind

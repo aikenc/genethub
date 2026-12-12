@@ -1,0 +1,349 @@
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { ProtocolError_ } from "@genehub/workbench/client";
+import type { ErrorCode, SessionInputReceipts, TurnOutcome } from "@genehub/proto";
+import {
+  cliEnvelope, createLease, defineSpecialty, localGenetCli, releaseLease, runGenetAsync, startRelay,
+  type RelayHandle,
+} from "../../framework/public.ts";
+
+const artifacts = ["genet", "genehub-host-local", "genehub_guest.wasm"];
+
+defineSpecialty({
+  id: "specialty.daemon.session-input-receipts-live",
+  title: "A stable input receipt distinguishes a linked turn from a queued notice",
+  oracle: "A real CLI send starts one controlled Agent turn; a later system notice stays queued during an explicit pause. The CLI and RPC report ordered facts without exposing the prompt or starting another turn.",
+  catches: ["receipt order differs from request order", "a system receipt starts an Agent", "receipt lookup treats a linked turn as completed", "duplicate inputs or invalid batch IDs are accepted"],
+  tags: ["core", "session-read", "genet-cli"], llm: { default: "none" },
+  requiredArtifacts: artifacts,
+  productInterfaces: ["genet-cli", "session.inputReceipts", "session.send", "session.interrupt"],
+  surfaces: ["daemon", "filesystem", "script-agent"],
+  expectedDurationMs: 15_000, timeoutMs: 90_000,
+}, async t => {
+  const session = await t.flows.branches.openControlledAgentSession({
+    openRoot: t.openRoot, lease: t.env, agent: { profile: "accept-then-silent" },
+  });
+  const cli = localGenetCli(t.openRoot, t.env);
+  const id = session.sessionId;
+  const send = (messageId: string, text: string, system: boolean) =>
+    cli(["session", "send", id, text, "--message-id", messageId, "--no-wait", ...(system ? ["--system"] : [])]);
+  try {
+    const prompt = "Receipt fixture: long work";
+    t.assertions.assert(send("work.1", prompt, false).code === 0, "could not deliver the original input");
+    await t.tools.waitUntil(() => session.journal().some(entry => entry.event === "went-silent"), 15_000);
+    const running = await session.client.call({
+      type: "session.inputReceipts", payload: { sessionId: id, messageIds: ["work.1"] },
+    });
+    const linked = running?.type === "sessionInputReceipts" ? running.data.items[0] : undefined;
+    t.assertions.assert(linked?.lookup === "found" && linked.delivery === "sent"
+      && linked.turnId !== null && linked.executionEvidence === "linked" && linked.turnOutcome === null,
+    "an open turn must yield a link, with its outcome still unknown");
+
+    await session.client.call({ type: "session.interrupt", payload: { sessionId: id } });
+    await t.tools.waitUntil(async () => (await session.daemonStatus()) === "idle", 15_000);
+    const notice = "Receipt fixture: pending alert";
+    t.assertions.assert(send("notice.1", notice, true).code === 0 && send("notice.1", notice, true).code === 0,
+      "identical delivery should return the existing receipt");
+    t.assertions.assert(send("notice.1", "changed alert", true).code !== 0, "changed content reused an existing receipt");
+    const messageIds = ["missing.1", "notice.1", "work.1"];
+    const call = cli(["session", "input-receipts", id, ...messageIds]);
+    const data = call.envelope?.data as unknown as SessionInputReceipts | undefined;
+    t.assertions.assert(call.code === 0 && call.envelope?.type === "session.input-receipts" && data?.sessionId === id,
+      `CLI receipt read failed: ${call.stderr}`);
+    const waiting = data?.items[1];
+    t.assertions.assert(data?.paused === true && data.items.map(item => item.messageId).join(",") === messageIds.join(",")
+      && data.items[0]?.lookup === "notFound" && waiting?.lookup === "found" && waiting.source === "system"
+      && waiting.delivery === "queued" && waiting.turnId === null,
+    "receipt batch lost order, the pause, or the queued system notice");
+    t.assertions.assert(!call.stdout.includes(notice) && !call.stdout.includes(prompt),
+      "input receipt leaked message content");
+    t.assertions.assert(session.journal().filter(entry => entry.event === "prompt").length === 1,
+      "receipt lookup started another prompt");
+
+    for (const messageIds of [[], ["same", "same"], ["bad id"], Array.from({ length: 33 }, (_, i) => `m.${i}`)]) {
+      const invalid = cli(["session", "input-receipts", id, ...messageIds]);
+      t.assertions.assert(invalid.code === 2 && invalid.envelope?.error?.code === "invalidArgs", "CLI did not reject an invalid batch");
+      let refusal: ErrorCode | undefined;
+      try {
+        await session.client.call({ type: "session.inputReceipts", payload: { sessionId: id, messageIds } });
+      } catch (error) {
+        if (!(error instanceof ProtocolError_)) throw error;
+        refusal = error.detail.code;
+      }
+      t.assertions.assert(refusal === "badRequest", "daemon did not reject an invalid batch");
+    }
+  } finally {
+    await session.dispose();
+  }
+});
+
+defineSpecialty({
+  id: "specialty.daemon.session-input-receipts-cold",
+  title: "Cold receipt lookup leaves project files untouched and distinguishes unreadable storage",
+  oracle: "Point reads an externally stored receipt without opening conversation history, claiming a writer, or repairing missing ignore files. A corrupt, legacy, future-format, and retired session each has a distinguishable public result.",
+  catches: ["receipt lookup repairs the session home", "a failed read is reported as missing input", "newer metadata is interpreted as an empty inbox", "cold input lookup loads chat data"],
+  tags: ["core", "session-read", "recovery-depth"], llm: { default: "none" },
+  requiredArtifacts: artifacts,
+  productInterfaces: ["session.create", "session.list", "session.inputReceipts", "meta.json on disk"],
+  surfaces: ["daemon", "filesystem", "workbench-client"],
+  expectedDurationMs: 12_000, timeoutMs: 90_000,
+}, async t => {
+  const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+  const { client, workspaceId } = opened;
+  const home = join(t.env.workspace, ".genethub");
+  const sessions = join(home, "sessions");
+  const lookup = (sessionId: string, messageIds = ["notice.1"]) =>
+    client.call({ type: "session.inputReceipts", payload: { sessionId, messageIds } });
+  try {
+    await t.flows.main.configureMockProvider(client, opened.mock);
+    const seedId = await t.flows.main.createBuiltinSession(client, workspaceId);
+    const seed = JSON.parse(readFileSync(join(sessions, seedId, "meta.json"), "utf8"));
+    const fixture = (id: string, raw: string) => {
+      const dir = join(sessions, id);
+      mkdirSync(dir);
+      writeFileSync(join(dir, "meta.json"), raw);
+      return dir;
+    };
+    const format = Number(seed.format);
+    const record = {
+      messageId: "notice.1", digest: "opaque", source: "system", taskRunId: null,
+      receivedAtMs: 111, state: "receiving", turnId: null,
+    };
+    const cold = fixture("s_cold_receipts", JSON.stringify({
+      ...seed, id: "s_cold_receipts", inbox: { entries: [
+        ...Array.from({ length: 4094 }, (_, index) => ({ ...record, messageId: `old.${index}`, state: "handled" })),
+        record,
+        { ...record, messageId: "retry.pending", state: "sent", turnId: "old-turn",
+          receiptExecution: { state: "pending" } },
+      ], paused: true },
+    }));
+    const chat = join(cold, "chat.jsonl");
+    writeFileSync(chat, "invalid chat fixture to catch unintended reads\n");
+    const legacy = { ...seed, id: "s_legacy_receipts", format: 8 };
+    delete legacy.inbox;
+    fixture(legacy.id, JSON.stringify(legacy));
+    fixture("s_retired_receipts", JSON.stringify({ ...seed, id: "s_retired_receipts", historyOnly: true }));
+    fixture("s_future_receipts", JSON.stringify({ ...seed, id: "s_future_receipts", format: format + 100 }));
+    fixture("s_corrupt_receipts", "{");
+    const missingInbox = { ...seed, id: "s_missing_inbox" };
+    delete missingInbox.inbox;
+    fixture(missingInbox.id, JSON.stringify(missingInbox));
+
+    // Warm the unrelated catalog before removing its ignore files.
+    await client.call({ type: "session.list", payload: { workspaceId, includeArchived: false, lean: false } });
+    const ignoreFiles = [join(home, ".gitignore"), join(home, ".rgignore")];
+    for (const path of ignoreFiles) rmSync(path, { force: true });
+    const diskBefore = {
+      files: readdirSync(cold).sort().join(","),
+      meta: readFileSync(join(cold, "meta.json"), "utf8"),
+      chat: readFileSync(chat, "utf8"),
+    };
+
+    const messageIds = ["notice.1", "missing.1", "retry.pending",
+      ...Array.from({ length: 29 }, (_, index) => `old.${4093 - index}`)];
+    const reply = await lookup("s_cold_receipts", messageIds);
+    const match = reply?.type === "sessionInputReceipts" ? reply.data.items[0] : undefined;
+    t.assertions.assert(reply?.type === "sessionInputReceipts" && reply.data.paused === true
+      && match?.lookup === "found" && match.delivery === "receiving" && match.receivedAtMs === 111
+      && reply.data.items[1]?.lookup === "notFound" && reply.data.items[2]?.lookup === "found"
+      && reply.data.items[2].turnId === null && reply.data.items[2].turnOutcome === null
+      && reply.data.items.map(item => item.messageId).join(",") === messageIds.join(","),
+    "cold metadata projection was inaccurate or exposed a previous attempt");
+    t.assertions.assert(ignoreFiles.every(path => !existsSync(path)) && readdirSync(cold).sort().join(",") === diskBefore.files
+      && readFileSync(join(cold, "meta.json"), "utf8") === diskBefore.meta && readFileSync(chat, "utf8") === diskBefore.chat,
+    "receipt query wrote to the session or project home");
+
+    for (const [id, expected] of [["s_legacy_receipts", "unknown"], ["s_retired_receipts", "historyOnly"]] as const) {
+      const result = await lookup(id);
+      t.assertions.assert(result?.type === "sessionInputReceipts" && result.data.paused === null
+        && result.data.items[0]?.lookup === expected, `wrong receipt semantics for ${id}`);
+    }
+    const errors: Record<string, ErrorCode> = {
+      s_future_receipts: "unsupported",
+      s_corrupt_receipts: "internal",
+      s_missing_inbox: "internal",
+      s_no_session: "notFound",
+    };
+    for (const [id, expected] of Object.entries(errors)) {
+      let refusal: ErrorCode | undefined;
+      try { await lookup(id); }
+      catch (error) {
+        if (!(error instanceof ProtocolError_)) throw error;
+        refusal = error.detail.code;
+      }
+      t.assertions.assert(refusal === expected, `expected ${expected} for ${id}, saw ${refusal}`);
+    }
+  } finally {
+    client.close();
+    opened.daemon.stop();
+    await opened.mock.stop();
+  }
+});
+
+defineSpecialty({
+  id: "specialty.daemon.session-input-receipts-routed",
+  title: "Routed CLI receipts come from the receiving daemon",
+  oracle: "Two isolated daemons pair through the product relay. A paused destination admits one notice. The source reads the same receipt as the destination's direct RPC, and the source has no such local session.",
+  catches: ["the CLI ignores the machine selector", "a routed query selects local metadata", "a receipt query wakes a paused destination"],
+  tags: ["core", "session-read", "genet-cli", "relay"], llm: { default: "none" },
+  requiredArtifacts: [...artifacts, "apps/relay/dist/main.js"],
+  productInterfaces: ["genet-cli", "session.inputReceipts", "device.invite", "device.remoteAttach"],
+  surfaces: ["daemon", "relay", "filesystem"],
+  resources: { environments: 1, cpu: 2, memoryMb: 1024, io: 2, browser: 0, pool: "standard" },
+  expectedDurationMs: 20_000, timeoutMs: 120_000,
+}, async t => {
+  const receiver = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+  const { client, workspaceId, daemon } = receiver;
+  const caller = createLease("receipt-caller-");
+  const callerEnv = { ...daemon.env, ...caller.env };
+  const cli = (args: string[]) => runGenetAsync(daemon.genet, args, callerEnv);
+  let relay: RelayHandle | undefined;
+  let callerStarted = false;
+  try {
+    await t.flows.main.configureMockProvider(client, receiver.mock);
+    const sessionId = await t.flows.main.createBuiltinSession(client, workspaceId);
+    await client.call({ type: "session.interrupt", payload: { sessionId } });
+    relay = await startRelay({ openRoot: t.openRoot });
+    const remote = await client.call({
+      type: "device.remoteAttach", payload: { relayUrl: relay.origin, joinToken: relay.joinToken },
+    });
+    if (remote?.type !== "remoteAccess" || !remote.data.rendezvousUrl) throw new Error("receiver could not attach to relay");
+    await t.tools.waitUntil(async () => {
+      const devices = await client.call({ type: "device.list" });
+      return devices?.type === "devices" && devices.data.remote.online;
+    }, 20_000);
+    const invite = await client.call({ type: "device.invite", payload: null });
+    if (invite?.type !== "invite") throw new Error("receiver did not issue a device invite");
+
+    const started = await cli(["daemon", "start"]);
+    callerStarted = started.code === 0;
+    t.assertions.assert(callerStarted, "isolated caller daemon failed to start");
+    const pair = await cli(["machine", "pair", invite.data.code, "--endpoint", remote.data.rendezvousUrl, "--name", "receipt-caller"]);
+    const machineId = (cliEnvelope(pair.stdout)?.data?.machine as { machineId?: string } | undefined)?.machineId;
+    if (pair.code !== 0 || !machineId) throw new Error("isolated caller could not pair");
+
+    const messageId = "handoff.1";
+    const route = ["--machine", machineId];
+    const send = await cli(["session", "send", sessionId, "Pending handoff reminder",
+      "--system", "--message-id", messageId, "--no-wait", ...route]);
+    t.assertions.assert(send.code === 0, "routed notice was not accepted");
+    const query = ["session", "input-receipts", sessionId, messageId];
+    const local = await cli(query);
+    const localError = cliEnvelope(local.stdout)?.error?.code;
+    t.assertions.assert(local.code !== 0 && localError === "targetNotFound",
+      `local control should miss the remote session: exit=${local.code}, error=${localError}`);
+    const routed = await cli([...query, ...route]);
+    const data = cliEnvelope(routed.stdout)?.data as unknown as SessionInputReceipts | undefined;
+    const item = data?.items[0];
+    const direct = await client.call({
+      type: "session.inputReceipts", payload: { sessionId, messageIds: [messageId] },
+    });
+    t.assertions.assert(routed.code === 0 && item?.lookup === "found" && item.delivery === "queued"
+      && data?.paused === true && direct?.type === "sessionInputReceipts"
+      && isDeepStrictEqual(data, direct.data),
+    "the routed caller did not observe the receiver's paused queue");
+  } finally {
+    if (callerStarted) await cli(["daemon", "stop"]);
+    releaseLease(caller);
+    relay?.stop();
+    client.close();
+    daemon.stop();
+    await receiver.mock.stop();
+  }
+});
+
+for (const [outcome, profile] of [
+  ["completed", "normal"],
+  ["failed", "exit-without-terminal"],
+  ["canceled", "accept-then-silent"],
+] as const) {
+  defineSpecialty({
+    id: `specialty.daemon.session-input-receipts-${outcome}`,
+    title: `Receipt preserves the original ${outcome} turn across restart`,
+    oracle: "The real script Agent ends a durably admitted input. The receipt agrees with the persisted exact TurnSummary, and a separate caller finds that same result after restart without subscribing to events.",
+    catches: ["terminal outcome remains empty", "outcome uses the session or conversation round instead of the native turn", "a resumed input inherits an earlier attempt's failure"],
+    tags: ["core", "session-read", "recovery-depth"], llm: { default: "none" },
+    requiredArtifacts: artifacts,
+    productInterfaces: ["genet-cli", "session.send", "session.inputReceipts", "session.interrupt", "TurnSummary"],
+    surfaces: ["daemon", "filesystem", "script-agent"],
+    expectedDurationMs: 20_000, timeoutMs: 120_000,
+  }, async t => {
+    const session = await t.flows.branches.openControlledAgentSession({
+      openRoot: t.openRoot, lease: t.env, agent: { profile, once: outcome === "failed" },
+    });
+    const sessionId = session.sessionId;
+    const messageId = "receipt.original";
+    const cli = localGenetCli(t.openRoot, t.env);
+    const read = () => {
+      const result = cli(["session", "input-receipts", sessionId, messageId]);
+      if (result.code !== 0) return undefined;
+      const data = result.envelope?.data as unknown as SessionInputReceipts | undefined;
+      const item = data?.items[0];
+      return item?.lookup === "found" ? item : undefined;
+    };
+    const expectOutcome = async (expected: TurnOutcome, previousId?: string) => {
+      let receipt: ReturnType<typeof read>;
+      await t.tools.waitUntil(() => {
+        receipt = read();
+        return receipt?.turnOutcome === expected && receipt.turnId !== null && receipt.turnId !== previousId;
+      }, 25_000);
+      if (!receipt || receipt.turnId === null) throw new Error("receipt has no execution association");
+      return receipt;
+    };
+    const dir = join(t.env.workspace, ".genethub", "sessions", sessionId);
+    const metaPath = join(dir, "meta.json");
+    let receipt: Awaited<ReturnType<typeof expectOutcome>>;
+    try {
+      const sent = cli(["session", "send", sessionId, "Run the receipt scenario", "--system", "--message-id", messageId, "--no-wait"]);
+      t.assertions.assert(sent.code === 0, `input acceptance failed: ${sent.stderr}`);
+      if (outcome === "canceled") {
+        await t.tools.waitUntil(() => session.journal().some(entry => entry.event === "went-silent"), 15_000);
+        await session.client.call({ type: "session.interrupt", payload: { sessionId } });
+      } else {
+        const terminal = await session.waitForTerminal();
+        t.assertions.assert(terminal.type === (outcome === "completed" ? "turnCompleted" : "turnFailed"),
+          "fixture produced a different terminal event");
+      }
+      receipt = await expectOutcome(outcome);
+      const snapshot = await session.client.call({ type: "session.get", payload: { sessionId } });
+      const stored = snapshot?.type === "snapshot" && snapshot.data.items.find(
+        item => item.type === "turnSummary" && item.stats.turnId === receipt.turnId,
+      );
+      t.assertions.assert(stored && stored.type === "turnSummary" && stored.stats.outcome === outcome,
+        "the receipt did not match the durable exact-turn narrative");
+    } finally {
+      await session.dispose();
+    }
+
+    if (outcome === "failed") {
+      // Exercise the durable window after the original summary is appended
+      // but before the receipt's metadata was saved. Keep the proven binding.
+      const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+      const entry = meta.inbox.entries.find((item: { messageId: string }) => item.messageId === messageId);
+      if (entry?.receiptExecution?.outcome !== "failed") throw new Error("failure was not stored in the receipt");
+      delete entry.receiptExecution.outcome;
+      writeFileSync(metaPath, JSON.stringify(meta));
+    }
+    const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+    try {
+      const recovered = await expectOutcome(outcome);
+      t.assertions.assert(recovered.turnId === receipt.turnId && recovered.delivery === receipt.delivery,
+        "restart changed the associated turn or its delivery obligation");
+
+      if (outcome === "failed") {
+        // An explicit human continuation permits the original system input to
+        // run again. The controlled Agent's one-time fault has already fired.
+        const resume = cli(["session", "send", sessionId, "Continue the original work", "--message-id", "resume.1", "--no-wait"]);
+        t.assertions.assert(resume.code === 0, "could not resume the existing paused session");
+        const retried = await expectOutcome("completed", receipt.turnId ?? undefined);
+        t.assertions.assert(retried.messageId === messageId && retried.delivery === "handled",
+          "retry did not bind the original input to its new successful execution");
+      }
+    } finally {
+      opened.client.close();
+      opened.daemon.stop();
+      await opened.mock.stop();
+    }
+  });
+}

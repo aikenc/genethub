@@ -30,7 +30,7 @@ use anyhow::{anyhow, Context, Result};
 use genehub_proto::{
     BlobKind, BlobOverview, BlobPayload, BlobRef, HistoryCoverage, ImageThumb, ImportContinuation,
     PermissionRequest, RoundBatch, RoundBatchSummary, RoundTrunk, RoundTrunkSummary,
-    SessionImportOrigin, SessionLineage, SessionStatus, SessionSummary, TimelineItem,
+    SessionImportOrigin, SessionLineage, SessionStatus, SessionSummary, TimelineItem, TurnOutcome,
     UnsupportedFormat,
 };
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,7 @@ const MAX_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 ///     would discard acknowledged messages or unfinished cancellation.
 // 10 — explicit history-only continuation; older writers must not resume it.
 pub const SESSION_FORMAT: u32 = 10;
+pub(super) const DURABLE_INPUT_FORMAT: u32 = 9;
 
 /// What a `meta.json` from before versioning is: the layout numbered 4, which
 /// is the only one that has ever been written into a workspace.
@@ -131,6 +132,8 @@ struct MetaHeader {
     updated_at_ms: i64,
     #[serde(default)]
     project_key: String,
+    #[serde(default)]
+    inbox: Option<serde::de::IgnoredAny>,
 }
 
 /// Durable Human decision and delivery intent. Completion is acknowledged only
@@ -185,6 +188,31 @@ pub struct InboxEntry {
     /// receiving / queued / sent / handled; errors pause automatic processing.
     pub state: String,
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) receipt_execution: Option<InputReceiptExecution>,
+}
+
+/// Extra receipt evidence is optional so older writers can still read and
+/// dispatch the inbox using the original fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub(super) enum InputReceiptExecution {
+    Pending,
+    #[serde(rename_all = "camelCase")]
+    Linked {
+        turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<TurnOutcome>,
+    },
+}
+
+impl InboxEntry {
+    pub(super) fn bind_receipt(&mut self, turn_id: &str) {
+        self.receipt_execution = Some(InputReceiptExecution::Linked {
+            turn_id: turn_id.to_string(),
+            outcome: None,
+        });
+    }
 }
 
 /// A turn that started and has not ended yet.
@@ -3259,6 +3287,22 @@ impl Store {
     /// every other conversation. Project keys and tombstones still decide
     /// whether a registered view can expose that directory.
     pub async fn find_meta(&self, session_id: &str) -> Result<Option<SessionMeta>> {
+        self.find_meta_with_policy(session_id, false).await
+    }
+
+    /// Receipt lookup must surface unreadable metadata and avoid home repair.
+    pub(super) async fn find_meta_for_receipts(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionMeta>> {
+        self.find_meta_with_policy(session_id, true).await
+    }
+
+    async fn find_meta_with_policy(
+        &self,
+        session_id: &str,
+        receipts_only: bool,
+    ) -> Result<Option<SessionMeta>> {
         if session_id.is_empty()
             || session_id.contains(['/', '\\'])
             || !matches!(
@@ -3289,11 +3333,11 @@ impl Store {
                     })
                 })
                 .collect();
-            if let Some(found) = self.find_meta_in(session_id, homes).await? {
+            if let Some(found) = self.find_meta_in(session_id, homes, receipts_only).await? {
                 return Ok(Some(found));
             }
         }
-        self.find_meta_in(session_id, self.homes.all_sessions_dirs())
+        self.find_meta_in(session_id, self.homes.all_sessions_dirs(), receipts_only)
             .await
     }
 
@@ -3301,6 +3345,7 @@ impl Store {
         &self,
         session_id: &str,
         homes: Vec<(Vec<(String, WorkspaceHome)>, PathBuf)>,
+        receipts_only: bool,
     ) -> Result<Option<SessionMeta>> {
         let mut found: Option<SessionMeta> = None;
         let mut budget = crate::blocking::WorkBudget::new();
@@ -3316,18 +3361,37 @@ impl Store {
             {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(sessions.join(session_id).join("meta.json")) else {
-                continue;
+            let raw = match fs::read_to_string(sessions.join(session_id).join("meta.json")) {
+                Ok(raw) => raw,
+                Err(error) if receipts_only && error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error).context("reading session receipt metadata");
+                }
+                Err(_) => continue,
             };
-            let Ok(header) = serde_json::from_str::<MetaHeader>(&raw) else {
-                continue;
+            let header: MetaHeader = match serde_json::from_str(&raw) {
+                Ok(header) => header,
+                Err(error) if receipts_only => {
+                    return Err(error).context("reading session receipt metadata header");
+                }
+                Err(_) => continue,
             };
             let Some(workspace_id) = Self::metadata_owner(&workspaces, &header.project_key) else {
                 continue;
             };
-            let _ = self.establish_home(home);
+            if !receipts_only {
+                let _ = self.establish_home(home);
+            }
+            let has_inbox = header.inbox.is_some();
             match self.load_meta_from(&workspace_id, session_id, &raw, header) {
                 Ok(meta) if meta.id == session_id => {
+                    if receipts_only
+                        && meta.openable()
+                        && meta.format >= DURABLE_INPUT_FORMAT
+                        && !meta.history_only
+                        && !has_inbox
+                    {
+                        anyhow::bail!("session receipt metadata is missing the input ledger");
+                    }
                     // A copied project may retain the same conversation ID.
                     // Match the newest-first catalog's existing tie-breaking.
                     if found
@@ -3337,7 +3401,11 @@ impl Store {
                         found = Some(meta);
                     }
                 }
+                Ok(_) if receipts_only => {
+                    anyhow::bail!("session receipt metadata has the wrong session id")
+                }
                 Ok(_) => {}
+                Err(error) if receipts_only => return Err(error),
                 Err(error) => {
                     tracing::warn!(session = %session_id, %error, "skipping a session whose meta could not be read")
                 }

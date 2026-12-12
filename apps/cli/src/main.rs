@@ -173,6 +173,8 @@ fn print_usage() {
   genet session list [--workspace <id>]
                                     list local daemon sessions
   genet session get <id>            get one session snapshot
+  genet session input-receipts <id> <message-id>...
+                                    query the target session's input ledger
   genet session ask <id> --question <text> [--choice <label>]... [--request-id <id>]
                                     save a Human question and stop the current execution
   genet session send <id> --message-id <stable-id> [--task-run <run-id>] \"<text>\"

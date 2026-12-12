@@ -247,6 +247,11 @@ pub enum Request {
         #[ts(optional)]
         before_item_id: Option<String>,
     },
+    #[serde(rename = "session.inputReceipts", rename_all = "camelCase")]
+    SessionInputReceipts {
+        session_id: String,
+        message_ids: Vec<String>,
+    },
     #[serde(rename = "session.drafts", rename_all = "camelCase")]
     SessionDrafts { session_id: String },
     #[serde(rename = "session.drafts.replace", rename_all = "camelCase")]
@@ -1057,6 +1062,7 @@ pub enum Reply {
     Sessions(Vec<SessionSummary>),
     SessionPages(Vec<SessionPageResult>),
     SessionChanges(SessionChangesResult),
+    SessionInputReceipts(SessionInputReceipts),
     SessionDrafts(Vec<crate::SessionDraft>),
     PreviewAnnotations(crate::PreviewReviewDraft),
     SessionComponents(Vec<ComponentInstanceInfo>),

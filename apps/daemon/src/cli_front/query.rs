@@ -12,11 +12,15 @@ use genehub_proto::{
 };
 use serde_json::{json, Value};
 
+use crate::session::manager::{
+    input_receipt_ids_valid, INPUT_RECEIPTS_FEATURE, MAX_INPUT_RECEIPT_IDS,
+};
+
 use super::output::{self, CliFailure, CLI_SCHEMA};
 use super::rpc::{ConnectError, Refusal, Rpc, RpcError};
 use super::target::{self, Routing, Selection};
 
-const COMMAND_NAMES: [&str; 83] = [
+const COMMAND_NAMES: [&str; 84] = [
     "schema",
     "status",
     "daemon.status",
@@ -53,6 +57,7 @@ const COMMAND_NAMES: [&str; 83] = [
     "preview.feedback",
     "session.list",
     "session.get",
+    "session.input-receipts",
     "session.components",
     "session.inspect",
     "session.narrative",
@@ -207,6 +212,10 @@ enum Query {
     },
     SessionGet {
         session_id: String,
+    },
+    SessionInputReceipts {
+        session_id: String,
+        message_ids: Vec<String>,
     },
     SessionComponents {
         session_id: String,
@@ -477,7 +486,7 @@ fn parse_workspace(args: &[String]) -> Result<Query, CliFailure> {
 fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
     let Some(verb) = args.first().map(String::as_str) else {
         return Err(CliFailure::invalid_args(
-            "usage: genet session <list|get|inspect|narrative|rounds|trunks|trunk|blob|context> ...",
+            "usage: genet session <list|get|input-receipts|inspect|narrative|rounds|trunks|trunk|blob|context> ...",
         ));
     };
     match verb {
@@ -654,6 +663,19 @@ fn parse_session(args: &[String]) -> Result<Query, CliFailure> {
             _ => Err(CliFailure::invalid_args(
                 "session get needs a session id and optional --summary",
             )),
+        },
+        "input-receipts" => match &args[1..] {
+            [session_id, message_ids @ ..]
+                if !session_id.trim().is_empty() && input_receipt_ids_valid(message_ids) =>
+            {
+                Ok(Query::SessionInputReceipts {
+                    session_id: session_id.clone(),
+                    message_ids: message_ids.to_vec(),
+                })
+            }
+            _ => Err(CliFailure::invalid_args(format!(
+                "session input-receipts needs a session id and 1..={MAX_INPUT_RECEIPT_IDS} distinct stable message IDs"
+            ))),
         },
         "components" => match &args[1..] {
             [session_id] if !session_id.trim().is_empty() => Ok(Query::SessionComponents {
@@ -1257,6 +1279,38 @@ async fn execute(
             match reply {
                 Reply::Session(summary) => Ok(("session.get", json!({"summary": summary}))),
                 other => Err(unexpected_reply("session summary", &other)),
+            }
+        }
+        Query::SessionInputReceipts {
+            session_id,
+            message_ids,
+        } => {
+            let rpc = connect_selected(selection).await?;
+            if !rpc
+                .hello()
+                .features
+                .iter()
+                .flatten()
+                .any(|f| f == INPUT_RECEIPTS_FEATURE)
+            {
+                return Err(CliFailure::business(
+                    "upgradeRequired",
+                    format!("target needs {INPUT_RECEIPTS_FEATURE} to query input receipts"),
+                    None,
+                ));
+            }
+            let reply = rpc
+                .call(Request::SessionInputReceipts {
+                    session_id,
+                    message_ids,
+                })
+                .await
+                .map_err(rpc_error)?;
+            match reply {
+                Reply::SessionInputReceipts(receipts) => {
+                    Ok(("session.input-receipts", json!(receipts)))
+                }
+                other => Err(unexpected_reply("session input receipts", &other)),
             }
         }
         Query::SessionComponents { session_id } => {
@@ -1864,6 +1918,16 @@ fn command_schema(name: &str) -> Value {
                 &["sessionId"],
             ),
         ),
+        "session.input-receipts" => session_schema_required(
+            "genet session input-receipts <session-id> <message-id>... [--machine <id>]",
+            json!({"messageIds": {
+                "type": "array",
+                "items": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
+                "minItems": 1, "maxItems": MAX_INPUT_RECEIPT_IDS, "uniqueItems": true,
+                "description": "Stable message IDs in request order; requires session.input-receipts.v1 on the target"
+            }}),
+            &["sessionId", "messageIds"],
+        ),
         "session.components" => session_schema("genet session components <id>", json!({})),
         "shell" => (
             "genet shell [--workspace <id> | --cwd <dir>] [--machine <id>] [--env NAME=VALUE]... \
@@ -2317,6 +2381,35 @@ fn command_schema(name: &str) -> Value {
                     "Current state only, including with legacy --summary. Read data.summary, not data.session.summary; use session narrative/rounds for messages. A failed read is unknown, never idle or absent success.");
                 schema
             },
+            "session.input-receipts" => {
+                let mut schema = single_output(name);
+                schema["properties"]["data"] = object_input(
+                    json!({
+                        "sessionId": {"type": "string"},
+                        "paused": {"type": ["boolean", "null"]},
+                        "items": {"type": "array", "items": {
+                            "type": "object", "required": ["messageId", "lookup"],
+                            "properties": {
+                                "messageId": {"type": "string"},
+                                "lookup": {"enum": ["found", "notFound", "unknown", "historyOnly"]},
+                                "source": {"type": "string"},
+                                "receivedAtMs": nullable_integer(),
+                                "delivery": {"enum": ["receiving", "queued", "sent", "handled"]},
+                                "turnId": nullable_string(),
+                                "executionEvidence": {"enum": ["linked", "unknown"]},
+                                "turnOutcome": {"enum": ["completed", "failed", "canceled", null]},
+                            },
+                            "if": {"properties": {"lookup": {"const": "found"}}},
+                            "then": {"required": ["source", "receivedAtMs", "delivery", "turnId", "executionEvidence", "turnOutcome"]}
+                        }},
+                    }),
+                    &["sessionId", "paused", "items"],
+                );
+                schema["properties"]["data"]["description"] = json!(
+                    "Ordered ledger snapshot. A linked turn does not confirm execution. notFound means absent from this snapshot and is not permission to resend."
+                );
+                schema
+            },
             "session.list" => {
                 let mut schema = single_output(name);
                 schema["properties"]["data"] = json!({
@@ -2695,6 +2788,7 @@ pub fn reply_kind(reply: &Reply) -> &'static str {
         Reply::Sessions(_) => "sessions",
         Reply::SessionPages(_) => "sessionPages",
         Reply::SessionChanges(_) => "sessionChanges",
+        Reply::SessionInputReceipts(_) => "session input receipts",
         Reply::SessionDrafts(_) => "session drafts",
         Reply::PreviewAnnotations(_) => "preview annotations",
         Reply::SessionComponents(_) => "session components",

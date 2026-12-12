@@ -505,6 +505,7 @@ async fn dispatch(
                     "session.active-page.v1".to_string(),
                     "session.changes.v1".to_string(),
                     "session.summary.v1".to_string(),
+                    crate::session::manager::INPUT_RECEIPTS_FEATURE.to_string(),
                     "catalog.sync.v1".to_string(),
                     "session.prepare.v1".to_string(),
                     "session.file-upload.v1".to_string(),
@@ -817,6 +818,26 @@ async fn dispatch(
             match state.sessions.changes(&workspace_ids, since.as_deref(), include_archived, lean, limit).await {
                 Ok(changes) => Handled::ok(Reply::SessionChanges(changes)),
                 Err(error) => failed(error),
+            }
+        }).await,
+
+        Request::SessionInputReceipts { session_id, message_ids } => Box::pin(async move {
+            use crate::session::manager::{input_receipt_ids_valid, ReceiptLookupError, MAX_INPUT_RECEIPT_IDS};
+            if !input_receipt_ids_valid(&message_ids) {
+                return Handled::err(ErrorCode::BadRequest, format!(
+                    "session input receipts need 1..={MAX_INPUT_RECEIPT_IDS} distinct stable message IDs"
+                ));
+            }
+            match state.sessions.input_receipts(&session_id, message_ids).await {
+                Ok(receipts) => Handled::ok(Reply::SessionInputReceipts(receipts)),
+                Err(ReceiptLookupError::Missing) => Handled::err(ErrorCode::NotFound, "session does not exist"),
+                Err(ReceiptLookupError::Unsupported) => {
+                    Handled::err(ErrorCode::Unsupported, "this session uses a newer metadata format")
+                }
+                Err(ReceiptLookupError::Unreadable(error)) => {
+                    tracing::warn!(%session_id, %error, "session input receipts could not be read");
+                    Handled::err(ErrorCode::Internal, "session input receipts could not be read")
+                }
             }
         }).await,
 

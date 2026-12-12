@@ -1,9 +1,181 @@
 //! Durable admission and serialized delivery inside the existing Session.
-use super::super::store::{prompt_title, InboxEntry, SessionInbox, MAX_PENDING_INPUTS};
+use super::super::store::{
+    prompt_title, InboxEntry, InputReceiptExecution, SessionInbox, MAX_PENDING_INPUTS,
+};
 use super::*;
 use crate::state::Shared;
+use genehub_proto::{
+    SessionInputDelivery, SessionInputExecutionEvidence, SessionInputReceipt, SessionInputReceipts,
+};
 
 const MAX_RECEIPTS: usize = 4096;
+pub(crate) const MAX_INPUT_RECEIPT_IDS: usize = MAX_PENDING_INPUTS;
+pub(crate) const INPUT_RECEIPTS_FEATURE: &str = "session.input-receipts.v1";
+
+fn valid_message_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+}
+
+pub(crate) fn input_receipt_ids_valid(ids: &[String]) -> bool {
+    !ids.is_empty()
+        && ids.len() <= MAX_INPUT_RECEIPT_IDS
+        && ids.iter().all(|id| valid_message_id(id))
+        && ids.iter().collect::<HashSet<_>>().len() == ids.len()
+}
+
+#[derive(Debug)]
+pub(crate) enum ReceiptLookupError {
+    Missing,
+    Unsupported,
+    Unreadable(anyhow::Error),
+}
+
+fn receipt_for(entry: &InboxEntry, message_id: String) -> SessionInputReceipt {
+    let delivery = match entry.state.as_str() {
+        "receiving" => SessionInputDelivery::Receiving,
+        "queued" => SessionInputDelivery::Queued,
+        "sent" => SessionInputDelivery::Sent,
+        "handled" => SessionInputDelivery::Handled,
+        _ => return SessionInputReceipt::Unknown { message_id },
+    };
+    if !matches!(
+        entry.source.as_str(),
+        "user" | "agent" | "system" | "workflow"
+    ) {
+        return SessionInputReceipt::Unknown { message_id };
+    }
+    let stored_turn_id = entry.turn_id.as_ref().filter(|id| !id.is_empty());
+    let (turn_id, turn_outcome) = match &entry.receipt_execution {
+        Some(InputReceiptExecution::Linked { turn_id, outcome })
+            if stored_turn_id == Some(turn_id) =>
+        {
+            (stored_turn_id.cloned(), *outcome)
+        }
+        None => (stored_turn_id.cloned(), None),
+        _ => (None, None),
+    };
+    let execution_evidence = if turn_id.is_some() {
+        SessionInputExecutionEvidence::Linked
+    } else {
+        SessionInputExecutionEvidence::Unknown
+    };
+    SessionInputReceipt::Found {
+        message_id,
+        source: entry.source.clone(),
+        received_at_ms: (entry.received_at_ms > 0).then_some(entry.received_at_ms),
+        delivery,
+        turn_id,
+        execution_evidence,
+        turn_outcome,
+    }
+}
+
+fn input_receipt_snapshot(
+    meta: &SessionMeta,
+    message_ids: Vec<String>,
+) -> std::result::Result<SessionInputReceipts, ReceiptLookupError> {
+    if !meta.openable() {
+        return Err(ReceiptLookupError::Unsupported);
+    }
+    let readable = !meta.history_only && meta.format >= store::DURABLE_INPUT_FORMAT;
+    let items = if readable {
+        let wanted: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
+        let mut entries = HashMap::with_capacity(message_ids.len());
+        for entry in &meta.inbox.entries {
+            if wanted.contains(entry.message_id.as_str()) {
+                entries
+                    .entry(entry.message_id.as_str())
+                    .and_modify(|value| *value = None)
+                    .or_insert(Some(entry));
+            }
+        }
+        message_ids
+            .into_iter()
+            .map(|message_id| match entries.get(message_id.as_str()) {
+                Some(Some(entry)) => receipt_for(entry, message_id),
+                Some(None) => SessionInputReceipt::Unknown { message_id },
+                None => SessionInputReceipt::NotFound { message_id },
+            })
+            .collect()
+    } else if meta.history_only {
+        message_ids
+            .into_iter()
+            .map(|message_id| SessionInputReceipt::HistoryOnly { message_id })
+            .collect()
+    } else {
+        message_ids
+            .into_iter()
+            .map(|message_id| SessionInputReceipt::Unknown { message_id })
+            .collect()
+    };
+    Ok(SessionInputReceipts {
+        session_id: meta.id.clone(),
+        paused: readable.then_some(meta.inbox.paused),
+        items,
+    })
+}
+
+/// Project only terminal rows that were persisted for this execution. The
+/// caller holds the execution lock, so the tracked input set already reflects
+/// any refusal of an in-turn addition.
+pub(super) fn project_settled_receipts(
+    inbox: &mut SessionInbox,
+    execution: &Execution,
+    items: &[TimelineItem],
+) {
+    let Some(turn_id) = execution.turn_id.as_ref() else {
+        return;
+    };
+    let outcomes = recorded_outcomes(items, |id| id == turn_id);
+    let Some(Some(outcome)) = outcomes.get(turn_id.as_str()).copied() else {
+        return;
+    };
+    for entry in &mut inbox.entries {
+        if entry.turn_id.as_ref() == Some(turn_id)
+            && execution.input_ids.contains(&entry.message_id)
+        {
+            entry.receipt_execution = Some(InputReceiptExecution::Linked {
+                turn_id: turn_id.clone(),
+                outcome: Some(outcome),
+            });
+        }
+    }
+}
+
+/// Each summary identifies one adapter turn, irrespective of the conversation
+/// round containing it. Conflicting summaries for one ID are insufficient evidence.
+fn recorded_outcomes(
+    items: &[TimelineItem],
+    wanted: impl Fn(&str) -> bool,
+) -> HashMap<&str, Option<TurnOutcome>> {
+    let mut outcomes = HashMap::new();
+    for item in items {
+        if let TimelineItem::TurnSummary { stats, .. } = item {
+            if !wanted(&stats.turn_id) {
+                continue;
+            }
+            outcomes
+                .entry(stats.turn_id.as_str())
+                .and_modify(|previous| {
+                    if *previous != Some(stats.outcome) {
+                        *previous = None;
+                    }
+                })
+                .or_insert(Some(stats.outcome));
+        }
+    }
+    outcomes
+}
+
+enum SteeredDelivery {
+    Pending,
+    Accepted,
+    Rejected,
+}
 
 /// Which delivery lane an inbox entry belongs to.
 ///
@@ -87,6 +259,24 @@ fn retire_failed_human_inputs(inbox: &mut SessionInbox) {
 }
 
 impl SessionManager {
+    pub(crate) async fn input_receipts(
+        &self,
+        session_id: &str,
+        message_ids: Vec<String>,
+    ) -> std::result::Result<SessionInputReceipts, ReceiptLookupError> {
+        let live = self.sessions.read().await.get(session_id).cloned();
+        if let Some(live) = live {
+            return input_receipt_snapshot(&*live.meta.lock().await, message_ids);
+        }
+        let meta = self
+            .store
+            .find_meta_for_receipts(session_id)
+            .await
+            .map_err(ReceiptLookupError::Unreadable)?
+            .ok_or(ReceiptLookupError::Missing)?;
+        input_receipt_snapshot(&meta, message_ids)
+    }
+
     /// Retire obsolete workflow wakeups without stopping an existing Agent
     /// turn or discarding any user input, even when it targets the same task.
     pub(crate) async fn discard_workflow_inputs(
@@ -127,12 +317,7 @@ impl SessionManager {
         source: &str,
         origin: Option<InputOrigin>,
     ) -> Result<()> {
-        if message_id.is_empty()
-            || message_id.len() > 128
-            || !message_id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
-        {
+        if !valid_message_id(&message_id) {
             bail!("messageId must be a stable identifier of at most 128 characters");
         }
         if text.len() > 65_536 || attachments.len() > 16 {
@@ -227,6 +412,7 @@ impl SessionManager {
                     task_run_id,
                     state: "receiving".into(),
                     turn_id: None,
+                    receipt_execution: None,
                 });
                 next.format = SESSION_FORMAT;
                 self.store.save_meta(&next)?;
@@ -325,7 +511,32 @@ impl SessionManager {
                 let chat = self.store.load_chat(&meta.workspace_id, &meta.id)?;
                 let mut current = live.meta.lock().await;
                 let mut next = current.clone();
+                let outcomes = {
+                    let wanted: HashSet<&str> = next.inbox.entries.iter().filter_map(|entry| {
+                        match &entry.receipt_execution {
+                            Some(InputReceiptExecution::Linked { turn_id, outcome: None })
+                                if entry.turn_id.as_ref() == Some(turn_id) => Some(turn_id.as_str()),
+                            _ => None,
+                        }
+                    }).collect();
+                    if wanted.is_empty() {
+                        HashMap::new()
+                    } else {
+                        recorded_outcomes(&chat.items, |id| wanted.contains(id))
+                    }
+                };
                 for entry in &mut next.inbox.entries {
+                    if let Some(InputReceiptExecution::Linked { turn_id, outcome }) =
+                        &mut entry.receipt_execution
+                    {
+                        if entry.turn_id.as_ref() == Some(turn_id) && outcome.is_none() {
+                            match outcomes.get(turn_id.as_str()) {
+                                Some(Some(persisted)) => *outcome = Some(*persisted),
+                                Some(None) => tracing::warn!(%turn_id, "conflicting terminal summaries for input receipt"),
+                                None => {}
+                            }
+                        }
+                    }
                     if entry.state == "receiving"
                         && chat.items.iter().any(|item| item.id() == entry.message_id)
                     {
@@ -447,7 +658,7 @@ impl SessionManager {
                     };
                     apply(&task_live, &event).await;
                     task_live.publish(event).await;
-                    if let Err(error) = flush_turn(&task_live, &state.sessions.store).await {
+                    if let Err(error) = flush_turn(&task_live, &state.sessions.store, None).await {
                         tracing::error!(%error, "persisting input error");
                     }
                 }
@@ -536,7 +747,7 @@ impl SessionManager {
         }
 
         let turn_id = execution.turn_id.clone();
-        self.mark_steered(live, &ids, turn_id.as_deref(), true)
+        self.mark_steered(live, &ids, turn_id.as_deref(), SteeredDelivery::Pending)
             .await?;
         execution.input_ids.extend(ids.iter().cloned());
         let taken = match agent.steer(&text, &[]).await {
@@ -546,9 +757,19 @@ impl SessionManager {
                 false
             }
         };
-        if !taken {
+        if taken {
+            if let Err(error) = self
+                .mark_steered(live, &ids, turn_id.as_deref(), SteeredDelivery::Accepted)
+                .await
+            {
+                // The adapter already took these inputs. A receipt failure
+                // must not turn that acceptance into another dispatch.
+                tracing::warn!(%error, "could not record confirmed steering");
+            }
+        } else {
             execution.input_ids.retain(|id| !ids.contains(id));
-            self.mark_steered(live, &ids, None, false).await?;
+            self.mark_steered(live, &ids, None, SteeredDelivery::Rejected)
+                .await?;
         }
         Ok(taken)
     }
@@ -559,14 +780,26 @@ impl SessionManager {
         live: &Live,
         ids: &[String],
         turn_id: Option<&str>,
-        sent: bool,
+        delivery: SteeredDelivery,
     ) -> Result<()> {
+        let sent = !matches!(delivery, SteeredDelivery::Rejected);
         let mut meta = live.meta.lock().await;
         let mut next = meta.clone();
         for entry in &mut next.inbox.entries {
             if ids.contains(&entry.message_id) {
                 entry.state = if sent { "sent" } else { "queued" }.into();
                 entry.turn_id = turn_id.map(str::to_string);
+                match delivery {
+                    SteeredDelivery::Pending => {
+                        entry.receipt_execution = Some(InputReceiptExecution::Pending);
+                    }
+                    SteeredDelivery::Accepted => {
+                        if let Some(turn_id) = turn_id {
+                            entry.bind_receipt(turn_id);
+                        }
+                    }
+                    SteeredDelivery::Rejected => entry.receipt_execution = None,
+                }
             }
         }
         if sent {
@@ -887,6 +1120,7 @@ mod tests {
             task_run_id: None,
             state: "queued".into(),
             turn_id: None,
+            receipt_execution: None,
         }
     }
 
