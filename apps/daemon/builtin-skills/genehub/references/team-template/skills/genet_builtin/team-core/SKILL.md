@@ -14,7 +14,7 @@ description: 按任务选择 Owner 的团队公共约定：前台、专业执行
 | `employee add <名> --desc "职责" [--repo 仓]` / `employee ls` / `employee retire <名>` | 动态扩编管线岗位（自动建子空间并切 worktree 工位）、查看在岗编制或转入待岗 |
 | `worktree create <slot> --repo <仓> [--branch B] [--space 岗位]` / `worktree bind\|ls` | 从主仓切出独立 git worktree 工位并写入子空间 `open.env` `WORKTREE_DIR` |
 | `publish release <源> --name <vX.Y>` / `publish report <源> --slug <名>` / `publish rollback` | 发布可玩版本至 `datas/releases/<vX.Y>/`、发布报告至 `datas/reports/` 或紧急回滚 `latest` |
-| `board start\|refresh` / `directory` / `models check` / `temp new\|ls\|rm\|clean` | 启动/刷新常驻团队看板服务 `datas/board/index.html` / 看当前任务目录 / 管临时区 |
+| `board start\|refresh` / `directory` / `models check` / `temp new\|ls\|rm\|clean` | 生成一次团队看板快照 `datas/board/index.html` / 看当前任务目录 / 管临时区 |
 | `note --kind unhappy\|preference\|external\|observation --quote "原话"` / `reflect now "要求"` | 给 `team-reflect` 留言 / 立即启动团队反思；`snapshot` / `drift` 管理团队仓库与模板差异；`reset` 只在用户明确要求时用 |
 失败时命令会说明：出了什么、现在状态、下一步。细则见 `datas/README.md`、`temp/README.md`；点名模型勿套档位，详见 `references/models.md`。
 日常按岗位使用 task 即可，机器与返回来源由原回执固定。岗位要放到另一台机器时，只在该岗位 `.genethub/open.env` 写 `TEAM_MACHINE=<机器 ID>` 再运行 `run.py employee sync`，不写安装脚本；细节或恢复旧派单时读 [references/remote-targets.md](references/remote-targets.md)；`spawn/send` 仅用于已存在的旧派单。
