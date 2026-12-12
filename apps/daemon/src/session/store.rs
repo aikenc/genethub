@@ -214,6 +214,9 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+pub(super) const UNCONFIRMED_HANDOVER_NOTICE: &str =
+    "有消息的交接结果无法确认，原消息已保留。请先核对已有成果，确需重做时发送新消息。";
+
 impl InboxEntry {
     pub(super) fn start_receipt_handover(&mut self) {
         self.turn_id = None;
@@ -233,6 +236,12 @@ impl InboxEntry {
             }
             _ => None,
         }
+    }
+
+    pub(super) fn is_recovery_held(&self) -> bool {
+        self.state == "sent"
+            && self.recovery_fenced
+            && matches!(self.receipt_execution, Some(InputReceiptExecution::Pending))
     }
 
     pub(super) fn bind_receipt(&mut self, turn_id: &str) {
@@ -519,7 +528,13 @@ impl SessionMeta {
                         .map(|entry| entry.message_id.clone())
                         .collect(),
                     paused: self.inbox.paused,
-                    error: self.inbox.error.clone(),
+                    error: self.inbox.error.clone().or_else(|| {
+                        self.inbox
+                            .entries
+                            .iter()
+                            .any(InboxEntry::is_recovery_held)
+                            .then(|| UNCONFIRMED_HANDOVER_NOTICE.into())
+                    }),
                 }
             }),
             message_preview: self.message_preview.clone(),

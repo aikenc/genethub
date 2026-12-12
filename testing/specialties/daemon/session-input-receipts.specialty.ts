@@ -430,6 +430,104 @@ for (const [outcome, profile] of [
   });
 }
 
+for (const [association, source] of [
+  ["pending", "system"],
+  ["pending", "user"],
+  ["linked", "system"],
+] as const) {
+  defineSpecialty({
+    id: `specialty.daemon.session-input-receipts-handover-${association}-${source}`,
+    title: `Restart respects a ${association} handover for a ${source} input`,
+    oracle: "The Agent sees the original prompt before an interrupted snapshot. After restart a confirmed link resumes. For an unresolved handover, ordinary chat and a new system message execute while the original receipt stays unknown.",
+    catches: ["ordinary conversation silently replays a held system input", "ordinary conversation silently retires a held user input", "a confirmed interrupted turn never resumes"],
+    tags: ["core", "session-read", "recovery-depth"], llm: { default: "none" },
+    requiredArtifacts: artifacts,
+    productInterfaces: ["session.send", "session.get", "session.inputReceipts", "meta.json on disk"],
+    surfaces: ["daemon", "filesystem", "script-agent"],
+    expectedDurationMs: 25_000, timeoutMs: 110_000,
+  }, async t => {
+    const session = await t.flows.branches.openControlledAgentSession({
+      openRoot: t.openRoot, lease: t.env, agent: { profile: "normal", delayMs: 4500 },
+    });
+    const { sessionId } = session;
+    const dir = join(t.env.workspace, ".genethub", "sessions", sessionId);
+    const metaPath = join(dir, "meta.json");
+    const chatPath = join(dir, "chat.jsonl");
+    const cli = localGenetCli(t.openRoot, t.env);
+    const originalId = "handover.original";
+    const send = (id: string, text: string, system = false) =>
+      cli(["session", "send", sessionId, text, "--message-id", id, "--no-wait", ...(system ? ["--system"] : [])]);
+    const receipts = (client: typeof session.client, messageId: string) =>
+      client.call({ type: "session.inputReceipts", payload: { sessionId, messageIds: [messageId] } });
+    const snapshot = await (async () => {
+      try {
+        t.assertions.assert(send(originalId, "Handle the original fixture request", source === "system").code === 0,
+          "the original message was not accepted");
+        await t.tools.waitUntil(async () => {
+          if (!session.journal().some(entry => entry.event === "prompt")) return false;
+          const reply = await receipts(session.client, originalId);
+          const item = reply?.type === "sessionInputReceipts" ? reply.data.items[0] : undefined;
+          return item?.lookup === "found" && item.delivery === "sent" && item.turnId !== null && item.turnOutcome === null;
+        }, 15_000);
+        const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+        const entry = meta.inbox.entries.find((item: { messageId: string }) => item.messageId === originalId);
+        if (typeof entry?.turnId !== "string") throw new Error("the control snapshot lacks the accepted turn");
+        const turnId = entry.turnId;
+        if (association === "pending") {
+          delete entry.turnId;
+          entry.receiptExecution = { state: "pending" };
+        }
+        return { meta, turnId, chat: readFileSync(chatPath, "utf8") };
+      } finally {
+        await session.dispose();
+      }
+    })();
+    writeFileSync(metaPath, JSON.stringify(snapshot.meta));
+    writeFileSync(chatPath, snapshot.chat);
+
+    const reopened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+    const waitCompleted = (id: string, previousTurnId?: string) => t.tools.waitUntil(async () => {
+      const receipt = await receipts(reopened.client, id);
+      const item = receipt?.type === "sessionInputReceipts" ? receipt.data.items[0] : undefined;
+      return item?.lookup === "found" && item.delivery === "handled" && item.turnOutcome === "completed"
+        && item.turnId !== previousTurnId;
+    }, 20_000);
+    try {
+      if (association === "linked") {
+        await waitCompleted(originalId, snapshot.turnId);
+        t.assertions.assert(session.journal().filter(entry => entry.event === "prompt").length === 2,
+          "the known interrupted input did not resume once");
+        return;
+      }
+      const held = (receipt: Awaited<ReturnType<typeof receipts>>, paused: boolean) => {
+        const item = receipt?.type === "sessionInputReceipts" ? receipt.data.items[0] : undefined;
+        return receipt?.type === "sessionInputReceipts" && receipt.data.paused === paused
+          && item?.lookup === "found" && item.delivery === "sent" && item.executionEvidence === "unknown"
+          && item.turnId === null && item.turnOutcome === null;
+      };
+      await t.tools.waitUntil(async () => held(await receipts(reopened.client, originalId), true), 15_000);
+      t.assertions.assert(send("handover.chat", "What is the current status?").code === 0,
+        "ordinary chat was not admitted");
+      await waitCompleted("handover.chat");
+      t.assertions.assert(send("handover.notice", "Process a separate system notice", true).code === 0,
+        "a new system message was not admitted");
+      await waitCompleted("handover.notice");
+      const original = await receipts(reopened.client, originalId);
+      t.assertions.assert(held(original, false), `the held receipt changed during unrelated delivery: ${JSON.stringify(original)}`);
+      const summary = await reopened.client.call({ type: "session.get", payload: { sessionId, summaryOnly: true } });
+      t.assertions.assert(summary?.type === "session" && summary.data.inputSummary?.error
+        && summary.data.inputSummary.pendingMessageIds.includes(originalId),
+      "the session lost its visible notice or the original message reference after resuming");
+      t.assertions.assert(session.journal().filter(entry => entry.event === "prompt").length === 3,
+        "the Agent must receive only the original attempt and the two new inputs");
+    } finally {
+      reopened.client.close();
+      reopened.daemon.stop();
+      await reopened.mock.stop();
+    }
+  });
+}
+
 for (const [file, outcome, recovery, suffix] of [
   ["chat.jsonl", "completed", "switch", "chat-write"],
   ["meta.json", "completed", "switch", "meta-write"],

@@ -145,8 +145,9 @@ export type ScriptAgentProfile =
   | "native-question"
   /** Emits a planApproval request; continues when sent the approval prompt. */
   | "native-plan"
-  /** One chunk, then the serve process exits with no terminal event. */
+  /** Emits a failed terminal without stopping the serve process. */
   | "turn-failed"
+  /** One chunk, then the serve process exits with no terminal event. */
   | "exit-without-terminal"
   /** Like exit-without-terminal, leaving a grandchild that inherited every
    * inheritable descriptor (a shim's real program). */

@@ -4715,7 +4715,7 @@ impl SessionManager {
             let mut next = meta.clone();
             if !has_continuation {
                 for entry in &mut next.inbox.entries {
-                    if entry.state == "sent" {
+                    if entry.state == "sent" && !entry.is_recovery_held() {
                         entry.state = "handled".into();
                     }
                 }
@@ -5087,20 +5087,21 @@ impl SessionManager {
         else {
             return;
         };
-        if live.execution.lock().await.is_some() || live.meta.lock().await.inbox.paused {
+        if live.execution.lock().await.is_some() {
             return;
         }
         // The common input batch includes the accepted decision. Starting
         // a separate continuation here would starve or repeatedly preempt it.
-        if live
-            .meta
-            .lock()
-            .await
-            .inbox
-            .entries
-            .iter()
-            .any(|entry| matches!(entry.state.as_str(), "queued" | "sent"))
-        {
+        let blocked = {
+            let meta = live.meta.lock().await;
+            meta.inbox.paused
+                || meta
+                    .inbox
+                    .entries
+                    .iter()
+                    .any(|entry| inbox::dispatchable(entry, &meta))
+        };
+        if blocked {
             return;
         }
         if live.continuation_dispatched.swap(true, Ordering::SeqCst) {

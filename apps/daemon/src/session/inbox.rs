@@ -1,6 +1,7 @@
 //! Durable admission and serialized delivery inside the existing Session.
 use super::super::store::{
     prompt_title, InboxEntry, InputReceiptExecution, SessionInbox, MAX_PENDING_INPUTS,
+    UNCONFIRMED_HANDOVER_NOTICE,
 };
 use super::*;
 use crate::state::Shared;
@@ -248,7 +249,7 @@ fn recover_inbox(inbox: &mut SessionInbox, items: &[TimelineItem]) {
         pause_failed(inbox);
     } else if needs_resume {
         inbox.paused = true;
-        inbox.error = Some("上次消息交接无法确认，已保留原消息，等待明确继续。".into());
+        inbox.error = Some(UNCONFIRMED_HANDOVER_NOTICE.into());
     }
 }
 
@@ -265,7 +266,7 @@ fn fence_entry(entry: &mut InboxEntry) -> bool {
 pub(super) fn resume_inbox(inbox: &mut SessionInbox) {
     if inbox.paused {
         for entry in &mut inbox.entries {
-            if entry.state == "sent" {
+            if entry.state == "sent" && entry.confirmed_turn().is_some() {
                 entry.recovery_fenced = true;
             }
         }
@@ -327,12 +328,12 @@ fn primary_lane<'a>(ready: impl Iterator<Item = &'a InboxEntry>) -> Lane {
 /// pause is not a crash or a new consultation. Only new queued inputs may
 /// start a consultation; the sent original becomes eligible after a decision
 /// clears the pending request. Use persisted state, including during stop.
-fn dispatchable(entry: &InboxEntry, meta: &SessionMeta) -> bool {
+pub(super) fn dispatchable(entry: &InboxEntry, meta: &SessionMeta) -> bool {
     if entry.source == "workflow" {
         return false;
     }
     matches!(entry.state.as_str(), "receiving" | "queued")
-        || entry.state == "sent" && meta.pending_permission.is_none()
+        || entry.state == "sent" && !entry.is_recovery_held() && meta.pending_permission.is_none()
 }
 
 /// The receipt digest of one accepted input. Used both when the input is
@@ -360,7 +361,7 @@ fn retire_failed_human_inputs(inbox: &mut SessionInbox) {
         return;
     }
     for entry in &mut inbox.entries {
-        if entry.state == "sent" && lane_of(entry) == Lane::Human {
+        if entry.state == "sent" && !entry.is_recovery_held() && lane_of(entry) == Lane::Human {
             entry.state = "handled".into();
         }
     }
@@ -506,7 +507,7 @@ impl SessionManager {
                         .inbox
                         .entries
                         .iter()
-                        .filter(|entry| entry.state != "handled")
+                        .filter(|entry| entry.state != "handled" && !entry.is_recovery_held())
                         .count()
                         >= MAX_PENDING_INPUTS
                 {
