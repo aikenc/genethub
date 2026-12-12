@@ -1,10 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ProtocolError_ } from "@genehub/workbench/client";
 import type { ErrorCode, SessionInputReceipts, TurnOutcome } from "@genehub/proto";
 import {
-  cliEnvelope, createLease, defineSpecialty, localGenetCli, releaseLease, runGenetAsync, startRelay,
+  cliEnvelope, createLease, defineSpecialty, localGenetCli, registerControlledAgent, releaseLease, runGenetAsync, startRelay,
   type RelayHandle,
 } from "../../framework/public.ts";
 
@@ -193,7 +193,8 @@ defineSpecialty({
   resources: { environments: 1, cpu: 2, memoryMb: 1024, io: 2, browser: 0, pool: "standard" },
   expectedDurationMs: 20_000, timeoutMs: 120_000,
 }, async t => {
-  const receiver = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+  const agent = registerControlledAgent(t.env, { profile: "normal", delayMs: 4000 });
+  let receiver = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
   const { client, workspaceId, daemon } = receiver;
   const caller = createLease("receipt-caller-");
   const callerEnv = { ...daemon.env, ...caller.env };
@@ -201,8 +202,9 @@ defineSpecialty({
   let relay: RelayHandle | undefined;
   let callerStarted = false;
   try {
-    await t.flows.main.configureMockProvider(client, receiver.mock);
-    const sessionId = await t.flows.main.createBuiltinSession(client, workspaceId);
+    const sessionId = await t.flows.main.createAgentSession(client, {
+      workspaceId, agentId: agent.agentId, modelId: null,
+    });
     await client.call({ type: "session.interrupt", payload: { sessionId } });
     relay = await startRelay({ openRoot: t.openRoot });
     const remote = await client.call({
@@ -243,12 +245,43 @@ defineSpecialty({
       && data?.paused === true && direct?.type === "sessionInputReceipts"
       && isDeepStrictEqual(data, direct.data),
     "the routed caller did not observe the receiver's paused queue");
+
+    const resume = await cli(["session", "send", sessionId, "Continue the queued work",
+      "--message-id", "handoff.resume", "--no-wait", ...route]);
+    t.assertions.assert(resume.code === 0, "could not resume the remote receiver");
+    await t.tools.waitUntil(async () => {
+      const status = await client.call({ type: "session.inputReceipts", payload: { sessionId, messageIds: ["handoff.resume"] } });
+      const row = status?.type === "sessionInputReceipts" ? status.data.items[0] : undefined;
+      return row?.lookup === "found" && row.turnId !== null && row.turnOutcome === null;
+    }, 15_000);
+    await client.call({ type: "device.remoteDetach" });
+    await t.tools.waitUntil(async () => (await cli([...query, ...route])).code !== 0, 15_000);
+    let terminal: SessionInputReceipts["items"][number] | undefined;
+    await t.tools.waitUntil(async () => {
+      const completion = await client.call({ type: "session.inputReceipts", payload: { sessionId, messageIds: [messageId] } });
+      terminal = completion?.type === "sessionInputReceipts" ? completion.data.items[0] : undefined;
+      return terminal?.lookup === "found" && terminal.delivery === "handled" && terminal.turnOutcome === "completed";
+    }, 25_000);
+
+    client.close();
+    daemon.stop();
+    await receiver.mock.stop();
+    receiver = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
+    await receiver.client.call({ type: "device.remoteAttach", payload: { relayUrl: relay.origin, joinToken: relay.joinToken } });
+    await t.tools.waitUntil(async () => {
+      const devices = await receiver.client.call({ type: "device.list" });
+      return devices?.type === "devices" && devices.data.remote.online;
+    }, 20_000);
+    const recovered = await cli([...query, ...route]);
+    const result = cliEnvelope(recovered.stdout)?.data as unknown as SessionInputReceipts | undefined;
+    t.assertions.assert(recovered.code === 0 && isDeepStrictEqual(result?.items[0], terminal),
+      "the original message did not recover the same remote terminal after reconnect and restart");
   } finally {
     if (callerStarted) await cli(["daemon", "stop"]);
     releaseLease(caller);
     relay?.stop();
-    client.close();
-    daemon.stop();
+    receiver.client.close();
+    receiver.daemon.stop();
     await receiver.mock.stop();
   }
 });
@@ -323,7 +356,26 @@ for (const [outcome, profile] of [
       const entry = meta.inbox.entries.find((item: { messageId: string }) => item.messageId === messageId);
       if (entry?.receiptExecution?.outcome !== "failed") throw new Error("failure was not stored in the receipt");
       delete entry.receiptExecution.outcome;
+      delete entry.recoveryFenced;
+      meta.inbox.paused = false;
+      delete meta.inbox.error;
       writeFileSync(metaPath, JSON.stringify(meta));
+    } else if (outcome === "completed") {
+      // Recreate an incomplete handover with the stale completed turn, and
+      // the corresponding older-writer form with no receipt extension.
+      const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+      for (const id of ["s_pending_old_turn", "s_legacy_old_turn", "s_conflicting_turn"]) {
+        const entry = { ...meta.inbox.entries.find((row: { messageId: string }) => row.messageId === messageId),
+          state: "sent", turnId: receipt.turnId };
+        delete entry.recoveryFenced;
+        if (id === "s_legacy_old_turn") delete entry.receiptExecution;
+        else if (id === "s_pending_old_turn") entry.receiptExecution = { state: "pending" };
+        else entry.receiptExecution = { state: "linked", turnId: receipt.turnId, outcome: "failed" };
+        const copy = join(t.env.workspace, ".genethub", "sessions", id);
+        mkdirSync(copy);
+        writeFileSync(join(copy, "meta.json"), JSON.stringify({ ...meta, id, inbox: { entries: [entry], paused: false } }));
+        writeFileSync(join(copy, "chat.jsonl"), readFileSync(join(dir, "chat.jsonl")));
+      }
     }
     const opened = await t.flows.main.openWorkspace({ openRoot: t.openRoot, lease: t.env });
     try {
@@ -331,7 +383,28 @@ for (const [outcome, profile] of [
       t.assertions.assert(recovered.turnId === receipt.turnId && recovered.delivery === receipt.delivery,
         "restart changed the associated turn or its delivery obligation");
 
+      if (outcome === "completed") {
+        for (const id of ["s_pending_old_turn", "s_legacy_old_turn", "s_conflicting_turn"]) {
+          await t.tools.waitUntil(async () => {
+            const snapshot = await opened.client.call({
+              type: "session.inputReceipts", payload: { sessionId: id, messageIds: [messageId] },
+            });
+            const row = snapshot?.type === "sessionInputReceipts" ? snapshot.data.items[0] : undefined;
+            return snapshot?.type === "sessionInputReceipts" && snapshot.data.paused === true
+              && row?.lookup === "found" && row.delivery === "sent" && row.turnId === null && row.turnOutcome === null;
+          }, 15_000);
+          const persisted = JSON.parse(readFileSync(join(t.env.workspace, ".genethub", "sessions", id, "meta.json"), "utf8"));
+          const [entry] = persisted.inbox.entries;
+          t.assertions.assert(entry.receiptExecution?.state === "pending" && entry.turnId === null && entry.recoveryFenced === true,
+            "an older or conflicting turn could become authoritative on the next restart");
+        }
+      }
       if (outcome === "failed") {
+        const paused = await opened.client.call({ type: "session.inputReceipts", payload: { sessionId, messageIds: [messageId] } });
+        t.assertions.assert(paused?.type === "sessionInputReceipts" && paused.data.paused === true,
+          "startup exposed the failed input to automatic redelivery");
+        t.assertions.assert(session.journal().filter(entry => entry.event === "prompt").length === 1,
+          "the failed input executed again before explicit resume");
         // An explicit human continuation permits the original system input to
         // run again. The controlled Agent's one-time fault has already fired.
         const resume = cli(["session", "send", sessionId, "Continue the original work", "--message-id", "resume.1", "--no-wait"]);
@@ -344,6 +417,75 @@ for (const [outcome, profile] of [
       opened.client.close();
       opened.daemon.stop();
       await opened.mock.stop();
+    }
+  });
+}
+
+for (const file of ["chat.jsonl", "meta.json"] as const) {
+  defineSpecialty({
+    id: `specialty.daemon.session-input-receipts-switch-${file === "chat.jsonl" ? "chat" : "meta"}-write`,
+    title: `Switching Agents recovers the receipt after a ${file} write failure`,
+    oracle: "An actual filesystem error stops terminal persistence. After restoring the file, switching the Agent flushes the original execution and its receipt together; no second prompt is delivered.",
+    catches: ["Agent switch discards the saving execution", "the terminal becomes durable without its receipt", "the completed original is reissued after switching"],
+    tags: ["core", "session-read", "recovery-depth"], llm: { default: "none" },
+    requiredArtifacts: artifacts,
+    productInterfaces: ["session.send", "session.switchAgent", "session.inputReceipts", "meta.json on disk"],
+    surfaces: ["daemon", "filesystem", "script-agent"],
+    expectedDurationMs: 25_000, timeoutMs: 120_000,
+  }, async t => {
+    const replacement = registerControlledAgent(t.env, { id: "receipt-switch-target", profile: "normal" });
+    const session = await t.flows.branches.openControlledAgentSession({
+      openRoot: t.openRoot, lease: t.env, agent: { id: "receipt-switch-source", profile: "normal", delayMs: 4500 },
+    });
+    const { client, sessionId } = session;
+    const messageId = "receipt.switch";
+    const cli = localGenetCli(t.openRoot, t.env);
+    const path = join(t.env.workspace, ".genethub", "sessions", sessionId, file);
+    const backup = path + ".restore";
+    let blocked = false;
+    const unblock = () => {
+      if (!blocked) return;
+      rmSync(path, { recursive: true });
+      renameSync(backup, path);
+      blocked = false;
+    };
+    try {
+      const sent = cli(["session", "send", sessionId, "Finish before I switch Agents", "--message-id", messageId, "--no-wait"]);
+      t.assertions.assert(sent.code === 0, "could not admit the original message");
+      const payload = { sessionId, messageIds: [messageId] };
+      let turnId: string | null = null;
+      await t.tools.waitUntil(async () => {
+        const receipt = await client.call({ type: "session.inputReceipts", payload });
+        const row = receipt?.type === "sessionInputReceipts" ? receipt.data.items[0] : undefined;
+        if (row?.lookup !== "found" || row.delivery !== "sent" || row.turnOutcome !== null) return false;
+        turnId = row.turnId;
+        return turnId !== null;
+      }, 15_000);
+      renameSync(path, backup);
+      mkdirSync(path);
+      blocked = true;
+      await t.tools.waitUntil(async () => {
+        const summary = await client.call({ type: "session.get", payload: { sessionId, summaryOnly: true } });
+        return summary?.type === "session" && summary.data.status === "failed";
+      }, 20_000);
+      unblock();
+
+      const switched = await client.call({
+        type: "session.switchAgent",
+        payload: { sessionId, target: { agentId: replacement.agentId, runtimeValues: {} } },
+      });
+      t.assertions.assert(switched?.type === "session" && switched.data.agentId === replacement.agentId,
+        "Agent switch did not recover the pending save");
+      const reply = await client.call({ type: "session.inputReceipts", payload });
+      const row = reply?.type === "sessionInputReceipts" ? reply.data.items[0] : undefined;
+      t.assertions.assert(row?.lookup === "found" && row.delivery === "handled"
+        && row.turnId === turnId && row.turnOutcome === "completed",
+      "terminal persistence on Agent switch lost the original receipt");
+      t.assertions.assert(session.journal().filter(entry => entry.event === "prompt").length === 1,
+        "a completed input ran again during the save retry");
+    } finally {
+      unblock();
+      await session.dispose();
     }
   });
 }

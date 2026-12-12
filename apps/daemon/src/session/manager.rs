@@ -282,6 +282,7 @@ struct Execution {
     phase: ExecutionPhase,
     consultation: bool,
     input_ids: Vec<String>,
+    input_terminal: Option<TurnOutcome>,
     human_request_id: Option<String>,
     turn_id: Option<String>,
     cancel: tokio::sync::watch::Sender<bool>,
@@ -296,6 +297,7 @@ impl Execution {
             phase: ExecutionPhase::Starting,
             consultation: false,
             input_ids: Vec::new(),
+            input_terminal: None,
             human_request_id: None,
             turn_id: None,
             cancel: tokio::sync::watch::channel(false).0,
@@ -3441,7 +3443,7 @@ impl SessionManager {
             for entry in &mut next.inbox.entries {
                 if ids.contains(&entry.message_id) {
                     entry.state = "sent".into();
-                    entry.receipt_execution = Some(store::InputReceiptExecution::Pending);
+                    entry.start_receipt_handover();
                 }
             }
             self.store.save_meta(&next)?;
@@ -3558,7 +3560,6 @@ impl SessionManager {
             let mut next = meta.clone();
             for entry in &mut next.inbox.entries {
                 if execution.input_ids.contains(&entry.message_id) {
-                    entry.turn_id = Some(turn_id.clone());
                     entry.bind_receipt(&turn_id);
                 }
             }
@@ -4265,8 +4266,7 @@ impl SessionManager {
                 .as_ref()
                 .is_some_and(|current| current.phase == ExecutionPhase::Saving)
             {
-                flush_turn(&live, &self.store, None).await?;
-                execution.take();
+                live.finish_saving_execution(&mut execution).await?;
             }
             if execution.is_some() {
                 bail!("wait for the current Agent turn to finish before switching Agent");
@@ -4664,8 +4664,7 @@ impl SessionManager {
                 if !previous.completed && *live.status.lock().await == SessionStatus::Failed {
                     let mut meta = live.meta.lock().await;
                     let mut next = meta.clone();
-                    next.inbox.paused = false;
-                    next.inbox.error = None;
+                    inbox::resume_inbox(&mut next.inbox);
                     self.store.save_meta(&next)?;
                     *meta = next;
                     live.continuation_dispatched.store(false, Ordering::SeqCst);
@@ -5696,8 +5695,7 @@ impl Live {
             .as_ref()
             .is_some_and(|execution| execution.phase == ExecutionPhase::Saving)
         {
-            flush_turn(self, &self.store, owner.as_ref()).await?;
-            owner.take();
+            self.finish_saving_execution(&mut owner).await?;
         }
         if owner.is_some() || (!resume && *self.status.lock().await == SessionStatus::Waiting) {
             bail!("a turn is already running or awaiting a response in this session");
@@ -5713,6 +5711,15 @@ impl Live {
         })
         .await;
         Ok(execution)
+    }
+
+    async fn finish_saving_execution(&self, owner: &mut Option<Execution>) -> Result<()> {
+        if let Some(execution) = owner.as_ref() {
+            inbox::fence_failed_inputs(self, execution).await?;
+        }
+        flush_turn(self, &self.store, owner.as_ref()).await?;
+        owner.take();
+        Ok(())
     }
 
     /// Called with the execution lock after event admission or resource
@@ -5733,24 +5740,37 @@ impl Live {
             _ if closed => Some(RoundOutcome::Canceled),
             _ => None, // A user can explicitly continue an interrupted round.
         };
-        if let Some(outcome) = outcome {
-            let by = if closed {
-                Settling::Kernel
-            } else {
-                event_turn(&event)
-                    .map(Settling::Turn)
-                    .unwrap_or(Settling::Kernel)
-            };
-            if let Some(round) = self.settle_round(by, outcome).await {
-                persist_round(self, round).await;
-            }
-        }
         if let Some(execution) = owner.as_mut() {
             execution.phase = ExecutionPhase::Saving;
+            execution.input_terminal = match &event {
+                SessionEvent::TurnCompleted { .. } => Some(TurnOutcome::Completed),
+                SessionEvent::TurnFailed { .. } => Some(TurnOutcome::Failed),
+                SessionEvent::TurnCanceled { .. } => Some(TurnOutcome::Canceled),
+                _ => None,
+            };
             execution.ready.send_replace(true);
             execution.terminal.send_replace(true);
         }
-        if let Err(error) = flush_turn(self, &self.store, owner.as_ref()).await {
+        let saved = async {
+            if let Some(execution) = owner.as_ref() {
+                inbox::fence_failed_inputs(self, execution).await?;
+            }
+            if let Some(outcome) = outcome {
+                let by = if closed {
+                    Settling::Kernel
+                } else {
+                    event_turn(&event)
+                        .map(Settling::Turn)
+                        .unwrap_or(Settling::Kernel)
+                };
+                if let Some(round) = self.settle_round(by, outcome).await {
+                    persist_round(self, round).await;
+                }
+            }
+            flush_turn(self, &self.store, owner.as_ref()).await
+        }
+        .await;
+        if let Err(error) = saved {
             let notice = SessionEvent::Item {
                 turn_id: owner
                     .as_ref()
@@ -5776,7 +5796,6 @@ impl Live {
             return Err(error)
                 .context("the answer remains pending on disk; a new send will retry saving it");
         }
-        inbox::settle_inputs(self, owner.as_ref(), &event).await?;
         if let Some(request_id) = owner
             .as_ref()
             .and_then(|execution| execution.human_request_id.as_deref())
@@ -8349,7 +8368,11 @@ async fn flush_turn(live: &Live, store: &Store, execution: Option<&Execution>) -
             .retain(|id| !pending_rounds.contains(id));
     }
     let ids = live.turn_items.lock().await.clone();
-    if ids.is_empty() {
+    if ids.is_empty()
+        && !execution.is_some_and(|e| {
+            e.input_terminal == Some(TurnOutcome::Completed) && !e.input_ids.is_empty()
+        })
+    {
         return Ok(());
     }
     let settled = live.turn_narrative(&ids).await;
@@ -8360,22 +8383,26 @@ async fn flush_turn(live: &Live, store: &Store, execution: Option<&Execution>) -
     };
     live.persist_open_trunk().await;
     store.append_chat_items(&workspace_id, &session_id, &settled)?;
+    {
+        let mut meta = live.meta.lock().await;
+        let mut next = meta.clone();
+        next.updated_at_ms = now_ms();
+        if let Some(preview) = visible_message_preview(&settled) {
+            next.message_preview = Some(preview);
+        }
+        if let Some(reply) = latest_reply(&settled) {
+            next.latest_reply = Some(reply);
+        }
+        if let Some(execution) = execution {
+            inbox::project_settled_receipts(&mut next.inbox, execution, &settled);
+        }
+        store.save_meta(&next)?;
+        *meta = next;
+    }
     live.turn_items.lock().await.retain(|id| !ids.contains(id));
     store.clear_open_turn(&workspace_id, &session_id);
     live.open_turn_written_ms.store(0, Ordering::SeqCst);
     live.open_turn_dirty.store(false, Ordering::SeqCst);
-    let mut meta = live.meta.lock().await;
-    meta.updated_at_ms = now_ms();
-    if let Some(preview) = visible_message_preview(&settled) {
-        meta.message_preview = Some(preview);
-    }
-    if let Some(reply) = latest_reply(&settled) {
-        meta.latest_reply = Some(reply);
-    }
-    if let Some(execution) = execution {
-        inbox::project_settled_receipts(&mut meta.inbox, execution, &settled);
-    }
-    store.save_meta(&meta)?;
     Ok(())
 }
 
@@ -8565,6 +8592,7 @@ mod tests {
                 state: "handled".into(),
                 turn_id: Some("turn-1".into()),
                 receipt_execution: None,
+                recovery_fenced: false,
             },
             crate::session::store::InboxEntry {
                 message_id: "queued".into(),
@@ -8575,6 +8603,7 @@ mod tests {
                 state: "queued".into(),
                 turn_id: None,
                 receipt_execution: None,
+                recovery_fenced: false,
             },
         ];
         let items = vec![
@@ -11430,6 +11459,7 @@ mod tests {
                     state: "queued".into(),
                     turn_id: None,
                     receipt_execution: None,
+                    recovery_fenced: false,
                 });
             sessions.store.save_meta(&record).unwrap();
             let live = Arc::new(Live::new(record, sessions.store.clone()));

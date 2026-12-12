@@ -190,6 +190,10 @@ pub struct InboxEntry {
     pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) receipt_execution: Option<InputReceiptExecution>,
+    /// This attempt has already required an explicit resume. A later resume
+    /// clears the session pause while retaining this marker until dispatch.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) recovery_fenced: bool,
 }
 
 /// Extra receipt evidence is optional so older writers can still read and
@@ -206,8 +210,30 @@ pub(super) enum InputReceiptExecution {
     },
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl InboxEntry {
+    pub(super) fn start_receipt_handover(&mut self) {
+        self.turn_id = None;
+        self.receipt_execution = Some(InputReceiptExecution::Pending);
+        self.recovery_fenced = false;
+    }
+
+    pub(super) fn confirmed_turn(&self) -> Option<(&str, Option<TurnOutcome>)> {
+        match &self.receipt_execution {
+            Some(InputReceiptExecution::Linked { turn_id, outcome })
+                if !turn_id.is_empty() && self.turn_id.as_ref() == Some(turn_id) =>
+            {
+                Some((turn_id, *outcome))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn bind_receipt(&mut self, turn_id: &str) {
+        self.turn_id = Some(turn_id.to_string());
         self.receipt_execution = Some(InputReceiptExecution::Linked {
             turn_id: turn_id.to_string(),
             outcome: None,

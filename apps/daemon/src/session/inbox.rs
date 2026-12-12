@@ -48,16 +48,11 @@ fn receipt_for(entry: &InboxEntry, message_id: String) -> SessionInputReceipt {
     ) {
         return SessionInputReceipt::Unknown { message_id };
     }
-    let stored_turn_id = entry.turn_id.as_ref().filter(|id| !id.is_empty());
-    let (turn_id, turn_outcome) = match &entry.receipt_execution {
-        Some(InputReceiptExecution::Linked { turn_id, outcome })
-            if stored_turn_id == Some(turn_id) =>
-        {
-            (stored_turn_id.cloned(), *outcome)
-        }
-        None => (stored_turn_id.cloned(), None),
-        _ => (None, None),
-    };
+    let (turn_id, turn_outcome) = entry
+        .confirmed_turn()
+        .map_or((None, None), |(id, outcome)| {
+            (Some(id.to_string()), outcome)
+        });
     let execution_evidence = if turn_id.is_some() {
         SessionInputExecutionEvidence::Linked
     } else {
@@ -131,17 +126,31 @@ pub(super) fn project_settled_receipts(
         return;
     };
     let outcomes = recorded_outcomes(items, |id| id == turn_id);
-    let Some(Some(outcome)) = outcomes.get(turn_id.as_str()).copied() else {
-        return;
-    };
+    let outcome = outcomes.get(turn_id.as_str()).copied().flatten();
     for entry in &mut inbox.entries {
-        if entry.turn_id.as_ref() == Some(turn_id)
-            && execution.input_ids.contains(&entry.message_id)
-        {
+        if entry.state != "sent" || !execution.input_ids.contains(&entry.message_id) {
+            continue;
+        }
+        // A pending entry can be attributed here only by the live execution
+        // that owns it. Startup has no such proof and uses confirmed_turn.
+        let owns_binding = entry.confirmed_turn().is_some_and(|(id, _)| id == turn_id)
+            || (entry.turn_id.is_none()
+                && matches!(
+                    entry.receipt_execution,
+                    Some(InputReceiptExecution::Pending)
+                ));
+        if !owns_binding {
+            continue;
+        }
+        if let Some(outcome) = outcome {
+            entry.turn_id = Some(turn_id.clone());
             entry.receipt_execution = Some(InputReceiptExecution::Linked {
                 turn_id: turn_id.clone(),
                 outcome: Some(outcome),
             });
+        }
+        if execution.input_terminal == Some(TurnOutcome::Completed) {
+            entry.state = "handled".into();
         }
     }
 }
@@ -169,6 +178,97 @@ fn recorded_outcomes(
         }
     }
     outcomes
+}
+
+fn recover_inbox(inbox: &mut SessionInbox, items: &[TimelineItem]) {
+    let outcomes = {
+        let wanted: HashSet<_> = inbox
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                (entry.state == "sent" && entry.source != "workflow")
+                    .then(|| entry.confirmed_turn())
+                    .flatten()
+                    .map(|(id, _)| id)
+            })
+            .collect();
+        if wanted.is_empty() {
+            HashMap::new()
+        } else {
+            recorded_outcomes(items, |id| wanted.contains(id))
+        }
+    };
+    let mut needs_resume = false;
+    let mut failed = false;
+    for entry in &mut inbox.entries {
+        if entry.state == "receiving" && items.iter().any(|item| item.id() == entry.message_id) {
+            entry.state = "queued".into();
+        }
+        if entry.state != "sent" || entry.source == "workflow" {
+            continue;
+        }
+        let Some((turn_id, saved)) = entry.confirmed_turn() else {
+            // An old writer or a crash during handover can leave a raw
+            // turn ID behind. Keep the obligation without replaying it.
+            needs_resume |= fence_unconfirmed(entry);
+            continue;
+        };
+        let outcome = match outcomes.get(turn_id) {
+            Some(Some(persisted)) if saved.is_none() || saved == Some(*persisted) => {
+                Some(*persisted)
+            }
+            None => saved,
+            _ => {
+                tracing::warn!(%turn_id, "conflicting terminal summaries for input receipt");
+                needs_resume |= fence_unconfirmed(entry);
+                continue;
+            }
+        };
+        if let Some(InputReceiptExecution::Linked {
+            outcome: cached, ..
+        }) = &mut entry.receipt_execution
+        {
+            *cached = outcome;
+        }
+        match outcome {
+            Some(TurnOutcome::Completed) => entry.state = "handled".into(),
+            Some(TurnOutcome::Failed) => failed |= fence_entry(entry),
+            _ => {}
+        }
+    }
+    if failed {
+        pause_failed(inbox);
+    } else if needs_resume {
+        inbox.paused = true;
+        inbox.error = Some("上次消息交接无法确认，已保留原消息，等待明确继续。".into());
+    }
+}
+
+fn fence_unconfirmed(entry: &mut InboxEntry) -> bool {
+    entry.turn_id = None;
+    entry.receipt_execution = Some(InputReceiptExecution::Pending);
+    fence_entry(entry)
+}
+
+fn fence_entry(entry: &mut InboxEntry) -> bool {
+    !std::mem::replace(&mut entry.recovery_fenced, true)
+}
+
+pub(super) fn resume_inbox(inbox: &mut SessionInbox) {
+    if inbox.paused {
+        for entry in &mut inbox.entries {
+            if entry.state == "sent" {
+                entry.recovery_fenced = true;
+            }
+        }
+    }
+    inbox.paused = false;
+    inbox.error = None;
+}
+
+fn pause_failed(inbox: &mut SessionInbox) {
+    inbox.paused = true;
+    inbox.error = Some("本轮失败，已接收消息保留；发送新消息后核对并继续。".into());
 }
 
 enum SteeredDelivery {
@@ -413,6 +513,7 @@ impl SessionManager {
                     state: "receiving".into(),
                     turn_id: None,
                     receipt_execution: None,
+                    recovery_fenced: false,
                 });
                 next.format = SESSION_FORMAT;
                 self.store.save_meta(&next)?;
@@ -453,8 +554,7 @@ impl SessionManager {
                 .expect("reserved input");
             entry.state = "queued".into();
             if conversational(source) {
-                next.inbox.paused = false;
-                next.inbox.error = None;
+                resume_inbox(&mut next.inbox);
             }
             next.message_preview = visible_message_preview(std::slice::from_ref(&item));
             let title = if next.title.is_none() && conversational(source) {
@@ -508,46 +608,22 @@ impl SessionManager {
                     return Ok(());
                 }
                 let live = self.live(&meta.id).await?;
-                let chat = self.store.load_chat(&meta.workspace_id, &meta.id)?;
-                let mut current = live.meta.lock().await;
-                let mut next = current.clone();
-                let outcomes = {
-                    let wanted: HashSet<&str> = next.inbox.entries.iter().filter_map(|entry| {
-                        match &entry.receipt_execution {
-                            Some(InputReceiptExecution::Linked { turn_id, outcome: None })
-                                if entry.turn_id.as_ref() == Some(turn_id) => Some(turn_id.as_str()),
-                            _ => None,
-                        }
-                    }).collect();
-                    if wanted.is_empty() {
-                        HashMap::new()
-                    } else {
-                        recorded_outcomes(&chat.items, |id| wanted.contains(id))
+                let chat = match self.store.load_chat(&meta.workspace_id, &meta.id) {
+                    Ok(chat) => chat,
+                    Err(error) => {
+                        live.meta.lock().await.inbox.paused = true;
+                        return Err(error);
                     }
                 };
-                for entry in &mut next.inbox.entries {
-                    if let Some(InputReceiptExecution::Linked { turn_id, outcome }) =
-                        &mut entry.receipt_execution
-                    {
-                        if entry.turn_id.as_ref() == Some(turn_id) && outcome.is_none() {
-                            match outcomes.get(turn_id.as_str()) {
-                                Some(Some(persisted)) => *outcome = Some(*persisted),
-                                Some(None) => tracing::warn!(%turn_id, "conflicting terminal summaries for input receipt"),
-                                None => {}
-                            }
-                        }
-                    }
-                    if entry.state == "receiving"
-                        && chat.items.iter().any(|item| item.id() == entry.message_id)
-                    {
-                        entry.state = "queued".into();
-                    }
-                    if entry.state == "sent" && entry.turn_id.as_ref().is_some_and(|turn_id| chat.items.iter().any(|item|
-                        matches!(item, TimelineItem::TurnSummary { stats, .. } if &stats.turn_id == turn_id && stats.outcome == TurnOutcome::Completed))) {
-                        entry.state = "handled".into();
-                    }
+                let mut current = live.meta.lock().await;
+                let mut next = current.clone();
+                recover_inbox(&mut next.inbox, &chat.items);
+                if let Err(error) = self.store.save_meta(&next) {
+                    // The startup loop can continue for other sessions. Keep
+                    // this one closed to automatic delivery on a failed save.
+                    current.inbox.paused = true;
+                    return Err(error);
                 }
-                self.store.save_meta(&next)?;
                 *current = next;
                 Ok(())
             }
@@ -788,17 +864,17 @@ impl SessionManager {
         for entry in &mut next.inbox.entries {
             if ids.contains(&entry.message_id) {
                 entry.state = if sent { "sent" } else { "queued" }.into();
-                entry.turn_id = turn_id.map(str::to_string);
                 match delivery {
-                    SteeredDelivery::Pending => {
-                        entry.receipt_execution = Some(InputReceiptExecution::Pending);
-                    }
+                    SteeredDelivery::Pending => entry.start_receipt_handover(),
                     SteeredDelivery::Accepted => {
                         if let Some(turn_id) = turn_id {
                             entry.bind_receipt(turn_id);
                         }
                     }
-                    SteeredDelivery::Rejected => entry.receipt_execution = None,
+                    SteeredDelivery::Rejected => {
+                        entry.turn_id = None;
+                        entry.receipt_execution = None;
+                    }
                 }
             }
         }
@@ -1072,37 +1148,32 @@ pub(super) async fn pause_delivery(live: &Live) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn settle_inputs(
-    live: &Live,
-    execution: Option<&Execution>,
-    event: &SessionEvent,
-) -> Result<()> {
-    let Some(execution) = execution.filter(|execution| !execution.input_ids.is_empty()) else {
-        return Ok(());
-    };
-    let completed = matches!(event, SessionEvent::TurnCompleted { .. });
-    let failed = matches!(event, SessionEvent::TurnFailed { .. });
-    if !completed && !failed {
-        return Ok(());
-    }
-    // Retiring a daemon intentionally ends its Agent process. Its pending
-    // input stays recoverable; explicit Human stop already persisted pause.
-    if failed && live.closing.load(Ordering::SeqCst) {
+/// Commit the failed delivery hold before writing its terminal summary.
+pub(super) async fn fence_failed_inputs(live: &Live, execution: &Execution) -> Result<()> {
+    if execution.input_terminal != Some(TurnOutcome::Failed)
+        || live.closing.load(Ordering::SeqCst)
+        || execution.input_ids.is_empty()
+    {
         return Ok(());
     }
     let mut meta = live.meta.lock().await;
     let mut next = meta.clone();
-    if completed {
-        for entry in &mut next.inbox.entries {
-            if execution.input_ids.contains(&entry.message_id) {
-                entry.state = "handled".into();
-            }
+    let mut failed = false;
+    for entry in &mut next.inbox.entries {
+        if entry.state == "sent" && execution.input_ids.contains(&entry.message_id) {
+            failed |= fence_entry(entry);
         }
-    } else {
-        next.inbox.paused = true;
-        next.inbox.error = Some("本轮失败，已接收消息保留；发送新消息后核对并继续。".into());
     }
-    live.store.save_meta(&next)?;
+    if !failed {
+        return Ok(());
+    }
+    pause_failed(&mut next.inbox);
+    if let Err(error) = live.store.save_meta(&next) {
+        // The hold applies in memory too. Leave the attempt marker unset so
+        // the next save retries it or records an explicit resume.
+        pause_failed(&mut meta.inbox);
+        return Err(error);
+    }
     *meta = next;
     Ok(())
 }
@@ -1121,6 +1192,7 @@ mod tests {
             state: "queued".into(),
             turn_id: None,
             receipt_execution: None,
+            recovery_fenced: false,
         }
     }
 
