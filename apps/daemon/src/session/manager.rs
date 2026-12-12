@@ -6420,7 +6420,11 @@ impl Live {
             ord: round.ord,
             user_item_id: round.user_item_id.clone(),
             started_at_ms: round.started_at_ms,
-            ended_at_ms: if round.outcome.is_some() { ended_at_ms } else { 0 },
+            ended_at_ms: if round.outcome.is_some() {
+                ended_at_ms
+            } else {
+                0
+            },
             outcome: round.outcome,
             adapter_turn_ids: round.adapter_turn_ids.clone(),
             blocked_ms: round.blocked_ms,
